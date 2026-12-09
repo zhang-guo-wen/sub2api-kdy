@@ -904,6 +904,10 @@ func shouldBypassEmbeddedFrontend(path string) bool {
 		strings.HasPrefix(trimmed, "/internal/subsites/") ||
 		strings.HasPrefix(trimmed, "/v1/") ||
 		strings.HasPrefix(trimmed, "/v1beta/") ||
+		// LiteLLM 兼容的自助查询（旧版账号管理插件按根路径读取）。
+		strings.HasPrefix(trimmed, "/user/") ||
+		strings.HasPrefix(trimmed, "/key/") ||
+		strings.HasPrefix(trimmed, "/team/") ||
 		strings.HasPrefix(trimmed, "/backend-api/") ||
 		strings.HasPrefix(trimmed, "/anthropic/") ||
 		strings.HasPrefix(trimmed, "/antigravity/") ||
