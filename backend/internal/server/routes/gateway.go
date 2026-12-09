@@ -271,6 +271,16 @@ func RegisterGatewayRoutes(
 	gatewayLegacySub2API.GET("/billing", h.Gateway.KeyBillingInfo)
 	registerLegacySub2APISelfServiceRoutes(gatewayLegacySub2API, h, redisClient)
 
+	// LiteLLM 兼容的自助查询：老版本账号管理插件按根路径读 /user/info 等四条，
+	// 数据来自订阅配额与按 key 的用量；没有订阅时额度为 0，仍然 200。
+	litellmCompat := r.Group("")
+	litellmCompat.Use(middleware.NewMainSiteOnlyMiddleware())
+	litellmCompat.Use(bodyLimit, clientRequestID, opsErrorLogger, endpointNorm)
+	litellmCompat.Use(gin.HandlerFunc(apiKeyAuth), regional, capture)
+	litellmCompat.GET("/user/info", h.Gateway.LiteLLMUserInfo)
+	litellmCompat.GET("/key/info", h.Gateway.LiteLLMKeyInfo)
+	litellmCompat.GET("/user/daily/activity", h.Gateway.LiteLLMDailyActivity)
+	litellmCompat.GET("/team/daily/activity", h.Gateway.LiteLLMTeamDailyActivity)
 	// API网关（Claude API兼容）
 	gateway := r.Group("/v1")
 	gateway.Use(bodyLimit)

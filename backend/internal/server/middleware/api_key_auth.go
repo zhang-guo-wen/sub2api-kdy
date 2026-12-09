@@ -50,7 +50,9 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 
 		queryKey := strings.TrimSpace(c.Query("key"))
 		queryApiKey := strings.TrimSpace(c.Query("api_key"))
-		if queryKey != "" || queryApiKey != "" {
+		// LiteLLM 兼容路径（老账号管理插件）把 api_key=<hash> 放在查询串里做过滤，
+		// 鉴权仍然是请求头；只放行这四条，不把查询串里的值当凭据。
+		if (queryKey != "" || queryApiKey != "") && !litellmCompatQueryKeyPath(c.Request.URL.Path) {
 			if rejectAnonymousCredentialFailure(c, apiKeyService, "malformed", false) {
 				return
 			}
@@ -682,4 +684,15 @@ func abortIfAPIKeyLookupClientGone(c *gin.Context, err error) bool {
 	}
 	logger.FromContext(ctx).Warn("api key lookup failed", zap.Error(err))
 	return false
+}
+
+// litellmCompatQueryKeyPath 报告该路径是否是 LiteLLM 兼容的自助查询：这些路径
+// 允许查询串里带 api_key（老插件用它过滤每日用量），鉴权仍只认请求头。
+func litellmCompatQueryKeyPath(path string) bool {
+	switch path {
+	case "/user/info", "/key/info", "/user/daily/activity", "/team/daily/activity":
+		return true
+	default:
+		return false
+	}
 }
