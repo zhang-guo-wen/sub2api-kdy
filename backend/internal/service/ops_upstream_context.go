@@ -61,6 +61,9 @@ const (
 	OpsClientBusinessLimitedReasonLocalPolicyDenied       = "local_policy_denied"
 	OpsClientBusinessLimitedReasonLocalModelConfiguration = "local_model_configuration"
 	OpsClientBusinessLimitedReasonKeyInfoRateLimit        = "key_info_rate_limit"
+	// OpsClientBusinessLimitedReasonSubscriptionLimit marks a request refused
+	// because the caller's plan ran out of a daily / weekly / monthly window.
+	OpsClientBusinessLimitedReasonSubscriptionLimit = "subscription_limit"
 )
 
 func MarkResponseCommitted(c *gin.Context) { c.Set(ResponseCommittedKey, true) }

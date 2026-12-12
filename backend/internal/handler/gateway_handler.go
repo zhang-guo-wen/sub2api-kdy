@@ -3296,6 +3296,17 @@ func billingErrorDetails(err error) (status int, code, message string, retryAfte
 		}
 		return http.StatusServiceUnavailable, "billing_service_error", msg, 0
 	}
+	// 订阅额度窗口用完 / 订阅失效：与 API Key 中间件同口径（429 + 恢复时间 / 402），
+	// 不能落到末尾的 403 billing_error —— 客户端会把 403 当成「密钥无效」。
+	// 第二个返回值是响应里的 error.type，沿用本地计费错误已有的取值
+	// （异步生图任务按它区分本地计费错误与上游财务错误，见 imageTaskHasLocalBillingError）。
+	if resp, ok := service.DescribeSubscriptionLimit(err, time.Now()); ok {
+		errType := "rate_limit_exceeded"
+		if resp.Status != http.StatusTooManyRequests {
+			errType = "insufficient_quota"
+		}
+		return resp.Status, errType, resp.Message, resp.RetryAfter
+	}
 	if errors.Is(err, service.ErrAPIKeyRateLimit5hExceeded) {
 		msg := pkgerrors.Message(err)
 		return http.StatusTooManyRequests, "rate_limit_exceeded", msg, 0

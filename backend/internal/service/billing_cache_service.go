@@ -1694,17 +1694,17 @@ func (s *BillingCacheService) checkSubscriptionEligibility(ctx context.Context, 
 		return ErrSubscriptionInvalid
 	}
 
-	// 检查限额（使用传入的Group限额配置）
+	// 检查限额（使用传入的Group限额配置）；拒绝时带上窗口事实，供网关组装客户端可读的错误
 	if group.HasDailyLimit() && subData.DailyUsage >= *group.DailyLimitUSD {
-		return ErrDailyLimitExceeded
+		return SubscriptionWindowLimitError(SubscriptionWindowDaily, subscription, group, subData.DailyUsage)
 	}
 
 	if group.HasWeeklyLimit() && subData.WeeklyUsage >= *group.WeeklyLimitUSD {
-		return ErrWeeklyLimitExceeded
+		return SubscriptionWindowLimitError(SubscriptionWindowWeekly, subscription, group, subData.WeeklyUsage)
 	}
 
 	if group.HasMonthlyLimit() && subData.MonthlyUsage >= *group.MonthlyLimitUSD {
-		return ErrMonthlyLimitExceeded
+		return SubscriptionWindowLimitError(SubscriptionWindowMonthly, subscription, group, subData.MonthlyUsage)
 	}
 
 	return nil

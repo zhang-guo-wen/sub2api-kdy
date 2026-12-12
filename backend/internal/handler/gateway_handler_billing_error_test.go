@@ -142,3 +142,29 @@ func TestBillingErrorDetails_T10_QuotaExhaustedReturns429WithRetryAfter(t *testi
 		})
 	}
 }
+
+func TestBillingErrorDetails_SubscriptionWindowLimitIs429WithResetFacts(t *testing.T) {
+	// 订阅窗口用完必须给 429 + Retry-After 和可读原因，不能落到 403 billing_error（客户端会当成密钥无效）。
+	limit := 100.0
+	start := time.Now().Add(-6 * 24 * time.Hour)
+	sub := &service.UserSubscription{WeeklyWindowStart: &start}
+	group := &service.Group{WeeklyLimitUSD: &limit}
+	err := service.SubscriptionWindowLimitError(service.SubscriptionWindowWeekly, sub, group, 100.12)
+
+	status, errType, msg, retryAfter := billingErrorDetails(err)
+	require.Equal(t, http.StatusTooManyRequests, status)
+	// 异步生图任务按 error.type 识别本地计费错误，必须沿用已登记的取值。
+	require.Equal(t, "rate_limit_exceeded", errType)
+	require.Regexp(t, `^Weekly usage limit reached: \$100\.12 of \$100\.00 used\. Resets at \S+\.$`, msg)
+	require.Greater(t, retryAfter, 3600)
+}
+
+func TestBillingErrorDetails_SubscriptionInvalidIsPaymentRequired(t *testing.T) {
+	for _, err := range []error{service.ErrSubscriptionInvalid, service.ErrSubscriptionExpired, service.ErrSubscriptionSuspended} {
+		status, errType, msg, retryAfter := billingErrorDetails(err)
+		require.Equal(t, http.StatusPaymentRequired, status, "status for %v", err)
+		require.Equal(t, "insufficient_quota", errType)
+		require.NotEmpty(t, msg)
+		require.Zero(t, retryAfter)
+	}
+}

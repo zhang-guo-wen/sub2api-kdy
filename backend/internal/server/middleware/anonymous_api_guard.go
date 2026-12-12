@@ -41,7 +41,7 @@ func rejectAnonymousCredentialFailure(c *gin.Context, svc *service.APIKeyService
 	if google {
 		abortWithGoogleError(c, http.StatusTooManyRequests, "Too many invalid authentication attempts; retry later")
 	} else {
-		AbortWithError(c, http.StatusTooManyRequests, "INVALID_AUTH_RATE_LIMITED", "Too many invalid authentication attempts; retry later")
+		abortGatewayError(c, http.StatusTooManyRequests, "INVALID_AUTH_RATE_LIMITED", "Too many invalid authentication attempts; retry later")
 	}
 	return true
 }

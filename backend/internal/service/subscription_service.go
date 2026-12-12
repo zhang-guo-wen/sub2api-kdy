@@ -994,13 +994,13 @@ func (s *SubscriptionService) EnsureWindowMaintenance(ctx context.Context, sub *
 // 用于中间件的快速预检查，additionalCost 通常为 0
 func (s *SubscriptionService) CheckUsageLimits(ctx context.Context, sub *UserSubscription, group *Group, additionalCost float64) error {
 	if !sub.CheckDailyLimit(group, additionalCost) {
-		return ErrDailyLimitExceeded
+		return SubscriptionWindowLimitError(SubscriptionWindowDaily, sub, group, sub.DailyUsageUSD)
 	}
 	if !sub.CheckWeeklyLimit(group, additionalCost) {
-		return ErrWeeklyLimitExceeded
+		return SubscriptionWindowLimitError(SubscriptionWindowWeekly, sub, group, sub.WeeklyUsageUSD)
 	}
 	if !sub.CheckMonthlyLimit(group, additionalCost) {
-		return ErrMonthlyLimitExceeded
+		return SubscriptionWindowLimitError(SubscriptionWindowMonthly, sub, group, sub.MonthlyUsageUSD)
 	}
 	return nil
 }
@@ -1012,13 +1012,13 @@ func (s *SubscriptionService) ValidateAndCheckLimits(sub *UserSubscription, grou
 	now := s.currentTime()
 	// 1. 验证订阅状态
 	if sub.Status == SubscriptionStatusExpired {
-		return false, ErrSubscriptionExpired
+		return false, SubscriptionExpiredError(sub)
 	}
 	if sub.Status == SubscriptionStatusSuspended {
 		return false, ErrSubscriptionSuspended
 	}
 	if !sub.ExpiresAt.After(now) {
-		return false, ErrSubscriptionExpired
+		return false, SubscriptionExpiredError(sub)
 	}
 
 	// 2. 内存中修正过期窗口的用量，确保预检查不会误拒绝用户。
@@ -1039,15 +1039,15 @@ func (s *SubscriptionService) ValidateAndCheckLimits(sub *UserSubscription, grou
 		needsMaintenance = true
 	}
 
-	// 3. 检查用量限额
+	// 3. 检查用量限额（拒绝时带上窗口、上限、已用与恢复时间，供网关组装客户端可读的错误）
 	if !sub.CheckDailyLimit(group, 0) {
-		return needsMaintenance, ErrDailyLimitExceeded
+		return needsMaintenance, SubscriptionWindowLimitError(SubscriptionWindowDaily, sub, group, sub.DailyUsageUSD)
 	}
 	if !sub.CheckWeeklyLimit(group, 0) {
-		return needsMaintenance, ErrWeeklyLimitExceeded
+		return needsMaintenance, SubscriptionWindowLimitError(SubscriptionWindowWeekly, sub, group, sub.WeeklyUsageUSD)
 	}
 	if !sub.CheckMonthlyLimit(group, 0) {
-		return needsMaintenance, ErrMonthlyLimitExceeded
+		return needsMaintenance, SubscriptionWindowLimitError(SubscriptionWindowMonthly, sub, group, sub.MonthlyUsageUSD)
 	}
 
 	return needsMaintenance, nil
