@@ -3,23 +3,19 @@ package repository
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
-	dbaccountgroup "github.com/Wei-Shaw/sub2api/ent/accountgroup"
-	"github.com/Wei-Shaw/sub2api/ent/group"
-	dbusersub "github.com/Wei-Shaw/sub2api/ent/usersubscription"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/util/sliceutil"
 	"github.com/lib/pq"
-
-	entsql "entgo.io/ent/dialect/sql"
 )
 
 type sqlExecutor interface {
@@ -80,7 +76,7 @@ func newGroupRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor) *groupRep
 }
 
 func (r *groupRepository) Create(ctx context.Context, groupIn *service.Group) error {
-	if err := createGroupRecord(ctx, r.client, groupIn); err != nil {
+	if err := createGroupRecord(ctx, clientFromContext(ctx, r.client), groupIn); err != nil {
 		return err
 	}
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
@@ -89,110 +85,145 @@ func (r *groupRepository) Create(ctx context.Context, groupIn *service.Group) er
 	return nil
 }
 
-func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *service.Group) error {
-	if groupIn == nil {
-		return errors.New("group is nil")
+func createGroupRecord(ctx context.Context, client sqlExecutor, groupIn *service.Group) error {
+	if err := validateGroupInput(groupIn); err != nil {
+		return err
 	}
-	modelPricing, err := json.Marshal(groupIn.ModelPricing)
-	if err != nil {
-		return fmt.Errorf("marshal group model pricing: %w", err)
+	var videoModelPricesArg any
+	if normVideo := service.NormalizeVideoModelPrices(groupIn.VideoModelPrices); normVideo != nil {
+		s, err := marshalJSONString(normVideo, "groups.video_model_prices")
+		if err != nil {
+			return err
+		}
+		videoModelPricesArg = s
 	}
-	builder := client.Group.Create().
-		SetName(groupIn.Name).
-		SetDescription(groupIn.Description).
-		SetPlatform(groupIn.Platform).
-		SetRateMultiplier(groupIn.RateMultiplier).
-		SetSortOrder(groupIn.SortOrder).
-		SetIsExclusive(groupIn.IsExclusive).
-		SetStatus(groupIn.Status).
-		SetSubscriptionType(groupIn.SubscriptionType).
-		SetDailyResetMode(service.NormalizeDailyResetMode(groupIn.DailyResetMode)).
-		SetNillableDailyLimitUsd(groupIn.DailyLimitUSD).
-		SetNillableWeeklyLimitUsd(groupIn.WeeklyLimitUSD).
-		SetNillableMonthlyLimitUsd(groupIn.MonthlyLimitUSD).
-		SetAllowImageGeneration(groupIn.AllowImageGeneration).
-		SetAllowBatchImageGeneration(groupIn.AllowBatchImageGeneration).
-		SetImageRateIndependent(groupIn.ImageRateIndependent).
-		SetImageRateMultiplier(groupIn.ImageRateMultiplier).
-		SetNillableImagePrice1k(groupIn.ImagePrice1K).
-		SetNillableImagePrice2k(groupIn.ImagePrice2K).
-		SetNillableImagePrice4k(groupIn.ImagePrice4K).
-		SetBatchImageDiscountMultiplier(groupIn.BatchImageDiscountMultiplier).
-		SetBatchImageHoldMultiplier(groupIn.BatchImageHoldMultiplier).
-		SetVideoRateIndependent(groupIn.VideoRateIndependent).
-		SetVideoRateMultiplier(groupIn.VideoRateMultiplier).
-		SetNillableVideoPrice480p(groupIn.VideoPrice480P).
-		SetNillableVideoPrice720p(groupIn.VideoPrice720P).
-		SetNillableVideoPrice1080p(groupIn.VideoPrice1080P).
-		SetVideoModelPrices(service.NormalizeVideoModelPrices(groupIn.VideoModelPrices)).
-		SetNillableWebSearchPricePerCall(groupIn.WebSearchPricePerCall).
-		SetToolRateIndependent(groupIn.ToolRateIndependent).
-		SetToolRateMultiplier(groupIn.ToolRateMultiplier).
-		SetNillableSearchPricePer1k(groupIn.SearchPricePer1k).
-		SetNillableFetchPricePer1k(groupIn.FetchPricePer1k).
-		SetNillableOcrPricePer1kPages(groupIn.OCRPricePer1kPages).
-		SetNillableSearchProviderBaseURL(groupIn.SearchProviderBaseURL).
-		SetNillableSearchProviderAPIKey(groupIn.SearchProviderAPIKey).
-		SetNillableGrokModerationRefusalPrice(groupIn.GrokModerationRefusalPrice).
-		SetNillableAudioRealtimePricePerMin(groupIn.AudioRealtimePricePerMin).
-		SetNillableAudioTtsPricePerMillionChars(groupIn.AudioTTSPricePerMillionChars).
-		SetNillableAudioSttPricePerHour(groupIn.AudioSTTPricePerHour).
-		SetLongContextPricingEnabled(groupIn.LongContextPricingEnabled).
-		SetModelPricing(modelPricing).
-		SetDefaultValidityDays(groupIn.DefaultValidityDays).
-		SetClaudeCodeOnly(groupIn.ClaudeCodeOnly).
-		SetNillableFallbackGroupID(groupIn.FallbackGroupID).
-		SetNillableFallbackGroupIDOnInvalidRequest(groupIn.FallbackGroupIDOnInvalidRequest).
-		SetModelRoutingEnabled(groupIn.ModelRoutingEnabled).
-		SetMcpXMLInject(groupIn.MCPXMLInject).
-		SetAllowMessagesDispatch(groupIn.AllowMessagesDispatch).
-		SetCrossProtocolConversionEnabled(groupIn.CrossProtocolConversionEnabled).
-		SetReturnRequestedModel(groupIn.ReturnRequestedModel).
-		SetSaveResponseMsgID(groupIn.SaveResponseMsgID).
-		SetRedactUpstreamErrors(groupIn.RedactUpstreamErrors).
-		SetAllowLive(groupIn.AllowLive).
-		SetForceOpenaiFast(groupIn.ForceOpenAIFast).
-		SetFreeOpenaiFast(groupIn.FreeOpenAIFast).
-		SetNillableOpenaiFastMultiplier(groupIn.OpenAIFastMultiplier).
-		SetNillableOpenaiUltrafastMultiplier(groupIn.OpenAIUltrafastMultiplier).
-		SetRequireOauthOnly(groupIn.RequireOAuthOnly).
-		SetRequirePrivacySet(groupIn.RequirePrivacySet).
-		SetDefaultMappedModel(groupIn.DefaultMappedModel).
-		SetMessagesDispatchModelConfig(groupIn.MessagesDispatchModelConfig).
-		SetModelAllowlist(service.DomainGroupModelAllowlist(groupIn.ModelAllowlist)).
-		SetCodexModelsManifestConfig(groupIn.CodexModelsManifestConfig).
-		SetRpmLimit(groupIn.RPMLimit).
-		SetMaxReasoningEffort(groupIn.MaxReasoningEffort).
-		SetMaxReasoningEffortOverLimit(groupIn.MaxReasoningEffortOverLimit).
-		SetReasoningEffortMappings(groupIn.ReasoningEffortMappings).
-		SetPeakRateEnabled(groupIn.PeakRateEnabled).
-		SetPeakStart(groupIn.PeakStart).
-		SetPeakEnd(groupIn.PeakEnd).
-		SetPeakRateMultiplier(groupIn.PeakRateMultiplier).
-		SetProfitControlEnabled(groupIn.ProfitControlEnabled).
-		SetProfitMinMargin(groupIn.ProfitMinMargin).
-		SetProfitSafetyBuffer(groupIn.ProfitSafetyBuffer).
-		SetNillableSubsiteID(groupIn.SubsiteID).
-		SetNillableSelfOperatedFundingMode(groupIn.SelfOperatedFundingMode)
-	if groupIn.DuplicateOperationID != "" {
-		builder = builder.SetDuplicateOperationID(groupIn.DuplicateOperationID)
+	var modelPricingArg any
+	if groupIn.ModelPricing != nil {
+		s, err := marshalJSONString(groupIn.ModelPricing, "group model pricing")
+		if err != nil {
+			return err
+		}
+		modelPricingArg = s
 	}
-
-	// 设置模型路由配置
+	var modelRoutingArg any
 	if groupIn.ModelRouting != nil {
-		builder = builder.SetModelRouting(groupIn.ModelRouting)
+		s, err := marshalJSONString(groupIn.ModelRouting, "groups.model_routing")
+		if err != nil {
+			return err
+		}
+		modelRoutingArg = s
+	}
+	supportedModelScopesJSON, err := marshalJSONString(groupIn.SupportedModelScopes, "groups.supported_model_scopes")
+	if err != nil {
+		return err
+	}
+	messagesDispatchJSON, err := marshalJSONString(groupIn.MessagesDispatchModelConfig, "groups.messages_dispatch_model_config")
+	if err != nil {
+		return err
+	}
+	modelAllowlistJSON, err := marshalJSONString(service.DomainGroupModelAllowlist(groupIn.ModelAllowlist), "groups.model_allowlist")
+	if err != nil {
+		return err
+	}
+	codexManifestJSON, err := marshalJSONString(groupIn.CodexModelsManifestConfig, "groups.codex_models_manifest_config")
+	if err != nil {
+		return err
+	}
+	reasoningMappingsJSON, err := marshalJSONString(groupIn.ReasoningEffortMappings, "groups.reasoning_effort_mappings")
+	if err != nil {
+		return err
 	}
 
-	// 设置支持的模型系列（始终设置，空数组表示不限制）
-	builder = builder.SetSupportedModelScopes(groupIn.SupportedModelScopes)
+	now := time.Now()
+	pairs := []sqlColVal{
+		{"created_at", now},
+		{"updated_at", now},
+		{"name", groupIn.Name},
+		{"description", groupIn.Description},
+		{"platform", groupIn.Platform},
+		{"rate_multiplier", groupIn.RateMultiplier},
+		{"sort_order", groupIn.SortOrder},
+		{"is_exclusive", groupIn.IsExclusive},
+		{"status", groupIn.Status},
+		{"subscription_type", groupIn.SubscriptionType},
+		{"daily_reset_mode", service.NormalizeDailyResetMode(groupIn.DailyResetMode)},
+		{"daily_limit_usd", sqlNullFloat64Arg(groupIn.DailyLimitUSD)},
+		{"weekly_limit_usd", sqlNullFloat64Arg(groupIn.WeeklyLimitUSD)},
+		{"monthly_limit_usd", sqlNullFloat64Arg(groupIn.MonthlyLimitUSD)},
+		{"allow_image_generation", groupIn.AllowImageGeneration},
+		{"allow_batch_image_generation", groupIn.AllowBatchImageGeneration},
+		{"image_rate_independent", groupIn.ImageRateIndependent},
+		{"image_rate_multiplier", groupIn.ImageRateMultiplier},
+		{"image_price_1k", sqlNullFloat64Arg(groupIn.ImagePrice1K)},
+		{"image_price_2k", sqlNullFloat64Arg(groupIn.ImagePrice2K)},
+		{"image_price_4k", sqlNullFloat64Arg(groupIn.ImagePrice4K)},
+		{"batch_image_discount_multiplier", groupIn.BatchImageDiscountMultiplier},
+		{"batch_image_hold_multiplier", groupIn.BatchImageHoldMultiplier},
+		{"video_rate_independent", groupIn.VideoRateIndependent},
+		{"video_rate_multiplier", groupIn.VideoRateMultiplier},
+		{"video_price_480p", sqlNullFloat64Arg(groupIn.VideoPrice480P)},
+		{"video_price_720p", sqlNullFloat64Arg(groupIn.VideoPrice720P)},
+		{"video_price_1080p", sqlNullFloat64Arg(groupIn.VideoPrice1080P)},
+		{"video_model_prices", videoModelPricesArg},
+		{"web_search_price_per_call", sqlNullFloat64Arg(groupIn.WebSearchPricePerCall)},
+		{"tool_rate_independent", groupIn.ToolRateIndependent},
+		{"tool_rate_multiplier", groupIn.ToolRateMultiplier},
+		{"search_price_per_1k", sqlNullFloat64Arg(groupIn.SearchPricePer1k)},
+		{"fetch_price_per_1k", sqlNullFloat64Arg(groupIn.FetchPricePer1k)},
+		{"ocr_price_per_1k_pages", sqlNullFloat64Arg(groupIn.OCRPricePer1kPages)},
+		{"search_provider_base_url", sqlNullStringArg(groupIn.SearchProviderBaseURL)},
+		{"search_provider_api_key", sqlNullStringArg(groupIn.SearchProviderAPIKey)},
+		{"grok_moderation_refusal_price", sqlNullFloat64Arg(groupIn.GrokModerationRefusalPrice)},
+		{"audio_realtime_price_per_min", sqlNullFloat64Arg(groupIn.AudioRealtimePricePerMin)},
+		{"audio_tts_price_per_million_chars", sqlNullFloat64Arg(groupIn.AudioTTSPricePerMillionChars)},
+		{"audio_stt_price_per_hour", sqlNullFloat64Arg(groupIn.AudioSTTPricePerHour)},
+		{"long_context_pricing_enabled", groupIn.LongContextPricingEnabled},
+		{"model_pricing", modelPricingArg},
+		{"default_validity_days", groupIn.DefaultValidityDays},
+		{"claude_code_only", groupIn.ClaudeCodeOnly},
+		{"fallback_group_id", sqlNullInt64Arg(groupIn.FallbackGroupID)},
+		{"fallback_group_id_on_invalid_request", sqlNullInt64Arg(groupIn.FallbackGroupIDOnInvalidRequest)},
+		{"model_routing", modelRoutingArg},
+		{"model_routing_enabled", groupIn.ModelRoutingEnabled},
+		{"mcp_xml_inject", groupIn.MCPXMLInject},
+		{"supported_model_scopes", supportedModelScopesJSON},
+		{"allow_messages_dispatch", groupIn.AllowMessagesDispatch},
+		{"cross_protocol_conversion_enabled", groupIn.CrossProtocolConversionEnabled},
+		{"return_requested_model", groupIn.ReturnRequestedModel},
+		{"save_response_msg_id", groupIn.SaveResponseMsgID},
+		{"redact_upstream_errors", groupIn.RedactUpstreamErrors},
+		{"allow_live", groupIn.AllowLive},
+		{"force_openai_fast", groupIn.ForceOpenAIFast},
+		{"free_openai_fast", groupIn.FreeOpenAIFast},
+		{"openai_fast_multiplier", sqlNullFloat64Arg(groupIn.OpenAIFastMultiplier)},
+		{"openai_ultrafast_multiplier", sqlNullFloat64Arg(groupIn.OpenAIUltrafastMultiplier)},
+		{"require_oauth_only", groupIn.RequireOAuthOnly},
+		{"require_privacy_set", groupIn.RequirePrivacySet},
+		{"default_mapped_model", groupIn.DefaultMappedModel},
+		{"messages_dispatch_model_config", messagesDispatchJSON},
+		{"model_allowlist", modelAllowlistJSON},
+		{"codex_models_manifest_config", codexManifestJSON},
+		{"rpm_limit", groupIn.RPMLimit},
+		{"max_reasoning_effort", groupIn.MaxReasoningEffort},
+		{"max_reasoning_effort_over_limit", groupIn.MaxReasoningEffortOverLimit},
+		{"reasoning_effort_mappings", reasoningMappingsJSON},
+		{"peak_rate_enabled", groupIn.PeakRateEnabled},
+		{"peak_start", groupIn.PeakStart},
+		{"peak_end", groupIn.PeakEnd},
+		{"peak_rate_multiplier", groupIn.PeakRateMultiplier},
+		{"profit_control_enabled", groupIn.ProfitControlEnabled},
+		{"profit_min_margin", groupIn.ProfitMinMargin},
+		{"profit_safety_buffer", groupIn.ProfitSafetyBuffer},
+		{"subsite_only", groupIn.SubsiteOnly},
+		{"subsite_id", sqlNullInt64Arg(groupIn.SubsiteID)},
+		{"self_operated_funding_mode", sqlNullStringArg(groupIn.SelfOperatedFundingMode)},
+		{"duplicate_operation_id", sqlNullNonEmptyStringArg(groupIn.DuplicateOperationID)},
+	}
 
-	created, err := builder.Save(ctx)
-	if err != nil {
+	query, args := buildInsertSQL("groups", pairs, "id, created_at, updated_at")
+	if err := scanSingleRow(ctx, client, query, args, &groupIn.ID, &groupIn.CreatedAt, &groupIn.UpdatedAt); err != nil {
 		return translatePersistenceError(err, nil, service.ErrGroupExists)
 	}
-	groupIn.ID = created.ID
-	groupIn.CreatedAt = created.CreatedAt
-	groupIn.UpdatedAt = created.UpdatedAt
 	return nil
 }
 
@@ -201,17 +232,41 @@ func (r *groupRepository) FindByDuplicateOperationID(ctx context.Context, operat
 	if operationID == "" {
 		return nil, nil
 	}
-	row, err := r.client.Group.Query().
-		Where(group.DuplicateOperationIDEQ(operationID)).
-		Order(dbent.Asc(group.FieldID)).
-		First(ctx)
-	if dbent.IsNotFound(err) {
+	wb := &sqlCondBuilder{}
+	wb.eq("duplicate_operation_id", operationID)
+	wb.add(softDeleteClause(ctx, ""))
+	row, err := queryGroupFirst(
+		ctx,
+		clientFromContext(ctx, r.client),
+		`SELECT `+groupSQLColumns+` FROM groups`+wb.whereSQL()+` ORDER BY id ASC LIMIT 1`,
+		wb.args...,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("find group duplicate operation: %w", err)
 	}
-	return groupEntityToService(row), nil
+	return row, nil
+}
+
+// beginTxScope reuses an active transaction from ctx (TxFromContext) or a
+// tx-bound r.client (ErrTxStarted); otherwise it opens a new transaction owned
+// by the caller. When ownedTx != nil, the caller must defer ownedTx.Rollback()
+// and commit ownedTx on success.
+func (r *groupRepository) beginTxScope(ctx context.Context) (context.Context, *dbent.Client, *dbent.Tx, error) {
+	if existingTx := dbent.TxFromContext(ctx); existingTx != nil {
+		return ctx, existingTx.Client(), nil, nil
+	}
+	tx, err := r.client.Tx(ctx)
+	switch {
+	case errors.Is(err, dbent.ErrTxStarted):
+		return ctx, r.client, nil, nil
+	case err != nil:
+		return ctx, nil, nil, err
+	default:
+		return dbent.NewTxContext(ctx, tx), tx.Client(), tx, nil
+	}
 }
 
 // CreateFromSource atomically persists a copied group, clones the source
@@ -220,25 +275,19 @@ func (r *groupRepository) CreateFromSource(ctx context.Context, groupIn *service
 	if groupIn == nil {
 		return errors.New("group is nil")
 	}
-	tx, err := r.client.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+	txCtx, txClient, ownedTx, err := r.beginTxScope(ctx)
+	if err != nil {
 		return err
 	}
-
-	var txClient *dbent.Client
-	if err == nil {
-		defer func() { _ = tx.Rollback() }()
-		txClient = tx.Client()
-	} else {
-		// Reuse a caller-owned transaction when this repository is already transactional.
-		txClient = r.client
+	if ownedTx != nil {
+		defer func() { _ = ownedTx.Rollback() }()
 	}
 
-	if err := createGroupRecord(ctx, txClient, groupIn); err != nil {
+	if err := createGroupRecord(txCtx, txClient, groupIn); err != nil {
 		return err
 	}
 	result, err := txClient.ExecContext(
-		ctx,
+		txCtx,
 		`INSERT INTO account_groups (account_id, group_id, priority, created_at)
 		 SELECT ag.account_id, $2, ag.priority, NOW()
 		 FROM account_groups ag
@@ -258,12 +307,12 @@ func (r *groupRepository) CreateFromSource(ctx context.Context, groupIn *service
 	if count, countErr := result.RowsAffected(); countErr == nil {
 		groupIn.AccountCount = count
 	}
-	if err := enqueueSchedulerOutbox(ctx, txClient, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
+	if err := enqueueSchedulerOutbox(txCtx, txClient, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
 		return err
 	}
 
-	if tx != nil {
-		if err := tx.Commit(); err != nil {
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
 			return err
 		}
 	}
@@ -288,248 +337,555 @@ func (r *groupRepository) GetByID(ctx context.Context, id int64) (*service.Group
 
 func (r *groupRepository) GetByIDLite(ctx context.Context, id int64) (*service.Group, error) {
 	// AccountCount is intentionally not loaded here; use GetByID when needed.
-	m, err := r.client.Group.Query().
-		Where(group.IDEQ(id)).
-		Only(ctx)
+	wb := &sqlCondBuilder{}
+	wb.eq("id", id)
+	wb.add(softDeleteClause(ctx, ""))
+	out, err := queryGroupOnly(
+		ctx,
+		clientFromContext(ctx, r.client),
+		`SELECT `+groupSQLColumns+` FROM groups`+wb.whereSQL(),
+		wb.args...,
+	)
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrGroupNotFound, nil)
 	}
-	return groupEntityToService(m), nil
+	return out, nil
 }
 
 func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) error {
-	modelPricing, err := json.Marshal(groupIn.ModelPricing)
+	if err := validateGroupInput(groupIn); err != nil {
+		return err
+	}
+	var videoModelPricesArg any
+	if normVideo := service.NormalizeVideoModelPrices(groupIn.VideoModelPrices); normVideo != nil {
+		s, err := marshalJSONString(normVideo, "groups.video_model_prices")
+		if err != nil {
+			return err
+		}
+		videoModelPricesArg = s
+	}
+	var modelPricingArg any
+	if groupIn.ModelPricing != nil {
+		s, err := marshalJSONString(groupIn.ModelPricing, "group model pricing")
+		if err != nil {
+			return err
+		}
+		modelPricingArg = s
+	}
+	var modelRoutingArg any
+	if groupIn.ModelRouting != nil {
+		s, err := marshalJSONString(groupIn.ModelRouting, "groups.model_routing")
+		if err != nil {
+			return err
+		}
+		modelRoutingArg = s
+	}
+	supportedModelScopesJSON, err := marshalJSONString(groupIn.SupportedModelScopes, "groups.supported_model_scopes")
 	if err != nil {
-		return fmt.Errorf("marshal group model pricing: %w", err)
+		return err
 	}
-	builder := r.client.Group.UpdateOneID(groupIn.ID).
-		SetName(groupIn.Name).
-		SetDescription(groupIn.Description).
-		SetPlatform(groupIn.Platform).
-		SetRateMultiplier(groupIn.RateMultiplier).
-		SetIsExclusive(groupIn.IsExclusive).
-		SetStatus(groupIn.Status).
-		SetSubscriptionType(groupIn.SubscriptionType).
-		SetDailyResetMode(service.NormalizeDailyResetMode(groupIn.DailyResetMode)).
-		SetNillableDailyLimitUsd(groupIn.DailyLimitUSD).
-		SetNillableWeeklyLimitUsd(groupIn.WeeklyLimitUSD).
-		SetNillableMonthlyLimitUsd(groupIn.MonthlyLimitUSD).
-		SetAllowImageGeneration(groupIn.AllowImageGeneration).
-		SetAllowBatchImageGeneration(groupIn.AllowBatchImageGeneration).
-		SetImageRateIndependent(groupIn.ImageRateIndependent).
-		SetImageRateMultiplier(groupIn.ImageRateMultiplier).
-		SetNillableImagePrice1k(groupIn.ImagePrice1K).
-		SetNillableImagePrice2k(groupIn.ImagePrice2K).
-		SetNillableImagePrice4k(groupIn.ImagePrice4K).
-		SetBatchImageDiscountMultiplier(groupIn.BatchImageDiscountMultiplier).
-		SetBatchImageHoldMultiplier(groupIn.BatchImageHoldMultiplier).
-		SetVideoRateIndependent(groupIn.VideoRateIndependent).
-		SetVideoRateMultiplier(groupIn.VideoRateMultiplier).
-		SetNillableVideoPrice480p(groupIn.VideoPrice480P).
-		SetNillableVideoPrice720p(groupIn.VideoPrice720P).
-		SetNillableVideoPrice1080p(groupIn.VideoPrice1080P).
-		SetVideoModelPrices(service.NormalizeVideoModelPrices(groupIn.VideoModelPrices)).
-		SetToolRateIndependent(groupIn.ToolRateIndependent).
-		SetToolRateMultiplier(groupIn.ToolRateMultiplier).
-		SetLongContextPricingEnabled(groupIn.LongContextPricingEnabled).
-		SetModelPricing(modelPricing).
-		SetDefaultValidityDays(groupIn.DefaultValidityDays).
-		SetClaudeCodeOnly(groupIn.ClaudeCodeOnly).
-		SetModelRoutingEnabled(groupIn.ModelRoutingEnabled).
-		SetMcpXMLInject(groupIn.MCPXMLInject).
-		SetAllowMessagesDispatch(groupIn.AllowMessagesDispatch).
-		SetCrossProtocolConversionEnabled(groupIn.CrossProtocolConversionEnabled).
-		SetReturnRequestedModel(groupIn.ReturnRequestedModel).
-		SetSaveResponseMsgID(groupIn.SaveResponseMsgID).
-		SetRedactUpstreamErrors(groupIn.RedactUpstreamErrors).
-		SetAllowLive(groupIn.AllowLive).
-		SetForceOpenaiFast(groupIn.ForceOpenAIFast).
-		SetFreeOpenaiFast(groupIn.FreeOpenAIFast).
-		SetRequireOauthOnly(groupIn.RequireOAuthOnly).
-		SetRequirePrivacySet(groupIn.RequirePrivacySet).
-		SetDefaultMappedModel(groupIn.DefaultMappedModel).
-		SetMessagesDispatchModelConfig(groupIn.MessagesDispatchModelConfig).
-		SetModelAllowlist(service.DomainGroupModelAllowlist(groupIn.ModelAllowlist)).
-		SetCodexModelsManifestConfig(groupIn.CodexModelsManifestConfig).
-		SetRpmLimit(groupIn.RPMLimit).
-		SetMaxReasoningEffort(groupIn.MaxReasoningEffort).
-		SetMaxReasoningEffortOverLimit(groupIn.MaxReasoningEffortOverLimit).
-		SetReasoningEffortMappings(groupIn.ReasoningEffortMappings).
-		SetPeakRateEnabled(groupIn.PeakRateEnabled).
-		SetPeakStart(groupIn.PeakStart).
-		SetPeakEnd(groupIn.PeakEnd).
-		SetPeakRateMultiplier(groupIn.PeakRateMultiplier).
-		SetProfitControlEnabled(groupIn.ProfitControlEnabled).
-		SetProfitMinMargin(groupIn.ProfitMinMargin).
-		SetProfitSafetyBuffer(groupIn.ProfitSafetyBuffer).
-		SetNillableSubsiteID(groupIn.SubsiteID).
-		SetNillableSelfOperatedFundingMode(groupIn.SelfOperatedFundingMode)
+	messagesDispatchJSON, err := marshalJSONString(groupIn.MessagesDispatchModelConfig, "groups.messages_dispatch_model_config")
+	if err != nil {
+		return err
+	}
+	modelAllowlistJSON, err := marshalJSONString(service.DomainGroupModelAllowlist(groupIn.ModelAllowlist), "groups.model_allowlist")
+	if err != nil {
+		return err
+	}
+	codexManifestJSON, err := marshalJSONString(groupIn.CodexModelsManifestConfig, "groups.codex_models_manifest_config")
+	if err != nil {
+		return err
+	}
+	reasoningMappingsJSON, err := marshalJSONString(groupIn.ReasoningEffortMappings, "groups.reasoning_effort_mappings")
+	if err != nil {
+		return err
+	}
 
-	// 显式处理可空字段：nil 需要 clear，非 nil 需要 set。
-	if groupIn.OpenAIFastMultiplier != nil {
-		builder = builder.SetOpenaiFastMultiplier(*groupIn.OpenAIFastMultiplier)
-	} else {
-		builder = builder.ClearOpenaiFastMultiplier()
-	}
-	if groupIn.OpenAIUltrafastMultiplier != nil {
-		builder = builder.SetOpenaiUltrafastMultiplier(*groupIn.OpenAIUltrafastMultiplier)
-	} else {
-		builder = builder.ClearOpenaiUltrafastMultiplier()
-	}
-	if groupIn.DailyLimitUSD != nil {
-		builder = builder.SetDailyLimitUsd(*groupIn.DailyLimitUSD)
-	} else {
-		builder = builder.ClearDailyLimitUsd()
-	}
-	if groupIn.WeeklyLimitUSD != nil {
-		builder = builder.SetWeeklyLimitUsd(*groupIn.WeeklyLimitUSD)
-	} else {
-		builder = builder.ClearWeeklyLimitUsd()
-	}
-	if groupIn.MonthlyLimitUSD != nil {
-		builder = builder.SetMonthlyLimitUsd(*groupIn.MonthlyLimitUSD)
-	} else {
-		builder = builder.ClearMonthlyLimitUsd()
-	}
-	if groupIn.ImagePrice1K != nil {
-		builder = builder.SetImagePrice1k(*groupIn.ImagePrice1K)
-	} else {
-		builder = builder.ClearImagePrice1k()
-	}
-	if groupIn.ImagePrice2K != nil {
-		builder = builder.SetImagePrice2k(*groupIn.ImagePrice2K)
-	} else {
-		builder = builder.ClearImagePrice2k()
-	}
-	if groupIn.ImagePrice4K != nil {
-		builder = builder.SetImagePrice4k(*groupIn.ImagePrice4K)
-	} else {
-		builder = builder.ClearImagePrice4k()
-	}
-	if groupIn.VideoPrice480P != nil {
-		builder = builder.SetVideoPrice480p(*groupIn.VideoPrice480P)
-	} else {
-		builder = builder.ClearVideoPrice480p()
-	}
-	if groupIn.VideoPrice720P != nil {
-		builder = builder.SetVideoPrice720p(*groupIn.VideoPrice720P)
-	} else {
-		builder = builder.ClearVideoPrice720p()
-	}
-	if groupIn.VideoPrice1080P != nil {
-		builder = builder.SetVideoPrice1080p(*groupIn.VideoPrice1080P)
-	} else {
-		builder = builder.ClearVideoPrice1080p()
-	}
-	if groupIn.WebSearchPricePerCall != nil {
-		builder = builder.SetWebSearchPricePerCall(*groupIn.WebSearchPricePerCall)
-	} else {
-		builder = builder.ClearWebSearchPricePerCall()
-	}
-	if groupIn.SearchPricePer1k != nil {
-		builder = builder.SetSearchPricePer1k(*groupIn.SearchPricePer1k)
-	} else {
-		builder = builder.ClearSearchPricePer1k()
-	}
-	if groupIn.FetchPricePer1k != nil {
-		builder = builder.SetFetchPricePer1k(*groupIn.FetchPricePer1k)
-	} else {
-		builder = builder.ClearFetchPricePer1k()
-	}
-	if groupIn.OCRPricePer1kPages != nil {
-		builder = builder.SetOcrPricePer1kPages(*groupIn.OCRPricePer1kPages)
-	} else {
-		builder = builder.ClearOcrPricePer1kPages()
-	}
-	if groupIn.GrokModerationRefusalPrice != nil {
-		builder = builder.SetGrokModerationRefusalPrice(*groupIn.GrokModerationRefusalPrice)
-	} else {
-		builder = builder.ClearGrokModerationRefusalPrice()
+	now := time.Now()
+	pairs := []sqlColVal{
+		{"updated_at", now},
+		{"name", groupIn.Name},
+		{"description", groupIn.Description},
+		{"platform", groupIn.Platform},
+		{"rate_multiplier", groupIn.RateMultiplier},
+		{"sort_order", groupIn.SortOrder},
+		{"is_exclusive", groupIn.IsExclusive},
+		{"status", groupIn.Status},
+		{"subscription_type", groupIn.SubscriptionType},
+		{"daily_reset_mode", service.NormalizeDailyResetMode(groupIn.DailyResetMode)},
+		{"daily_limit_usd", sqlNullFloat64Arg(groupIn.DailyLimitUSD)},
+		{"weekly_limit_usd", sqlNullFloat64Arg(groupIn.WeeklyLimitUSD)},
+		{"monthly_limit_usd", sqlNullFloat64Arg(groupIn.MonthlyLimitUSD)},
+		{"allow_image_generation", groupIn.AllowImageGeneration},
+		{"allow_batch_image_generation", groupIn.AllowBatchImageGeneration},
+		{"image_rate_independent", groupIn.ImageRateIndependent},
+		{"image_rate_multiplier", groupIn.ImageRateMultiplier},
+		{"image_price_1k", sqlNullFloat64Arg(groupIn.ImagePrice1K)},
+		{"image_price_2k", sqlNullFloat64Arg(groupIn.ImagePrice2K)},
+		{"image_price_4k", sqlNullFloat64Arg(groupIn.ImagePrice4K)},
+		{"batch_image_discount_multiplier", groupIn.BatchImageDiscountMultiplier},
+		{"batch_image_hold_multiplier", groupIn.BatchImageHoldMultiplier},
+		{"video_rate_independent", groupIn.VideoRateIndependent},
+		{"video_rate_multiplier", groupIn.VideoRateMultiplier},
+		{"video_price_480p", sqlNullFloat64Arg(groupIn.VideoPrice480P)},
+		{"video_price_720p", sqlNullFloat64Arg(groupIn.VideoPrice720P)},
+		{"video_price_1080p", sqlNullFloat64Arg(groupIn.VideoPrice1080P)},
+		{"video_model_prices", videoModelPricesArg},
+		{"web_search_price_per_call", sqlNullFloat64Arg(groupIn.WebSearchPricePerCall)},
+		{"tool_rate_independent", groupIn.ToolRateIndependent},
+		{"tool_rate_multiplier", groupIn.ToolRateMultiplier},
+		{"search_price_per_1k", sqlNullFloat64Arg(groupIn.SearchPricePer1k)},
+		{"fetch_price_per_1k", sqlNullFloat64Arg(groupIn.FetchPricePer1k)},
+		{"ocr_price_per_1k_pages", sqlNullFloat64Arg(groupIn.OCRPricePer1kPages)},
+		{"grok_moderation_refusal_price", sqlNullFloat64Arg(groupIn.GrokModerationRefusalPrice)},
+		{"audio_realtime_price_per_min", sqlNullFloat64Arg(groupIn.AudioRealtimePricePerMin)},
+		{"audio_tts_price_per_million_chars", sqlNullFloat64Arg(groupIn.AudioTTSPricePerMillionChars)},
+		{"audio_stt_price_per_hour", sqlNullFloat64Arg(groupIn.AudioSTTPricePerHour)},
+		{"long_context_pricing_enabled", groupIn.LongContextPricingEnabled},
+		{"model_pricing", modelPricingArg},
+		{"default_validity_days", groupIn.DefaultValidityDays},
+		{"claude_code_only", groupIn.ClaudeCodeOnly},
+		{"fallback_group_id", sqlNullInt64Arg(groupIn.FallbackGroupID)},
+		{"fallback_group_id_on_invalid_request", sqlNullInt64Arg(groupIn.FallbackGroupIDOnInvalidRequest)},
+		{"model_routing", modelRoutingArg},
+		{"model_routing_enabled", groupIn.ModelRoutingEnabled},
+		{"mcp_xml_inject", groupIn.MCPXMLInject},
+		{"supported_model_scopes", supportedModelScopesJSON},
+		{"allow_messages_dispatch", groupIn.AllowMessagesDispatch},
+		{"cross_protocol_conversion_enabled", groupIn.CrossProtocolConversionEnabled},
+		{"return_requested_model", groupIn.ReturnRequestedModel},
+		{"save_response_msg_id", groupIn.SaveResponseMsgID},
+		{"redact_upstream_errors", groupIn.RedactUpstreamErrors},
+		{"allow_live", groupIn.AllowLive},
+		{"force_openai_fast", groupIn.ForceOpenAIFast},
+		{"free_openai_fast", groupIn.FreeOpenAIFast},
+		{"openai_fast_multiplier", sqlNullFloat64Arg(groupIn.OpenAIFastMultiplier)},
+		{"openai_ultrafast_multiplier", sqlNullFloat64Arg(groupIn.OpenAIUltrafastMultiplier)},
+		{"require_oauth_only", groupIn.RequireOAuthOnly},
+		{"require_privacy_set", groupIn.RequirePrivacySet},
+		{"default_mapped_model", groupIn.DefaultMappedModel},
+		{"messages_dispatch_model_config", messagesDispatchJSON},
+		{"model_allowlist", modelAllowlistJSON},
+		{"codex_models_manifest_config", codexManifestJSON},
+		{"rpm_limit", groupIn.RPMLimit},
+		{"max_reasoning_effort", groupIn.MaxReasoningEffort},
+		{"max_reasoning_effort_over_limit", groupIn.MaxReasoningEffortOverLimit},
+		{"reasoning_effort_mappings", reasoningMappingsJSON},
+		{"peak_rate_enabled", groupIn.PeakRateEnabled},
+		{"peak_start", groupIn.PeakStart},
+		{"peak_end", groupIn.PeakEnd},
+		{"peak_rate_multiplier", groupIn.PeakRateMultiplier},
+		{"profit_control_enabled", groupIn.ProfitControlEnabled},
+		{"profit_min_margin", groupIn.ProfitMinMargin},
+		{"profit_safety_buffer", groupIn.ProfitSafetyBuffer},
+		{"subsite_only", groupIn.SubsiteOnly},
+		{"subsite_id", sqlNullInt64Arg(groupIn.SubsiteID)},
+		{"self_operated_funding_mode", sqlNullStringArg(groupIn.SelfOperatedFundingMode)},
 	}
 	// nil 表示「本次不修改」（与其它字段的 nil 语义一致）；只有传了空字符串
 	// 才是显式清除。若把 nil 当成清除，编辑分组的其它字段会顺手把搜索 key 抹掉。
 	if groupIn.SearchProviderBaseURL != nil {
 		if *groupIn.SearchProviderBaseURL == "" {
-			builder = builder.ClearSearchProviderBaseURL()
+			pairs = append(pairs, sqlColVal{"search_provider_base_url", nil})
 		} else {
-			builder = builder.SetSearchProviderBaseURL(*groupIn.SearchProviderBaseURL)
+			pairs = append(pairs, sqlColVal{"search_provider_base_url", *groupIn.SearchProviderBaseURL})
 		}
 	}
 	if groupIn.SearchProviderAPIKey != nil {
 		if *groupIn.SearchProviderAPIKey == "" {
-			builder = builder.ClearSearchProviderAPIKey()
+			pairs = append(pairs, sqlColVal{"search_provider_api_key", nil})
 		} else {
-			builder = builder.SetSearchProviderAPIKey(*groupIn.SearchProviderAPIKey)
+			pairs = append(pairs, sqlColVal{"search_provider_api_key", *groupIn.SearchProviderAPIKey})
 		}
 	}
-	if groupIn.AudioRealtimePricePerMin != nil {
-		builder = builder.SetAudioRealtimePricePerMin(*groupIn.AudioRealtimePricePerMin)
-	} else {
-		builder = builder.ClearAudioRealtimePricePerMin()
-	}
-	if groupIn.AudioTTSPricePerMillionChars != nil {
-		builder = builder.SetAudioTtsPricePerMillionChars(*groupIn.AudioTTSPricePerMillionChars)
-	} else {
-		builder = builder.ClearAudioTtsPricePerMillionChars()
-	}
-	if groupIn.AudioSTTPricePerHour != nil {
-		builder = builder.SetAudioSttPricePerHour(*groupIn.AudioSTTPricePerHour)
-	} else {
-		builder = builder.ClearAudioSttPricePerHour()
-	}
 
-	// 处理 FallbackGroupID：nil 时清除，否则设置
-	if groupIn.FallbackGroupID != nil {
-		builder = builder.SetFallbackGroupID(*groupIn.FallbackGroupID)
-	} else {
-		builder = builder.ClearFallbackGroupID()
+	setSQL, args := buildUpdateSetSQL(pairs)
+	args = append(args, groupIn.ID)
+	whereSQL := "id = $" + strconv.Itoa(len(args))
+	if sd := softDeleteClause(ctx, ""); sd != "" {
+		whereSQL += " AND " + sd
 	}
-	// 处理 FallbackGroupIDOnInvalidRequest：nil 时清除，否则设置
-	if groupIn.FallbackGroupIDOnInvalidRequest != nil {
-		builder = builder.SetFallbackGroupIDOnInvalidRequest(*groupIn.FallbackGroupIDOnInvalidRequest)
-	} else {
-		builder = builder.ClearFallbackGroupIDOnInvalidRequest()
-	}
-
-	// 处理 ModelRouting：nil 时清除，否则设置
-	if groupIn.ModelRouting != nil {
-		builder = builder.SetModelRouting(groupIn.ModelRouting)
-	} else {
-		builder = builder.ClearModelRouting()
-	}
-
-	// 处理 SupportedModelScopes（始终设置，空数组表示不限制）
-	builder = builder.SetSupportedModelScopes(groupIn.SupportedModelScopes)
-	if groupIn.SubsiteID != nil {
-		builder = builder.SetSubsiteID(*groupIn.SubsiteID)
-	} else {
-		builder = builder.ClearSubsiteID()
-	}
-	if groupIn.SelfOperatedFundingMode != nil {
-		builder = builder.SetSelfOperatedFundingMode(*groupIn.SelfOperatedFundingMode)
-	} else {
-		builder = builder.ClearSelfOperatedFundingMode()
-	}
-
-	updated, err := builder.Save(ctx)
-	if err != nil {
+	query := `UPDATE groups SET ` + setSQL + ` WHERE ` + whereSQL + ` RETURNING updated_at`
+	if err := scanSingleRow(ctx, clientFromContext(ctx, r.client), query, args, &groupIn.UpdatedAt); err != nil {
 		return translatePersistenceError(err, service.ErrGroupNotFound, service.ErrGroupExists)
 	}
-	groupIn.UpdatedAt = updated.UpdatedAt
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
 		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group update failed: group=%d err=%v", groupIn.ID, err)
 	}
 	return nil
 }
 
-func (r *groupRepository) Delete(ctx context.Context, id int64) error {
-	_, err := r.client.Group.Delete().Where(group.IDEQ(id)).Exec(ctx)
+func isEntPostgresClient(client *dbent.Client) bool {
+	return client != nil && client.Dialect() == dbent.DialectPostgres
+}
+
+func postgresTableExists(ctx context.Context, exec sqlExecutor, tableName string) (bool, error) {
+	if exec == nil || tableName == "" {
+		return false, nil
+	}
+	var exists bool
+	if err := scanSingleRow(ctx, exec, "SELECT to_regclass($1::text) IS NOT NULL", []any{tableName}, &exists); err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+func cleanupChannelBindingsForDeletedGroup(ctx context.Context, exec sqlExecutor, isPostgres bool, groupID int64, ownerSubsiteID *int64) error {
+	if exec == nil || groupID <= 0 {
+		return nil
+	}
+	if isPostgres {
+		hasChannels, err := postgresTableExists(ctx, exec, "channels")
+		if err != nil {
+			return err
+		}
+		if !hasChannels {
+			return nil
+		}
+		hasChannelGroups, err := postgresTableExists(ctx, exec, "channel_groups")
+		if err != nil {
+			return err
+		}
+		if hasChannelGroups {
+			if ownerSubsiteID != nil {
+				if _, err := exec.ExecContext(
+					ctx,
+					`DELETE FROM channel_groups cg
+					 USING channels c
+					 WHERE cg.channel_id = c.id
+					   AND cg.group_id = $1
+					   AND c.subsite_id = $2`,
+					groupID, *ownerSubsiteID,
+				); err != nil {
+					return err
+				}
+			} else {
+				if _, err := exec.ExecContext(
+					ctx,
+					`DELETE FROM channel_groups cg
+					 USING channels c
+					 WHERE cg.channel_id = c.id
+					   AND cg.group_id = $1
+					   AND c.subsite_id IS NULL`,
+					groupID,
+				); err != nil {
+					return err
+				}
+			}
+		}
+		hasStatsRules, err := postgresTableExists(ctx, exec, "channel_account_stats_pricing_rules")
+		if err != nil {
+			return err
+		}
+		if hasStatsRules {
+			if ownerSubsiteID != nil {
+				if _, err := exec.ExecContext(
+					ctx,
+					`UPDATE channel_account_stats_pricing_rules r
+					 SET group_ids = array_remove(r.group_ids, $1), updated_at = NOW()
+					 FROM channels c
+					 WHERE r.channel_id = c.id
+					   AND c.subsite_id = $2
+					   AND $1 = ANY(r.group_ids)`,
+					groupID, *ownerSubsiteID,
+				); err != nil {
+					return err
+				}
+			} else {
+				if _, err := exec.ExecContext(
+					ctx,
+					`UPDATE channel_account_stats_pricing_rules r
+					 SET group_ids = array_remove(r.group_ids, $1), updated_at = NOW()
+					 FROM channels c
+					 WHERE r.channel_id = c.id
+					   AND c.subsite_id IS NULL
+					   AND $1 = ANY(r.group_ids)`,
+					groupID,
+				); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if ownerSubsiteID != nil {
+		if _, err := exec.ExecContext(
+			ctx,
+			`DELETE FROM channel_groups
+			 WHERE group_id = $1
+			   AND channel_id IN (SELECT id FROM channels WHERE subsite_id = $2)`,
+			groupID, *ownerSubsiteID,
+		); err != nil && !isMissingRelationError(err) {
+			return err
+		}
+	} else {
+		if _, err := exec.ExecContext(
+			ctx,
+			`DELETE FROM channel_groups
+			 WHERE group_id = $1
+			   AND channel_id IN (SELECT id FROM channels WHERE subsite_id IS NULL)`,
+			groupID,
+		); err != nil && !isMissingRelationError(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func cleanupBindingsForDeletedGroup(ctx context.Context, txClient *dbent.Client, isPostgres bool, groupID int64, ownerSubsiteID *int64) error {
+	if txClient == nil || groupID <= 0 {
+		return nil
+	}
+	for _, table := range []string{"api_key_group_routes", "user_allowed_groups"} {
+		if isPostgres {
+			exists, err := postgresTableExists(ctx, txClient, table)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				continue
+			}
+			if _, err := txClient.ExecContext(ctx, "DELETE FROM "+table+" WHERE group_id = $1", groupID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := txClient.ExecContext(ctx, "DELETE FROM "+table+" WHERE group_id = $1", groupID); err != nil && !isMissingRelationError(err) {
+				return err
+			}
+		}
+	}
+	if err := deleteAccountGroupsByGroupID(ctx, txClient, groupID); err != nil {
+		return err
+	}
+	return cleanupChannelBindingsForDeletedGroup(ctx, txClient, isPostgres, groupID, ownerSubsiteID)
+}
+
+func lockLiveGroupForUpdate(ctx context.Context, exec sqlExecutor, isPostgres bool, groupID int64, subsiteID *int64) (bool, *int64, error) {
+	if !isPostgres || exec == nil {
+		return true, subsiteID, nil
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if subsiteID != nil {
+		rows, err = exec.QueryContext(ctx, "SELECT id, subsite_id FROM groups WHERE id = $1 AND subsite_id = $2 AND deleted_at IS NULL FOR UPDATE", groupID, *subsiteID)
+	} else {
+		rows, err = exec.QueryContext(ctx, "SELECT id, subsite_id FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", groupID)
+	}
 	if err != nil {
+		return false, nil, err
+	}
+	var (
+		lockedID    int64
+		lockedSubID sql.NullInt64
+		found       bool
+	)
+	if rows.Next() {
+		found = true
+		if scanErr := rows.Scan(&lockedID, &lockedSubID); scanErr != nil {
+			_ = rows.Close()
+			return false, nil, scanErr
+		}
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return false, nil, closeErr
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return false, nil, rowsErr
+	}
+	if !found {
+		return false, nil, nil
+	}
+	var ownerSubsiteID *int64
+	if lockedSubID.Valid {
+		v := lockedSubID.Int64
+		ownerSubsiteID = &v
+	}
+	return true, ownerSubsiteID, nil
+}
+
+func sortedUniquePositiveIDs(ids []int64) []int64 {
+	return sliceutil.SortedUniquePositiveInt64s(ids)
+}
+
+func lockLiveOwnedGroupsBatchForUpdate(ctx context.Context, exec sqlExecutor, subsiteID int64, ids []int64) (map[int64]bool, error) {
+	sortedIDs := sortedUniquePositiveIDs(ids)
+	locked := make(map[int64]bool, len(sortedIDs))
+	if len(sortedIDs) == 0 || exec == nil || subsiteID <= 0 {
+		return locked, nil
+	}
+	rows, err := exec.QueryContext(
+		ctx,
+		`SELECT id
+		 FROM groups
+		 WHERE id = ANY($1) AND subsite_id = $2 AND deleted_at IS NULL
+		 ORDER BY id
+		 FOR UPDATE`,
+		pq.Array(sortedIDs), subsiteID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, scanErr
+		}
+		locked[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return locked, nil
+}
+
+func (r *groupRepository) GetOwnershipIncludingDeleted(ctx context.Context, id int64) (*int64, bool, bool, error) {
+	if id <= 0 || r.client == nil {
+		return nil, false, false, nil
+	}
+	rows, err := r.client.QueryContext(ctx, "SELECT subsite_id, deleted_at IS NOT NULL FROM groups WHERE id = $1", id)
+	if err != nil {
+		return nil, false, false, err
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, false, false, err
+		}
+		return nil, false, false, nil
+	}
+	var (
+		subsiteID sql.NullInt64
+		deleted   bool
+	)
+	if err := rows.Scan(&subsiteID, &deleted); err != nil {
+		return nil, false, false, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, false, err
+	}
+	var ownerSubsiteID *int64
+	if subsiteID.Valid {
+		v := subsiteID.Int64
+		ownerSubsiteID = &v
+	}
+	return ownerSubsiteID, deleted, true, nil
+}
+
+func (r *groupRepository) Delete(ctx context.Context, id int64) error {
+	txCtx, txClient, ownedTx, err := r.beginTxScope(ctx)
+	if err != nil {
+		return err
+	}
+	if ownedTx != nil {
+		defer func() { _ = ownedTx.Rollback() }()
+	}
+	isPostgres := isEntPostgresClient(r.client)
+	var ownerSubsiteID *int64
+	if isPostgres {
+		locked, lockedSubID, lockErr := lockLiveGroupForUpdate(txCtx, txClient, true, id, nil)
+		if lockErr != nil {
+			return lockErr
+		}
+		if !locked {
+			return nil
+		}
+		ownerSubsiteID = lockedSubID
+	} else {
+		var (
+			rowID      int64
+			rowSubsite sql.NullInt64
+		)
+		wb := &sqlCondBuilder{}
+		wb.eq("id", id)
+		wb.add(softDeleteClause(txCtx, ""))
+		qErr := scanSingleRow(txCtx, txClient, `SELECT id, subsite_id FROM groups`+wb.whereSQL(), wb.args, &rowID, &rowSubsite)
+		if qErr != nil {
+			if errors.Is(qErr, sql.ErrNoRows) {
+				return nil
+			}
+			return qErr
+		}
+		ownerSubsiteID = sqlNullInt64Ptr(rowSubsite)
+	}
+	if err := cleanupBindingsForDeletedGroup(txCtx, txClient, isPostgres, id, ownerSubsiteID); err != nil {
+		return err
+	}
+	if _, err := softDeleteGroups(txCtx, txClient, "id = $1", id); err != nil {
 		return translatePersistenceError(err, service.ErrGroupNotFound, nil)
 	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &id, nil); err != nil {
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
+			return err
+		}
+	}
+	invalidateModelAvailabilityCachesAfterCommit(ctx)
+	inCallerTx := ownedTx == nil && dbent.TxFromContext(ctx) != nil
+	outboxExec := r.sql
+	if inCallerTx && r.sql != nil {
+		outboxExec = txClient
+	}
+	if err := enqueueSchedulerOutbox(ctx, outboxExec, service.SchedulerOutboxEventGroupChanged, nil, &id, nil); err != nil {
+		if inCallerTx {
+			return err
+		}
 		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group delete failed: group=%d err=%v", id, err)
 	}
+	return nil
+}
+
+func (r *groupRepository) DeleteForSubsite(ctx context.Context, id, subsiteID int64) error {
+	if id <= 0 || subsiteID <= 0 {
+		return service.ErrGroupNotFound
+	}
+	txCtx, txClient, ownedTx, err := r.beginTxScope(ctx)
+	if err != nil {
+		return err
+	}
+	if ownedTx != nil {
+		defer func() { _ = ownedTx.Rollback() }()
+	}
+	isPostgres := isEntPostgresClient(r.client)
+	if isPostgres {
+		locked, _, lockErr := lockLiveGroupForUpdate(txCtx, txClient, true, id, &subsiteID)
+		if lockErr != nil {
+			return lockErr
+		}
+		if !locked {
+			return service.ErrGroupNotFound
+		}
+	} else {
+		wb := &sqlCondBuilder{}
+		wb.eq("id", id)
+		wb.eq("subsite_id", subsiteID)
+		wb.add(softDeleteClause(txCtx, ""))
+		owned, qErr := sqlQueryExists(txCtx, txClient, `SELECT 1 FROM groups`+wb.whereSQL()+` LIMIT 1`, wb.args...)
+		if qErr != nil {
+			return qErr
+		}
+		if !owned {
+			return service.ErrGroupNotFound
+		}
+	}
+	if err := cleanupBindingsForDeletedGroup(txCtx, txClient, isPostgres, id, &subsiteID); err != nil {
+		return err
+	}
+	if _, err := softDeleteGroups(txCtx, txClient, "id = $1 AND subsite_id = $2", id, subsiteID); err != nil {
+		return translatePersistenceError(err, service.ErrGroupNotFound, nil)
+	}
+	if r.sql != nil {
+		if err := enqueueSchedulerOutbox(txCtx, txClient, service.SchedulerOutboxEventGroupChanged, nil, &id, nil); err != nil {
+			return err
+		}
+	}
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
+			return err
+		}
+	}
+	invalidateModelAvailabilityCachesAfterCommit(ctx)
 	return nil
 }
 
@@ -557,58 +913,57 @@ func (r *groupRepository) ListBindableWithFilters(ctx context.Context, params pa
 }
 
 func (r *groupRepository) ListWithGroupFilters(ctx context.Context, params pagination.PaginationParams, filters service.GroupListFilters) ([]service.Group, *pagination.PaginationResult, error) {
-	q := r.client.Group.Query()
+	wb := &sqlCondBuilder{}
+	wb.add(softDeleteClause(ctx, ""))
 	if filters.BindableOnly {
-		q = q.Where(group.PlatformNEQ(service.PlatformComposite))
+		wb.neq("platform", service.PlatformComposite)
 	}
-	return r.listWithFiltersQuery(ctx, q, params, filters)
+	return r.listWithFiltersQuery(ctx, wb, params, filters)
 }
 
-func (r *groupRepository) listWithFiltersQuery(ctx context.Context, q *dbent.GroupQuery, params pagination.PaginationParams, filters service.GroupListFilters) ([]service.Group, *pagination.PaginationResult, error) {
-
+func (r *groupRepository) listWithFiltersQuery(ctx context.Context, wb *sqlCondBuilder, params pagination.PaginationParams, filters service.GroupListFilters) ([]service.Group, *pagination.PaginationResult, error) {
 	if filters.Platform != "" {
-		q = q.Where(group.PlatformEQ(filters.Platform))
+		wb.eq("platform", filters.Platform)
 	}
 	if filters.Status != "" {
-		q = q.Where(group.StatusEQ(filters.Status))
+		wb.eq("status", filters.Status)
 	}
 	if filters.Search != "" {
-		q = q.Where(group.Or(
-			group.NameContainsFold(filters.Search),
-			group.DescriptionContainsFold(filters.Search),
-		))
+		pat := sqlLikeContainsPattern(filters.Search)
+		pName := wb.arg(pat)
+		pDesc := wb.arg(pat)
+		wb.add("(" + sqlContainsFoldExpr("name", pName) + " OR " + sqlContainsFoldExpr("COALESCE(description, '')", pDesc) + ")")
 	}
 	if filters.IsExclusive != nil {
-		q = q.Where(group.IsExclusiveEQ(*filters.IsExclusive))
+		wb.eq("is_exclusive", *filters.IsExclusive)
 	}
 	if filters.RedactUpstreamErrors != nil {
-		q = q.Where(group.RedactUpstreamErrorsEQ(*filters.RedactUpstreamErrors))
+		wb.eq("redact_upstream_errors", *filters.RedactUpstreamErrors)
 	}
 	if filters.SubsiteID != nil {
-		q = q.Where(group.SubsiteIDEQ(*filters.SubsiteID))
+		wb.eq("subsite_id", *filters.SubsiteID)
 	} else if filters.MainSiteOnly {
-		q = q.Where(group.SubsiteIDIsNil())
+		wb.add("subsite_id IS NULL")
 	} else if filters.SelfOperatedOnly {
-		q = q.Where(group.SubsiteIDNotNil())
+		wb.add("subsite_id IS NOT NULL")
 	}
 
-	total, err := q.Clone().Count(ctx)
+	client := clientFromContext(ctx, r.client)
+	total, err := sqlQueryCount(ctx, client, `SELECT COUNT(*) FROM groups`+wb.whereSQL(), wb.args...)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	if strings.EqualFold(strings.TrimSpace(params.SortBy), "account_count") {
-		return r.listWithAccountCountSort(ctx, q, params, total)
+		return r.listWithAccountCountSort(ctx, wb, params, total)
 	}
 
-	groupsQuery := q.
-		Offset(params.Offset()).
-		Limit(params.Limit())
-	for _, order := range groupListOrder(params) {
-		groupsQuery = groupsQuery.Order(order)
-	}
-
-	groups, err := groupsQuery.All(ctx)
+	listArgs := append([]any{}, wb.args...)
+	listArgs = append(listArgs, params.Limit(), params.Offset())
+	query := `SELECT ` + groupSQLColumns + ` FROM groups` + wb.whereSQL() +
+		` ORDER BY ` + groupListOrderSQL(params) +
+		` LIMIT $` + strconv.Itoa(len(listArgs)-1) + ` OFFSET $` + strconv.Itoa(len(listArgs))
+	groups, err := queryGroupsList(ctx, client, query, listArgs...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -616,9 +971,8 @@ func (r *groupRepository) listWithFiltersQuery(ctx context.Context, q *dbent.Gro
 	groupIDs := make([]int64, 0, len(groups))
 	outGroups := make([]service.Group, 0, len(groups))
 	for i := range groups {
-		g := groupEntityToService(groups[i])
-		outGroups = append(outGroups, *g)
-		groupIDs = append(groupIDs, g.ID)
+		outGroups = append(outGroups, *groups[i])
+		groupIDs = append(groupIDs, groups[i].ID)
 	}
 
 	counts, err := r.loadAccountCounts(ctx, groupIDs)
@@ -631,15 +985,13 @@ func (r *groupRepository) listWithFiltersQuery(ctx context.Context, q *dbent.Gro
 		}
 	}
 
-	return outGroups, paginationResultFromTotal(int64(total), params), nil
+	return outGroups, paginationResultFromTotal(total, params), nil
 }
 
-func (r *groupRepository) listWithAccountCountSort(ctx context.Context, q *dbent.GroupQuery, params pagination.PaginationParams, total int) ([]service.Group, *pagination.PaginationResult, error) {
+func (r *groupRepository) listWithAccountCountSort(ctx context.Context, wb *sqlCondBuilder, params pagination.PaginationParams, total int64) ([]service.Group, *pagination.PaginationResult, error) {
+	client := clientFromContext(ctx, r.client)
 	// 第一步：只查 ID + sort_order（轻量，不做分页 — 需要全量排序 account_count）。
-	rows, err := q.Clone().
-		Select(group.FieldID, group.FieldSortOrder).
-		Order(dbent.Asc(group.FieldSortOrder), dbent.Asc(group.FieldID)).
-		All(ctx)
+	rows, err := client.QueryContext(ctx, `SELECT id, sort_order FROM groups`+wb.whereSQL()+` ORDER BY sort_order ASC, id ASC`, wb.args...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -649,11 +1001,23 @@ func (r *groupRepository) listWithAccountCountSort(ctx context.Context, q *dbent
 		sortOrder    int
 		accountCount int64
 	}
-	entries := make([]sortEntry, 0, len(rows))
-	groupIDs := make([]int64, len(rows))
-	for i, r := range rows {
-		groupIDs[i] = r.ID
-		entries = append(entries, sortEntry{id: r.ID, sortOrder: r.SortOrder})
+	entries := make([]sortEntry, 0)
+	groupIDs := make([]int64, 0)
+	for rows.Next() {
+		var entry sortEntry
+		if scanErr := rows.Scan(&entry.id, &entry.sortOrder); scanErr != nil {
+			_ = rows.Close()
+			return nil, nil, scanErr
+		}
+		groupIDs = append(groupIDs, entry.id)
+		entries = append(entries, entry)
+	}
+	if err = rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, err
+	}
+	if err = rows.Close(); err != nil {
+		return nil, nil, err
 	}
 
 	// 第二步：批量加载 account counts（一次 SQL）。
@@ -689,7 +1053,7 @@ func (r *groupRepository) listWithAccountCountSort(ctx context.Context, q *dbent
 	// 第四步：分页，只加载当前页需要的完整 Group。
 	page := paginateSlice(entries, params)
 	if len(page) == 0 {
-		return nil, paginationResultFromTotal(int64(total), params), nil
+		return nil, paginationResultFromTotal(total, params), nil
 	}
 
 	pageIDs := make([]int64, len(page))
@@ -699,83 +1063,80 @@ func (r *groupRepository) listWithAccountCountSort(ctx context.Context, q *dbent
 		pageIdx[e.id] = i
 	}
 
-	groups, err := r.client.Group.Query().
-		Where(group.IDIn(pageIDs...)).
-		All(ctx)
+	groupByID, err := queryGroupsByIDs(ctx, client, pageIDs)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	outGroups := make([]service.Group, len(page))
-	for i := range groups {
-		g := groupEntityToService(groups[i])
-		c := counts[g.ID]
+	for id, g := range groupByID {
+		c := counts[id]
 		g.AccountCount = c.Total
 		g.ActiveAccountCount = c.Active
 		g.RateLimitedAccountCount = c.RateLimited
-		if idx, ok := pageIdx[g.ID]; ok {
+		if idx, ok := pageIdx[id]; ok {
 			outGroups[idx] = *g
 		}
 	}
 
-	return outGroups, paginationResultFromTotal(int64(total), params), nil
+	return outGroups, paginationResultFromTotal(total, params), nil
 }
 
-func groupListOrder(params pagination.PaginationParams) []func(*entsql.Selector) {
+func groupListOrderSQL(params pagination.PaginationParams) string {
 	sortBy := strings.ToLower(strings.TrimSpace(params.SortBy))
 	sortOrder := params.NormalizedSortOrder(pagination.SortOrderAsc)
 
-	var field string
-	tieField := group.FieldID
+	var col string
+	tieCol := "id"
 	defaultOrder := true
 	switch sortBy {
 	case "", "sort_order":
-		field = group.FieldSortOrder
+		col = "sort_order"
 	case "name":
-		field = group.FieldName
+		col = "name"
 		defaultOrder = false
 	case "platform":
-		field = group.FieldPlatform
+		col = "platform"
 		defaultOrder = false
 	case "billing_type", "subscription_type":
-		field = group.FieldSubscriptionType
+		col = "subscription_type"
 		defaultOrder = false
 	case "rate_multiplier":
-		field = group.FieldRateMultiplier
+		col = "rate_multiplier"
 		defaultOrder = false
 	case "is_exclusive":
-		field = group.FieldIsExclusive
+		col = "is_exclusive"
 		defaultOrder = false
 	case "redact_upstream_errors":
-		field = group.FieldRedactUpstreamErrors
+		col = "redact_upstream_errors"
 		defaultOrder = false
 	case "status":
-		field = group.FieldStatus
+		col = "status"
 		defaultOrder = false
 	case "created_at":
-		field = group.FieldCreatedAt
+		col = "created_at"
 		defaultOrder = false
 	case "id":
-		field = group.FieldID
+		col = "id"
 		defaultOrder = false
-		tieField = ""
+		tieCol = ""
 	default:
-		field = group.FieldSortOrder
+		col = "sort_order"
 	}
 
 	if sortOrder == pagination.SortOrderDesc && sortBy != "" {
-		if tieField == "" {
-			return []func(*entsql.Selector){dbent.Desc(field)}
+		if tieCol == "" {
+			return col + " DESC"
 		}
-		return []func(*entsql.Selector){dbent.Desc(field), dbent.Desc(tieField)}
+		return col + " DESC, " + tieCol + " DESC"
 	}
 	if defaultOrder {
-		return []func(*entsql.Selector){dbent.Asc(group.FieldSortOrder), dbent.Asc(group.FieldID)}
+		return "sort_order ASC, id ASC"
 	}
-	if tieField == "" {
-		return []func(*entsql.Selector){dbent.Asc(field)}
+	if tieCol == "" {
+		return col + " ASC"
 	}
-	return []func(*entsql.Selector){dbent.Asc(field), dbent.Asc(tieField)}
+	return col + " ASC, " + tieCol + " ASC"
 }
 
 func (r *groupRepository) ListActive(ctx context.Context) ([]service.Group, error) {
@@ -806,69 +1167,53 @@ func (r *groupRepository) ListActive(ctx context.Context) ([]service.Group, erro
 // aggregation. Callers that do not expose AccountCount / ActiveAccountCount
 // avoid scanning account_groups and accounts on every request.
 func (r *groupRepository) ListActiveLite(ctx context.Context) ([]service.Group, error) {
-	groups, err := r.client.Group.Query().
-		Where(group.StatusEQ(service.StatusActive)).
-		Order(dbent.Asc(group.FieldSortOrder), dbent.Asc(group.FieldID)).
-		All(ctx)
+	wb := &sqlCondBuilder{}
+	wb.eq("status", service.StatusActive)
+	wb.add(softDeleteClause(ctx, ""))
+	groups, err := queryGroupsList(
+		ctx,
+		clientFromContext(ctx, r.client),
+		`SELECT `+groupSQLColumns+` FROM groups`+wb.whereSQL()+` ORDER BY sort_order ASC, id ASC`,
+		wb.args...,
+	)
 	if err != nil {
 		return nil, err
 	}
 
 	outGroups := make([]service.Group, 0, len(groups))
 	for i := range groups {
-		outGroups = append(outGroups, *groupEntityToService(groups[i]))
+		outGroups = append(outGroups, *groups[i])
 	}
 	return outGroups, nil
 }
 
 func (r *groupRepository) ListActiveIDs(ctx context.Context) ([]int64, error) {
-	if r.sql != nil {
-		rows, err := r.sql.QueryContext(ctx, `
-			SELECT id
-			FROM groups
-			WHERE status = $1
-			  AND deleted_at IS NULL
-			ORDER BY sort_order ASC, id ASC
-		`, service.StatusActive)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = rows.Close() }()
-
-		ids := make([]int64, 0)
-		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err != nil {
-				return nil, err
-			}
-			ids = append(ids, id)
-		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-		return ids, nil
+	q := sqlQueryer(r.sql)
+	if q == nil {
+		q = clientFromContext(ctx, r.client)
 	}
-
-	groups, err := r.client.Group.Query().
-		Where(group.StatusEQ(service.StatusActive)).
-		Select(group.FieldID).
-		Order(dbent.Asc(group.FieldSortOrder), dbent.Asc(group.FieldID)).
-		All(ctx)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]int64, 0, len(groups))
-	for i := range groups {
-		ids = append(ids, groups[i].ID)
-	}
-	return ids, nil
+	wb := &sqlCondBuilder{}
+	wb.eq("status", service.StatusActive)
+	wb.add(softDeleteClause(ctx, ""))
+	return sqlQueryInt64s(
+		ctx,
+		q,
+		`SELECT id FROM groups`+wb.whereSQL()+` ORDER BY sort_order ASC, id ASC`,
+		wb.args...,
+	)
 }
 
 func (r *groupRepository) ListActiveByPlatform(ctx context.Context, platform string) ([]service.Group, error) {
-	groups, err := r.client.Group.Query().
-		Where(group.StatusEQ(service.StatusActive), group.PlatformEQ(platform)).
-		Order(dbent.Asc(group.FieldSortOrder), dbent.Asc(group.FieldID)).
-		All(ctx)
+	wb := &sqlCondBuilder{}
+	wb.eq("status", service.StatusActive)
+	wb.eq("platform", platform)
+	wb.add(softDeleteClause(ctx, ""))
+	groups, err := queryGroupsList(
+		ctx,
+		clientFromContext(ctx, r.client),
+		`SELECT `+groupSQLColumns+` FROM groups`+wb.whereSQL()+` ORDER BY sort_order ASC, id ASC`,
+		wb.args...,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -876,9 +1221,8 @@ func (r *groupRepository) ListActiveByPlatform(ctx context.Context, platform str
 	groupIDs := make([]int64, 0, len(groups))
 	outGroups := make([]service.Group, 0, len(groups))
 	for i := range groups {
-		g := groupEntityToService(groups[i])
-		outGroups = append(outGroups, *g)
-		groupIDs = append(groupIDs, g.ID)
+		outGroups = append(outGroups, *groups[i])
+		groupIDs = append(groupIDs, groups[i].ID)
 	}
 
 	counts, err := r.loadAccountCounts(ctx, groupIDs)
@@ -895,7 +1239,10 @@ func (r *groupRepository) ListActiveByPlatform(ctx context.Context, platform str
 }
 
 func (r *groupRepository) ExistsByName(ctx context.Context, name string) (bool, error) {
-	return r.client.Group.Query().Where(group.NameEQ(name)).Exist(ctx)
+	wb := &sqlCondBuilder{}
+	wb.eq("name", name)
+	wb.add(softDeleteClause(ctx, ""))
+	return sqlQueryExists(ctx, clientFromContext(ctx, r.client), `SELECT 1 FROM groups`+wb.whereSQL()+` LIMIT 1`, wb.args...)
 }
 
 // ExistsByIDs 批量检查分组是否存在（仅检查未软删除记录）。
@@ -985,29 +1332,26 @@ func (r *groupRepository) DeleteCascadeIfEmpty(ctx context.Context, id int64) ([
 func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEmpty bool) ([]int64, error) {
 	// 使用 ent 事务统一包裹：避免手工基于 *sql.Tx 构造 ent client 带来的驱动断言问题，
 	// 同时保证级联删除的原子性。
-	tx, err := r.client.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+	txCtx, txClient, ownedTx, err := r.beginTxScope(ctx)
+	if err != nil {
 		return nil, err
 	}
-	exec := r.client
-	txClient := r.client
-	if err == nil {
-		defer func() { _ = tx.Rollback() }()
-		exec = tx.Client()
-		txClient = exec
+	if ownedTx != nil {
+		defer func() { _ = ownedTx.Rollback() }()
 	}
-	// err 为 dbent.ErrTxStarted 时，复用当前 client 参与同一事务。
+	exec := txClient
 
 	// Lock the group row to avoid concurrent writes while we cascade.
 	// 这里使用 exec.QueryContext 手动扫描，确保同一事务内加锁并能区分"未找到"与其他错误。
-	rows, err := exec.QueryContext(ctx, "SELECT id, subscription_type FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", id)
+	rows, err := exec.QueryContext(txCtx, "SELECT id, subscription_type, subsite_id FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", id)
 	if err != nil {
 		return nil, err
 	}
 	var lockedID int64
 	var subscriptionType string
+	var lockedSubsiteID sql.NullInt64
 	if rows.Next() {
-		if err := rows.Scan(&lockedID, &subscriptionType); err != nil {
+		if err := rows.Scan(&lockedID, &subscriptionType, &lockedSubsiteID); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -1020,6 +1364,11 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 	}
 	if lockedID == 0 {
 		return nil, service.ErrGroupNotFound
+	}
+	var ownerSubsiteID *int64
+	if lockedSubsiteID.Valid {
+		v := lockedSubsiteID.Int64
+		ownerSubsiteID = &v
 	}
 	if requireEmpty {
 		var hasAccount bool
@@ -1073,8 +1422,11 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 		return nil, err
 	}
 
-	// 3. Delete account_groups join rows.
+	// 3. Delete account_groups join rows and tenant-scoped channel bindings.
 	if _, err := exec.ExecContext(ctx, "DELETE FROM account_groups WHERE group_id = $1", id); err != nil {
+		return nil, err
+	}
+	if err := cleanupChannelBindingsForDeletedGroup(ctx, exec, isEntPostgresClient(r.client), id, ownerSubsiteID); err != nil {
 		return nil, err
 	}
 
@@ -1084,17 +1436,25 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 	}
 
 	// 5. Soft-delete group itself.
-	if _, err := txClient.Group.Delete().Where(group.IDEQ(id)).Exec(ctx); err != nil {
+	if _, err := softDeleteGroups(txCtx, txClient, "id = $1", id); err != nil {
 		return nil, err
 	}
 
-	if tx != nil {
-		if err := tx.Commit(); err != nil {
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
 			return nil, err
 		}
 	}
 	invalidateModelAvailabilityCachesAfterCommit(ctx)
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &id, nil); err != nil {
+	inCallerTx := ownedTx == nil && dbent.TxFromContext(ctx) != nil
+	outboxExec := r.sql
+	if inCallerTx && r.sql != nil {
+		outboxExec = txClient
+	}
+	if err := enqueueSchedulerOutbox(ctx, outboxExec, service.SchedulerOutboxEventGroupChanged, nil, &id, nil); err != nil {
+		if inCallerTx {
+			return nil, err
+		}
 		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group cascade delete failed: group=%d err=%v", id, err)
 	}
 
@@ -1209,29 +1569,29 @@ func (r *groupRepository) BindAccountsToGroup(ctx context.Context, groupID int64
 		return nil
 	}
 
-	tx, err := r.client.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+	txCtx, entClient, ownedTx, err := r.beginTxScope(ctx)
+	if err != nil {
 		return err
 	}
-	exec := sqlExecutor(r.client)
-	if tx != nil {
-		defer func() { _ = tx.Rollback() }()
-		exec = tx.Client()
+	if ownedTx != nil {
+		defer func() { _ = ownedTx.Rollback() }()
 	}
-	if err := lockLiveGroups(ctx, exec, []int64{groupID}); err != nil {
+	exec := sqlExecutor(entClient)
+	if err := lockLiveGroups(txCtx, exec, []int64{groupID}); err != nil {
 		return err
 	}
-	entClient := r.client
-	if tx != nil {
-		entClient = tx.Client()
-	}
-	grpRow, grpErr := entClient.Group.Query().
-		Where(group.IDEQ(groupID)).
-		Select(group.FieldID, group.FieldSubsiteID).
-		Only(ctx)
-	if grpErr != nil {
+	var (
+		grpID        int64
+		grpSubsiteID sql.NullInt64
+	)
+	grpWB := &sqlCondBuilder{}
+	grpWB.eq("id", groupID)
+	grpWB.add(softDeleteClause(ctx, ""))
+	if grpErr := scanSingleRow(ctx, entClient, `SELECT id, subsite_id FROM groups`+grpWB.whereSQL(), grpWB.args, &grpID, &grpSubsiteID); grpErr != nil {
 		return translatePersistenceError(grpErr, service.ErrGroupNotFound, nil)
 	}
+	grpSubsitePtr := sqlNullInt64Ptr(grpSubsiteID)
+
 	uniqueAccountIDs := make([]int64, 0, len(accountIDs))
 	seenAccountIDs := make(map[int64]struct{}, len(accountIDs))
 	for _, aid := range accountIDs {
@@ -1243,20 +1603,38 @@ func (r *groupRepository) BindAccountsToGroup(ctx context.Context, groupID int64
 			uniqueAccountIDs = append(uniqueAccountIDs, aid)
 		}
 	}
-	accRows, accErr := entClient.Account.Query().
-		Where(dbaccount.IDIn(uniqueAccountIDs...)).
-		Select(dbaccount.FieldID, dbaccount.FieldSubsiteID).
-		All(ctx)
+	accWB := &sqlCondBuilder{}
+	accWB.inInt64("id", uniqueAccountIDs)
+	accWB.add(softDeleteClause(ctx, ""))
+	accRows, accErr := entClient.QueryContext(ctx, `SELECT id, subsite_id FROM accounts`+accWB.whereSQL(), accWB.args...)
 	if accErr != nil {
 		return accErr
 	}
-	if len(accRows) != len(uniqueAccountIDs) {
-		return service.ErrAccountNotFound
-	}
-	for _, a := range accRows {
-		if !subsiteIDPtrEqual(grpRow.SubsiteID, a.SubsiteID) {
+	accCount := 0
+	for accRows.Next() {
+		var (
+			aid        int64
+			accSubsite sql.NullInt64
+		)
+		if scanErr := accRows.Scan(&aid, &accSubsite); scanErr != nil {
+			_ = accRows.Close()
+			return scanErr
+		}
+		accCount++
+		if !subsiteIDPtrEqual(grpSubsitePtr, sqlNullInt64Ptr(accSubsite)) {
+			_ = accRows.Close()
 			return service.ErrSubsiteSelfOperatedIsolation
 		}
+	}
+	if err := accRows.Err(); err != nil {
+		_ = accRows.Close()
+		return err
+	}
+	if err := accRows.Close(); err != nil {
+		return err
+	}
+	if accCount != len(uniqueAccountIDs) {
+		return service.ErrAccountNotFound
 	}
 
 	// 使用 INSERT ... ON CONFLICT DO NOTHING 忽略已存在的绑定
@@ -1271,8 +1649,8 @@ func (r *groupRepository) BindAccountsToGroup(ctx context.Context, groupID int64
 	if err != nil {
 		return err
 	}
-	if tx != nil {
-		if err := tx.Commit(); err != nil {
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
 			return err
 		}
 	}
@@ -1281,7 +1659,15 @@ func (r *groupRepository) BindAccountsToGroup(ctx context.Context, groupID int64
 	}
 
 	// 发送调度器事件
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &groupID, nil); err != nil {
+	inCallerTx := ownedTx == nil && dbent.TxFromContext(ctx) != nil
+	outboxExec := r.sql
+	if inCallerTx && r.sql != nil {
+		outboxExec = entClient
+	}
+	if err := enqueueSchedulerOutbox(ctx, outboxExec, service.SchedulerOutboxEventGroupChanged, nil, &groupID, nil); err != nil {
+		if inCallerTx {
+			return err
+		}
 		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue bind accounts to group failed: group=%d err=%v", groupID, err)
 	}
 
@@ -1374,6 +1760,102 @@ func (r *groupRepository) UpdateSortOrders(ctx context.Context, updates []servic
 	return nil
 }
 
+// UpdateSortOrdersForSubsite atomically updates sort_order only on non-deleted
+// self-operated groups strictly owned by subsiteID.
+func (r *groupRepository) UpdateSortOrdersForSubsite(ctx context.Context, subsiteID int64, updates []service.GroupSortOrderUpdate) error {
+	if subsiteID <= 0 {
+		return service.ErrSubsiteSelfOperatedIsolation
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+
+	sortOrderByID := make(map[int64]int, len(updates))
+	groupIDs := make([]int64, 0, len(updates))
+	for _, u := range updates {
+		if u.ID <= 0 {
+			return service.ErrSubsiteSelfOperatedIsolation
+		}
+		if _, exists := sortOrderByID[u.ID]; !exists {
+			groupIDs = append(groupIDs, u.ID)
+		}
+		sortOrderByID[u.ID] = u.SortOrder
+	}
+	if len(groupIDs) == 0 {
+		return nil
+	}
+
+	txCtx, txClient, ownedTx, err := r.beginTxScope(ctx)
+	if err != nil {
+		return err
+	}
+	if ownedTx != nil {
+		defer func() { _ = ownedTx.Rollback() }()
+	}
+	exec := txClient
+
+	var ownedCount int
+	if err := scanSingleRow(
+		txCtx,
+		exec,
+		`SELECT COUNT(*) FROM groups WHERE deleted_at IS NULL AND subsite_id = $1 AND id = ANY($2)`,
+		[]any{subsiteID, pq.Array(groupIDs)},
+		&ownedCount,
+	); err != nil {
+		return err
+	}
+	if ownedCount != len(groupIDs) {
+		return service.ErrSubsiteSelfOperatedIsolation
+	}
+
+	args := make([]any, 0, len(groupIDs)*2+2)
+	caseClauses := make([]string, 0, len(groupIDs))
+	placeholder := 1
+	for _, id := range groupIDs {
+		caseClauses = append(caseClauses, fmt.Sprintf("WHEN $%d THEN $%d", placeholder, placeholder+1))
+		args = append(args, id, sortOrderByID[id])
+		placeholder += 2
+	}
+	subsitePlaceholder := placeholder
+	idsPlaceholder := placeholder + 1
+	args = append(args, subsiteID, pq.Array(groupIDs))
+
+	query := fmt.Sprintf(`
+		UPDATE groups
+		SET sort_order = CASE id
+			%s
+			ELSE sort_order
+		END,
+		updated_at = NOW()
+		WHERE deleted_at IS NULL AND subsite_id = $%d AND id = ANY($%d)
+	`, strings.Join(caseClauses, "\n\t\t\t"), subsitePlaceholder, idsPlaceholder)
+
+	result, err := exec.ExecContext(txCtx, query, args...)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != int64(len(groupIDs)) {
+		return service.ErrSubsiteSelfOperatedIsolation
+	}
+
+	for _, id := range groupIDs {
+		gid := id
+		if err := enqueueSchedulerOutbox(txCtx, exec, service.SchedulerOutboxEventGroupChanged, nil, &gid, nil); err != nil {
+			logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue subsite group sort update failed: subsite=%d group=%d err=%v", subsiteID, gid, err)
+		}
+	}
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *groupRepository) ListBySubsiteID(ctx context.Context, subsiteID int64, params pagination.PaginationParams, platform, status, search string) ([]service.Group, *pagination.PaginationResult, error) {
 	if subsiteID <= 0 {
 		return []service.Group{}, paginationResultFromTotal(0, params), nil
@@ -1403,13 +1885,15 @@ func (r *groupRepository) GetByIDForSubsite(ctx context.Context, id, subsiteID i
 	if id <= 0 || subsiteID <= 0 {
 		return nil, service.ErrGroupNotFound
 	}
-	m, err := r.client.Group.Query().
-		Where(group.IDEQ(id), group.SubsiteIDEQ(subsiteID)).
-		Only(ctx)
+	client := clientFromContext(ctx, r.client)
+	wb := &sqlCondBuilder{}
+	wb.eq("id", id)
+	wb.eq("subsite_id", subsiteID)
+	wb.add(softDeleteClause(ctx, ""))
+	out, err := queryGroupOnly(ctx, client, `SELECT `+groupSQLColumns+` FROM groups`+wb.whereSQL(), wb.args...)
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrGroupNotFound, nil)
 	}
-	out := groupEntityToService(m)
 	counts, err := r.loadAccountCounts(ctx, []int64{out.ID})
 	if err != nil {
 		return nil, err
@@ -1419,10 +1903,7 @@ func (r *groupRepository) GetByIDForSubsite(ctx context.Context, id, subsiteID i
 	out.ActiveAccountCount = c.Active
 	out.RateLimitedAccountCount = c.RateLimited
 
-	agRows, err := r.client.AccountGroup.Query().
-		Where(dbaccountgroup.GroupIDEQ(out.ID)).
-		Order(dbaccountgroup.ByPriority(), dbaccountgroup.ByAccountID()).
-		All(ctx)
+	agRows, err := listAccountGroupsByGroupID(ctx, client, out.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -1435,35 +1916,52 @@ func (r *groupRepository) GetByIDForSubsite(ctx context.Context, id, subsiteID i
 		}
 		if len(accIDs) > 0 {
 			// Safe summary columns only (no credentials, extra, or proxy) and strict subsite_id check.
-			accModels, err := r.client.Account.Query().
-				Where(dbaccount.IDIn(accIDs...), dbaccount.SubsiteIDEQ(subsiteID)).
-				Select(
-					dbaccount.FieldID,
-					dbaccount.FieldName,
-					dbaccount.FieldPlatform,
-					dbaccount.FieldType,
-					dbaccount.FieldStatus,
-					dbaccount.FieldSchedulable,
-					dbaccount.FieldRateMultiplier,
-				).
-				All(ctx)
+			accWB := &sqlCondBuilder{}
+			accWB.inInt64("id", accIDs)
+			accWB.eq("subsite_id", subsiteID)
+			accWB.add(softDeleteClause(ctx, ""))
+			accRows, err := client.QueryContext(
+				ctx,
+				`SELECT id, name, platform, type, status, schedulable, rate_multiplier FROM accounts`+accWB.whereSQL(),
+				accWB.args...,
+			)
 			if err != nil {
 				return nil, err
 			}
-			accByID := make(map[int64]*service.Account, len(accModels))
+			accByID := make(map[int64]*service.Account)
 			sid := subsiteID
-			for _, am := range accModels {
-				rateMult := am.RateMultiplier
-				accByID[am.ID] = &service.Account{
-					ID:             am.ID,
-					Name:           am.Name,
-					Platform:       am.Platform,
-					Type:           am.Type,
-					Status:         am.Status,
-					Schedulable:    am.Schedulable,
-					RateMultiplier: &rateMult,
+			for accRows.Next() {
+				var (
+					aid         int64
+					name        string
+					platform    string
+					accType     string
+					status      string
+					schedulable bool
+					rateMult    float64
+				)
+				if scanErr := accRows.Scan(&aid, &name, &platform, &accType, &status, &schedulable, &rateMult); scanErr != nil {
+					_ = accRows.Close()
+					return nil, scanErr
+				}
+				rm := rateMult
+				accByID[aid] = &service.Account{
+					ID:             aid,
+					Name:           name,
+					Platform:       platform,
+					Type:           accType,
+					Status:         status,
+					Schedulable:    schedulable,
+					RateMultiplier: &rm,
 					SubsiteID:      &sid,
 				}
+			}
+			if err := accRows.Err(); err != nil {
+				_ = accRows.Close()
+				return nil, err
+			}
+			if err := accRows.Close(); err != nil {
+				return nil, err
 			}
 			bound := make([]service.AccountGroup, 0, len(accByID))
 			for _, ag := range agRows {
@@ -1499,21 +1997,19 @@ func (r *groupRepository) CreateFromSourceForSubsite(ctx context.Context, groupI
 	if groupIn == nil || sourceGroupID <= 0 || subsiteID <= 0 {
 		return service.ErrGroupNotFound
 	}
-	tx, err := r.client.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+	txCtx, txClient, ownedTx, err := r.beginTxScope(ctx)
+	if err != nil {
 		return err
 	}
-	var txClient *dbent.Client
-	if err == nil {
-		defer func() { _ = tx.Rollback() }()
-		txClient = tx.Client()
-	} else {
-		txClient = r.client
+	if ownedTx != nil {
+		defer func() { _ = ownedTx.Rollback() }()
 	}
 
-	exists, err := txClient.Group.Query().
-		Where(group.IDEQ(sourceGroupID), group.SubsiteIDEQ(subsiteID)).
-		Exist(ctx)
+	srcWB := &sqlCondBuilder{}
+	srcWB.eq("id", sourceGroupID)
+	srcWB.eq("subsite_id", subsiteID)
+	srcWB.add(softDeleteClause(txCtx, ""))
+	exists, err := sqlQueryExists(txCtx, txClient, `SELECT 1 FROM groups`+srcWB.whereSQL()+` LIMIT 1`, srcWB.args...)
 	if err != nil {
 		return err
 	}
@@ -1523,14 +2019,11 @@ func (r *groupRepository) CreateFromSourceForSubsite(ctx context.Context, groupI
 
 	sid := subsiteID
 	groupIn.SubsiteID = &sid
-	if err := createGroupRecord(ctx, txClient, groupIn); err != nil {
+	if err := createGroupRecord(txCtx, txClient, groupIn); err != nil {
 		return err
 	}
 
-	agRows, err := txClient.AccountGroup.Query().
-		Where(dbaccountgroup.GroupIDEQ(sourceGroupID)).
-		Order(dbaccountgroup.ByPriority(), dbaccountgroup.ByAccountID()).
-		All(ctx)
+	agRows, err := listAccountGroupsByGroupID(txCtx, txClient, sourceGroupID)
 	if err != nil {
 		return err
 	}
@@ -1542,45 +2035,49 @@ func (r *groupRepository) CreateFromSourceForSubsite(ctx context.Context, groupI
 			}
 		}
 		if len(candidateIDs) > 0 {
-			ownedAccs, err := txClient.Account.Query().
-				Where(dbaccount.IDIn(candidateIDs...), dbaccount.SubsiteIDEQ(subsiteID)).
-				Select(dbaccount.FieldID).
-				All(ctx)
+			accWB := &sqlCondBuilder{}
+			accWB.inInt64("id", candidateIDs)
+			accWB.eq("subsite_id", subsiteID)
+			accWB.add(softDeleteClause(txCtx, ""))
+			if groupIn.RequireOAuthOnly {
+				accWB.add("type <> " + accWB.arg(service.AccountTypeAPIKey))
+			}
+			ownedIDs, err := sqlQueryInt64s(txCtx, txClient, `SELECT id FROM accounts`+accWB.whereSQL(), accWB.args...)
 			if err != nil {
 				return err
 			}
-			ownedSet := make(map[int64]struct{}, len(ownedAccs))
-			for _, a := range ownedAccs {
-				ownedSet[a.ID] = struct{}{}
+			ownedSet := make(map[int64]struct{}, len(ownedIDs))
+			for _, aid := range ownedIDs {
+				ownedSet[aid] = struct{}{}
 			}
-			builders := make([]*dbent.AccountGroupCreate, 0, len(ownedSet))
+			toInsert := make([]service.AccountGroup, 0, len(ownedSet))
 			for _, ag := range agRows {
 				if _, ok := ownedSet[ag.AccountID]; !ok {
 					continue
 				}
-				builders = append(builders, txClient.AccountGroup.Create().
-					SetAccountID(ag.AccountID).
-					SetGroupID(groupIn.ID).
-					SetPriority(ag.Priority),
-				)
+				toInsert = append(toInsert, service.AccountGroup{
+					AccountID: ag.AccountID,
+					GroupID:   groupIn.ID,
+					Priority:  ag.Priority,
+				})
 			}
-			if len(builders) > 0 {
-				if _, err := txClient.AccountGroup.CreateBulk(builders...).Save(ctx); err != nil {
+			if len(toInsert) > 0 {
+				if err := insertAccountGroups(txCtx, txClient, toInsert); err != nil {
 					return err
 				}
-				groupIn.AccountCount = int64(len(builders))
+				groupIn.AccountCount = int64(len(toInsert))
 			}
 		}
 	}
 
 	if r.sql != nil {
-		if err := enqueueSchedulerOutbox(ctx, txClient, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
+		if err := enqueueSchedulerOutbox(txCtx, txClient, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
 			return err
 		}
 	}
 
-	if tx != nil {
-		if err := tx.Commit(); err != nil {
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
 			return err
 		}
 	}
@@ -1599,24 +2096,39 @@ func (r *groupRepository) BatchUpdateForSubsite(ctx context.Context, subsiteID i
 		return res, nil
 	}
 
-	tx, err := r.client.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+	txCtx, txClient, ownedTx, err := r.beginTxScope(ctx)
+	if err != nil {
 		return nil, err
 	}
-	var txClient *dbent.Client
-	if err == nil {
-		defer func() { _ = tx.Rollback() }()
-		txClient = tx.Client()
-	} else {
-		txClient = r.client
+	if ownedTx != nil {
+		defer func() { _ = ownedTx.Rollback() }()
 	}
 
+	isPostgres := isEntPostgresClient(r.client)
+	var lockedOwned map[int64]bool
+	if isPostgres {
+		var lockErr error
+		lockedOwned, lockErr = lockLiveOwnedGroupsBatchForUpdate(txCtx, txClient, subsiteID, ids)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+	}
+
+	now := time.Now()
 	for _, id := range ids {
-		owned, qErr := txClient.Group.Query().
-			Where(group.IDEQ(id), group.SubsiteIDEQ(subsiteID)).
-			Exist(ctx)
-		if qErr != nil {
-			return nil, qErr
+		var owned bool
+		if isPostgres {
+			owned = lockedOwned[id]
+		} else {
+			var qErr error
+			wb := &sqlCondBuilder{}
+			wb.eq("id", id)
+			wb.eq("subsite_id", subsiteID)
+			wb.add(softDeleteClause(ctx, ""))
+			owned, qErr = sqlQueryExists(ctx, txClient, `SELECT 1 FROM groups`+wb.whereSQL()+` LIMIT 1`, wb.args...)
+			if qErr != nil {
+				return nil, qErr
+			}
 		}
 		if !owned {
 			res.FailedCount++
@@ -1627,32 +2139,41 @@ func (r *groupRepository) BatchUpdateForSubsite(ctx context.Context, subsiteID i
 
 		switch action {
 		case "enable":
-			if _, err := txClient.Group.Update().
-				Where(group.IDEQ(id), group.SubsiteIDEQ(subsiteID)).
-				SetStatus(service.StatusActive).
-				Save(ctx); err != nil {
+			if _, err := txClient.ExecContext(
+				ctx,
+				`UPDATE groups SET status = $1, updated_at = $2 WHERE id = $3 AND subsite_id = $4 AND deleted_at IS NULL`,
+				service.StatusActive, now, id, subsiteID,
+			); err != nil {
 				return nil, err
 			}
 		case "disable":
-			if _, err := txClient.Group.Update().
-				Where(group.IDEQ(id), group.SubsiteIDEQ(subsiteID)).
-				SetStatus(service.StatusDisabled).
-				Save(ctx); err != nil {
+			if _, err := txClient.ExecContext(
+				ctx,
+				`UPDATE groups SET status = $1, updated_at = $2 WHERE id = $3 AND subsite_id = $4 AND deleted_at IS NULL`,
+				service.StatusDisabled, now, id, subsiteID,
+			); err != nil {
 				return nil, err
 			}
 		case "funding_mode":
-			if _, err := txClient.Group.Update().
-				Where(group.IDEQ(id), group.SubsiteIDEQ(subsiteID)).
-				SetSelfOperatedFundingMode(fundingMode).
-				Save(ctx); err != nil {
+			if _, err := txClient.ExecContext(
+				ctx,
+				`UPDATE groups SET self_operated_funding_mode = $1, updated_at = $2 WHERE id = $3 AND subsite_id = $4 AND deleted_at IS NULL`,
+				fundingMode, now, id, subsiteID,
+			); err != nil {
 				return nil, err
 			}
 		case "delete":
-			hasSub, err := txClient.UserSubscription.Query().
-				Where(dbusersub.GroupIDEQ(id)).
-				Exist(ctx)
-			if err != nil {
-				return nil, err
+			var subMarker int
+			subErr := scanSingleRow(
+				ctx,
+				txClient,
+				`SELECT 1 FROM user_subscriptions WHERE group_id = $1 AND deleted_at IS NULL LIMIT 1`,
+				[]any{id},
+				&subMarker,
+			)
+			hasSub := subErr == nil
+			if subErr != nil && !errors.Is(subErr, sql.ErrNoRows) {
+				return nil, subErr
 			}
 			if hasSub {
 				res.FailedCount++
@@ -1660,17 +2181,14 @@ func (r *groupRepository) BatchUpdateForSubsite(ctx context.Context, subsiteID i
 				res.Results = append(res.Results, service.SubsiteBatchItemResult{ID: id, Success: false, Error: "group has active subscriptions"})
 				continue
 			}
-			if _, err := txClient.ExecContext(ctx, "DELETE FROM api_key_group_routes WHERE group_id = $1", id); err != nil && !isMissingRelationError(err) {
+			if err := cleanupBindingsForDeletedGroup(ctx, txClient, isPostgres, id, &subsiteID); err != nil {
 				return nil, err
 			}
-			if _, err := txClient.ExecContext(ctx, "DELETE FROM user_allowed_groups WHERE group_id = $1", id); err != nil && !isMissingRelationError(err) {
+			if _, err := softDeleteGroups(ctx, txClient, "id = $1 AND subsite_id = $2", id, subsiteID); err != nil {
 				return nil, err
 			}
-			if _, err := txClient.AccountGroup.Delete().Where(dbaccountgroup.GroupIDEQ(id)).Exec(ctx); err != nil {
-				return nil, err
-			}
-			if _, err := txClient.Group.Delete().Where(group.IDEQ(id), group.SubsiteIDEQ(subsiteID)).Exec(ctx); err != nil {
-				return nil, err
+			if isPostgres {
+				delete(lockedOwned, id)
 			}
 		default:
 			return nil, fmt.Errorf("unsupported batch group action: %q", action)
@@ -1684,14 +2202,14 @@ func (r *groupRepository) BatchUpdateForSubsite(ctx context.Context, subsiteID i
 	if r.sql != nil {
 		for _, gid := range res.SuccessIDs {
 			g := gid
-			if err := enqueueSchedulerOutbox(ctx, txClient, service.SchedulerOutboxEventGroupChanged, nil, &g, nil); err != nil {
+			if err := enqueueSchedulerOutbox(txCtx, txClient, service.SchedulerOutboxEventGroupChanged, nil, &g, nil); err != nil {
 				return nil, err
 			}
 		}
 	}
 
-	if tx != nil {
-		if err := tx.Commit(); err != nil {
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
 			return nil, err
 		}
 	}
@@ -1705,16 +2223,22 @@ func (r *groupRepository) ListSelfOperatedActiveBySubsite(ctx context.Context, s
 	if subsiteID <= 0 {
 		return []service.Group{}, nil
 	}
-	groups, err := r.client.Group.Query().
-		Where(group.SubsiteIDEQ(subsiteID), group.StatusEQ(service.StatusActive)).
-		Order(dbent.Asc(group.FieldSortOrder), dbent.Asc(group.FieldID)).
-		All(ctx)
+	wb := &sqlCondBuilder{}
+	wb.eq("subsite_id", subsiteID)
+	wb.eq("status", service.StatusActive)
+	wb.add(softDeleteClause(ctx, ""))
+	groups, err := queryGroupsList(
+		ctx,
+		clientFromContext(ctx, r.client),
+		`SELECT `+groupSQLColumns+` FROM groups`+wb.whereSQL()+` ORDER BY sort_order ASC, id ASC`,
+		wb.args...,
+	)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]service.Group, 0, len(groups))
 	for i := range groups {
-		out = append(out, *groupEntityToService(groups[i]))
+		out = append(out, *groups[i])
 	}
 	return out, nil
 }

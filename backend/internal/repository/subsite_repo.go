@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -39,6 +40,7 @@ func NewSubsiteRepository(db *sql.DB) service.SubsiteRepository {
 }
 
 var _ service.SubsiteGroupAutoSyncRepository = (*subsiteRepository)(nil)
+var _ service.SubsiteGroupRateHistoryReader = (*subsiteRepository)(nil)
 
 func isPGUniqueViolation(err error) bool {
 	var pqErr *pq.Error
@@ -109,19 +111,22 @@ func (r *subsiteRepository) CreateSubsite(ctx context.Context, subsite *service.
 		return fmt.Errorf("check pending subsite application: %w", err)
 	}
 
+	mainSiteAffPolicy := subsite.EffectiveMainSiteAffPolicy()
+	subsite.MainSiteAffPolicy = mainSiteAffPolicy
+
 	err = tx.QueryRowContext(ctx,
 		`INSERT INTO subsites (
 			owner_user_id, status, site_name, site_subtitle, logo_url, contact_url, footer_text,
 			model_plaza_description, show_main_announcements, show_self_operated_monitor, usage_ranking_public_enabled, auto_approve_domains,
-			rebate_mode, invite_rebate_enabled, invite_rebate_rate_percent,
+			rebate_mode, main_site_aff_policy, invite_rebate_enabled, invite_rebate_rate_percent,
 			max_markup_ratio, commission_freeze_days, daily_transfer_limit, admin_note,
 			approved_at, approved_by
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
 		RETURNING id, created_at, updated_at`,
 		subsite.OwnerUserID, subsite.Status, subsite.SiteName, subsite.SiteSubtitle,
 		subsite.LogoURL, subsite.ContactURL, subsite.FooterText, subsite.ModelPlazaDescription,
 		subsite.ShowMainAnnouncements, subsite.ShowSelfOperatedMonitor, subsite.UsageRankingPublicEnabled, subsite.AutoApproveDomains,
-		subsite.RebateMode, inviteRebateEnabled, subsite.InviteRebateRatePercent,
+		subsite.RebateMode, mainSiteAffPolicy, inviteRebateEnabled, subsite.InviteRebateRatePercent,
 		subsite.MaxMarkupRatio, subsite.CommissionFreezeDays,
 		subsite.DailyTransferLimit, subsite.AdminNote, subsite.ApprovedAt, subsite.ApprovedBy,
 	).Scan(&subsite.ID, &subsite.CreatedAt, &subsite.UpdatedAt)
@@ -194,7 +199,11 @@ func clearUserSubsiteIDInTx(ctx context.Context, tx *sql.Tx, userID int64) (int6
 // after a backward database clock step. Unrelated subsites keep using their
 // historical rollups, and membership transactions never block on long-running
 // reporting rebuilds.
-func invalidateSubsiteUsageRollupsForSubsitesTx(ctx context.Context, tx *sql.Tx, subsiteIDs []int64) error {
+type subsiteSQLExecutor interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func invalidateSubsiteUsageRollupsForSubsitesTx(ctx context.Context, tx subsiteSQLExecutor, subsiteIDs []int64) error {
 	if tx == nil || len(subsiteIDs) == 0 {
 		return nil
 	}
@@ -523,7 +532,7 @@ func scanSubsiteRow(scanner interface{ Scan(...any) error }) (*service.Subsite, 
 		&s.ID, &s.OwnerUserID, &s.OwnerEmail, &s.OwnerUsername, &s.Status,
 		&s.SiteName, &s.SiteSubtitle, &s.LogoURL, &s.ContactURL, &s.FooterText,
 		&s.ModelPlazaDescription, &s.ShowMainAnnouncements, &s.ShowSelfOperatedMonitor, &s.UsageRankingPublicEnabled, &s.AutoApproveDomains,
-		&s.RebateMode, &inviteRebateEnabled, &inviteRebateRate, &s.MaxMarkupRatio, &s.CommissionFreezeDays, &s.DailyTransferLimit,
+		&s.RebateMode, &s.MainSiteAffPolicy, &inviteRebateEnabled, &inviteRebateRate, &s.MaxMarkupRatio, &s.CommissionFreezeDays, &s.DailyTransferLimit,
 		&groupAutoSyncRuleRaw,
 		&s.AdminNote, &approvedAt, &approvedBy, &suspendedAt, &closedAt,
 		&s.CreatedAt, &s.UpdatedAt,
@@ -539,6 +548,7 @@ func scanSubsiteRow(scanner interface{ Scan(...any) error }) (*service.Subsite, 
 		_ = json.Unmarshal(groupAutoSyncRuleRaw, &parsedRule)
 	}
 	s.GroupAutoSyncRule = service.NormalizeSubsiteGroupAutoSyncRule(parsedRule)
+	s.MainSiteAffPolicy = s.EffectiveMainSiteAffPolicy()
 	s.InviteRebateEnabled = &inviteRebateEnabled
 	if inviteRebateRate.Valid {
 		v := inviteRebateRate.Float64
@@ -567,7 +577,7 @@ const subsiteSelectCols = `
 	SELECT s.id, s.owner_user_id, COALESCE(u.email, ''), COALESCE(u.username, ''), s.status,
 	       s.site_name, s.site_subtitle, s.logo_url, s.contact_url, s.footer_text,
 	       s.model_plaza_description, s.show_main_announcements, s.show_self_operated_monitor, s.usage_ranking_public_enabled, s.auto_approve_domains,
-	       s.rebate_mode, s.invite_rebate_enabled, s.invite_rebate_rate_percent::double precision,
+	       s.rebate_mode, COALESCE(s.main_site_aff_policy, 'keep_main_site'), s.invite_rebate_enabled, s.invite_rebate_rate_percent::double precision,
 	       s.max_markup_ratio::double precision, s.commission_freeze_days,
 	       s.daily_transfer_limit::double precision, COALESCE(s.group_auto_sync_rule, '{}'::jsonb),
 	       s.admin_note,
@@ -660,7 +670,7 @@ func (r *subsiteRepository) UpdateSubsiteGroupAutoSyncRule(ctx context.Context, 
 		            s.status,
 		            s.site_name, s.site_subtitle, s.logo_url, s.contact_url, s.footer_text,
 		            s.model_plaza_description, s.show_main_announcements, s.show_self_operated_monitor, s.usage_ranking_public_enabled, s.auto_approve_domains,
-		            s.rebate_mode, s.invite_rebate_enabled, s.invite_rebate_rate_percent::double precision,
+		            s.rebate_mode, COALESCE(s.main_site_aff_policy, 'keep_main_site'), s.invite_rebate_enabled, s.invite_rebate_rate_percent::double precision,
 		            s.max_markup_ratio::double precision, s.commission_freeze_days,
 		            s.daily_transfer_limit::double precision, COALESCE(s.group_auto_sync_rule, '{}'::jsonb),
 		            s.admin_note,
@@ -787,6 +797,9 @@ func (r *subsiteRepository) UpdateSubsiteAdminConfig(ctx context.Context, id int
 	}
 	if input.RebateMode != nil {
 		add("rebate_mode", *input.RebateMode)
+	}
+	if input.MainSiteAffPolicy != nil {
+		add("main_site_aff_policy", *input.MainSiteAffPolicy)
 	}
 	if input.InviteRebateEnabled != nil {
 		add("invite_rebate_enabled", *input.InviteRebateEnabled)
@@ -1241,27 +1254,99 @@ func (r *subsiteRepository) DeleteOwnerDomainAtomic(ctx context.Context, subsite
 
 // --- L1 / L2 Pricing Configs (M3) ---
 
+func marshalSubsiteDisabledModels(models []string) []byte {
+	if len(models) == 0 {
+		return []byte("[]")
+	}
+	raw, err := json.Marshal(models)
+	if err != nil {
+		return []byte("[]")
+	}
+	return raw
+}
+
+func unmarshalSubsiteDisabledModels(raw []byte) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var parsed []string
+	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed) == 0 {
+		return nil
+	}
+	return parsed
+}
+
+func scanSubsiteGroupConfigRow(scanner interface{ Scan(...any) error }) (service.SubsiteGroupConfig, error) {
+	var c service.SubsiteGroupConfig
+	var allowImg sql.NullBool
+	var imgRate sql.NullFloat64
+	var disabledModelsRaw []byte
+	if err := scanner.Scan(
+		&c.ID, &c.SubsiteID, &c.GroupID, &c.Enabled,
+		&c.DisplayName, &c.Description, &c.HideDescription,
+		&c.RateMultiplier, &allowImg, &imgRate, &disabledModelsRaw, &c.SortOrder,
+		&c.CreatedAt, &c.UpdatedAt,
+	); err != nil {
+		return c, err
+	}
+	if allowImg.Valid {
+		v := allowImg.Bool
+		c.AllowImageGeneration = &v
+	}
+	if imgRate.Valid && imgRate.Float64 > 0 {
+		v := imgRate.Float64
+		c.ImageRateMultiplier = &v
+	}
+	c.DisabledModels = unmarshalSubsiteDisabledModels(disabledModelsRaw)
+	return c, nil
+}
+
 func (r *subsiteRepository) UpsertGroupConfig(ctx context.Context, cfg *service.SubsiteGroupConfig) error {
-	return r.db.QueryRowContext(ctx,
-		`INSERT INTO subsite_group_configs (subsite_id, group_id, enabled, display_name, description, hide_description, rate_multiplier, sort_order)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+	var (
+		allowImage        sql.NullBool
+		imageRate         sql.NullFloat64
+		disabledModelsRaw []byte
+	)
+	if err := r.db.QueryRowContext(ctx,
+		`INSERT INTO subsite_group_configs (subsite_id, group_id, enabled, display_name, description, hide_description, rate_multiplier, allow_image_generation, image_rate_multiplier, disabled_models, sort_order)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)
 		 ON CONFLICT (subsite_id, group_id) DO UPDATE SET
 		     enabled = EXCLUDED.enabled,
 		     display_name = EXCLUDED.display_name,
 		     description = EXCLUDED.description,
 		     hide_description = EXCLUDED.hide_description,
 		     rate_multiplier = EXCLUDED.rate_multiplier,
+		     allow_image_generation = CASE WHEN $12::boolean THEN EXCLUDED.allow_image_generation ELSE subsite_group_configs.allow_image_generation END,
+		     image_rate_multiplier = CASE WHEN $13::boolean THEN EXCLUDED.image_rate_multiplier ELSE subsite_group_configs.image_rate_multiplier END,
+		     disabled_models = CASE WHEN $14::boolean THEN EXCLUDED.disabled_models ELSE subsite_group_configs.disabled_models END,
 		     sort_order = EXCLUDED.sort_order,
 		     updated_at = NOW()
-		 RETURNING id, created_at, updated_at`,
-		cfg.SubsiteID, cfg.GroupID, cfg.Enabled, cfg.DisplayName, cfg.Description, cfg.HideDescription, cfg.RateMultiplier, cfg.SortOrder,
-	).Scan(&cfg.ID, &cfg.CreatedAt, &cfg.UpdatedAt)
+		 RETURNING id, created_at, updated_at, allow_image_generation, image_rate_multiplier, disabled_models`,
+		cfg.SubsiteID, cfg.GroupID, cfg.Enabled, cfg.DisplayName, cfg.Description, cfg.HideDescription, cfg.RateMultiplier, cfg.AllowImageGeneration, cfg.ImageRateMultiplier, marshalSubsiteDisabledModels(cfg.DisabledModels), cfg.SortOrder,
+		cfg.AllowImageGenerationSet, cfg.ImageRateMultiplierSet, cfg.DisabledModelsSet,
+	).Scan(&cfg.ID, &cfg.CreatedAt, &cfg.UpdatedAt, &allowImage, &imageRate, &disabledModelsRaw); err != nil {
+		return err
+	}
+	if allowImage.Valid {
+		v := allowImage.Bool
+		cfg.AllowImageGeneration = &v
+	} else {
+		cfg.AllowImageGeneration = nil
+	}
+	if imageRate.Valid {
+		v := imageRate.Float64
+		cfg.ImageRateMultiplier = &v
+	} else {
+		cfg.ImageRateMultiplier = nil
+	}
+	cfg.DisabledModels = unmarshalSubsiteDisabledModels(disabledModelsRaw)
+	return nil
 }
 
 // UpsertGroupDisplay atomically updates only the specified display metadata fields
 // (display_name, description, hide_description) on an existing subsite_group_configs row
-// without touching enabled, rate_multiplier, sort_order, or unspecified display columns
-// (or inserts a hidden floor-rate default row when absent).
+// without touching enabled, rate_multiplier, allow_image_generation, image_rate_multiplier,
+// disabled_models, sort_order, or unspecified display columns (or inserts a hidden floor-rate default row when absent).
 func (r *subsiteRepository) UpsertGroupDisplay(ctx context.Context, subsiteID, groupID int64, patch service.SubsiteGroupDisplayPatch, defaultRateMultiplier float64) (*service.SubsiteGroupConfig, error) {
 	setDisplayName := patch.DisplayName != nil
 	displayName := ""
@@ -1278,8 +1363,7 @@ func (r *subsiteRepository) UpsertGroupDisplay(ctx context.Context, subsiteID, g
 	if setHideDescription {
 		hideDescription = *patch.HideDescription
 	}
-	var c service.SubsiteGroupConfig
-	err := r.db.QueryRowContext(ctx,
+	c, err := scanSubsiteGroupConfigRow(r.db.QueryRowContext(ctx,
 		`INSERT INTO subsite_group_configs (subsite_id, group_id, enabled, display_name, description, hide_description, rate_multiplier, sort_order)
 		 VALUES ($1, $2, FALSE, $3, $4, $5, $6, 0)
 		 ON CONFLICT (subsite_id, group_id) DO UPDATE SET
@@ -1287,9 +1371,9 @@ func (r *subsiteRepository) UpsertGroupDisplay(ctx context.Context, subsiteID, g
 		     description = CASE WHEN $8 THEN EXCLUDED.description ELSE subsite_group_configs.description END,
 		     hide_description = CASE WHEN $9 THEN EXCLUDED.hide_description ELSE subsite_group_configs.hide_description END,
 		     updated_at = NOW()
-		 RETURNING id, subsite_id, group_id, enabled, display_name, description, hide_description, rate_multiplier::double precision, sort_order, created_at, updated_at`,
+		 RETURNING id, subsite_id, group_id, enabled, display_name, description, hide_description, rate_multiplier::double precision, allow_image_generation, image_rate_multiplier::double precision, disabled_models, sort_order, created_at, updated_at`,
 		subsiteID, groupID, displayName, description, hideDescription, defaultRateMultiplier, setDisplayName, setDescription, setHideDescription,
-	).Scan(&c.ID, &c.SubsiteID, &c.GroupID, &c.Enabled, &c.DisplayName, &c.Description, &c.HideDescription, &c.RateMultiplier, &c.SortOrder, &c.CreatedAt, &c.UpdatedAt)
+	))
 	if err != nil {
 		return nil, err
 	}
@@ -1307,17 +1391,20 @@ func (r *subsiteRepository) BatchUpsertGroupConfigs(ctx context.Context, cfgs []
 	defer func() { _ = tx.Rollback() }()
 
 	stmt, err := tx.PrepareContext(ctx,
-		`INSERT INTO subsite_group_configs (subsite_id, group_id, enabled, display_name, description, hide_description, rate_multiplier, sort_order)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		`INSERT INTO subsite_group_configs (subsite_id, group_id, enabled, display_name, description, hide_description, rate_multiplier, allow_image_generation, image_rate_multiplier, disabled_models, sort_order)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)
 		 ON CONFLICT (subsite_id, group_id) DO UPDATE SET
 		     enabled = EXCLUDED.enabled,
 		     display_name = EXCLUDED.display_name,
 		     description = EXCLUDED.description,
 		     hide_description = EXCLUDED.hide_description,
 		     rate_multiplier = EXCLUDED.rate_multiplier,
+		     allow_image_generation = CASE WHEN $12::boolean THEN EXCLUDED.allow_image_generation ELSE subsite_group_configs.allow_image_generation END,
+		     image_rate_multiplier = CASE WHEN $13::boolean THEN EXCLUDED.image_rate_multiplier ELSE subsite_group_configs.image_rate_multiplier END,
+		     disabled_models = CASE WHEN $14::boolean THEN EXCLUDED.disabled_models ELSE subsite_group_configs.disabled_models END,
 		     sort_order = EXCLUDED.sort_order,
 		     updated_at = NOW()
-		 RETURNING id, created_at, updated_at`,
+		 RETURNING id, created_at, updated_at, allow_image_generation, image_rate_multiplier, disabled_models`,
 	)
 	if err != nil {
 		return err
@@ -1325,9 +1412,61 @@ func (r *subsiteRepository) BatchUpsertGroupConfigs(ctx context.Context, cfgs []
 	defer func() { _ = stmt.Close() }()
 
 	for _, cfg := range cfgs {
+		var (
+			allowImage        sql.NullBool
+			imageRate         sql.NullFloat64
+			disabledModelsRaw []byte
+		)
 		if err := stmt.QueryRowContext(ctx,
-			cfg.SubsiteID, cfg.GroupID, cfg.Enabled, cfg.DisplayName, cfg.Description, cfg.HideDescription, cfg.RateMultiplier, cfg.SortOrder,
-		).Scan(&cfg.ID, &cfg.CreatedAt, &cfg.UpdatedAt); err != nil {
+			cfg.SubsiteID, cfg.GroupID, cfg.Enabled, cfg.DisplayName, cfg.Description, cfg.HideDescription, cfg.RateMultiplier, cfg.AllowImageGeneration, cfg.ImageRateMultiplier, marshalSubsiteDisabledModels(cfg.DisabledModels), cfg.SortOrder,
+			cfg.AllowImageGenerationSet, cfg.ImageRateMultiplierSet, cfg.DisabledModelsSet,
+		).Scan(&cfg.ID, &cfg.CreatedAt, &cfg.UpdatedAt, &allowImage, &imageRate, &disabledModelsRaw); err != nil {
+			return err
+		}
+		if allowImage.Valid {
+			v := allowImage.Bool
+			cfg.AllowImageGeneration = &v
+		} else {
+			cfg.AllowImageGeneration = nil
+		}
+		if imageRate.Valid {
+			v := imageRate.Float64
+			cfg.ImageRateMultiplier = &v
+		} else {
+			cfg.ImageRateMultiplier = nil
+		}
+		cfg.DisabledModels = unmarshalSubsiteDisabledModels(disabledModelsRaw)
+	}
+	return tx.Commit()
+}
+
+// BatchUpsertGroupSortOrders atomically updates sort_order on existing subsite_group_configs rows
+// (without touching enabled, pricing, display, image, or disabled_models fields) and inserts
+// hidden floor-rate defaults for authorized unconfigured groups.
+func (r *subsiteRepository) BatchUpsertGroupSortOrders(ctx context.Context, subsiteID int64, items []service.SubsiteGroupSortOrderUpsertItem) error {
+	if r == nil || r.db == nil || subsiteID <= 0 || len(items) == 0 {
+		return nil
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO subsite_group_configs (subsite_id, group_id, enabled, display_name, description, hide_description, rate_multiplier, sort_order)
+		 VALUES ($1, $2, FALSE, '', '', FALSE, $3, $4)
+		 ON CONFLICT (subsite_id, group_id) DO UPDATE SET
+		     sort_order = EXCLUDED.sort_order,
+		     updated_at = NOW()`,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, item := range items {
+		if _, err := stmt.ExecContext(ctx, subsiteID, item.GroupID, item.DefaultRateMultiplier, item.SortOrder); err != nil {
 			return err
 		}
 	}
@@ -1412,13 +1551,12 @@ func (r *subsiteRepository) InsertGroupConfigsIfAbsent(ctx context.Context, cfgs
 }
 
 func (r *subsiteRepository) GetGroupConfig(ctx context.Context, subsiteID, groupID int64) (*service.SubsiteGroupConfig, error) {
-	var c service.SubsiteGroupConfig
-	err := r.db.QueryRowContext(ctx,
-		`SELECT id, subsite_id, group_id, enabled, display_name, description, hide_description, rate_multiplier::double precision, sort_order, created_at, updated_at
+	c, err := scanSubsiteGroupConfigRow(r.db.QueryRowContext(ctx,
+		`SELECT id, subsite_id, group_id, enabled, display_name, description, hide_description, rate_multiplier::double precision, allow_image_generation, image_rate_multiplier::double precision, disabled_models, sort_order, created_at, updated_at
 		   FROM subsite_group_configs
 		  WHERE subsite_id = $1 AND group_id = $2`,
 		subsiteID, groupID,
-	).Scan(&c.ID, &c.SubsiteID, &c.GroupID, &c.Enabled, &c.DisplayName, &c.Description, &c.HideDescription, &c.RateMultiplier, &c.SortOrder, &c.CreatedAt, &c.UpdatedAt)
+	))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -1429,7 +1567,7 @@ func (r *subsiteRepository) GetGroupConfig(ctx context.Context, subsiteID, group
 }
 
 func (r *subsiteRepository) listGroupConfigs(ctx context.Context, subsiteID int64, enabledOnly bool) ([]service.SubsiteGroupConfig, error) {
-	query := `SELECT id, subsite_id, group_id, enabled, display_name, description, hide_description, rate_multiplier::double precision, sort_order, created_at, updated_at
+	query := `SELECT id, subsite_id, group_id, enabled, display_name, description, hide_description, rate_multiplier::double precision, allow_image_generation, image_rate_multiplier::double precision, disabled_models, sort_order, created_at, updated_at
 	            FROM subsite_group_configs WHERE subsite_id = $1`
 	if enabledOnly {
 		query += ` AND enabled = TRUE`
@@ -1444,8 +1582,8 @@ func (r *subsiteRepository) listGroupConfigs(ctx context.Context, subsiteID int6
 
 	out := make([]service.SubsiteGroupConfig, 0)
 	for rows.Next() {
-		var c service.SubsiteGroupConfig
-		if err := rows.Scan(&c.ID, &c.SubsiteID, &c.GroupID, &c.Enabled, &c.DisplayName, &c.Description, &c.HideDescription, &c.RateMultiplier, &c.SortOrder, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		c, err := scanSubsiteGroupConfigRow(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -1467,6 +1605,38 @@ func (r *subsiteRepository) DeleteGroupConfig(ctx context.Context, subsiteID, gr
 		subsiteID, groupID,
 	)
 	return err
+}
+
+// ListSubsiteGroupRateChangesSince returns recorded retail rate changes for one
+// subsite's distributed groups with changed_at >= since, ordered by group, time
+// and id. Reads strictly from subsite_group_rate_history filtered by subsite_id.
+func (r *subsiteRepository) ListSubsiteGroupRateChangesSince(ctx context.Context, subsiteID int64, groupIDs []int64, since time.Time) ([]service.GroupRateChange, error) {
+	if r == nil || r.db == nil || subsiteID <= 0 || len(groupIDs) == 0 {
+		return []service.GroupRateChange{}, nil
+	}
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, group_id, old_rate::double precision, new_rate::double precision, changed_at
+		FROM subsite_group_rate_history
+		WHERE subsite_id = $1 AND group_id = ANY($2) AND changed_at >= $3
+		ORDER BY group_id, changed_at, id
+		LIMIT $4`, subsiteID, pq.Array(groupIDs), since.UTC(), groupRateHistoryRowCap)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]service.GroupRateChange, 0, len(groupIDs))
+	for rows.Next() {
+		var row service.GroupRateChange
+		if err := rows.Scan(&row.ID, &row.GroupID, &row.OldRate, &row.NewRate, &row.ChangedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (r *subsiteRepository) UpsertUserGroupRate(ctx context.Context, rate *service.SubsiteUserGroupRate) error {
@@ -3664,11 +3834,20 @@ func (r *subsiteRepository) UpsertUsageDailyDelta(ctx context.Context, delta ser
 }
 
 func (r *subsiteRepository) IncrementDailyNewUsers(ctx context.Context, subsiteID int64, day time.Time, delta int64) error {
-	if r == nil || r.db == nil || subsiteID <= 0 || delta == 0 {
+	if r == nil || subsiteID <= 0 || delta == 0 {
 		return nil
 	}
+	var exec subsiteSQLExecutor
+	if entTx := dbent.TxFromContext(ctx); entTx != nil {
+		exec = entTx
+	} else {
+		if r.db == nil {
+			return nil
+		}
+		exec = r.db
+	}
 	bucketDate := day.UTC().Format("2006-01-02")
-	_, err := r.db.ExecContext(ctx,
+	_, err := exec.ExecContext(ctx,
 		`INSERT INTO subsite_usage_daily (subsite_id, bucket_date, new_users, updated_at)
 		 VALUES ($1, $2::date, $3, NOW())
 		 ON CONFLICT (subsite_id, bucket_date) DO UPDATE SET
@@ -3733,11 +3912,14 @@ func (r *subsiteRepository) QueryUsageDaily(ctx context.Context, subsiteID int64
 
 func (r *subsiteRepository) GetDashboardSummary(ctx context.Context, subsiteID int64, now time.Time) (*service.SubsiteDashboardSummary, error) {
 	summary := &service.SubsiteDashboardSummary{SubsiteID: subsiteID}
+	todayStart := timezone.StartOfDay(now)
 	if err := r.db.QueryRowContext(ctx,
-		`SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'active')
+		`SELECT COUNT(*),
+		        COUNT(*) FILTER (WHERE status = 'active'),
+		        COUNT(*) FILTER (WHERE created_at >= $2)
 		   FROM users WHERE subsite_id = $1 AND deleted_at IS NULL`,
-		subsiteID,
-	).Scan(&summary.TotalUsers, &summary.ActiveUsers); err != nil {
+		subsiteID, todayStart,
+	).Scan(&summary.TotalUsers, &summary.ActiveUsers, &summary.TodayNewUsers); err != nil {
 		return nil, err
 	}
 
@@ -3876,7 +4058,13 @@ func (r *subsiteRepository) ListAllAuditLogs(ctx context.Context, filter service
 // --- Cross-table Scoped Helpers (M1–M4) ---
 
 func (r *subsiteRepository) BindUserSubsiteIfEmpty(ctx context.Context, userID, subsiteID int64) (bool, error) {
-	if r == nil || r.db == nil || userID <= 0 || subsiteID <= 0 {
+	if r == nil || userID <= 0 || subsiteID <= 0 {
+		return false, nil
+	}
+	if entTx := dbent.TxFromContext(ctx); entTx != nil {
+		return bindUserSubsiteIfEmptyExec(ctx, entTx, userID, subsiteID)
+	}
+	if r.db == nil {
 		return false, nil
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -3885,8 +4073,19 @@ func (r *subsiteRepository) BindUserSubsiteIfEmpty(ctx context.Context, userID, 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	bound, err := bindUserSubsiteIfEmptyExec(ctx, tx, userID, subsiteID)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit bind user subsite tx: %w", err)
+	}
+	return bound, nil
+}
+
+func bindUserSubsiteIfEmptyExec(ctx context.Context, tx subsiteSQLExecutor, userID, subsiteID int64) (bool, error) {
 	res, err := tx.ExecContext(ctx,
-		`UPDATE users SET subsite_id = $2, updated_at = NOW()
+		`UPDATE users SET subsite_id = $2, subsite_bound_at = COALESCE(subsite_bound_at, NOW()), updated_at = NOW()
 		  WHERE id = $1 AND subsite_id IS NULL AND deleted_at IS NULL`,
 		userID, subsiteID,
 	)
@@ -3899,23 +4098,43 @@ func (r *subsiteRepository) BindUserSubsiteIfEmpty(ctx context.Context, userID, 
 			return false, fmt.Errorf("invalidate subsite usage rollups on bind: %w", err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("commit bind user subsite tx: %w", err)
-	}
 	return n > 0, nil
 }
 
 func (r *subsiteRepository) GetUserSubsiteID(ctx context.Context, userID int64) (*int64, error) {
-	if r == nil || r.db == nil || userID <= 0 {
+	if r == nil || userID <= 0 {
 		return nil, nil
 	}
 	var sid sql.NullInt64
-	err := r.db.QueryRowContext(ctx, `SELECT subsite_id FROM users WHERE id = $1 AND deleted_at IS NULL`, userID).Scan(&sid)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+	if entTx := dbent.TxFromContext(ctx); entTx != nil {
+		rows, err := entTx.QueryContext(ctx, `SELECT subsite_id FROM users WHERE id = $1 AND deleted_at IS NULL`, userID)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rows.Close() }()
+		if !rows.Next() {
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
 			return nil, nil
 		}
-		return nil, err
+		if err := rows.Scan(&sid); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	} else {
+		if r.db == nil {
+			return nil, nil
+		}
+		err := r.db.QueryRowContext(ctx, `SELECT subsite_id FROM users WHERE id = $1 AND deleted_at IS NULL`, userID).Scan(&sid)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, nil
+			}
+			return nil, err
+		}
 	}
 	if !sid.Valid {
 		return nil, nil
@@ -4123,6 +4342,43 @@ func (r *subsiteRepository) enrichSubsiteUserSummaries(ctx context.Context, subs
 		  GROUP BY used_by`,
 		subsiteID, pq.Array(ids),
 	)
+	// Historical debt repaid by owner-issued balance redeem codes (redeem_service ->
+	// payDownUserDebt -> user_debt_clawbacks). Those absorbed amounts never entered
+	// users.total_recharged, so we exclude them when subtracting owner_redeem_in from
+	// users.total_recharged to recover self-recharged funding without under-reporting.
+	redeemDebtMap := r.queryDecimalMapByUserID(ctx,
+		`SELECT c.user_id, COALESCE(SUM(c.amount), 0)::text
+		   FROM user_debt_clawbacks AS c
+		   JOIN LATERAL (
+		       SELECT rc.subsite_id, rc.type
+		         FROM redeem_codes AS rc
+		        WHERE rc.used_by = c.user_id
+		          AND rc.used_at >= c.created_at - INTERVAL '60 seconds'
+		          AND rc.used_at <= c.created_at + INTERVAL '60 seconds'
+		          AND rc.status = 'used'
+		          AND rc.type IN ('balance', 'payment_balance')
+		          AND rc.value = c.credit_amount
+		          AND (
+		              CASE
+		                  WHEN COALESCE(rc.code_prefix, '') <> '' THEN
+		                      CASE
+		                          WHEN LENGTH(BTRIM(rc.code_prefix)) >= 4 THEN LEFT(BTRIM(rc.code_prefix), 4) || '****'
+		                          ELSE '****'
+		                      END
+		                  WHEN LENGTH(BTRIM(COALESCE(rc.code, ''))) >= 8 THEN LEFT(BTRIM(rc.code), 4) || '****'
+		                  ELSE '****'
+		              END
+		          ) = c.source_id
+		        ORDER BY ABS(EXTRACT(EPOCH FROM (c.created_at - rc.used_at))) ASC, rc.id ASC
+		        LIMIT 1
+		   ) AS matched ON TRUE
+		  WHERE c.user_id = ANY($2)
+		    AND c.source = 'redeem_code'
+		    AND matched.subsite_id = $1
+		    AND matched.type = 'balance'
+		  GROUP BY c.user_id`,
+		subsiteID, pq.Array(ids),
+	)
 	clawbackMap := r.queryDecimalMapByUserID(ctx,
 		`SELECT user_id, COALESCE(SUM(debt_offset + owner_refunded), 0)::text
 		   FROM subsite_offline_clawbacks
@@ -4146,6 +4402,7 @@ func (r *subsiteRepository) enrichSubsiteUserSummaries(ctx context.Context, subs
 		  WHERE s.user_id = ANY($1)
 		    AND s.team_id IS NULL
 		    AND s.status IN (0, 1, 2, 3)
+		    AND s.user_id > 0
 		  GROUP BY s.user_id`,
 		pq.Array(ids),
 	)
@@ -4176,11 +4433,15 @@ func (r *subsiteRepository) enrichSubsiteUserSummaries(ctx context.Context, subs
 		}
 		users[i].BonusBalance, _ = bonusDec.Float64()
 
-		netFunded := subsiteTrunc8(transferMap[uid].Add(redeemMap[uid]).Sub(clawbackMap[uid]))
-		if netFunded.IsNegative() {
-			netFunded = decimal.Zero
-		}
-		users[i].OwnerNetFunded, _ = netFunded.Float64()
+		breakdown, netFunded := computeSubsiteUserFundingBreakdown(
+			users[i].TotalRecharged,
+			transferMap[uid],
+			redeemMap[uid],
+			redeemDebtMap[uid],
+			clawbackMap[uid],
+		)
+		users[i].OwnerNetFunded = breakdown.OwnerNetFunded
+		users[i].FundingBreakdown = breakdown
 
 		withdrawable := subsiteTrunc8(decimal.NewFromFloat(users[i].Balance).Sub(unsettledMap[uid]))
 		if withdrawable.IsNegative() {
@@ -4193,6 +4454,67 @@ func (r *subsiteRepository) enrichSubsiteUserSummaries(ctx context.Context, subs
 		users[i].MaxRefundableClawback, _ = maxRefundable.Float64()
 		users[i].MaxBalanceClawback, _ = withdrawable.Float64()
 	}
+}
+
+func computeSubsiteUserFundingBreakdown(
+	totalRecharged float64,
+	transferIn, redeemIn, redeemDebtRepaid, clawbackOut decimal.Decimal,
+) (service.SubsiteUserFundingBreakdown, decimal.Decimal) {
+	transferDec := subsiteTrunc8(transferIn)
+	if transferDec.IsNegative() {
+		transferDec = decimal.Zero
+	}
+	redeemDec := subsiteTrunc8(redeemIn)
+	if redeemDec.IsNegative() {
+		redeemDec = decimal.Zero
+	}
+	redeemDebtDec := subsiteTrunc8(redeemDebtRepaid)
+	if redeemDebtDec.IsNegative() {
+		redeemDebtDec = decimal.Zero
+	}
+	if redeemDebtDec.GreaterThan(redeemDec) {
+		redeemDebtDec = redeemDec
+	}
+	clawbackDec := subsiteTrunc8(clawbackOut)
+	if clawbackDec.IsNegative() {
+		clawbackDec = decimal.Zero
+	}
+
+	netFunded := subsiteTrunc8(transferDec.Add(redeemDec).Sub(clawbackDec))
+	if netFunded.IsNegative() {
+		netFunded = decimal.Zero
+	}
+
+	var totalRechargedDec decimal.Decimal
+	if !math.IsNaN(totalRecharged) && !math.IsInf(totalRecharged, 0) && totalRecharged > 0 {
+		totalRechargedDec = subsiteTrunc8(decimal.NewFromFloat(totalRecharged))
+	}
+	// users.total_recharged receives only the balance-credited remainder (value - debt_repaid)
+	// of redeemed subsite balance codes via redeem_service -> payDownUserDebt -> UpdateBalance.
+	// Subtract only ownerRedeemCredited so owner redeem codes are never double-counted while
+	// debt-repaid portions never under-report user_recharged or total_funded on mixed users.
+	ownerRedeemCreditedDec := subsiteTrunc8(redeemDec.Sub(redeemDebtDec))
+	userRechargedDec := subsiteTrunc8(totalRechargedDec.Sub(ownerRedeemCreditedDec))
+	if userRechargedDec.IsNegative() {
+		userRechargedDec = decimal.Zero
+	}
+	totalFundedDec := subsiteTrunc8(userRechargedDec.Add(transferDec).Add(redeemDec))
+
+	ownerTransferInF, _ := transferDec.Float64()
+	ownerRedeemInF, _ := redeemDec.Float64()
+	ownerClawbackOutF, _ := clawbackDec.Float64()
+	ownerNetFundedF, _ := netFunded.Float64()
+	userRechargedF, _ := userRechargedDec.Float64()
+	totalFundedF, _ := totalFundedDec.Float64()
+
+	return service.SubsiteUserFundingBreakdown{
+		OwnerTransferIn:  ownerTransferInF,
+		OwnerRedeemIn:    ownerRedeemInF,
+		OwnerClawbackOut: ownerClawbackOutF,
+		OwnerNetFunded:   ownerNetFundedF,
+		UserRecharged:    userRechargedF,
+		TotalFunded:      totalFundedF,
+	}, netFunded
 }
 
 func (r *subsiteRepository) GetSubsiteUserByID(ctx context.Context, subsiteID, userID int64) (*service.SubsiteUserSummary, error) {
@@ -4301,6 +4623,80 @@ func (r *subsiteRepository) ListUsersAllowedGroupIDs(ctx context.Context, userID
 			return nil, err
 		}
 		out[uid] = append(out[uid], gid)
+	}
+	return out, rows.Err()
+}
+
+func (r *subsiteRepository) GetUserGroupRateMultipliers(ctx context.Context, userID int64) (map[int64]float64, error) {
+	out := make(map[int64]float64)
+	if r == nil || r.db == nil || userID <= 0 {
+		return out, nil
+	}
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT group_id, rate_multiplier::double precision FROM user_group_rate_multipliers WHERE user_id = $1 AND rate_multiplier > 0`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var gid int64
+		var rate float64
+		if err := rows.Scan(&gid, &rate); err != nil {
+			return nil, err
+		}
+		if gid > 0 && rate > 0 {
+			out[gid] = rate
+		}
+	}
+	return out, rows.Err()
+}
+
+func (r *subsiteRepository) ListUsersGroupRateMultipliers(ctx context.Context, userIDs []int64) (map[int64]map[int64]float64, error) {
+	out := make(map[int64]map[int64]float64)
+	if r == nil || r.db == nil || len(userIDs) == 0 {
+		return out, nil
+	}
+	seen := make(map[int64]struct{}, len(userIDs))
+	cleaned := make([]int64, 0, len(userIDs))
+	for _, uid := range userIDs {
+		if uid <= 0 {
+			continue
+		}
+		if _, ok := seen[uid]; ok {
+			continue
+		}
+		seen[uid] = struct{}{}
+		cleaned = append(cleaned, uid)
+	}
+	if len(cleaned) == 0 {
+		return out, nil
+	}
+
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT user_id, group_id, rate_multiplier::double precision FROM user_group_rate_multipliers WHERE user_id = ANY($1::bigint[]) AND rate_multiplier > 0`,
+		pq.Array(cleaned),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var uid, gid int64
+		var rate float64
+		if err := rows.Scan(&uid, &gid, &rate); err != nil {
+			return nil, err
+		}
+		if uid <= 0 || gid <= 0 || rate <= 0 {
+			continue
+		}
+		if out[uid] == nil {
+			out[uid] = make(map[int64]float64)
+		}
+		out[uid][gid] = rate
 	}
 	return out, rows.Err()
 }
@@ -4419,7 +4815,10 @@ func (r *subsiteRepository) ListDistributableGroups(ctx context.Context) ([]serv
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT id, name, COALESCE(description, ''), platform, status, COALESCE(subscription_type, ''),
 		        rate_multiplier::double precision, subsite_distributable, is_exclusive,
-		        subsite_min_rate_multiplier::double precision
+		        subsite_min_rate_multiplier::double precision,
+		        allow_image_generation, allow_batch_image_generation,
+		        image_rate_independent, image_rate_multiplier::double precision,
+		        image_price_1k::double precision, image_price_2k::double precision, image_price_4k::double precision
 		   FROM groups
 		  WHERE deleted_at IS NULL AND subsite_id IS NULL AND status = 'active' AND subsite_distributable = TRUE
 		    AND COALESCE(subscription_type, '') <> 'subscription'
@@ -4433,14 +4832,33 @@ func (r *subsiteRepository) ListDistributableGroups(ctx context.Context) ([]serv
 	out := make([]service.SubsiteDistributableGroup, 0)
 	for rows.Next() {
 		var g service.SubsiteDistributableGroup
-		var minRate sql.NullFloat64
-		if err := rows.Scan(&g.ID, &g.Name, &g.Description, &g.Platform, &g.Status, &g.SubscriptionType, &g.RateMultiplier, &g.SubsiteDistributable, &g.IsExclusive, &minRate); err != nil {
+		var minRate, price1K, price2K, price4K sql.NullFloat64
+		if err := rows.Scan(
+			&g.ID, &g.Name, &g.Description, &g.Platform, &g.Status, &g.SubscriptionType,
+			&g.RateMultiplier, &g.SubsiteDistributable, &g.IsExclusive, &minRate,
+			&g.AllowImageGeneration, &g.AllowBatchImageGeneration,
+			&g.ImageRateIndependent, &g.ImageRateMultiplier,
+			&price1K, &price2K, &price4K,
+		); err != nil {
 			return nil, err
 		}
 		if minRate.Valid && minRate.Float64 > 0 {
 			v := minRate.Float64
 			g.SubsiteMinRateMultiplier = &v
 		}
+		if price1K.Valid {
+			v := price1K.Float64
+			g.ImagePrice1K = &v
+		}
+		if price2K.Valid {
+			v := price2K.Float64
+			g.ImagePrice2K = &v
+		}
+		if price4K.Valid {
+			v := price4K.Float64
+			g.ImagePrice4K = &v
+		}
+		g.ImageConfigKnown = true
 		g.FloorRateMultiplier = service.ComputeSubsiteFloorRate(g.RateMultiplier, g.SubsiteMinRateMultiplier)
 		out = append(out, g)
 	}
@@ -4452,6 +4870,9 @@ func (r *subsiteRepository) ListAllGroupsForSubsiteAdmin(ctx context.Context) ([
 		`SELECT g.id, g.name, COALESCE(g.description, ''), g.platform, g.status, COALESCE(g.subscription_type, ''),
 		        g.rate_multiplier::double precision, g.subsite_distributable, g.is_exclusive,
 		        g.subsite_min_rate_multiplier::double precision,
+		        g.allow_image_generation, g.allow_batch_image_generation,
+		        g.image_rate_independent, g.image_rate_multiplier::double precision,
+		        g.image_price_1k::double precision, g.image_price_2k::double precision, g.image_price_4k::double precision,
 		        (SELECT COUNT(*)
 		           FROM subsite_group_configs sgc
 		           JOIN subsites s ON s.id = sgc.subsite_id
@@ -4480,14 +4901,34 @@ func (r *subsiteRepository) ListAllGroupsForSubsiteAdmin(ctx context.Context) ([
 	out := make([]service.SubsiteDistributableGroup, 0)
 	for rows.Next() {
 		var g service.SubsiteDistributableGroup
-		var minRate sql.NullFloat64
-		if err := rows.Scan(&g.ID, &g.Name, &g.Description, &g.Platform, &g.Status, &g.SubscriptionType, &g.RateMultiplier, &g.SubsiteDistributable, &g.IsExclusive, &minRate, &g.ActiveSubsitesCount); err != nil {
+		var minRate, price1K, price2K, price4K sql.NullFloat64
+		if err := rows.Scan(
+			&g.ID, &g.Name, &g.Description, &g.Platform, &g.Status, &g.SubscriptionType,
+			&g.RateMultiplier, &g.SubsiteDistributable, &g.IsExclusive, &minRate,
+			&g.AllowImageGeneration, &g.AllowBatchImageGeneration,
+			&g.ImageRateIndependent, &g.ImageRateMultiplier,
+			&price1K, &price2K, &price4K,
+			&g.ActiveSubsitesCount,
+		); err != nil {
 			return nil, err
 		}
 		if minRate.Valid && minRate.Float64 > 0 {
 			v := minRate.Float64
 			g.SubsiteMinRateMultiplier = &v
 		}
+		if price1K.Valid {
+			v := price1K.Float64
+			g.ImagePrice1K = &v
+		}
+		if price2K.Valid {
+			v := price2K.Float64
+			g.ImagePrice2K = &v
+		}
+		if price4K.Valid {
+			v := price4K.Float64
+			g.ImagePrice4K = &v
+		}
+		g.ImageConfigKnown = true
 		g.FloorRateMultiplier = service.ComputeSubsiteFloorRate(g.RateMultiplier, g.SubsiteMinRateMultiplier)
 		out = append(out, g)
 	}
@@ -5328,6 +5769,7 @@ func (r *subsiteRepository) GetSubsiteUserUnsettledPersonalSettlements(ctx conte
 		  AND u.subsite_id = $2
 		  AND s.team_id IS NULL
 		  AND s.status IN (0, 1, 2, 3)
+		  AND s.user_id > 0
 	`, userID, subsiteID).Scan(&unsettled); err != nil {
 		return 0, err
 	}
@@ -5441,10 +5883,12 @@ func (r *subsiteRepository) ListSubsiteRedeemCodes(ctx context.Context, subsiteI
 		where = append(where, fmt.Sprintf("rc.status = $%d", len(args)))
 	}
 	if search := strings.TrimSpace(filter.Search); search != "" {
+		normalized := service.NormalizeRedeemCode(search)
+		codeHash := service.HashRedeemCode(normalized)
 		prefixPattern := escapeSQLLike(search) + "%"
 		notesPattern := "%" + escapeSQLLike(search) + "%"
-		args = append(args, prefixPattern, notesPattern)
-		where = append(where, fmt.Sprintf(`(COALESCE(rc.code_prefix, '') ILIKE $%d ESCAPE '\' OR COALESCE(rc.notes, '') ILIKE $%d ESCAPE '\' OR COALESCE(u.email, '') ILIKE $%d ESCAPE '\')`, len(args)-1, len(args), len(args)))
+		args = append(args, codeHash, normalized, prefixPattern, notesPattern)
+		where = append(where, fmt.Sprintf(`(rc.code_hash = $%d OR rc.code = $%d OR COALESCE(rc.code_prefix, '') ILIKE $%d ESCAPE '\' OR COALESCE(rc.notes, '') ILIKE $%d ESCAPE '\' OR COALESCE(u.email, '') ILIKE $%d ESCAPE '\')`, len(args)-3, len(args)-2, len(args)-1, len(args), len(args)))
 	}
 	whereSQL := strings.Join(where, " AND ")
 
@@ -5492,6 +5936,78 @@ func (r *subsiteRepository) ListSubsiteRedeemCodes(ctx context.Context, subsiteI
 		out = append(out, c)
 	}
 	return out, paginationResultFromTotal(total, filter.PaginationParams), rows.Err()
+}
+
+const subsiteRedeemLookupBaseSQL = `SELECT rc.id, COALESCE(rc.code_prefix, ''), rc.type, rc.value::double precision, rc.status,
+	       rc.used_by, COALESCE(u.username, ''), COALESCE(u.email, ''), rc.used_at, COALESCE(rc.notes, ''),
+	       COALESCE(rc.source_ref, ''), rc.subsite_id, rc.created_at, rc.expires_at
+	  FROM redeem_codes rc
+	  LEFT JOIN users u ON u.id = rc.used_by
+	 WHERE rc.subsite_id = $1
+	   AND rc.type NOT IN ('crypto_revoke', 'invoice_fee', 'invoice_fee_refund', 'payment_balance', 'admin_balance', 'admin_concurrency')`
+
+func (r *subsiteRepository) scanSubsiteRedeemCodeLookupRow(row *sql.Row) (*service.SubsiteRedeemCodeSummary, error) {
+	var c service.SubsiteRedeemCodeSummary
+	var usedBy sql.NullInt64
+	var usedAt, expiresAt sql.NullTime
+	if err := row.Scan(
+		&c.ID, &c.CodePrefix, &c.Type, &c.Value, &c.Status,
+		&usedBy, &c.UsedByUsername, &c.UsedByEmail, &usedAt, &c.Notes,
+		&c.SourceRef, &c.SubsiteID, &c.CreatedAt, &expiresAt,
+	); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, service.ErrRedeemCodeNotFound
+		}
+		return nil, err
+	}
+	if usedBy.Valid {
+		v := usedBy.Int64
+		c.UsedBy = &v
+	}
+	if usedAt.Valid {
+		t := usedAt.Time
+		c.UsedAt = &t
+	}
+	if expiresAt.Valid {
+		t := expiresAt.Time
+		c.ExpiresAt = &t
+	}
+	return &c, nil
+}
+
+// LookupSubsiteRedeemCodeByPlaintext resolves a redeem code scoped strictly to subsiteID.
+// Mirrors RedeemCodeRepository.GetByCode: hash-first on the indexed code_hash column,
+// falling back to the legacy plaintext code column only for pre-backfill rows.
+func (r *subsiteRepository) LookupSubsiteRedeemCodeByPlaintext(ctx context.Context, subsiteID int64, codeHash, plaintext string) (*service.SubsiteRedeemCodeSummary, error) {
+	if r == nil || r.db == nil || subsiteID <= 0 {
+		return nil, service.ErrRedeemCodeNotFound
+	}
+	codeHash = strings.TrimSpace(codeHash)
+	plaintext = service.NormalizeRedeemCode(plaintext)
+	if codeHash == "" && plaintext == "" {
+		return nil, service.ErrRedeemCodeNotFound
+	}
+	if codeHash != "" {
+		item, err := r.scanSubsiteRedeemCodeLookupRow(r.db.QueryRowContext(
+			ctx,
+			subsiteRedeemLookupBaseSQL+` AND rc.code_hash = $2 LIMIT 1`,
+			subsiteID, codeHash,
+		))
+		if err == nil {
+			return item, nil
+		}
+		if !errors.Is(err, service.ErrRedeemCodeNotFound) {
+			return nil, err
+		}
+	}
+	if plaintext != "" {
+		return r.scanSubsiteRedeemCodeLookupRow(r.db.QueryRowContext(
+			ctx,
+			subsiteRedeemLookupBaseSQL+` AND rc.code = $2 LIMIT 1`,
+			subsiteID, plaintext,
+		))
+	}
+	return nil, service.ErrRedeemCodeNotFound
 }
 
 func (r *subsiteRepository) SetPaymentOrderSubsiteID(ctx context.Context, orderID, subsiteID int64) error {
@@ -6137,7 +6653,7 @@ func (r *subsiteRepository) CloseSubsiteAtomic(ctx context.Context, subsiteID, a
 		            s.status,
 		            s.site_name, s.site_subtitle, s.logo_url, s.contact_url, s.footer_text,
 		            s.model_plaza_description, s.show_main_announcements, s.show_self_operated_monitor, s.usage_ranking_public_enabled, s.auto_approve_domains,
-		            s.rebate_mode, s.invite_rebate_enabled, s.invite_rebate_rate_percent::double precision,
+		            s.rebate_mode, COALESCE(s.main_site_aff_policy, 'keep_main_site'), s.invite_rebate_enabled, s.invite_rebate_rate_percent::double precision,
 		            s.max_markup_ratio::double precision, s.commission_freeze_days,
 		            s.daily_transfer_limit::double precision, COALESCE(s.group_auto_sync_rule, '{}'::jsonb),
 		            s.admin_note,
@@ -6337,14 +6853,15 @@ func (r *subsiteRepository) CreateSubsiteApplicationAtomic(ctx context.Context, 
 		balRaw            string
 		frozenRaw         string
 		totalRechargedRaw string
+		balanceDisabled   bool
 	)
 	err = tx.QueryRowContext(ctx,
-		`SELECT id, status, subsite_id, balance::text, frozen_balance::text, total_recharged::text
+		`SELECT id, status, subsite_id, balance::text, frozen_balance::text, total_recharged::text, balance_disabled
 		   FROM users
 		  WHERE id = $1 AND deleted_at IS NULL
 		  FOR UPDATE`,
 		input.UserID,
-	).Scan(&uid, &userStatus, &userSubsiteID, &balRaw, &frozenRaw, &totalRechargedRaw)
+	).Scan(&uid, &userStatus, &userSubsiteID, &balRaw, &frozenRaw, &totalRechargedRaw, &balanceDisabled)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, service.ErrUserNotFound
@@ -6405,6 +6922,9 @@ func (r *subsiteRepository) CreateSubsiteApplicationAtomic(ctx context.Context, 
 		return nil, service.ErrSubsiteApplyTermsChanged
 	}
 	if qualType == service.SubsiteQualificationBalanceFee && feeDec.IsPositive() {
+		if balanceDisabled {
+			return nil, service.ErrBalanceDisabled
+		}
 		_ = frozenRaw
 		unsettledPersonal, uErr := sumUnsettledPersonalSettlementsQuery(ctx, tx, input.UserID)
 		if uErr != nil {
@@ -6418,7 +6938,7 @@ func (r *subsiteRepository) CreateSubsiteApplicationAtomic(ctx context.Context, 
 			return nil, service.ErrSubsiteInsufficientBalance
 		}
 		res, updErr := tx.ExecContext(ctx,
-			`UPDATE users SET balance = balance - $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL AND balance >= $1`,
+			`UPDATE users SET balance = balance - $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL AND balance_disabled = FALSE AND balance >= $1`,
 			feeDec.StringFixed(8), input.UserID,
 		)
 		if updErr != nil {

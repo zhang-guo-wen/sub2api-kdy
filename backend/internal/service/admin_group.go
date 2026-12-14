@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -20,6 +22,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/Wei-Shaw/sub2api/internal/util/textsanitize"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 )
 
@@ -142,56 +145,228 @@ func (s *adminServiceImpl) validateSimpleModeGroupAccess(group *Group) error {
 	return nil
 }
 
-func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id int64, platform string) ([]string, error) {
+type groupModelCandidate struct {
+	Model    string
+	Platform string
+}
+
+// groupAccountPlatformMatches reports whether an account's platform is
+// compatible with a group's target platform (aligned with subsite_console.go).
+func groupAccountPlatformMatches(groupPlatform, accountPlatform string) bool {
+	if groupPlatform == PlatformComposite {
+		return isConcreteRequestPlatform(accountPlatform)
+	}
+	switch groupPlatform {
+	case PlatformGemini:
+		return accountPlatform == PlatformGemini ||
+			accountPlatform == PlatformAntigravity ||
+			isOpenAICompatibleUpstreamPlatform(accountPlatform)
+	case PlatformAnthropic:
+		return accountPlatform == PlatformAnthropic ||
+			accountPlatform == PlatformAntigravity ||
+			isOpenAICompatibleUpstreamPlatform(accountPlatform)
+	default:
+		return accountPlatform == groupPlatform
+	}
+}
+
+// collectActiveGroupAccountModelCandidates returns the deduplicated union of
+// models declared across all active, same-tenant accounts bound to group
+// (unioning acc.GetModelMapping() keys and acc.GetUpstreamModelMetadataSnapshot().Models keys).
+// Unlike ListSchedulableByGroupID, this includes active accounts that are
+// temporarily rate-limited or overloaded so newly added models are not missed.
+func collectActiveGroupAccountModelCandidates(
+	ctx context.Context,
+	group *Group,
+	accountRepo AccountRepository,
+	platform string,
+) ([]groupModelCandidate, error) {
 	platform = strings.TrimSpace(platform)
-	if id > 0 {
-		group, err := s.groupRepo.GetByIDLite(ctx, id)
-		if err != nil {
-			return nil, err
-		}
+	var groupID int64
+	if group != nil {
+		groupID = group.ID
 		if platform == "" {
-			platform = group.Platform
+			platform = strings.TrimSpace(group.Platform)
 		}
 	}
 	if platform == "" {
 		platform = PlatformAnthropic
 	}
-
-	candidates := defaultModelsListCandidateIDs(platform)
-	if id <= 0 || s.accountRepo == nil {
-		return candidates, nil
+	if groupID <= 0 || accountRepo == nil {
+		return nil, nil
 	}
 
-	accounts, err := s.accountRepo.ListSchedulableByGroupID(ctx, id)
+	accounts, err := accountRepo.ListByGroup(ctx, groupID)
 	if err != nil {
 		return nil, err
 	}
 
-	seen := make(map[string]struct{}, len(candidates))
-	for _, model := range candidates {
-		seen[model] = struct{}{}
+	type dedupKey struct {
+		platform string
+		lower    string
 	}
-	for _, acc := range accounts {
-		if platform == PlatformComposite {
-			if !isConcreteRequestPlatform(acc.Platform) {
-				continue
-			}
-		} else if acc.Platform != platform {
+	seen := make(map[dedupKey]struct{})
+	candidates := make([]groupModelCandidate, 0)
+
+	for i := range accounts {
+		acc := &accounts[i]
+		if acc.Status != StatusActive {
 			continue
 		}
-		for model := range acc.GetModelMapping() {
-			model = strings.TrimSpace(model)
-			if model == "" {
+		if group != nil && !channelSubsiteIDEqual(group.SubsiteID, acc.SubsiteID) {
+			continue
+		}
+		if !groupAccountPlatformMatches(platform, acc.Platform) {
+			continue
+		}
+
+		candidatePlatform := platform
+		if platform == PlatformComposite {
+			candidatePlatform = acc.Platform
+		}
+
+		keySet := make(map[string]string)
+		addAccountModel := func(raw string) {
+			model := strings.TrimSpace(raw)
+			if model == "" || strings.Contains(model, "*") {
+				return
+			}
+			lower := strings.ToLower(model)
+			if _, exists := keySet[lower]; !exists {
+				keySet[lower] = model
+			}
+		}
+
+		if mapping := acc.GetModelMapping(); len(mapping) > 0 {
+			mappingKeys := make([]string, 0, len(mapping))
+			for model := range mapping {
+				mappingKeys = append(mappingKeys, model)
+			}
+			sort.Strings(mappingKeys)
+			for _, model := range mappingKeys {
+				addAccountModel(model)
+			}
+		}
+		if snapshot := acc.GetUpstreamModelMetadataSnapshot(); snapshot != nil && len(snapshot.Models) > 0 {
+			metaKeys := make([]string, 0, len(snapshot.Models))
+			for model := range snapshot.Models {
+				metaKeys = append(metaKeys, model)
+			}
+			sort.Strings(metaKeys)
+			for _, model := range metaKeys {
+				addAccountModel(model)
+			}
+		}
+
+		if len(keySet) == 0 {
+			continue
+		}
+		lowers := make([]string, 0, len(keySet))
+		for lower := range keySet {
+			lowers = append(lowers, lower)
+		}
+		sort.Strings(lowers)
+		for _, lower := range lowers {
+			dk := dedupKey{platform: candidatePlatform, lower: lower}
+			if _, dup := seen[dk]; dup {
 				continue
 			}
-			if _, ok := seen[model]; ok {
-				continue
-			}
-			seen[model] = struct{}{}
-			candidates = append(candidates, model)
+			seen[dk] = struct{}{}
+			candidates = append(candidates, groupModelCandidate{
+				Model:    keySet[lower],
+				Platform: candidatePlatform,
+			})
 		}
 	}
 	return candidates, nil
+}
+
+func collectGroupModelCandidates(
+	ctx context.Context,
+	group *Group,
+	accountRepo AccountRepository,
+	platform string,
+) ([]groupModelCandidate, error) {
+	platform = strings.TrimSpace(platform)
+	if group != nil && platform == "" {
+		platform = strings.TrimSpace(group.Platform)
+	}
+	if platform == "" {
+		platform = PlatformAnthropic
+	}
+
+	type dedupKey struct {
+		platform string
+		lower    string
+	}
+	seen := make(map[dedupKey]struct{})
+	candidates := make([]groupModelCandidate, 0)
+	addCandidate := func(candidatePlatform, rawModel string) {
+		model := strings.TrimSpace(rawModel)
+		if model == "" {
+			return
+		}
+		dk := dedupKey{platform: candidatePlatform, lower: strings.ToLower(model)}
+		if _, ok := seen[dk]; ok {
+			return
+		}
+		seen[dk] = struct{}{}
+		candidates = append(candidates, groupModelCandidate{
+			Model:    model,
+			Platform: candidatePlatform,
+		})
+	}
+
+	if platform == PlatformComposite {
+		for _, concretePlatform := range groupCatalogPlatforms() {
+			if concretePlatform == PlatformTypeSafe {
+				continue
+			}
+			for _, model := range defaultModelsListCandidateIDs(concretePlatform) {
+				addCandidate(concretePlatform, model)
+			}
+		}
+	} else {
+		for _, model := range defaultModelsListCandidateIDs(platform) {
+			addCandidate(platform, model)
+		}
+	}
+
+	accountCandidates, err := collectActiveGroupAccountModelCandidates(ctx, group, accountRepo, platform)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range accountCandidates {
+		addCandidate(item.Platform, item.Model)
+	}
+	return candidates, nil
+}
+
+func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id int64, platform string) ([]string, error) {
+	platform = strings.TrimSpace(platform)
+	var group *Group
+	if id > 0 {
+		var err error
+		group, err = s.groupRepo.GetByIDLite(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+	}
+	candidates, err := collectGroupModelCandidates(ctx, group, s.accountRepo, platform)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	models := make([]string, 0, len(candidates))
+	for _, item := range candidates {
+		lower := strings.ToLower(item.Model)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		models = append(models, item.Model)
+	}
+	return models, nil
 }
 
 func (s *adminServiceImpl) ListCompositeRoutes(ctx context.Context, groupID int64) ([]CompositeModelRoute, error) {
@@ -225,6 +400,7 @@ func (s *adminServiceImpl) CreateCompositeRoute(ctx context.Context, groupID int
 		return nil, err
 	}
 	s.refreshCompositeRouteCache(ctx, groupID)
+	s.invalidateModelPlazaCache()
 	return route, nil
 }
 
@@ -252,6 +428,7 @@ func (s *adminServiceImpl) UpdateCompositeRoute(ctx context.Context, groupID, ro
 		return nil, err
 	}
 	s.refreshCompositeRouteCache(ctx, groupID)
+	s.invalidateModelPlazaCache()
 	return route, nil
 }
 
@@ -274,6 +451,7 @@ func (s *adminServiceImpl) DeleteCompositeRoute(ctx context.Context, groupID, ro
 		return err
 	}
 	s.refreshCompositeRouteCache(ctx, groupID)
+	s.invalidateModelPlazaCache()
 	return nil
 }
 
@@ -384,12 +562,16 @@ func defaultModelsListCandidateIDs(platform string) []string {
 		return []string{typesafe.JevLatestModel}
 	case PlatformComposite:
 		return compositeDefaultModelsListCandidateIDs()
-	default:
+	case PlatformAnthropic:
 		ids := make([]string, 0, len(claude.DefaultModels))
 		for _, model := range claude.DefaultModels {
 			ids = append(ids, model.ID)
 		}
 		return ids
+	case PlatformDeepseek, PlatformZhipu, PlatformKimi, PlatformMiniMax:
+		return nil
+	default:
+		return nil
 	}
 }
 
@@ -501,6 +683,25 @@ func normalizeUpdateGroupInputForSimpleMode(input *UpdateGroupInput) {
 	*input = UpdateGroupInput{Name: input.Name, Description: input.Description}
 }
 
+// maxRawGroupNameBytes bounds untrusted raw input before PlainText sanitization
+// so pathological whitespace-run payloads cannot trigger excessive scanning
+// before the 100-rune limit is enforced (100 4-byte UTF-8 runes = 400 bytes).
+const maxRawGroupNameBytes = 4096
+
+// normalizeGroupName sanitizes a group name into plain text (preserving CJK,
+// punctuation, emojis, and spaces while stripping HTML/XSS/control/bidi chars)
+// and enforces 1..maxGroupNameRunes rune length (matching PostgreSQL VARCHAR(100)).
+func normalizeGroupName(raw string) (string, error) {
+	if len(raw) > maxRawGroupNameBytes {
+		return "", infraerrors.BadRequest("INVALID_GROUP_NAME", "group name must be 1..100 characters")
+	}
+	name := textsanitize.PlainText(raw)
+	if name == "" || utf8.RuneCountInString(name) > maxGroupNameRunes {
+		return "", infraerrors.BadRequest("INVALID_GROUP_NAME", "group name must be 1..100 characters")
+	}
+	return name, nil
+}
+
 func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupInput) (*Group, error) {
 	if err := validateOCRPrice(input.OCRPricePer1kPages); err != nil {
 		return nil, err
@@ -524,6 +725,10 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	}
 	if input.RateMultiplier <= 0 {
 		return nil, errors.New("rate_multiplier must be > 0")
+	}
+	name, err := normalizeGroupName(input.Name)
+	if err != nil {
+		return nil, err
 	}
 
 	platform := NormalizeGroupPlatform(input.Platform)
@@ -552,6 +757,9 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	subscriptionType := input.SubscriptionType
 	if subscriptionType == "" {
 		subscriptionType = SubscriptionTypeStandard
+	}
+	if err := validateGroupSubsiteOnly(input.SubsiteOnly, subscriptionType, nil); err != nil {
+		return nil, err
 	}
 	if err := ValidateDailyResetMode(input.DailyResetMode); err != nil {
 		return nil, infraerrors.BadRequest("INVALID_DAILY_RESET_MODE", err.Error())
@@ -723,11 +931,12 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		return nil, err
 	}
 	group := &Group{
-		Name:                            input.Name,
+		Name:                            name,
 		Description:                     input.Description,
 		Platform:                        platform,
 		RateMultiplier:                  input.RateMultiplier,
 		IsExclusive:                     input.IsExclusive,
+		SubsiteOnly:                     input.SubsiteOnly,
 		Status:                          StatusActive,
 		SubscriptionType:                subscriptionType,
 		DailyResetMode:                  dailyResetMode,
@@ -849,6 +1058,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	if s.subsiteService != nil && group.SubsiteDistributable && group.Status == StatusActive && !group.IsSubscriptionType() && (group.SubsiteID == nil || *group.SubsiteID == 0) {
 		s.subsiteService.TriggerAutoSyncDistributableGroups(ctx, []int64{group.ID}, "CreateGroup")
 	}
+	s.invalidateModelPlazaCache()
 
 	return group, nil
 }
@@ -1029,6 +1239,21 @@ func validateToolPricingInputs(searchPrice, fetchPrice, toolRateMultiplier *floa
 	return nil
 }
 
+// validateGroupSubsiteOnly enforces that subsite_only may only be enabled on
+// standard platform groups (never on self-operated subsite groups or subscription groups).
+func validateGroupSubsiteOnly(subsiteOnly bool, subscriptionType string, subsiteID *int64) error {
+	if !subsiteOnly {
+		return nil
+	}
+	if subsiteID != nil && *subsiteID > 0 {
+		return ErrSubsiteSelfOperatedIsolation
+	}
+	if strings.EqualFold(strings.TrimSpace(subscriptionType), SubscriptionTypeSubscription) {
+		return infraerrors.BadRequest("SUBSITE_ONLY_SUBSCRIPTION_NOT_SUPPORTED", "subscription groups cannot be set to subsite-only")
+	}
+	return nil
+}
+
 func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *UpdateGroupInput) (*Group, error) {
 	if err := validateOCRPrice(input.OCRPricePer1kPages); err != nil {
 		return nil, err
@@ -1059,6 +1284,8 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	// 渠道缓存里存了 groupID → platform 的映射，改了平台要让它失效（见函数末尾）
 	previousPlatform := group.Platform
 	previousIsExclusive := group.IsExclusive
+	previousSubsiteDistributable := group.SubsiteDistributable
+	previousSubsiteOnly := group.SubsiteOnly
 	previousStatus := group.Status
 	previousSubscriptionType := group.SubscriptionType
 	// 在就地修改字段前保留改价对比快照，供落库成功后通知分组订阅用户。
@@ -1070,7 +1297,11 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		}
 	}
 	if input.Name != "" {
-		group.Name = input.Name
+		normalizedName, nameErr := normalizeGroupName(input.Name)
+		if nameErr != nil {
+			return nil, nameErr
+		}
+		group.Name = normalizedName
 	}
 	if input.Description != nil {
 		group.Description = *input.Description
@@ -1086,6 +1317,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 	if input.IsExclusive != nil {
 		group.IsExclusive = *input.IsExclusive
+	}
+	if input.SubsiteOnly != nil {
+		group.SubsiteOnly = *input.SubsiteOnly
 	}
 	if input.Status != "" {
 		group.Status = input.Status
@@ -1456,6 +1690,10 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		}
 	}
 
+	if err := validateGroupSubsiteOnly(group.SubsiteOnly, group.SubscriptionType, group.SubsiteID); err != nil {
+		return nil, err
+	}
+
 	if err := s.groupRepo.Update(ctx, group); err != nil {
 		return nil, err
 	}
@@ -1464,17 +1702,18 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		s.authCacheInvalidator.InvalidateAuthCacheByGroupID(ctx, id)
 	}
 
-	if s.subsiteService != nil && group.IsExclusive != previousIsExclusive {
-		if group.IsExclusive {
+	if s.subsiteService != nil {
+		if group.IsExclusive != previousIsExclusive && group.IsExclusive {
 			revokedUsers, revokeErr := s.subsiteService.RevokeUnauthorizedExclusiveGroup(ctx, id)
 			if revokeErr != nil {
 				logger.LegacyPrintf("service.admin", "failed to revoke unauthorized subsite exclusive group: group_id=%d err=%v", id, revokeErr)
+				s.subsiteService.InvalidateCaches(ctx)
 			} else if s.authCacheInvalidator != nil {
 				for _, uid := range revokedUsers {
 					s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, uid)
 				}
 			}
-		} else {
+		} else if group.IsExclusive != previousIsExclusive || group.SubsiteOnly != previousSubsiteOnly || ((group.SubsiteDistributable || previousSubsiteDistributable) && (group.SubsiteID == nil || *group.SubsiteID == 0)) {
 			s.subsiteService.InvalidateCaches(ctx)
 		}
 	}
@@ -1493,6 +1732,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if group.Platform != previousPlatform && s.channelCacheInvalidator != nil {
 		s.channelCacheInvalidator.InvalidateCache()
 	}
+	// 分组状态、专属属性、倍率、名称或模型白名单变更后必须立刻失效模型广场缓存，
+	// 避免刚停用或改为专属的分组滞留暴露至 TTL 到期。
+	s.invalidateModelPlazaCache()
 
 	if s.groupPriceChangeNotifier != nil {
 		s.groupPriceChangeNotifier.NotifyGroupPriceChanged(ctx, beforePricing, SnapshotGroupPricing(group))
@@ -1539,7 +1781,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 			return nil, fmt.Errorf("failed to get accounts from source groups: %w", err)
 		}
 
-		// 先清空当前分组的所有账号绑定
+		// 先清空当前分组的所有账号绑定；此后无论后续绑定成功或中途报错，
+		// 均在返回前再次失效模型广场缓存，防止并发读缓存到旧账号模型集合。
+		defer s.invalidateModelPlazaCache()
 		if _, err := s.groupRepo.DeleteAccountGroupsByGroupID(ctx, id); err != nil {
 			return nil, fmt.Errorf("failed to clear existing account bindings: %w", err)
 		}
@@ -1677,6 +1921,10 @@ func (s *adminServiceImpl) deleteGroup(ctx context.Context, id int64, requireEmp
 			s.authCacheInvalidator.InvalidateAuthCacheByHash(ctx, hash)
 		}
 	}
+	if s.subsiteService != nil {
+		s.subsiteService.InvalidateCaches(ctx)
+	}
+	s.invalidateModelPlazaCache()
 
 	return nil
 }
@@ -1707,7 +1955,13 @@ func (s *adminServiceImpl) ClearGroupRateMultipliers(ctx context.Context, groupI
 	if s.userGroupRateRepo == nil {
 		return nil
 	}
-	return s.userGroupRateRepo.DeleteByGroupID(ctx, groupID)
+	if err := s.userGroupRateRepo.DeleteByGroupID(ctx, groupID); err != nil {
+		return err
+	}
+	if s.subsiteService != nil {
+		s.subsiteService.InvalidateCaches(ctx)
+	}
+	return nil
 }
 
 func (s *adminServiceImpl) BatchSetGroupRateMultipliers(ctx context.Context, groupID int64, entries []GroupRateMultiplierInput) error {
@@ -1722,7 +1976,13 @@ func (s *adminServiceImpl) BatchSetGroupRateMultipliers(ctx context.Context, gro
 			return fmt.Errorf("rate_multiplier must be > 0 (user_id=%d)", e.UserID)
 		}
 	}
-	return s.userGroupRateRepo.SyncGroupRateMultipliers(ctx, groupID, entries)
+	if err := s.userGroupRateRepo.SyncGroupRateMultipliers(ctx, groupID, entries); err != nil {
+		return err
+	}
+	if s.subsiteService != nil {
+		s.subsiteService.InvalidateCaches(ctx)
+	}
+	return nil
 }
 
 func (s *adminServiceImpl) ClearGroupRPMOverrides(ctx context.Context, groupID int64) error {
@@ -1768,7 +2028,11 @@ func (s *adminServiceImpl) UpdateGroupSortOrders(ctx context.Context, updates []
 	if err := s.ValidateSimpleModeGroupOperation(AdminGroupOperationSort); err != nil {
 		return err
 	}
-	return s.groupRepo.UpdateSortOrders(ctx, updates)
+	if err := s.groupRepo.UpdateSortOrders(ctx, updates); err != nil {
+		return err
+	}
+	s.invalidateModelPlazaCache()
+	return nil
 }
 
 // AdminUpdateAPIKeyGroupID 管理员修改 API Key 分组绑定
@@ -1806,7 +2070,7 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 
 		isTeamKey := apiKey.TeamID != nil && *apiKey.TeamID > 0
 		var creator *User
-		if s.userRepo != nil && (isTeamKey || group.IsSelfOperated() || s.subsiteService != nil) {
+		if s.userRepo != nil && (isTeamKey || group.IsSelfOperated() || group.SubsiteOnly || s.subsiteService != nil) {
 			u, uErr := s.userRepo.GetByID(ctx, apiKey.UserID)
 			if uErr != nil {
 				return nil, uErr
@@ -1824,17 +2088,20 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 			if group.IsExclusive && (creator == nil || !creator.CanBindGroup(group.ID, true)) {
 				return nil, ErrGroupNotAllowed
 			}
-			if s.subsiteService != nil {
-				var teamSubsiteID *int64
-				if s.teamRepo != nil {
-					team, tErr := s.teamRepo.GetTeamByID(ctx, *apiKey.TeamID)
-					if tErr != nil {
-						return nil, tErr
-					}
-					teamSubsiteID = team.SubsiteID
-				} else if creator != nil {
-					teamSubsiteID = creator.SubsiteID
+			var teamSubsiteID *int64
+			if s.teamRepo != nil {
+				team, tErr := s.teamRepo.GetTeamByID(ctx, *apiKey.TeamID)
+				if tErr != nil {
+					return nil, tErr
 				}
+				teamSubsiteID = team.SubsiteID
+			} else if creator != nil {
+				teamSubsiteID = creator.SubsiteID
+			}
+			if !group.IsActiveForSubsiteID(teamSubsiteID) {
+				return nil, infraerrors.BadRequest("GROUP_NOT_ACTIVE", "target group is not active")
+			}
+			if s.subsiteService != nil {
 				if teamSubsiteID != nil && *teamSubsiteID > 0 {
 					var checkUser User
 					if creator != nil {
@@ -1849,6 +2116,9 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 				}
 			}
 		} else {
+			if !group.IsActiveForUser(creator) {
+				return nil, infraerrors.BadRequest("GROUP_NOT_ACTIVE", "target group is not active")
+			}
 			if group.IsSelfOperated() {
 				if creator == nil || creator.SubsiteID == nil || *creator.SubsiteID != *group.SubsiteID {
 					return nil, infraerrors.BadRequest("SELF_OPERATED_GROUP_SUBSITE_MISMATCH", "self-operated group can only be bound to users of the same subsite")
@@ -2075,4 +2345,85 @@ func (s *adminServiceImpl) ReplaceUserGroup(ctx context.Context, userID, oldGrou
 		return nil, routeCleanupErr
 	}
 	return &ReplaceUserGroupResult{MigratedKeys: migrated}, nil
+}
+
+func (s *adminServiceImpl) loadMainSiteGroupAccountsForAutoPriority(ctx context.Context, groupID int64) (*Group, []Account, error) {
+	if s == nil || s.groupRepo == nil || s.accountRepo == nil {
+		return nil, nil, ErrServiceUnavailable
+	}
+	group, err := s.GetGroup(ctx, groupID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, fullPool, scoped := AccountOwnerScopeDetail(ctx); scoped && !fullPool {
+		return nil, nil, infraerrors.Forbidden("ACCOUNT_OWNER_SCOPE_DENIED", "auto-configuring group priorities requires full account pool access")
+	}
+	allAccounts, err := s.accountRepo.ListAllWithFilters(ctx, "", "", "", "", group.ID, "")
+	if err != nil {
+		return nil, nil, fmt.Errorf("list accounts for group auto-priority: %w", err)
+	}
+	owned := make([]Account, 0, len(allAccounts))
+	for i := range allAccounts {
+		if allAccounts[i].SubsiteID != nil && *allAccounts[i].SubsiteID > 0 {
+			continue
+		}
+		owned = append(owned, allAccounts[i])
+	}
+	return group, owned, nil
+}
+
+// PreviewGroupAutoPriorityByRate computes the deterministic 1..N priority plan
+// for a main-site group ordered by effective account rate multiplier ascending.
+func (s *adminServiceImpl) PreviewGroupAutoPriorityByRate(ctx context.Context, groupID int64) (*GroupAutoPriorityResult, error) {
+	group, accounts, err := s.loadMainSiteGroupAccountsForAutoPriority(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	return PlanGroupAccountPrioritiesByRate(group.ID, group.Name, accounts), nil
+}
+
+// AutoConfigureGroupPriorityByRate atomically sets deterministic 1..N priorities
+// (lowest effective rate multiplier = highest priority 1) for all accounts bound
+// to a main-site group and syncs scheduler_outbox.
+func (s *adminServiceImpl) AutoConfigureGroupPriorityByRate(ctx context.Context, groupID int64) (*GroupAutoPriorityResult, error) {
+	group, accounts, err := s.loadMainSiteGroupAccountsForAutoPriority(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	plan := PlanGroupAccountPrioritiesByRate(group.ID, group.Name, accounts)
+	updates := buildAccountPriorityUpdates(plan)
+	if len(updates) == 0 {
+		plan.Applied = true
+		plan.UpdatedCount = 0
+		return plan, nil
+	}
+	if updater, ok := s.accountRepo.(GroupAccountPriorityUpdater); ok && updater != nil {
+		updatedCount, err := updater.ApplyGroupAccountPriorities(ctx, group.ID, nil, updates)
+		if err != nil {
+			return nil, fmt.Errorf("apply group account priorities: %w", err)
+		}
+		plan.Applied = true
+		plan.UpdatedCount = updatedCount
+		return plan, nil
+	}
+	byID := make(map[int64]*Account, len(accounts))
+	for i := range accounts {
+		byID[accounts[i].ID] = &accounts[i]
+	}
+	updatedCount := 0
+	for _, u := range updates {
+		acc := byID[u.AccountID]
+		if acc == nil {
+			continue
+		}
+		cp := *acc
+		cp.Priority = u.NewPriority
+		if err := s.accountRepo.Update(ctx, &cp); err != nil {
+			return nil, fmt.Errorf("update account %d priority: %w", u.AccountID, err)
+		}
+		updatedCount++
+	}
+	plan.Applied = true
+	plan.UpdatedCount = updatedCount
+	return plan, nil
 }

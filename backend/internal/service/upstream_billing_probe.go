@@ -22,6 +22,7 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
@@ -349,24 +350,25 @@ type UpstreamBillingProbeService struct {
 	accountTestService *AccountTestService
 	settingService     *SettingService
 
-	parentCtx           context.Context
-	parentCancel        context.CancelFunc
-	wg                  sync.WaitGroup
-	mu                  sync.Mutex
-	started             bool
-	stopped             bool
-	cycleMu             sync.Mutex
-	probeGroup          singleflight.Group
-	balanceCache        sync.Map
-	statusCache         sync.Map
-	sharedWalletCache   sync.Map
-	sameKeyBalanceCache sync.Map
-	siteGates           sync.Map
-	probeSlots          chan struct{}
-	now                 func() time.Time
-	lockCache           LeaderLockCache
-	db                  *sql.DB
-	instanceID          string
+	parentCtx            context.Context
+	parentCancel         context.CancelFunc
+	wg                   sync.WaitGroup
+	mu                   sync.Mutex
+	started              bool
+	stopped              bool
+	cycleMu              sync.Mutex
+	probeGroup           singleflight.Group
+	balanceCache         boundedNewAPIBalanceCache
+	statusCache          boundedNewAPIStatusCache
+	sharedWalletCache    boundedSharedBalanceCache
+	sameKeyBalanceCache  boundedSharedBalanceCache
+	siteGates            boundedSiteGatePool
+	accountInvalidations boundedAccountInvalidationTracker
+	probeSlots           chan struct{}
+	now                  func() time.Time
+	lockCache            LeaderLockCache
+	db                   *sql.DB
+	instanceID           string
 
 	rateGuardMu       sync.Mutex
 	rateGuardCursorID int64
@@ -466,7 +468,7 @@ func (s *UpstreamBillingProbeService) getCooldownCache() BalanceNotifyCooldownCa
 }
 
 // SetEmailService wires the outbound email transport for upstream balance alerts.
-func (s *UpstreamBillingProbeService) SetEmailService(emailService *EmailService) {
+func (s *UpstreamBillingProbeService) SetEmailService(emailService *email.EmailService) {
 	if s == nil {
 		return
 	}
@@ -522,7 +524,7 @@ func ProvideUpstreamBillingProbeService(
 	lockCache LeaderLockCache,
 	db *sql.DB,
 	accountOps *AccountOpsService,
-	emailService *EmailService,
+	emailService *email.EmailService,
 	subsiteService *SubsiteService,
 	userRepo UserRepository,
 ) *UpstreamBillingProbeService {
@@ -700,6 +702,7 @@ func (s *UpstreamBillingProbeService) RunDue(ctx context.Context) error {
 	defer releaseUpstreamBillingProbeLeaderLock(cadenceRelease, lockNow.Truncate(upstreamBillingProbeCycleInterval).Add(upstreamBillingProbeCycleInterval))
 
 	now := s.currentTime()
+	s.sweepDedupCaches(now)
 	accounts, err := s.listDueAccounts(ctx, now)
 	if err != nil {
 		return fmt.Errorf("list enabled upstream billing probes: %w", err)
@@ -1087,6 +1090,7 @@ func (s *UpstreamBillingProbeService) SetAccountProbeSettings(ctx context.Contex
 }
 
 func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(ctx context.Context, account *Account, rateIntervalMinutes, balanceIntervalMinutes int) (*UpstreamBillingProbeSnapshot, error) {
+	probeStartSeq := s.accountInvalidations.SnapshotSeq()
 	now := s.currentTime().UTC()
 	if s.accountTestService == nil || s.accountTestService.httpUpstream == nil {
 		return s.persistProbeFailure(ctx, account, rateIntervalMinutes, now, 0, "transport_unavailable", 0)
@@ -1242,9 +1246,7 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(ctx contex
 			}
 		} else {
 			observedNewBalance = s.identifyUpstreamAndReadBalance(ctx, account, target, normalizedBaseURL, balanceIntervalMinutes, now, rateResult, previous, snapshot)
-			if observedNewBalance && snapshot.Balance != nil && snapshot.Balance.Status == UpstreamBillingProbeStatusOK && snapshot.Balance.LastError == "" && snapshot.Balance.RetryCount == 0 {
-				s.recordSharedBalanceObservation(ctx, account, target, normalizedBaseURL, snapshot)
-			} else if snapshot.Balance != nil && (snapshot.Balance.LastError == "invalid_key" || snapshot.Balance.LastError == "ip_forbidden") {
+			if snapshot.Balance != nil && (snapshot.Balance.LastError == "invalid_key" || snapshot.Balance.LastError == "ip_forbidden") {
 				s.evictSharedBalanceOnAuthFailure(account, target, normalizedBaseURL)
 			}
 		}
@@ -1275,6 +1277,12 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(ctx contex
 
 	if err := s.updateSnapshot(ctx, account, snapshot, syncRate); err != nil {
 		return nil, err
+	}
+	if balanceLiveOK {
+		// Publish into shared dedup caches only AFTER the donor snapshot has
+		// been persisted successfully, guarded by the per-account invalidation
+		// generation captured before the probe started.
+		s.publishSharedBalanceIfCurrent(ctx, account, target, normalizedBaseURL, snapshot, probeStartSeq)
 	}
 	if syncRate != nil && previousRate != *syncRate {
 		// 写回是后台任务的裸 SQL，不经过管理端路由，因此不会产生 audit_logs 行。
@@ -2338,8 +2346,12 @@ func parseUpstreamBillingProbeResponse(body []byte) (map[string]any, error) {
 	if !equalBillingMultiplier(*response.EffectiveRateMultiplier, *response.ResolvedRateMultiplier*appliedPeak) {
 		return nil, fmt.Errorf("inconsistent effective billing multiplier")
 	}
-	if sanitizedTP := sanitizeUpstreamModelTimePricingRaw(response.ModelTimePricing); len(sanitizedTP) > 0 {
+	sanitizedTP, ambiguousTP := sanitizeUpstreamModelTimePricingRawWithConflicts(response.ModelTimePricing)
+	if len(sanitizedTP) > 0 {
 		data["model_time_pricing"] = sanitizedTP
+	}
+	if len(ambiguousTP) > 0 {
+		data["ambiguous_time_pricing_models"] = ambiguousTP
 	}
 	if unscheduled := sanitizeUpstreamUnscheduledModelsRaw(response.UnscheduledModels); len(unscheduled) > 0 {
 		data["unscheduled_time_pricing_models"] = unscheduled

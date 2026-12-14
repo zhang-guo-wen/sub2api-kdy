@@ -10,7 +10,7 @@
 |------|------|
 | **上游仓库** | Wei-Shaw/sub2api |
 | **Fork 仓库** | kiss-kedaya/sub2api（origin）；upstream 为 Wei-Shaw/sub2api |
-| **技术栈** | Go 后端 (Ent ORM + Gin + Wire) + Vue 3 SPA 前端 (Vite，Nuxt UI 只当组件库，pnpm；产物嵌入二进制，不跑 Nuxt/Node 服务) |
+| **技术栈** | Go 后端 (`database/sql` + `lib/pq` + Gin + Wire；已移除 Ent ORM/Atlas) + Vue 3 SPA 前端 (Vite，Nuxt UI 只当组件库，pnpm；产物嵌入二进制，不跑 Nuxt/Node 服务) |
 | **数据库** | PostgreSQL（README 口径 15+）+ Redis（README 口径 7+）；集成测试容器用 PostgreSQL 18、Redis 8.4，CI 另有 15/16 的作业 |
 | **包管理** | 后端: go modules, 前端: **pnpm**（不是 npm） |
 
@@ -36,8 +36,8 @@
 ### 开发工具
 
 ```bash
-# golangci-lint（CI 用 v2.13，本地装同一版以免版本差异带来的噪音；scripts/prepush.sh 提示的也是这个版本）
-go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.0
+# golangci-lint（CI 用 v2.14.0，本地装同一版以免版本差异带来的噪音；scripts/prepush.sh 提示的也是这个版本）
+go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
 
 # pnpm (前端包管理；Dockerfile 与 package.json 钉的是 9.15.5，CI 用 pnpm 9)
 npm install -g pnpm
@@ -57,15 +57,12 @@ npm install -g pnpm
 | **security-scan.yml**（`Security Scan`） | push、pull_request、每周一 03:00 UTC、手动 | govulncheck + 模块级漏洞清单 + pnpm audit（含豁免清单校验） |
 | **sensitive-check.yml**（`Sensitive Data Check`） | push、pull_request、手动 | 公开仓库敏感信息扫描（`tools/check_sensitive.py --all` + 新提交元数据） |
 | **release.yml**（`Release`） | 推送 `v*` tag、手动 | 构建前端、GoReleaser 出制品与 `checksums.txt`、同步 VERSION（PR 不触发） |
-| **navigation-ci.yml**（`Navigation CI`） | 改了导航相关前端路径的 PR / main 推送 | 导航回归 vitest |
 | **release-notes.yml**（`Release Notes`） | 手动 | 生成发版说明并上传 artifact（只读，不发布） |
-| **orm-codegen.yml**（`ORM code generation`） | 推送 `feat/ops-capabilities` 分支且改了 `backend/ent/schema/**` 或本工作流、手动 | 从 schema 生成 Ent 代码并上传 artifact |
 | **crypto-test-release.yml**（`Crypto Test Release`） | 推送 `feat/crypto-deposit` 分支（限定路径）、手动 | 打隔离的测试包并发 prerelease，不部署、不同步 VERSION |
-| **cla.yml**（`CLA Assistant`） | PR；只在 `Wei-Shaw/sub2api` 仓库生效 | 贡献者协议签署 |
 
 ### CI 要求
 
-- Go 版本由 `backend/go.mod` 指定；CI 里的版本断言（`go version | grep -q 'go1.26.11'`，在 `backend-ci.yml`、`release.yml`、`security-scan.yml`）、三个 Dockerfile（`Dockerfile`、`backend/Dockerfile`、`deploy/Dockerfile`）的 Go 构建镜像和 README 的 Go 徽章也必须同步更新。当前锁定 **1.26.11**，用于包含 `net/http` 安全修复（GO-2026-6859）。
+- Go 版本由 `backend/go.mod` 指定；CI 里的版本断言（`go version | grep -q 'go1.27.5'`，在 `backend-ci.yml`、`release.yml`、`security-scan.yml`）、两个 Dockerfile（`Dockerfile`、`backend/Dockerfile`）的 Go 构建镜像和 README 的 Go 徽章也必须同步更新。当前锁定 **1.27.5**，配合 `golang.org/x/net v0.64.0` 修复 `GO-2026-7052` 与 `GO-2026-7037/7038/7039`。
 - 前端使用 `pnpm install --frozen-lockfile`，必须提交 `pnpm-lock.yaml`
 
 ### 本地测试命令
@@ -216,18 +213,13 @@ go test -tags=integration ./...
 
 ---
 
-### 坑 9：Ent Schema 修改后必须重新生成
+### 坑 9：表结构变更必须同步 SQL 迁移与单测 SQLite DDL（已移除 Ent 代码生成）
 
-**问题**：修改 `ent/schema/*.go` 后，代码不生效。
+**问题**：只改了 `backend/migrations/*.sql`，或只改了仓储 SQL 列清单，导致 SQLite 单测报 `no such column` / 扫描列数不匹配。
 
 **解决**：
-```bash
-cd backend
-go generate ./ent  # 重新生成 ent 代码（保持 json.RawMessage，生产构建不依赖 jsonv2 实验特性）
-git add ent/       # 生成的文件也要提交
-```
-
-注意：Ent 只负责生成客户端代码，**数据库表结构以 `backend/migrations/*.sql` 为准**（见第九章）。
+- 本仓库已彻底移除 `entgo.io/ent` / `ariga.io/atlas` 与 `go generate ./ent`；**`backend/migrations/*.sql` 是数据库表结构的唯一真相**（见第九章）。
+- 新增/调整表或列时，需同步更新对应的参数化原生 SQL 列清单与 SQLite 单测建表 DDL（`backend/ent/schema_ddl.go` 或 `backend/internal/service/*_sqlite_ddl.go`），再运行 `go test -tags=unit` 与 `go test -tags=integration` 核验。
 
 ---
 
@@ -261,10 +253,10 @@ git add ent/       # 生成的文件也要提交
 - [ ] `python tools/check_sensitive.py --all` 通过（公开仓库，CI 的 `Sensitive Data Check` 会再扫一遍）
 - [ ] `go test -tags=unit ./...` 通过（Windows 上的已知天然失败见 8.4）
 - [ ] `go test -tags=integration ./...` 通过（改了仓储/迁移/SQL 时必跑）
-- [ ] `golangci-lint run ./...` 无新增问题（CI 用 v2.13，以 CI 为准）；懒得全跑就 `bash scripts/prepush.sh`
+- [ ] `golangci-lint run ./...` 无新增问题（CI 用 v2.14.0，以 CI 为准）；懒得全跑就 `bash scripts/prepush.sh`
 - [ ] `pnpm-lock.yaml` 已同步（如果改了 package.json）
 - [ ] 所有 test stub 补全新接口方法（如果改了 interface）
-- [ ] Ent 生成的代码已提交（如果改了 schema）；Wire 生成物已更新（如果改了依赖装配，见第十章）
+- [ ] SQL 迁移与 SQLite 单测 DDL 已同步（如果改了表结构）；Wire 生成物已更新（如果改了依赖装配，见第十章）
 - [ ] 改了前端时，`pnpm run build` 通过（含 i18n 校验），`verify:embed` 与 `make verify-spa` 无报错
 - [ ] 新增的前端 spec 已登记进 CI 清单（见 8.5），新增迁移/配置项/路由按第十章清单对过一遍
 
@@ -333,8 +325,8 @@ make release-spa
 cd backend
 go run ./cmd/server/
 
-# 生成 Ent 代码
-go generate ./ent
+# 重新生成 Wire 依赖装配
+go generate ./cmd/server
 
 # 运行测试
 go test -tags=unit ./...
@@ -372,10 +364,9 @@ golangci-lint run ./...
 |------|------|
 | `cmd/server/` | 主程序入口 `main.go`、`VERSION` 文件、Wire 装配（`wire.go` 为输入、`wire_gen.go` 为生成物）、命令行子命令（`-version`、`-migrate-only`、`-check-migrations`、`-atrest-migrate` 等） |
 | `cmd/<其它>/` | 辅助命令：`auth-subject-backfill`、`cleanup-ingress-reject-logs`、`dev-hash`、`jwtgen`、`models-pricing-preview`、`profit-preview`、`watchdog`；GoReleaser 只构建 `./cmd/server`，它们不随发布制品打包 |
-| `ent/` | Ent ORM：`schema/` 是手写的，其余是 `go generate ./ent` 生成的（提交进库） |
+| `ent/` | 轻量纯 `database/sql` 事务适配器与 SQLite 单测辅助（`client`/`tx`/`tx_context`/`errors`/`schema_ddl`/`enttest`/`mixins`），无 `entgo.io/ent` 依赖与代码生成 |
 | `migrations/` | 编号 SQL 迁移，由 `migrations.FS` 嵌入二进制；`manual/` 下是手动执行的脚本（不嵌入）；`*_migration_test.go` 是迁移的文本断言测试 |
 | `internal/` | 业务代码，见 6.3 |
-| `pkg/pluginapi/` | 对外公开的本地插件协议（proto、清单 schema、文档） |
 | `resources/model-pricing/` | 价格表兜底副本 |
 | `scripts/` | 后端脚本：`resolve-version.sh`（Makefile 取版本号）等 |
 | `.golangci.yml` | lint 配置，含分层规则（见 6.3） |
@@ -388,8 +379,8 @@ golangci-lint run ./...
 | 包 | 作用 |
 |----|------|
 | `handler/` | HTTP handler（用户端、网关、认证、支付等）；`admin/` 是管理端 handler；`dto/` 是响应 DTO 与映射；`quotaview/`、`trafficquery/` 是共享的小块 |
-| `service/` | 业务逻辑与领域服务，最大的包：网关转发与调度、计费、设置、各平台适配…；子包 `basispoints/`、`openai_ws_v2/`、`prompts/` |
-| `repository/` | 数据访问：Ent/SQL、Redis 缓存实现、outbox、迁移执行器（`migrations_runner.go`） |
+| `service/` | 业务逻辑与领域服务：网关转发与调度、计费、设置、各平台适配…；垂直子包含 `announcement/`、`backup/`、`basispoints/`、`captcha/`、`email/`、`groupwatch/`、`invoice/`、`openai_ws_v2/`、`outbound/`、`passkey/`、`prompts/`、`ticket/`、`totp/`、`vendorstatus/` |
+| `repository/` | 数据访问：参数化原生 SQL、Redis 缓存实现、outbox、迁移执行器（`migrations_runner.go`） |
 | `server/` | `http.go` 构造 HTTP server；`router.go` 注册全局中间件；`routes/` 按模块注册路由；`middleware/` 是各类中间件（API Key 鉴权、JWT、step-up、审计、限速、路径别名…） |
 | `middleware/` | 共享的 Redis 限流器（`rate_limiter.go`），被 `server/middleware` 使用 |
 | `config/` | 配置加载（viper）、默认值、校验 |
@@ -491,14 +482,14 @@ Redis 只放可重建的状态：缓存、计数、凭证窗口；账号、用�
 | `test-unit` | 全部单测（`make test-unit`），并断言 Go 版本 |
 | `test-integration` | 全部集成测试（`make test-integration`） |
 | `test-race-a` / `-b` / `-c` | `-race -p 1`，按 `-run` 名称前缀挑出的并发回归：a = 钱包与通知、采集与诊断；b = 缓存与运维安全、供应商与自动化、分层安全与隐私、流式交付与固定工具计费；c = Codex ticket、自定义用量、路由亲和、Anthropic 缓存转换、请求模型回显、DeepSeek、计费与媒体、支付校验授权、钱包 outbox、在途展示 |
-| `small-retention-integration`、`account-timer-integration`、`operator-storage-integration`、`crypto-sweep-integration` | 需要真 PostgreSQL 的专项集成（用 15、16 的镜像或测试 harness 默认的 18，部分走专用 DSN 环境变量） |
+| `account-timer-integration`、`operator-storage-integration`、`crypto-sweep-integration` | 需要真 PostgreSQL 的专项集成（用 15、16 的镜像或测试 harness 默认的 18，部分走专用 DSN 环境变量） |
 | `deepseek-native-replay`、`client-error-privacy` | 专项 `-race` 回归 |
 | `copilot-adapter` | `deploy/copilot-sdk` 适配器的租户与工具契约（pytest，禁网） |
 | `shell` | `deploy/` 下脚本的 shell 测试（在 macOS runner 上跑） |
 | `test` | 聚合门：上面所有 Go 测试作业都成功才算过；只改前端/文档时它们全部 skipped 也算过 |
 | `frontend` | `make test-frontend` → 运维功能 vitest 清单 → `pnpm run build` → SPA 契约校验（`deploy/spa/`）→ 上传 dist |
 | `build` | 取 `frontend` 的 dist：`go test -tags=embed ./internal/web` → `make build` 产出嵌入式二进制 |
-| `golangci-lint` | `golangci-lint-action`，`version: v2.13`，配置 `backend/.golangci.yml` |
+| `golangci-lint` | `golangci-lint-action`，`version: v2.14.0`，配置 `backend/.golangci.yml` |
 | `deepseek-search-probe` | 只在手动运行或指定分支：编译 opt-in 的真实搜索验证 |
 | `cache-prime`、`cache-gc` | 只在 main 的 push 上跑：预热并保存 Go 编译缓存、清旧缓存；PR 只读缓存、不写 |
 
@@ -579,8 +570,7 @@ go test -tags=unit $pkgs -skip '^(TestTrafficDelivery|TestExportAndPermissions|T
 - **PR 正文**：写清修前 / 修后怎么变、怎么验；加一段 `## 验证`，生成器会摘取前两条。
 - **提交前**：`git config core.hooksPath .githooks` 启用钩子；`python tools/check_sensitive.py`；`bash scripts/prepush.sh`；再按第四章的坑 11 清单过一遍。
 - **并行会话 / 自动化**：只暂存本任务的 hunk（`git add -p`，或 `git apply --cached`），不要 `git add -A`；`.artifacts/` 和会话笔记（`plan.md`、`progress.md`、`findings.md`、`task_plan.md`、`HANDOFF_*.md`）已被 `.gitignore` 挡住，别用 `-f` 加进来。
-- **lint 以 CI 为准**：CI 的 `golangci-lint` 作业固定 `v2.13`，配置在 `backend/.golangci.yml`：errcheck 打开 `check-type-assertions` 并关掉默认排除项（`strings.Builder.WriteString` 之类的返回值也要处理），gofmt 带 `interface{}` → `any` 的改写规则。本地版本不同会漏报，红了按 CI 日志改。
-- **CLA**：`cla.yml` 只在上游 `Wei-Shaw/sub2api` 仓库生效。
+- **lint 以 CI 为准**：CI 的 `golangci-lint` 作业固定 `v2.14.0`，配置在 `backend/.golangci.yml`：errcheck 打开 `check-type-assertions` 并关掉默认排除项（`strings.Builder.WriteString` 之类的返回值也要处理），gofmt 带 `interface{}` → `any` 的改写规则。本地版本不同会漏报，红了按 CI 日志改。
 
 ### 9.2 公开仓库红线
 
@@ -592,7 +582,7 @@ go test -tags=unit $pkgs -skip '^(TestTrafficDelivery|TestExportAndPermissions|T
 
 ### 9.3 数据库迁移
 
-迁移文件在 `backend/migrations/NNN_描述.sql`，由 `repository/migrations_runner.go` 执行；**SQL 迁移是表结构的唯一真相**（`repository/ent.go` 里写明），Ent schema 只用来生成客户端代码。
+迁移文件在 `backend/migrations/NNN_描述.sql`，由 `repository/migrations_runner.go` 执行；**SQL 迁移是表结构的唯一真相**，业务读写全部采用参数化原生 SQL（已彻底移除 Ent ORM 与代码生成）。
 
 | 规则 | 细节 |
 |------|------|
@@ -633,7 +623,7 @@ go test -tags=unit $pkgs -skip '^(TestTrafficDelivery|TestExportAndPermissions|T
 ### 9.6 前端构建与嵌入 Go 二进制
 
 - 前端只有一种发布形态：Vite SPA 静态产物嵌进 Go 二进制。`pnpm run build` = `check:i18n` → `vue-tsc -b` → `vite build` → `dev/check-console-assets.mjs` → `build-manifest.mjs emit`，产物与 `frontend-build.json`（版本、commit、文件哈希）写进 `backend/internal/web/dist`。
-- 后端构建必须带 **`-tags=embed`**：`backend/Makefile` 的 `make build` 是 `CGO_ENABLED=0 go build -tags embed -ldflags="-s -w -X main.Version=…" -trimpath -o bin/server ./cmd/server`，根 `Dockerfile` 与 `deploy/Dockerfile` 先构建前端再带标签编译。**不带标签**时 `web.HasEmbeddedFrontend()` 恒为 false，路由里不挂前端，`/` 返回 404（`text/plain`），服务照常启动、API 可用，所以出过「根路径静默 404」；`backend/Dockerfile` 是不带前端的纯后端镜像。
+- 后端构建必须带 **`-tags=embed`**：`backend/Makefile` 的 `make build` 是 `CGO_ENABLED=0 go build -tags embed -ldflags="-s -w -X main.Version=…" -trimpath -o bin/server ./cmd/server`，根 `Dockerfile` 先构建前端再带标签编译。**不带标签**时 `web.HasEmbeddedFrontend()` 恒为 false，路由里不挂前端，`/` 返回 404（`text/plain`），服务照常启动、API 可用，所以出过「根路径静默 404」；`backend/Dockerfile` 是不带前端的纯后端镜像。
 - 校验：`make verify-embed`（清单必须来自当前 checkout）、`make verify-spa`（`deploy/spa/verify-spa-bundle.mjs`：入口 `index.html`、被引用的资源都在、没有混进 SSR 产物），`make release-spa` 把构建与两项校验串起来。
 - `frontend/src/legal` 构建时读取 `docs/legal/*.md`，所以只改 `docs/` 的 PR 也会跑前端与构建作业。
 
@@ -676,7 +666,7 @@ go test -tags=unit $pkgs -skip '^(TestTrafficDelivery|TestExportAndPermissions|T
 
 ### 10.3 新增迁移
 
-`backend/migrations/NNN_描述.sql`（LF、幂等、大表加 `lock_timeout`；索引用 `*_notx.sql`）→ `backend/migrations/<名字>_migration_test.go` → 有对应 Ent 实体就改 `ent/schema/*.go` 并 `go generate ./ent` → 对应的 DTO / 仓储 / 服务代码 → `go test -tags=integration ./internal/repository`（真 PG 跑一遍迁移）。守卫：运行器的 checksum 校验，`TestMigrationsRunner_IsIdempotent_AndSchemaIsUpToDate`。细则见 9.3。
+`backend/migrations/NNN_描述.sql`（LF、幂等、大表加 `lock_timeout`；索引用 `*_notx.sql`）→ `backend/migrations/<名字>_migration_test.go` → 同步更新 SQL 列清单与 SQLite 单测 DDL（`backend/ent/schema_ddl.go` / `service/*_sqlite_ddl.go`）→ 对应的 DTO / 仓储 / 服务代码 → `go test -tags=integration ./internal/repository`（真 PG 跑一遍迁移）。守卫：运行器的 checksum 校验，`TestMigrationsRunner_IsIdempotent_AndSchemaIsUpToDate`。细则见 9.3。
 
 ### 10.4 新增后台设置项（以布尔开关为例）
 
@@ -726,7 +716,7 @@ go test -tags=unit $pkgs -skip '^(TestTrafficDelivery|TestExportAndPermissions|T
 - 常量与集合：`domain/constants.go`、`service/domain_constants.go`、`service.IsOpenAIResponsesCompatibleGatewayPlatform`（`service/cross_protocol_conversion.go`，路由与测试共用同一份「OpenAI 兼容网关平台」集合，避免新增平台只改一处）。
 - 路由与 handler：`server/routes/gateway.go`（`countTokensHandler` 等按平台分派）、`handler/gateway_handler.go`、`handler/openai_gateway_handler.go`、`handler/admin/group_handler.go`、`handler/admin/channel_handler.go`。
 - 调度与账号：`service/account.go`、`service/openai_gateway_scheduling.go`、`service/scheduler_snapshot_service.go`。
-- 数据库：表里有平台的 CHECK 约束或 Ent 枚举时，写迁移放宽并改 `ent/schema/*.go`（先例迁移：`237_add_minimax_platform.sql`）。
+- 数据库：表里有平台的 CHECK 约束时，写迁移放宽并同步更新对应的参数化 SQL / 枚举白名单校验（先例迁移：`237_add_minimax_platform.sql`）。
 - 前端：`src/constants/platforms.ts`、`src/components/account/CreateAccountModal.vue`、`credentialsBuilder.ts`、`PlatformIcon.vue`、`PlatformTypeBadge.vue`、`GroupBadge.vue`、`src/components/keys/UseKeyModal.vue`、监控相关组件、双语 i18n。
 - 文档：`docs/COMPOSITE_GROUPS.md`。
 
@@ -738,10 +728,10 @@ go test -tags=unit $pkgs -skip '^(TestTrafficDelivery|TestExportAndPermissions|T
 4. 前端：支付页与后台支付配置界面、双语 i18n；文档 `docs/PAYMENT.md`、`docs/PAYMENT_CN.md`。
 5. 测试夹具里的「密钥」必须是合成的；确需像真的，登记 `.github/privacy-fixture-allowlist.json`（见 8.5）。
 
-### 10.11 改 Ent schema / 改依赖装配
+### 10.11 改表结构 / 改依赖装配
 
-- **Ent**：改 `ent/schema/*.go` → `cd backend && go generate ./ent` → 生成物一并提交；同时写 SQL 迁移（见 10.3）。生成参数固定在 `ent/generate.go`（`--feature sql/upsert,intercept,sql/execquery,sql/lock --idtype int64`），不要手改生成文件。
-- **Wire**：新增构造函数后加进所在包的 `ProviderSet`（`config/`、`repository/`、`service/`、`payment/`、`server/middleware/`、`handler/` 各有 `wire.go`；`securityaudit/prompt_module.go` 和 `server/http.go` 里各有一个），汇总在 `cmd/server/wire.go`；`cd backend && go generate ./cmd/server` 重新生成 `wire_gen.go`（`backend/Makefile` 的 `make generate` 同时生成 Ent 与 Wire）。
+- **表结构与原生 SQL**：写 `backend/migrations/NNN_描述.sql`（见 10.3）→ 同步更新对应的参数化 SQL 读写层与 SQLite 单测 DDL（`backend/ent/schema_ddl.go` 或 `service/*_sqlite_ddl.go`），不再需要 `go generate ./ent`。
+- **Wire**：新增构造函数后加进所在包的 `ProviderSet`（`config/`、`repository/`、`service/`、`payment/`、`server/middleware/`、`handler/` 各有 `wire.go`；`securityaudit/prompt_module.go` 和 `server/http.go` 里各有一个），汇总在 `cmd/server/wire.go`；`cd backend && go generate ./cmd/server` 重新生成 `wire_gen.go`（或运行 `backend/Makefile` 的 `make generate`）。
 
 ## 十一、工程规则（事故沉淀，已脱敏）
 
@@ -791,6 +781,7 @@ go test -tags=unit $pkgs -skip '^(TestTrafficDelivery|TestExportAndPermissions|T
 ## 十二、参考资源
 
 - [上游仓库](https://github.com/Wei-Shaw/sub2api)
-- [Ent 文档](https://entgo.io/docs/getting-started)
+- [Go database/sql 文档](https://pkg.go.dev/database/sql)
+- [Nuxt UI 文档](https://ui.nuxt.com/)
 - [Vue3 文档](https://vuejs.org/)
 - [pnpm 文档](https://pnpm.io/)

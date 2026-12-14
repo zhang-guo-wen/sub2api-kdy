@@ -94,7 +94,7 @@ func TestMigrations376To383AndRunnerRegistration(t *testing.T) {
 func TestUsageLogInsertAndSelectColumnsIncludeTeamID(t *testing.T) {
 	t.Parallel()
 
-	require.Len(t, usageLogInsertArgTypes, 70)
+	require.Len(t, usageLogInsertArgTypes, 74)
 	require.Equal(t, "bigint", usageLogInsertArgTypes[11])
 	require.Contains(t, usageLogSelectColumns, "team_id")
 
@@ -109,12 +109,12 @@ func TestUsageLogInsertAndSelectColumnsIncludeTeamID(t *testing.T) {
 		CreatedAt: time.Now().UTC(),
 	}
 	prep := prepareUsageLogInsert(row)
-	require.Len(t, prep.args, 70)
+	require.Len(t, prep.args, 74)
 	require.Equal(t, sql.NullInt64{Int64: 42, Valid: true}, prep.args[11])
 
 	row.TeamID = nil
 	prepNil := prepareUsageLogInsert(row)
-	require.Len(t, prepNil.args, 70)
+	require.Len(t, prepNil.args, 74)
 	require.Equal(t, sql.NullInt64{Valid: false}, prepNil.args[11])
 }
 
@@ -181,7 +181,7 @@ func TestRedisTeamBillingCachesAndInflightWithMiniredis(t *testing.T) {
 	require.NoError(t, cacheImpl.SetTeamBalance(ctx, teamID, 42.0))
 	closedClient := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
 	defer func() { _ = closedClient.Close() }()
-	brokenCache := NewBillingCache(closedClient).(*billingCache)
+	brokenCache := repoMustType[*billingCache](t, NewBillingCache(closedClient))
 	require.Error(t, brokenCache.InvalidateTeamBalance(ctx, teamID))
 	require.Error(t, brokenCache.SetTeamBalance(ctx, teamID, 99.0))
 	require.Error(t, brokenCache.SetTeamBalanceAtMost(ctx, teamID, 1.0))

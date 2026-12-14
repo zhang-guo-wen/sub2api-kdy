@@ -32,6 +32,7 @@ export const SUBSITE_ADMIN_ONLY_EXTRA_KEYS: ReadonlySet<string> = new Set([
   'upstream_billing_probe_enabled',
   'upstream_billing_rate_sync_enabled',
   'upstream_balance_alert_state',
+  'upstream_balance_pause',
 ])
 
 const SUBSITE_FORBIDDEN_EXTRA_PREFIXES = [
@@ -57,6 +58,18 @@ export function sanitizeSubsiteAccountExtra(
   return Object.keys(out).length > 0 ? out : undefined
 }
 
+function sanitizePositiveGroupIDs(raw: unknown[]): number[] {
+  const out: number[] = []
+  const seen = new Set<number>()
+  for (const item of raw) {
+    const id = Number(item)
+    if (!Number.isInteger(id) || id <= 0 || seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
 function toAccountPlatform(platform: string | null | undefined): Account['platform'] {
   const gp = toGroupPlatform(platform)
   return gp === 'composite' ? 'anthropic' : gp
@@ -78,11 +91,14 @@ export function normalizeSubsiteGroupToGroup(
     daily_limit_usd: raw.daily_limit_usd ?? null,
     weekly_limit_usd: raw.weekly_limit_usd ?? null,
     monthly_limit_usd: raw.monthly_limit_usd ?? null,
-    long_context_pricing_enabled: false,
-    allow_image_generation: false,
-    allow_batch_image_generation: false,
-    image_rate_independent: false,
-    image_rate_multiplier: 1,
+    long_context_pricing_enabled: Boolean(raw.long_context_pricing_enabled),
+    allow_image_generation: Boolean(raw.allow_image_generation),
+    allow_batch_image_generation: Boolean(raw.allow_batch_image_generation),
+    image_rate_independent: Boolean(raw.image_rate_independent),
+    image_rate_multiplier:
+      typeof raw.image_rate_multiplier === 'number' && Number.isFinite(raw.image_rate_multiplier)
+        ? raw.image_rate_multiplier
+        : 1,
     batch_image_discount_multiplier: 1,
     batch_image_hold_multiplier: 1,
     image_price_1k: raw.image_price_1k ?? null,
@@ -178,7 +194,7 @@ export function normalizeSubsiteAccountToAccount(raw: SubsiteSelfOperatedAccount
     session_window_start: (rawRecord.session_window_start as string | null | undefined) ?? null,
     session_window_end: (rawRecord.session_window_end as string | null | undefined) ?? null,
     session_window_status: (rawRecord.session_window_status as Account['session_window_status']) ?? null,
-    group_ids: Array.isArray(raw.group_ids) ? raw.group_ids : [],
+    group_ids: Array.isArray(raw.group_ids) ? sanitizePositiveGroupIDs(raw.group_ids) : [],
     groups: Array.isArray(rawRecord.groups) ? (rawRecord.groups as Group[]) : undefined,
     created_at: raw.created_at,
     updated_at: raw.updated_at,
@@ -217,7 +233,7 @@ function normalizeCreatePayload(payload: CreateAccountRequest): CreateSubsiteSel
   if (payload.priority !== undefined) out.priority = payload.priority
   if (payload.rate_multiplier !== undefined) out.rate_multiplier = payload.rate_multiplier
   if (payload.load_factor !== undefined) out.load_factor = payload.load_factor
-  if (Array.isArray(payload.group_ids)) out.group_ids = payload.group_ids
+  if (Array.isArray(payload.group_ids)) out.group_ids = sanitizePositiveGroupIDs(payload.group_ids)
   if (payload.expires_at !== undefined) out.expires_at = payload.expires_at
   if (payload.auto_pause_on_expired !== undefined) {
     out.auto_pause_on_expired = payload.auto_pause_on_expired
@@ -272,7 +288,7 @@ function normalizeUpdatePayload(payload: Record<string, unknown>): UpdateSubsite
   }
   if (typeof payload.schedulable === 'boolean') out.schedulable = payload.schedulable
   if (Array.isArray(payload.group_ids)) {
-    out.group_ids = payload.group_ids.map(Number)
+    out.group_ids = sanitizePositiveGroupIDs(payload.group_ids)
   }
   if (payload.expires_at !== undefined) {
     out.expires_at = payload.expires_at as number | null
@@ -306,6 +322,7 @@ export function buildSubsiteAccountListQuery(
     query.group_id = rawGroup === 'ungrouped' ? 'ungrouped' : Number(rawGroup)
   }
   if (filters?.upstream_host?.trim()) query.upstream_host = filters.upstream_host.trim()
+  if (filters?.has_upstream_balance) query.has_upstream_balance = true
   if (filters?.sort_by?.trim()) query.sort_by = filters.sort_by.trim()
   if (filters?.sort_order) query.sort_order = filters.sort_order
   return query

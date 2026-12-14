@@ -104,8 +104,8 @@ func DefaultAccountCircuitBreakerSettings() AccountCircuitBreakerSettings {
 		ErrorRate:           0.95,
 		MinRequests:         20,
 		Cooldown:            60 * time.Second,
-		BackoffEnabled:      false,
-		MaxCooldown:         300 * time.Second,
+		BackoffEnabled:      true,
+		MaxCooldown:         900 * time.Second,
 		ValveMinAccounts:    3,
 		FastTripMinRequests: 100,
 	}
@@ -256,12 +256,17 @@ type circuitStats struct {
 	recoveries, recoveryRefreshed, recoveryRefreshFailed      atomic.Int64
 }
 
-// circuitLogger 只需要 Error 级别；测试里替换成记录器。
+// circuitLogger 记录断路器日志（Info / Error）；测试里替换成记录器。
 type circuitLogger interface {
+	Info(msg string, fields ...zap.Field)
 	Error(msg string, fields ...zap.Field)
 }
 
 type zapCircuitLogger struct{}
+
+func (zapCircuitLogger) Info(msg string, fields ...zap.Field) {
+	logger.L().With(zap.String("component", "service.account_circuit_breaker")).Info(msg, fields...)
+}
 
 func (zapCircuitLogger) Error(msg string, fields ...zap.Field) {
 	logger.L().With(zap.String("component", "service.account_circuit_breaker")).Error(msg, fields...)
@@ -307,6 +312,27 @@ func (w *circuitWindow) add(epoch uint64, failed bool) {
 		}
 		if b.CompareAndSwap(old, next) {
 			return
+		}
+	}
+}
+
+// promoteExistingFailure upgrades an already-counted unfailed sample in the
+// exact header-observation epoch bucket (fail < total) into a failure without
+// double-counting total. Returns false if the bucket has rolled over, is empty,
+// or has no remaining unfailed sample so the caller can record a fresh failure
+// at the current error epoch instead of mutating an unrelated bucket.
+func (w *circuitWindow) promoteExistingFailure(epoch uint64) bool {
+	b := &w.buckets[epoch%circuitBuckets]
+	masked := epoch & circuitEpochMask
+	for {
+		old := b.Load()
+		oe, total, fail := circuitUnpack(old)
+		if total == 0 || oe != masked || fail >= total {
+			return false
+		}
+		next := circuitPack(masked, total, fail+1)
+		if b.CompareAndSwap(old, next) {
+			return true
 		}
 	}
 }
@@ -363,10 +389,11 @@ type accountCircuitState struct {
 	// openUntil: unix 纳秒；0 = 闭合；非 0 且当前时间更早 = 熔断中（冷却期）。
 	openUntil atomic.Int64
 	// nextEval: 在此之前不评估熔断（安全阀拦下 / 写库失败后的退让）。
-	nextEval  atomic.Int64
-	lastEpoch atomic.Uint64
-	platform  atomic.Pointer[string]
-	name      atomic.Pointer[string]
+	nextEval    atomic.Int64
+	lastEpoch   atomic.Uint64
+	lastOKEpoch atomic.Uint64
+	platform    atomic.Pointer[string]
+	name        atomic.Pointer[string]
 
 	lastTripLog    atomic.Int64
 	lastRecoverLog atomic.Int64
@@ -417,12 +444,13 @@ type AccountCircuitBreaker struct {
 	// recoveryRefresh 通知调度快照重建账号所在的桶（nil = 不通知）。
 	recoveryRefresh func(ctx context.Context, accountID int64) error
 
-	states     sync.Map // int64 -> *accountCircuitState
-	reqSamples circuitRequestSamples
-	valve      circuitValve
-	nextSweep  atomic.Int64
-	inflight   atomic.Int32
-	stats      circuitStats
+	states        sync.Map // int64 -> *accountCircuitState
+	reqSamples    circuitRequestSamples
+	headerSamples circuitRequestSamples
+	valve         circuitValve
+	nextSweep     atomic.Int64
+	inflight      atomic.Int32
+	stats         circuitStats
 }
 
 // NewAccountCircuitBreaker 创建断路器。persist 为 nil 时只做内存记账（纯逻辑测试用）。
@@ -514,6 +542,91 @@ func (b *AccountCircuitBreaker) ObserveUpstreamAttemptBody(ctx context.Context, 
 	b.observe(ctx, accountID, statusCode, err, bodyPrefix)
 }
 
+// ObserveUpstreamStreamError records a mid-stream upstream transport error
+// (such as an HTTP/2 RST_STREAM after HTTP 200 headers were already observed)
+// against accountID. Unlike ObserveUpstreamAttempt, it promotes an existing
+// in-bucket 200-header observation to failed so total is not double-counted.
+func (b *AccountCircuitBreaker) ObserveUpstreamStreamError(ctx context.Context, accountID int64, err error) {
+	if b == nil || !b.enabled || accountID <= 0 || ctx == nil || err == nil {
+		return
+	}
+	if ctx.Err() != nil {
+		b.stats.ignoredNoise.Add(1)
+		return
+	}
+	if !isGatewayAttempt(ctx, accountID) {
+		return
+	}
+	if !isOpenAIUpstreamHTTP2StreamError(err) {
+		return
+	}
+	b.recordStreamError(accountID, ctx)
+}
+
+func (b *AccountCircuitBreaker) recordStreamError(id int64, ctx context.Context) {
+	nowN := b.now().UnixNano()
+	errEpoch := uint64(nowN / b.bucketNanos)
+	st := b.stateForAt(id, errEpoch)
+	b.noteIdentity(st, ctx)
+
+	if open := st.openUntil.Load(); open != 0 {
+		if nowN < open {
+			b.stats.ignoredOpen.Add(1)
+			return
+		}
+		b.recoverState(st, open, nowN)
+	}
+
+	for prev := st.lastEpoch.Load(); errEpoch > prev; prev = st.lastEpoch.Load() {
+		if st.lastEpoch.CompareAndSwap(prev, errEpoch) {
+			break
+		}
+	}
+
+	reqID, _ := ctx.Value(ctxkey.RequestID).(string)
+	var targetEpoch uint64
+	var hasTarget bool
+	var expiredHeader bool
+	if reqID != "" {
+		if headerEpoch, ok := b.headerSamples.clearOnSuccess(reqID, st.id); ok {
+			if headerEpoch <= errEpoch && errEpoch-headerEpoch < circuitBuckets {
+				targetEpoch = headerEpoch
+				hasTarget = true
+			} else {
+				expiredHeader = true
+			}
+		}
+	} else if lastOK := st.lastOKEpoch.Load(); lastOK > 0 && lastOK <= errEpoch && errEpoch-lastOK < circuitBuckets {
+		targetEpoch = lastOK
+		hasTarget = true
+	}
+
+	promoted := false
+	if hasTarget {
+		promoted = st.window.promoteExistingFailure(targetEpoch)
+	}
+	if !promoted && !expiredHeader && reqID != "" && st.window.promoteExistingFailure(errEpoch) {
+		promoted = true
+		targetEpoch = errEpoch
+	}
+
+	if promoted {
+		if reqID != "" {
+			prevEpoch, had := b.reqSamples.recordFailure(reqID, st.id, targetEpoch, nowN)
+			if had {
+				st.window.sub(prevEpoch)
+				b.stats.superseded.Add(1)
+			}
+		}
+	} else {
+		b.addSample(st, ctx, errEpoch, nowN, true)
+		b.stats.observed.Add(1)
+	}
+	b.stats.failures.Add(1)
+	b.maybeTrip(st, nowN, errEpoch)
+	b.maybeSweep(nowN)
+}
+
 func (b *AccountCircuitBreaker) observe(ctx context.Context, accountID int64, statusCode int, err error, body []byte) {
 	if b == nil || !b.enabled || accountID <= 0 || ctx == nil {
 		return
@@ -573,6 +686,14 @@ func (b *AccountCircuitBreaker) record(id int64, ctx context.Context, failed boo
 		}
 	}
 	b.addSample(st, ctx, epoch, nowN, failed)
+	if !failed {
+		st.lastOKEpoch.Store(epoch)
+		if reqID, _ := ctx.Value(ctxkey.RequestID).(string); reqID != "" {
+			_, _ = b.headerSamples.recordFailure(reqID, st.id, epoch, nowN)
+		}
+	} else if reqID, _ := ctx.Value(ctxkey.RequestID).(string); reqID != "" {
+		_, _ = b.headerSamples.clearOnSuccess(reqID, st.id)
+	}
 	b.stats.observed.Add(1)
 	if !failed {
 		b.maybeSweep(nowN)
@@ -743,8 +864,8 @@ func (b *AccountCircuitBreaker) trip(st *accountCircuitState, nowN int64, epoch 
 	b.persistTrip(st, trip)
 }
 
-// nextCooldown 计算本次冷却时长。只有开启 backoff 时才对「窗口内连续再次熔断」按 2 倍递增（上限 maxCooldown）。
-// 调用方持有 st.tripMu。
+// nextCooldown 计算本次冷却时长。开启 backoff 时对「窗口内连续再次熔断」按 2 倍递增
+// （最多 2^4 倍并封顶 maxCooldown，不低于基础 cooldown）。调用方持有 st.tripMu。
 func (b *AccountCircuitBreaker) nextCooldown(st *accountCircuitState, nowN int64) time.Duration {
 	if st.trips > 0 && nowN-st.lastUntilNs <= b.windowNanos {
 		st.trips++
@@ -753,11 +874,15 @@ func (b *AccountCircuitBreaker) nextCooldown(st *accountCircuitState, nowN int64
 	}
 	cooldown := b.cooldown
 	if b.backoff {
-		for i := 1; i < st.trips && cooldown < b.maxCooldown; i++ {
+		shifts := min(st.trips-1, 4)
+		for i := 0; i < shifts && cooldown < b.maxCooldown; i++ {
 			cooldown *= 2
 		}
 		if cooldown > b.maxCooldown {
 			cooldown = b.maxCooldown
+		}
+		if cooldown < b.cooldown {
+			cooldown = b.cooldown
 		}
 	}
 	st.lastUntilNs = nowN + int64(cooldown)
@@ -869,7 +994,7 @@ func (b *AccountCircuitBreaker) recoverState(st *accountCircuitState, open, nowN
 	b.stats.recoveries.Add(1)
 	if last := st.lastRecoverLog.Load(); last == 0 || nowN-last >= int64(circuitLogThrottle) {
 		st.lastRecoverLog.Store(nowN)
-		b.log.Error("account_circuit_breaker.recovered",
+		b.log.Info("account_circuit_breaker.recovered",
 			zap.Int64("account_id", st.id),
 			zap.String("account_name", st.accountName()),
 			zap.String("platform", st.platformName()),
@@ -1015,6 +1140,7 @@ func (b *AccountCircuitBreaker) sweep(nowN int64) {
 	})
 	b.valve.prune(nowN)
 	b.reqSamples.purge(nowN)
+	b.headerSamples.purge(nowN)
 }
 
 func formatCircuitWindow(d time.Duration) string {

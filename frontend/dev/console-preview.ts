@@ -23,6 +23,8 @@ const settings = {
   personal_api_key_enabled: true,
   api_key_create_verification_enabled: true,
   bark_notify_enabled: true,
+  feishu_notify_enabled: true,
+  wecom_notify_enabled: true,
   theme_primary: DEFAULT_SITE_THEME.theme_primary,
   theme_neutral: DEFAULT_SITE_THEME.theme_neutral,
   theme_radius: DEFAULT_SITE_THEME.theme_radius,
@@ -505,6 +507,32 @@ export function consolePreviewPlugin(): Plugin {
             'Cache-Control': 'no-store',
           })
           res.end(csv)
+          return
+        }
+        const usageExportDownload = path.match(/^\/api\/v1\/(admin\/)?usage\/exports\/(\d+)\/download$/)
+        if (req.method === 'GET' && usageExportDownload) {
+          try {
+            const isAdmin = Boolean(usageExportDownload[1])
+            const id = Number(usageExportDownload[2])
+            const file = api.downloadUsageExport(id, isAdmin)
+            res.writeHead(200, {
+              'Content-Type': file.contentType,
+              'Content-Disposition': `attachment; filename="${file.filename}"`,
+              'Cache-Control': 'private, no-store',
+              'X-Content-Type-Options': 'nosniff',
+            })
+            res.end(file.data)
+          } catch (error) {
+            const status = error instanceof PreviewError ? error.status : 500
+            const payload: Record<string, unknown> = {
+              code: status,
+              message: error instanceof Error ? error.message : 'Download failed',
+            }
+            if (error instanceof PreviewError && error.reason) {
+              payload.reason = error.reason
+            }
+            send(res, status, payload)
+          }
           return
         }
         if (req.method === 'POST' && path === '/api/v1/subsite-admin/payout-account/alipay-qr') {

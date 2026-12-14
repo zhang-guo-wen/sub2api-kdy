@@ -312,15 +312,15 @@ func TestChannelMonitorV2KnownPlatformsCoversAllConcreteAndMonitorPlatforms(t *t
 		require.Contains(t, seen, p, "schedulerSnapshotPlatforms member %q missing from ChannelMonitorV2KnownPlatforms", p)
 	}
 	for _, p := range []string{
-		MonitorProviderOpenAI,
-		MonitorProviderAnthropic,
-		MonitorProviderGemini,
-		MonitorProviderGrok,
-		MonitorProviderAntigravity,
-		MonitorProviderKimi,
-		MonitorProviderZhipu,
-		MonitorProviderDeepseek,
-		MonitorProviderMiniMax,
+		PlatformOpenAI,
+		PlatformAnthropic,
+		PlatformGemini,
+		PlatformGrok,
+		PlatformAntigravity,
+		PlatformKimi,
+		PlatformZhipu,
+		PlatformDeepseek,
+		PlatformMiniMax,
 		PlatformKiro,
 	} {
 		require.Contains(t, seen, p, "monitor platform %q missing from ChannelMonitorV2KnownPlatforms", p)
@@ -673,6 +673,93 @@ func TestChannelMonitorV2HealthCacheThirtyPercentStaysScored(t *testing.T) {
 		CacheRateDenominator: 100,
 	}, ChannelMonitorV2HealthThresholds{WarningCacheRate: 0.85, CriticalCacheRate: 0.6})
 	require.NotEqual(t, "critical", health.Overall)
+}
+
+func TestChannelMonitorV2HealthScoringBlindSpots(t *testing.T) {
+	t.Run("disabled_cache_scoring_does_not_inflate_overall_score", func(t *testing.T) {
+		p50 := int64(2500)
+		// WarningCacheRate=0 & CriticalCacheRate=0 -> cache scoring disabled.
+		// ErrorRate=0.065 with CriticalErrorRate=0.15 -> errorScore=56.67; TTFT=100.
+		// Without free cache weight: (0.60*56.67 + 0.20*100) / 0.80 = 67.5 (warning).
+		health := ChannelMonitorV2HealthForWithThresholds(ChannelMonitorV2Metric{
+			RequestCount:         100,
+			ErrorRate:            0.065,
+			CacheRate:            0,
+			CacheRateDenominator: 100,
+			TTFT:                 ChannelMonitorV2Latency{SampleCount: 100, P50Ms: &p50},
+		}, ChannelMonitorV2HealthThresholds{
+			MinimumSample:     20,
+			WarningErrorRate:  0.05,
+			CriticalErrorRate: 0.15,
+			TargetTTFTMs:      2500,
+			WarningTTFTMs:     5000,
+			CriticalTTFTMs:    15000,
+			WarningCacheRate:  0,
+			CriticalCacheRate: 0,
+			ErrorWeight:       0.60,
+			TTFTWeight:        0.20,
+			CacheWeight:       0.20,
+		})
+		require.Equal(t, "warning", health.Overall)
+		require.NotNil(t, health.Score)
+		require.InDelta(t, 67.5, *health.Score, 0.2)
+		require.NotNil(t, health.CacheScore)
+		require.InDelta(t, 100.0, *health.CacheScore, 0.01)
+	})
+
+	t.Run("critical_ttft_forces_overall_not_healthy", func(t *testing.T) {
+		p50 := int64(20000)
+		// Even with 0% error rate and 100% cache rate (weighted score = 80.0),
+		// TTFT == "critical" must prevent Overall from showing green/healthy.
+		health := ChannelMonitorV2HealthForWithThresholds(ChannelMonitorV2Metric{
+			RequestCount:         100,
+			ErrorRate:            0,
+			CacheRate:            1.0,
+			CacheRateDenominator: 100,
+			TTFT:                 ChannelMonitorV2Latency{SampleCount: 100, P50Ms: &p50},
+		}, ChannelMonitorV2HealthThresholds{
+			MinimumSample:     20,
+			WarningErrorRate:  0.05,
+			CriticalErrorRate: 0.15,
+			TargetTTFTMs:      2500,
+			WarningTTFTMs:     5000,
+			CriticalTTFTMs:    15000,
+			WarningCacheRate:  0.50,
+			CriticalCacheRate: 0.30,
+			ErrorWeight:       0.60,
+			TTFTWeight:        0.20,
+			CacheWeight:       0.20,
+		})
+		require.Equal(t, "critical", health.TTFT)
+		require.Equal(t, "warning", health.Overall)
+		require.NotNil(t, health.Score)
+		require.LessOrEqual(t, *health.Score, channelMonitorV2TTFTP95WarningOverallCap)
+	})
+
+	t.Run("p95_exact_histogram_bucket_boundaries_30s_and_60s", func(t *testing.T) {
+		p50 := int64(5000)
+		p95Warn := int64(30000)
+		hWarn := ChannelMonitorV2HealthFor(ChannelMonitorV2Metric{
+			RequestCount: 100,
+			ErrorRate:    0,
+			TTFT:         ChannelMonitorV2Latency{SampleCount: 100, P50Ms: &p50, P95Ms: &p95Warn},
+		})
+		require.Equal(t, "warning", hWarn.TTFT)
+		require.Equal(t, "warning", hWarn.Overall)
+		require.NotNil(t, hWarn.Score)
+		require.LessOrEqual(t, *hWarn.Score, channelMonitorV2TTFTP95WarningOverallCap)
+
+		p95Crit := int64(60000)
+		hCrit := ChannelMonitorV2HealthFor(ChannelMonitorV2Metric{
+			RequestCount: 100,
+			ErrorRate:    0,
+			TTFT:         ChannelMonitorV2Latency{SampleCount: 100, P50Ms: &p50, P95Ms: &p95Crit},
+		})
+		require.Equal(t, "critical", hCrit.TTFT)
+		require.Equal(t, "critical", hCrit.Overall)
+		require.NotNil(t, hCrit.Score)
+		require.LessOrEqual(t, *hCrit.Score, channelMonitorV2TTFTP95CriticalOverallCap)
+	})
 }
 
 type channelMonitorV2CountingRepoStub struct {
@@ -1231,15 +1318,14 @@ func TestChannelMonitorV2UsersCacheStoresTrimmedRowsPreservesRankAndIsolatesShar
 	require.Equal(t, int32(1), repo.usersCalls.Load())
 
 	// Inspect cached value directly: must hold trimmed 11 rows, never the full 25-row list.
-	svc.userReadCache.mu.RLock()
-	require.Len(t, svc.userReadCache.entries, 1)
-	for _, entry := range svc.userReadCache.entries {
-		cachedList, ok := entry.value.(*ChannelMonitorV2List[ChannelMonitorV2UserRow])
+	require.Equal(t, 1, svc.userReadCache.Len())
+	svc.userReadCache.Range(func(_ string, value any) bool {
+		cachedList, ok := value.(*ChannelMonitorV2List[ChannelMonitorV2UserRow])
 		require.True(t, ok)
 		require.Len(t, cachedList.Items, 11, "cache must store trimmed top-10 + viewer rows only")
 		require.Equal(t, 12, cachedList.Items[10].Rank)
-	}
-	svc.userReadCache.mu.RUnlock()
+		return true
+	})
 
 	// Cache hit with HideThroughput toggled ON must keep Rank=12 and apply live redaction without re-querying.
 	svc.SetRuntimeReader(channelMonitorV2RuntimeStub{rt: ChannelMonitorRuntime{HideThroughput: true}})

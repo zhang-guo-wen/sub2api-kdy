@@ -8,6 +8,7 @@ import type { Column } from '@/components/common/types'
 import type {
   Account,
   AccountListItem,
+  AccountZeroOutputProfile,
   CheckMixedChannelRequest,
   CheckMixedChannelResponse,
   CreateAccountRequest,
@@ -197,6 +198,7 @@ export interface AccountFormAdapter {
   detectUpstreamRequestIdHeaderPreview?: (
     params: DetectUpstreamRequestIdHeaderPreviewParams,
   ) => Promise<DetectUpstreamRequestIdHeaderResult>
+  getZeroOutputProfile?: (accountId: number, hours?: number) => Promise<AccountZeroOutputProfile>
   probeUpstreamBilling?: (accountId: number) => Promise<UpstreamBillingProbeResult | void>
   checkMixedChannelRisk?: (req: CheckMixedChannelRequest) => Promise<CheckMixedChannelResponse>
   getAntigravityDefaultMappings?: () => Promise<{ from: string; to: string }[]>
@@ -220,6 +222,7 @@ export interface AccountsListFilters {
   search?: string
   privacy_mode?: string
   upstream_host?: string
+  has_upstream_balance?: boolean
   sort_by?: string
   sort_order?: 'asc' | 'desc'
 }
@@ -315,7 +318,7 @@ export function buildAccountTableColumns(
   columns.push(
     { key: 'rate_multiplier', label: t('admin.accounts.columns.billingRateMultiplier'), sortable: true },
     { key: 'upstream_billing_rate', label: t('admin.accounts.columns.upstreamBillingRate'), sortable: true },
-    { key: 'upstream_balance', label: t('admin.accounts.columns.upstreamBalance'), sortable: false },
+    { key: 'upstream_balance', label: t('admin.accounts.columns.upstreamBalance'), sortable: true },
     { key: 'last_used_at', label: t('admin.accounts.columns.lastUsed'), sortable: true },
     { key: 'created_at', label: t('admin.accounts.columns.createdAt'), sortable: true },
     { key: 'expires_at', label: t('admin.accounts.columns.expiresAt'), sortable: true },

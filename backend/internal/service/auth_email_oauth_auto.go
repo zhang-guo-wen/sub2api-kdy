@@ -7,8 +7,6 @@ import (
 	"net/mail"
 	"strings"
 
-	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/authidentity"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 )
@@ -246,6 +244,7 @@ func (s *AuthService) createEmailOAuthUser(ctx context.Context, email, username,
 		Status:       StatusActive,
 		SignupSource: providerType,
 	}
+	autoBoundSubsite := s.applySubsiteAttributionForRegistration(ctx, user, affiliateCode)
 	if err := s.createOAuthRegisteredUser(ctx, user); err != nil {
 		if errors.Is(err, ErrEmailExists) {
 			existing, loadErr := s.userRepo.GetByEmail(ctx, email)
@@ -257,10 +256,12 @@ func (s *AuthService) createEmailOAuthUser(ctx context.Context, email, username,
 		return nil, ErrServiceUnavailable
 	}
 	s.postAuthUserBootstrap(ctx, user, providerType, false)
-	s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+	if autoBoundSubsite == nil {
+		s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+	}
 	// snapshot user × platform quota（fail-open）
 	_ = s.snapshotPlatformQuotaDefaults(ctx, user.ID, &grantPlan)
-	s.bindOAuthAffiliate(ctx, user, affiliateCode)
+	s.bindOAuthAffiliate(ctx, user, affiliateCode, autoBoundSubsite)
 	if invitationRedeemCode != nil {
 		if err := s.useOAuthRegistrationInvitation(ctx, invitationRedeemCode.ID, user.ID); err != nil {
 			_ = s.RollbackOAuthEmailAccountCreation(ctx, user.ID, invitationCode)
@@ -271,15 +272,15 @@ func (s *AuthService) createEmailOAuthUser(ctx context.Context, email, username,
 }
 
 func (s *AuthService) findEmailOAuthIdentityOwner(ctx context.Context, providerType, providerKey, providerSubject string) (*User, error) {
-	identity, err := s.entClient.AuthIdentity.Query().
-		Where(
-			authidentity.ProviderTypeEQ(providerType),
-			authidentity.ProviderKeyEQ(providerKey),
-			AuthIdentitySubjectLookupPredicate(providerType, providerSubject),
-		).
-		Only(ctx)
+	identity, err := GetAuthIdentityByProviderSubject(
+		ctx,
+		clientFromContext(ctx, s.entClient),
+		providerType,
+		providerKey,
+		NewAuthIdentitySubjectMatch(providerType, providerSubject),
+	)
 	if err != nil {
-		if dbent.IsNotFound(err) {
+		if IsAuthIdentitySQLNotFound(err) {
 			return nil, nil
 		}
 		return nil, infraerrors.InternalServer("AUTH_IDENTITY_LOOKUP_FAILED", "failed to inspect auth identity ownership").WithCause(err)
@@ -300,13 +301,13 @@ func (s *AuthService) lookupOAuthIdentityBoundEmail(ctx context.Context, provide
 	if s == nil || s.entClient == nil {
 		return ""
 	}
-	identity, err := s.entClient.AuthIdentity.Query().
-		Where(
-			authidentity.ProviderTypeEQ(providerType),
-			authidentity.ProviderKeyEQ(providerKey),
-			authidentity.ProviderSubjectEQ(providerSubject),
-		).
-		Only(ctx)
+	identity, err := GetAuthIdentityByProviderSubject(
+		ctx,
+		clientFromContext(ctx, s.entClient),
+		providerType,
+		providerKey,
+		NewAuthIdentitySubjectMatch(providerType, providerSubject),
+	)
 	if err != nil || identity == nil {
 		return ""
 	}
@@ -318,7 +319,6 @@ func (s *AuthService) lookupOAuthIdentityBoundEmail(ctx context.Context, provide
 
 func (s *AuthService) ensureEmailOAuthIdentity(ctx context.Context, userID int64, input EmailOAuthIdentityInput) error {
 	metadata := map[string]any{
-		"email":          strings.TrimSpace(strings.ToLower(input.Email)),
 		"email_verified": input.EmailVerified,
 	}
 	for key, value := range input.UpstreamMetadata {
@@ -337,31 +337,34 @@ func (s *AuthService) ensureEmailOAuthIdentity(ctx context.Context, userID int64
 	providerType := normalizeOAuthSignupSource(input.ProviderType)
 	providerKey := strings.TrimSpace(input.ProviderKey)
 	providerSubject := strings.TrimSpace(input.ProviderSubject)
-	identity, err := s.entClient.AuthIdentity.Query().
-		Where(
-			authidentity.ProviderTypeEQ(providerType),
-			authidentity.ProviderKeyEQ(providerKey),
-			AuthIdentitySubjectLookupPredicate(providerType, providerSubject),
-		).
-		Only(ctx)
-	if err != nil && !dbent.IsNotFound(err) {
+	exec := clientFromContext(ctx, s.entClient)
+	identity, err := GetAuthIdentityByProviderSubject(
+		ctx,
+		exec,
+		providerType,
+		providerKey,
+		NewAuthIdentitySubjectMatch(providerType, providerSubject),
+	)
+	if err != nil && !IsAuthIdentitySQLNotFound(err) {
 		return infraerrors.InternalServer("AUTH_IDENTITY_LOOKUP_FAILED", "failed to inspect auth identity ownership").WithCause(err)
 	}
 	if identity != nil {
 		if identity.UserID != userID {
 			return infraerrors.Conflict("AUTH_IDENTITY_OWNERSHIP_CONFLICT", "auth identity already belongs to another user")
 		}
-		_, err = s.entClient.AuthIdentity.UpdateOneID(identity.ID).
-			SetMetadata(SanitizeAuthIdentityMetadata(metadata)).
-			Save(ctx)
+		_, err = UpdateAuthIdentity(ctx, exec, identity.ID, AuthIdentityUpdate{
+			SetMetadata: true,
+			Metadata:    SanitizeAuthIdentityMetadata(metadata),
+		})
 		return err
 	}
-	create := s.entClient.AuthIdentity.Create().
-		SetUserID(userID).
-		SetProviderType(providerType).
-		SetProviderKey(providerKey).
-		SetMetadata(SanitizeAuthIdentityMetadata(metadata))
-	create = ApplyAuthIdentitySubjectCreate(create, providerType, providerSubject)
-	_, err = create.Save(ctx)
+	record := &AuthIdentity{
+		UserID:       userID,
+		ProviderType: providerType,
+		ProviderKey:  providerKey,
+		Metadata:     SanitizeAuthIdentityMetadata(metadata),
+	}
+	ApplyAuthIdentitySubject(record, providerType, providerSubject)
+	_, err = CreateAuthIdentity(ctx, exec, record)
 	return err
 }

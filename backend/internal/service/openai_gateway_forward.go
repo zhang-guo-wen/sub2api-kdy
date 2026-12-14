@@ -25,6 +25,27 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if shouldPreemptivelyConvertInboundResponsesToChat(account) {
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	}
+	if account.IsOpenAI() {
+		requested := gjson.GetBytes(body, "model").String()
+		compact := isOpenAIResponsesCompactPath(c) && !shouldPreemptivelyConvertInboundResponsesToChat(account)
+		model := resolveOpenAIAccountUpstreamModelForRequest(account, requested, compact)
+		if compact {
+			if fallback := s.resolveOpenAICompactFallbackModel(account, requested); fallback != "" {
+				model = fallback
+			}
+		}
+		normalized, err := normalizeGPT63ResponsesRequest(body, model)
+		if err != nil {
+			if StopOpenAICompactSSEKeepaliveCommitted(c) || (c.Writer != nil && c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
+				MarkResponseCommitted(c)
+				writeOpenAICompactSSEFailureMessage(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			} else {
+				writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			}
+			return nil, err
+		}
+		body = normalized
+	}
 	filteredBody, filterErr := filterOpenAIResponsesNoneReasoningEffortForAccount(c, account, body)
 	if filterErr != nil {
 		return nil, filterErr
@@ -62,7 +83,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	ctx, releaseForwardSvc := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 		if inForwardHTTPStream && !hasEstimatedInputTokens && len(body) > 0 {
 			estimatedInputTokens, _ = estimateIncompleteResponsesInput(body)
-			requestedMaxOutputTokens = extractRequestedMaxOutputTokens(body)
+			requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolOpenAIResponses)
 			hasEstimatedInputTokens = true
 		}
 		clearForwardOwnedBodies()
@@ -298,16 +319,18 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, delegateBody)
 	}
 	if account.IsOpenAI() && (account.IsOpenAIApiKey() || account.IsOpenAIOAuthLike()) {
-		normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplayCtx(c, body)
-		if reasoningErr != nil {
-			return nil, fmt.Errorf("normalize OpenAI Responses reasoning content replay: %w", reasoningErr)
-		}
-		if reasoningChanged {
-			body = normalizedReasoningBody
-			originalBody = normalizedReasoningBody
-			requestView = newOpenAIRequestViewCtx(c, normalizedReasoningBody)
-			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
-			originalModel = reqModel
+		if accountResolvesToOfficialOpenAIEndpoint(account) {
+			normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplayCtx(c, body)
+			if reasoningErr != nil {
+				return nil, fmt.Errorf("normalize OpenAI Responses reasoning content replay: %w", reasoningErr)
+			}
+			if reasoningChanged {
+				body = normalizedReasoningBody
+				originalBody = normalizedReasoningBody
+				requestView = newOpenAIRequestViewCtx(c, normalizedReasoningBody)
+				reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
+				originalModel = reqModel
+			}
 		}
 		sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputItemIDsCtx(c, body)
 		if sanitizeErr != nil {
@@ -731,6 +754,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			markPatchDelete("max_completion_tokens")
 		}
 		for _, unsupportedField := range []string{"prompt_cache_retention", "safety_identifier", "prompt_cache_options"} {
+			if unsupportedField == "prompt_cache_options" && account.Platform == PlatformKimi {
+				// Kimi Responses API accepts prompt_cache_options (e.g. {"mode":"implicit","ttl":"1h"})
+				// to control prompt cache TTL and emit per-TTL Msh-Usage-Cache-Write-Tokens-* headers.
+				continue
+			}
 			if requestTop.Get(unsupportedField).Exists() {
 				markPatchDelete(unsupportedField)
 			}
@@ -1206,12 +1234,16 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	originalBody = nil
 	reqBody = nil
 
+	persistentReq := markOpenAIPersistentContext(c, body, firstNonEmpty(upstreamModel, billingModel, originalModel))
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(c, body, upstreamModel, billingModel, originalModel)
 	// 国产模型默认 effort 补充：此处 reqModel 已被 mapping 重写为 billingModel。
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, reqModel)
 	reasoningEffortValue := ""
 	if reasoningEffort != nil {
 		reasoningEffortValue = *reasoningEffort
+	}
+	if persistentReq && reasoningEffortValue == "" {
+		reasoningEffortValue = "persistent"
 	}
 	firstOutputTimeout := time.Duration(0)
 	if reqStream && account.Platform == PlatformOpenAI {
@@ -1506,12 +1538,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		var imageOutputSizes []string
 		nonBillableUpstreamError := false
 		clientDisconnect := false
+		incompleteStream := false
 		buildForwardResult := func() *OpenAIForwardResult {
 			if usage == nil {
 				usage = &OpenAIUsage{}
 			}
 			forwardResult := &OpenAIForwardResult{
 				RequestID:                     resp.Header.Get("x-request-id"),
+				UpstreamHeaders:               resp.Header,
 				ResponseID:                    responseID,
 				Usage:                         *usage,
 				Model:                         originalModel,
@@ -1528,7 +1562,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				Duration:                      time.Since(startTime),
 				FirstTokenMs:                  firstTokenMs,
 				ClientDisconnect:              clientDisconnect,
+				IncompleteStream:              incompleteStream,
 				NonBillableUpstreamError:      nonBillableUpstreamError,
+				PolicyRefusalBilled:           usage != nil && usage.Refusal,
 			}
 			if imageCount > 0 {
 				forwardResult.ImageCount = imageCount
@@ -1545,6 +1581,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return forwardResult
 		}
+		var deliveryErr error
 		if reqStream {
 			streamCtx := ctx
 			if isExplicitOpenAICompactContext(c) && !compactModelFallbackRetried {
@@ -1562,8 +1599,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				searchCount = streamResult.searchCount
 				nonBillableUpstreamError = streamResult.nonBillableUpstreamError
 				clientDisconnect = streamResult.clientDisconnect
+				incompleteStream = streamResult.incompleteStream
 			}
-			if err != nil {
+			if errors.Is(err, errInvalidResponsesDelta) {
+				// A non-nil result triggers billing even on delivery failure.
+				if streamResult == nil || !openAIUsageHasTokens(streamResult.usage) {
+					return nil, err
+				}
+				deliveryErr = err
+			} else if err != nil {
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
@@ -1617,22 +1661,31 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				// output: bill an estimate instead of dropping the output for free.
 				reqMaxOut := requestedMaxOutputTokens
 				if reqMaxOut <= 0 && len(body) > 0 {
-					reqMaxOut = extractRequestedMaxOutputTokens(body)
+					reqMaxOut = extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolOpenAIResponses)
 				}
 				outputCap := resolveIncompleteOutputTokenCap(reqMaxOut, resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
 				applyIncompleteOpenAIStreamUsageWithCap(account, streamResult, body, estimatedInputTokens, hasEstimatedInputTokens, outputCap, upstreamModel, err)
 				return preserveOpenAIStreamingResultOnError(buildForwardResult(), err)
 			}
+			if deliveryErr == nil && !nonBillableUpstreamError && usage != nil {
+				reqMaxOut := requestedMaxOutputTokens
+				if reqMaxOut <= 0 && len(body) > 0 {
+					reqMaxOut = extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolOpenAIResponses)
+				}
+				outputCap := resolveIncompleteOutputTokenCap(reqMaxOut, resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
+				fillDeliveredOpenAIOutputAndZeroInputUsage(usage, 0, body, estimatedInputTokens, hasEstimatedInputTokens, outputCap, incompleteProtocolOpenAIResponses, upstreamModel, originalModel)
+			}
 		} else {
 			nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
 			if err != nil {
 				if nonStreamResult != nil && (nonStreamResult.balanceAborted || isBalanceHoldTopUpError(err)) {
+					incompleteStream = true
 					usage = nonStreamResult.usage
 					if usage == nil {
 						usage = &OpenAIUsage{}
 					}
-					outputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokens(body), resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
-					fillIncompleteStreamUsageWithCap(usage, nonStreamResult.incompleteOutputTokens, body, 0, false, outputCap, false)
+					outputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolOpenAIResponses), resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
+					fillIncompleteStreamUsageWithCapForProtocol(usage, nonStreamResult.incompleteOutputTokens, body, 0, false, outputCap, false, incompleteProtocolOpenAIResponses, upstreamModel, originalModel)
 					return buildForwardResult(), err
 				}
 				if nonStreamResult != nil && errors.Is(err, errOpenAIUpstreamWaitLimit) {
@@ -1650,7 +1703,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						partialHasFinalOutput = nonStreamResult.hasFinalOutput
 					}
 					return newClientGoneOpenAIForwardResultWithPartial(
-						c, account, body, originalModel, billingModel, upstreamModel, reasoningEffort, reqStream, startTime, partialUsage, partialOutputTokens, partialHasFinalOutput,
+						c, account, body, originalModel, billingModel, upstreamModel, reasoningEffort, reqStream, startTime, partialUsage, partialOutputTokens, partialHasFinalOutput, resp.Header,
 					), clientErr
 				}
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
@@ -1680,8 +1733,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			imageOutputSizes = nonStreamResult.imageOutputSizes
 			searchCount = nonStreamResult.searchCount
 			nonBillableUpstreamError = nonStreamResult.nonBillableUpstreamError
+			if deliveryErr == nil && !nonBillableUpstreamError && usage != nil {
+				outputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolOpenAIResponses), resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
+				fillDeliveredOpenAIOutputAndZeroInputUsage(usage, 0, body, estimatedInputTokens, hasEstimatedInputTokens, outputCap, incompleteProtocolOpenAIResponses, upstreamModel, originalModel)
+			}
 		}
-		s.bindHTTPResponseAccount(ctx, c, account, responseID)
+		if deliveryErr == nil {
+			s.bindHTTPResponseAccount(ctx, c, account, responseID)
+		}
 
 		// Extract and save Codex usage snapshot from response headers (for OAuth accounts).
 		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
@@ -1693,7 +1752,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			notifyOpenAIAutoReset(*account.ParentAccountID)
 		}
 
-		return buildForwardResult(), nil
+		return buildForwardResult(), deliveryErr
 	}
 }
 
@@ -1878,6 +1937,8 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 			body = normalized
 		}
 	}
+
+	body = applyOutboundMaxOutputTokensCap(ctx, c, s.settingService, s.billingService, account, body, incompleteProtocolOpenAIResponses)
 
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {

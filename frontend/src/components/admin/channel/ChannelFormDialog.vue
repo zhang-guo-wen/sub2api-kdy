@@ -50,12 +50,60 @@
             <Select v-model="form.status" :options="statusEditOptions" />
           </UFormField>
 
-          <UCheckbox
-            v-model="form.restrict_models"
-            :label="t('admin.channels.form.restrictModels', 'Restrict Models')"
-            :description="t('admin.channels.form.restrictModelsHint', 'When enabled, only models in the pricing list are allowed. Others will be rejected.')"
-            :ui="{ description: 'text-xs' }"
-          />
+          <div class="space-y-2.5">
+            <UCheckbox
+              v-model="form.restrict_models"
+              data-testid="channel-restrict-models-checkbox"
+              :label="t('admin.channels.form.restrictModels', 'Restrict Models')"
+              :description="t('admin.channels.form.restrictModelsHint', 'When enabled, only models in the pricing list are allowed. Others will be rejected.')"
+              :ui="{ description: 'text-xs' }"
+            />
+
+            <div
+              v-if="showRestrictModelsWarning"
+              data-testid="channel-restrict-models-warning"
+              class="flex flex-col gap-2 rounded-xl border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs text-default sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="flex min-w-0 items-start gap-2">
+                <UIcon name="i-lucide-triangle-alert" class="mt-0.5 size-4 shrink-0 text-warning" />
+                <p class="leading-relaxed">
+                  {{ restrictModelsWarningMessage }}
+                </p>
+              </div>
+              <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                <UButton
+                  v-if="restrictEmptyBlockedSections.length > 0"
+                  size="xs"
+                  color="warning"
+                  variant="subtle"
+                  class="rounded-xl"
+                  data-testid="channel-goto-empty-pricing-tab-btn"
+                  :label="t('admin.channels.form.gotoPlatformPricingAction')"
+                  @click="() => { activeTab = restrictEmptyBlockedSections[0].platform }"
+                />
+                <UButton
+                  size="xs"
+                  color="neutral"
+                  variant="outline"
+                  class="rounded-xl"
+                  data-testid="channel-disable-restrict-models-btn"
+                  :label="t('admin.channels.form.disableRestrictModelsAction')"
+                  @click="() => { form.restrict_models = false }"
+                />
+              </div>
+            </div>
+
+            <div
+              v-if="showRestrictModelsDomesticInfo"
+              data-testid="channel-restrict-models-domestic-info"
+              class="flex items-start gap-2 rounded-xl border border-primary/25 bg-primary/5 px-3.5 py-2.5 text-xs text-default"
+            >
+              <UIcon name="i-lucide-info" class="mt-0.5 size-4 shrink-0 text-primary" />
+              <p class="leading-relaxed">
+                {{ restrictModelsDomesticInfoMessage }}
+              </p>
+            </div>
+          </div>
 
           <UCheckbox
             v-if="allowPlatformFeatureToggles"
@@ -147,6 +195,24 @@
                 class="w-full"
                 data-testid="channel-domestic-cny-rate-input"
                 :placeholder="t('admin.channels.form.domesticCnyExchangeRatePlaceholder')"
+              />
+            </UFormField>
+          </div>
+
+          <!-- Auto-sync new models discovered in bound groups into channel pricing (opt-in) -->
+          <div
+            class="rounded-xl border border-default bg-elevated/40 p-4"
+            data-testid="channel-auto-sync-pricing-card"
+          >
+            <UFormField
+              :label="t('admin.channels.form.autoSyncGroupModelsPricing')"
+              :description="t('admin.channels.form.autoSyncGroupModelsPricingHint')"
+              orientation="horizontal"
+              :ui="toggleFieldUi"
+            >
+              <USwitch
+                v-model="form.auto_sync_group_models_pricing"
+                data-testid="channel-auto-sync-group-models-pricing-toggle"
               />
             </UFormField>
           </div>
@@ -299,6 +365,19 @@
               <h4 class="text-sm font-medium text-highlighted">{{ t('admin.channels.form.modelPricing', 'Model Pricing') }}</h4>
               <div class="flex flex-wrap items-center gap-1">
                 <UButton
+                  v-if="adapter.getDomesticPricingBatch"
+                  icon="i-lucide-sparkles"
+                  color="primary"
+                  variant="soft"
+                  size="xs"
+                  class="rounded-xl"
+                  data-testid="fill-domestic-cny-pricing-btn"
+                  :loading="fillingDomesticPricingSectionUids.has(section._uid)"
+                  :disabled="submitting || fillingDomesticPricingSectionUids.has(section._uid)"
+                  :label="fillingDomesticPricingSectionUids.has(section._uid) ? t('admin.channels.form.fillingDomesticOfficialPricing') : t('admin.channels.form.fillDomesticOfficialPricing')"
+                  @click="fillDomesticOfficialPricing(section._uid)"
+                />
+                <UButton
                   v-if="adapter.syncUpstreamTimePricing"
                   icon="i-lucide-clock"
                   color="neutral"
@@ -323,9 +402,138 @@
                 <UButton icon="i-lucide-plus" color="neutral" variant="ghost" size="xs" :label="t('common.add', 'Add')" @click="addPricingEntry(sIdx)" />
               </div>
             </div>
-            <p v-if="section.model_pricing.length === 0" class="text-xs text-muted">
-              {{ t('admin.channels.form.noPricingRules', 'No pricing rules yet. Click "Add" to create one.') }}
-            </p>
+            <div
+              v-if="section.model_pricing.length === 0"
+              data-testid="channel-pricing-empty-card"
+              class="space-y-2.5 rounded-xl border p-3.5 text-xs"
+              :class="
+                isSectionCoveredByDomesticDefault(section)
+                  ? 'border-primary/25 bg-primary/5'
+                  : form.restrict_models
+                    ? 'border-warning/40 bg-warning/10'
+                    : 'border-dashed border-default bg-elevated/30'
+              "
+            >
+              <template v-if="isSectionCoveredByDomesticDefault(section)">
+                <div class="flex items-start gap-2">
+                  <UIcon name="i-lucide-sparkles" class="mt-0.5 size-4 shrink-0 text-primary" />
+                  <div class="min-w-0 space-y-1">
+                    <p class="font-medium text-highlighted">
+                      {{ t('admin.channels.form.domesticDefaultPricingActiveTitle') }}
+                    </p>
+                    <p class="leading-relaxed text-muted">
+                      {{ t('admin.channels.form.domesticDefaultPricingActiveDesc') }}
+                    </p>
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-2 pl-6">
+                  <UButton
+                    v-if="adapter.getDomesticPricingBatch"
+                    icon="i-lucide-sparkles"
+                    color="primary"
+                    variant="soft"
+                    size="xs"
+                    class="rounded-xl"
+                    data-testid="empty-fill-domestic-pricing-btn"
+                    :loading="fillingDomesticPricingSectionUids.has(section._uid)"
+                    :disabled="submitting || section.group_ids.length === 0 || fillingDomesticPricingSectionUids.has(section._uid)"
+                    :label="fillingDomesticPricingSectionUids.has(section._uid) ? t('admin.channels.form.fillingDomesticOfficialPricing') : t('admin.channels.form.fillDomesticOfficialPricing')"
+                    @click="() => fillDomesticOfficialPricing(section._uid)"
+                  />
+                  <UButton
+                    icon="i-lucide-plus"
+                    color="neutral"
+                    variant="outline"
+                    size="xs"
+                    class="rounded-xl"
+                    :label="t('admin.channels.form.addPricingRule')"
+                    @click="() => addPricingEntry(sIdx)"
+                  />
+                  <span v-if="adapter.getDomesticPricingBatch && section.group_ids.length === 0" class="text-muted">
+                    {{ t('admin.channels.form.selectGroupFirstHint') }}
+                  </span>
+                </div>
+              </template>
+
+              <template v-else-if="form.restrict_models">
+                <div class="flex items-start gap-2">
+                  <UIcon name="i-lucide-triangle-alert" class="mt-0.5 size-4 shrink-0 text-warning" />
+                  <div class="min-w-0 space-y-1">
+                    <p class="font-medium text-highlighted">
+                      {{ t('admin.channels.form.restrictEmptyPricingCardTitle') }}
+                    </p>
+                    <p class="leading-relaxed text-muted">
+                      {{ t('admin.channels.form.restrictEmptyPricingCardDesc') }}
+                    </p>
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-2 pl-6">
+                  <UButton
+                    v-if="adapter.getDomesticPricingBatch"
+                    icon="i-lucide-sparkles"
+                    color="primary"
+                    variant="soft"
+                    size="xs"
+                    class="rounded-xl"
+                    data-testid="empty-fill-domestic-pricing-btn"
+                    :loading="fillingDomesticPricingSectionUids.has(section._uid)"
+                    :disabled="submitting || section.group_ids.length === 0 || fillingDomesticPricingSectionUids.has(section._uid)"
+                    :label="fillingDomesticPricingSectionUids.has(section._uid) ? t('admin.channels.form.fillingDomesticOfficialPricing') : t('admin.channels.form.fillDomesticOfficialPricing')"
+                    @click="() => fillDomesticOfficialPricing(section._uid)"
+                  />
+                  <UButton
+                    icon="i-lucide-plus"
+                    color="neutral"
+                    variant="outline"
+                    size="xs"
+                    class="rounded-xl"
+                    :label="t('admin.channels.form.addPricingRule')"
+                    @click="() => addPricingEntry(sIdx)"
+                  />
+                  <UButton
+                    color="neutral"
+                    variant="ghost"
+                    size="xs"
+                    class="rounded-xl"
+                    data-testid="empty-disable-restrict-models-btn"
+                    :label="t('admin.channels.form.disableRestrictModelsAction')"
+                    @click="() => { form.restrict_models = false }"
+                  />
+                </div>
+              </template>
+
+              <template v-else>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <p class="text-muted">
+                    {{ t('admin.channels.form.noPricingRules', 'No pricing rules yet. Click "Add" to create one.') }}
+                  </p>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <UButton
+                      v-if="adapter.getDomesticPricingBatch && section.group_ids.length > 0"
+                      icon="i-lucide-sparkles"
+                      color="primary"
+                      variant="soft"
+                      size="xs"
+                      class="rounded-xl"
+                      data-testid="empty-fill-domestic-pricing-btn"
+                      :loading="fillingDomesticPricingSectionUids.has(section._uid)"
+                      :disabled="submitting || fillingDomesticPricingSectionUids.has(section._uid)"
+                      :label="fillingDomesticPricingSectionUids.has(section._uid) ? t('admin.channels.form.fillingDomesticOfficialPricing') : t('admin.channels.form.fillDomesticOfficialPricing')"
+                      @click="() => fillDomesticOfficialPricing(section._uid)"
+                    />
+                    <UButton
+                      icon="i-lucide-plus"
+                      color="neutral"
+                      variant="outline"
+                      size="xs"
+                      class="rounded-xl"
+                      :label="t('admin.channels.form.addPricingRule')"
+                      @click="() => addPricingEntry(sIdx)"
+                    />
+                  </div>
+                </div>
+              </template>
+            </div>
             <div v-else class="space-y-2">
               <PricingEntryCard
                 v-for="entry in section.model_pricing"
@@ -540,6 +748,7 @@ import type {
   ChannelModelPricing,
   ChannelTimePricing,
   CreateChannelRequest,
+  PricingCurrency,
   UpdateChannelRequest,
 } from '@/api/admin/channels'
 import type { GroupPlatform } from '@/types'
@@ -680,6 +889,7 @@ const form = reactive({
   domestic_default_pricing_enabled: false,
   domestic_cny_exchange_rate: '',
   domestic_official_peak_enabled: false,
+  auto_sync_group_models_pricing: false,
 })
 
 const domesticDefaultsTouched = ref(false)
@@ -696,6 +906,56 @@ const showDomesticExchangeRateInput = computed(() =>
 )
 
 const activePlatforms = computed(() => form.platforms.filter(s => s.enabled).map(s => s.platform))
+const enabledPlatformSections = computed(() => form.platforms.filter(s => s.enabled))
+
+function isSectionCoveredByDomesticDefault(section: PlatformSection): boolean {
+  return form.domestic_default_pricing_enabled && isDomesticChannelPlatform(section.platform)
+}
+
+const restrictEmptyBlockedSections = computed(() => {
+  if (!form.restrict_models) return []
+  return enabledPlatformSections.value.filter(
+    section => section.model_pricing.length === 0 && !isSectionCoveredByDomesticDefault(section),
+  )
+})
+
+const restrictEmptyDomesticFallbackSections = computed(() => {
+  if (!form.restrict_models || !form.domestic_default_pricing_enabled) return []
+  return enabledPlatformSections.value.filter(
+    section => section.model_pricing.length === 0 && isDomesticChannelPlatform(section.platform),
+  )
+})
+
+const hasAnyExplicitPricingRule = computed(() =>
+  enabledPlatformSections.value.some(section => section.model_pricing.length > 0),
+)
+
+const showRestrictModelsWarning = computed(() => {
+  if (!form.restrict_models) return false
+  if (!form.domestic_default_pricing_enabled && !hasAnyExplicitPricingRule.value) return true
+  return restrictEmptyBlockedSections.value.length > 0
+})
+
+const restrictModelsWarningMessage = computed(() => {
+  if (!form.domestic_default_pricing_enabled && !hasAnyExplicitPricingRule.value) {
+    return t('admin.channels.form.restrictModelsEmptyPricingWarning')
+  }
+  const platforms = restrictEmptyBlockedSections.value
+    .map(s => t('admin.groups.platforms.' + s.platform, s.platform))
+    .join(', ')
+  return t('admin.channels.form.restrictModelsEmptyPlatformWarning', { platforms })
+})
+
+const showRestrictModelsDomesticInfo = computed(() =>
+  form.restrict_models && restrictEmptyDomesticFallbackSections.value.length > 0,
+)
+
+const restrictModelsDomesticInfoMessage = computed(() => {
+  const platforms = restrictEmptyDomesticFallbackSections.value
+    .map(s => t('admin.groups.platforms.' + s.platform, s.platform))
+    .join(', ')
+  return t('admin.channels.form.restrictModelsDomesticFallbackHint', { platforms })
+})
 
 const dialogTabs = computed<(TabsItem & { platform?: GroupPlatform })[]>(() => [
   { label: t('admin.channels.form.basicSettings'), value: 'basic' },
@@ -816,9 +1076,16 @@ function addPricingEntry(sectionIdx: number) {
 
 const syncingSectionUids = reactive(new Set<string>())
 const syncingTimePricingSectionUids = reactive(new Set<string>())
+const fillingDomesticPricingSectionUids = reactive(new Set<string>())
+
+const UNICODE_DASH_RE = /[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g
+
+function normalizeModelNameDashes(model: string): string {
+  return model.trim().replace(UNICODE_DASH_RE, '-')
+}
 
 function normalizeTimePricingModelKey(model: string): string {
-  const lower = model.trim().toLowerCase()
+  const lower = normalizeModelNameDashes(model).toLowerCase()
   return lower.startsWith('claude-') ? lower.replace(/\./g, '-') : lower
 }
 
@@ -976,8 +1243,8 @@ async function syncUpstreamTimePricing(sectionUid: string) {
   const existingModels: string[] = []
   for (const entry of targetSection.model_pricing) {
     for (const m of entry.models) {
-      const trimmed = m.trim()
-      if (trimmed) existingModels.push(trimmed)
+      const normalized = normalizeModelNameDashes(m)
+      if (normalized) existingModels.push(normalized)
     }
   }
 
@@ -1024,18 +1291,29 @@ async function syncUpstreamTimePricing(sectionUid: string) {
     }
 
     const normalizedLookup = new Map<string, ChannelTimePricing>()
-    for (const [model, tp] of matchedEntries) {
-      const key = normalizeTimePricingModelKey(model)
-      if (key && !normalizedLookup.has(key)) {
-        normalizedLookup.set(key, tp)
-      }
-    }
+    const lookupSigs = new Map<string, string>()
     const unscheduledSet = new Set<string>(
       (result.unscheduled_models || []).map(m => normalizeTimePricingModelKey(m)).filter(Boolean),
     )
     const ambiguousSet = new Set<string>(
       (result.ambiguous_models || []).map(m => normalizeTimePricingModelKey(m)).filter(Boolean),
     )
+    for (const [model, tp] of matchedEntries) {
+      const key = normalizeTimePricingModelKey(model)
+      if (!key || ambiguousSet.has(key)) continue
+      const sig = canonicalTimePricingSignature(tp)
+      const prevSig = lookupSigs.get(key)
+      if (prevSig !== undefined) {
+        if (prevSig !== sig) {
+          ambiguousSet.add(key)
+          normalizedLookup.delete(key)
+          lookupSigs.delete(key)
+        }
+        continue
+      }
+      lookupSigs.set(key, sig)
+      normalizedLookup.set(key, tp)
+    }
 
     let updatedRuleCount = 0
     const nextEntries: PricingFormEntry[] = []
@@ -1118,6 +1396,160 @@ async function syncUpstreamTimePricing(sectionUid: string) {
   } finally {
     if (sessionToken === dialogSessionToken.value) {
       syncingTimePricingSectionUids.delete(sectionUid)
+    }
+  }
+}
+
+function escapeWildcardRegex(segment: string): string {
+  return segment.replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function isModelCoveredByPatterns(model: string, patterns: readonly string[]): boolean {
+  const normalizedModel = normalizeModelNameDashes(model).toLowerCase()
+  if (!normalizedModel) return true
+  for (const rawPattern of patterns) {
+    const pattern = normalizeModelNameDashes(rawPattern).toLowerCase()
+    if (!pattern) continue
+    if (pattern === normalizedModel) return true
+    if (pattern.includes('*')) {
+      const regexBody = pattern.split('*').map(escapeWildcardRegex).join('.*')
+      if (new RegExp(`^${regexBody}$`).test(normalizedModel)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+async function fillDomesticOfficialPricing(sectionUid: string) {
+  if (!props.adapter.getDomesticPricingBatch) return
+  const targetSection = form.platforms.find(s => s._uid === sectionUid)
+  if (!targetSection || !targetSection.enabled || fillingDomesticPricingSectionUids.has(sectionUid)) return
+  if (targetSection.group_ids.length === 0) {
+    appStore.showError(t('admin.channels.form.fillDomesticPricingNeedGroup'))
+    return
+  }
+
+  let customRate: number | undefined
+  if (form.domestic_cny_exchange_rate !== '' && form.domestic_cny_exchange_rate !== null) {
+    const parsedRate = Number(form.domestic_cny_exchange_rate)
+    if (!Number.isFinite(parsedRate) || parsedRate <= 0 || parsedRate > 1000) {
+      appStore.showError(t('admin.channels.form.invalidCnyExchangeRate'))
+      return
+    }
+    customRate = parsedRate
+  }
+
+  const sessionToken = dialogSessionToken.value
+  const platform = targetSection.platform
+  const groupIds = Array.from(new Set(targetSection.group_ids))
+  fillingDomesticPricingSectionUids.add(sectionUid)
+  try {
+    const result = await props.adapter.getDomesticPricingBatch({
+      group_ids: groupIds,
+      ...(customRate !== undefined ? { cny_exchange_rate: customRate } : {}),
+    })
+    if (sessionToken !== dialogSessionToken.value || !props.show) return
+    const currentSection = form.platforms.find(
+      s => s._uid === sectionUid && s.platform === platform && s.enabled,
+    )
+    if (!currentSection) return
+
+    const existingPatterns: string[] = []
+    for (const entry of currentSection.model_pricing) {
+      for (const m of entry.models) {
+        if (m.trim()) existingPatterns.push(m.trim())
+      }
+    }
+
+    const addedNormalized = new Set<string>()
+    let addedCount = 0
+    let skippedCount = 0
+    const batchEntries = Array.isArray(result.entries) ? result.entries : []
+    const currentPlatform = currentSection.platform.trim().toLowerCase()
+
+    for (const entry of batchEntries) {
+      const entryPlatform = typeof entry.platform === 'string' ? entry.platform.trim().toLowerCase() : ''
+      if (entryPlatform && entryPlatform !== currentPlatform) {
+        continue
+      }
+      const candidateModels =
+        Array.isArray(entry.models) && entry.models.length > 0
+          ? entry.models
+          : entry.source_model
+            ? [entry.source_model]
+            : []
+      const modelsToAdd: string[] = []
+      for (const rawModel of candidateModels) {
+        const modelName = String(rawModel || '').trim()
+        if (!modelName) continue
+        const normKey = normalizeModelNameDashes(modelName).toLowerCase()
+        if (addedNormalized.has(normKey) || isModelCoveredByPatterns(modelName, existingPatterns)) {
+          skippedCount++
+          continue
+        }
+        addedNormalized.add(normKey)
+        modelsToAdd.push(modelName)
+      }
+      if (modelsToAdd.length === 0) continue
+
+      const entryCurrency: PricingCurrency = entry.pricing_currency === 'CNY' ? 'CNY' : 'USD'
+      const entryRate =
+        entryCurrency === 'CNY' &&
+        typeof entry.cny_exchange_rate === 'number' &&
+        Number.isFinite(entry.cny_exchange_rate) &&
+        entry.cny_exchange_rate > 0
+          ? entry.cny_exchange_rate
+          : null
+
+      currentSection.model_pricing.push({
+        _uid: createDraftUid('pricing'),
+        models: modelsToAdd,
+        billing_mode: entry.billing_mode || 'token',
+        pricing_currency: entryCurrency,
+        cny_exchange_rate: entryRate,
+        input_price: perTokenToMTok(entry.input_price),
+        output_price: perTokenToMTok(entry.output_price),
+        cache_write_price: perTokenToMTok(entry.cache_write_price),
+        cache_write_1h_price: perTokenToMTok(entry.cache_write_1h_price),
+        cache_write_12h_price: perTokenToMTok(entry.cache_write_12h_price),
+        cache_read_price: perTokenToMTok(entry.cache_read_price),
+        fast_multiplier: entry.fast_multiplier ?? null,
+        flex_multiplier: entry.flex_multiplier ?? null,
+        ultrafast_multiplier: entry.ultrafast_multiplier ?? null,
+        max_reasoning_effort_multiplier: entry.max_reasoning_effort_multiplier ?? null,
+        image_input_price: perTokenToMTok(entry.image_input_price),
+        image_output_price: perTokenToMTok(entry.image_output_price),
+        per_request_price: entry.per_request_price ?? null,
+        intervals: apiIntervalsToForm(entry.intervals || []),
+        time_pricing: apiTimePricingToForm(entry.time_pricing),
+        video_pricing: apiVideoPricingToForm(entry.video_pricing),
+      })
+      addedCount += modelsToAdd.length
+    }
+
+    const unmatchedCount = Array.isArray(result.unmatched_models) ? result.unmatched_models.length : 0
+    if (addedCount === 0 && skippedCount === 0 && unmatchedCount === 0) {
+      appStore.showError(t('admin.channels.form.fillDomesticPricingEmpty'))
+      return
+    }
+    appStore.showSuccess(
+      t('admin.channels.form.fillDomesticPricingSummary', {
+        added: addedCount,
+        skipped: skippedCount,
+        unmatched: unmatchedCount,
+      }),
+    )
+  } catch (error) {
+    if (sessionToken !== dialogSessionToken.value || !props.show) return
+    const currentSection = form.platforms.find(
+      s => s._uid === sectionUid && s.platform === platform && s.enabled,
+    )
+    if (!currentSection) return
+    appStore.showError(formatAdapterError(error, t('admin.channels.form.fillDomesticPricingError')))
+  } finally {
+    if (sessionToken === dialogSessionToken.value) {
+      fillingDomesticPricingSectionUids.delete(sectionUid)
     }
   }
 }
@@ -1590,6 +2022,8 @@ function formToAPI(): {
     delete featuresConfig.expose_response_model
   }
 
+  featuresConfig.auto_sync_group_models_pricing = !!form.auto_sync_group_models_pricing
+
   return { group_ids: uniqueGroupIds, model_pricing, model_mapping, features_config: featuresConfig }
 }
 
@@ -1698,11 +2132,27 @@ function distributeRulesToPlatforms(apiRules: AccountStatsPricingRule[]) {
     const section = form.platforms.find(s => s.platform === targetPlatform)
     if (!section) continue
 
+    // Preserve all valid positive group_ids (even if options lag or haven't hydrated yet)
+    // and only strip invalid/non-positive or duplicate values; deleted bindings are filtered server-side.
+    const ruleGroupIds = Array.from(
+      new Set(
+        (apiRule.group_ids || [])
+          .map(Number)
+          .filter((gid) => Number.isInteger(gid) && gid > 0),
+      ),
+    )
+
     const formRule: FormPricingRule = {
       _uid: createDraftUid('rule'),
       name: apiRule.name || '',
-      group_ids: [...(apiRule.group_ids || [])],
-      account_ids: [...(apiRule.account_ids || [])],
+      group_ids: ruleGroupIds,
+      account_ids: Array.from(
+        new Set(
+          (apiRule.account_ids || [])
+            .map(Number)
+            .filter((aid) => Number.isInteger(aid) && aid > 0),
+        ),
+      ),
       pricing: (apiRule.pricing || []).map(p => ({
         _uid: createDraftUid('pricing'),
         models: [...(p.models || [])],
@@ -1756,6 +2206,7 @@ function resetForm() {
   dialogSessionToken.value++
   syncingSectionUids.clear()
   syncingTimePricingSectionUids.clear()
+  fillingDomesticPricingSectionUids.clear()
   form.name = ''
   form.description = ''
   form.status = 'active'
@@ -1767,6 +2218,7 @@ function resetForm() {
   form.domestic_default_pricing_enabled = false
   form.domestic_cny_exchange_rate = ''
   form.domestic_official_peak_enabled = false
+  form.auto_sync_group_models_pricing = false
   domesticDefaultsTouched.value = false
   activeTab.value = 'basic'
   ruleAccountSearchRunner.clearAll()
@@ -1788,6 +2240,7 @@ async function initFormFromChannel(channel: Channel | null) {
   form.domestic_default_pricing_enabled = channel.domestic_default_pricing_enabled === true
   form.domestic_cny_exchange_rate = channel.domestic_cny_exchange_rate != null ? String(channel.domestic_cny_exchange_rate) : ''
   form.domestic_official_peak_enabled = channel.domestic_official_peak_enabled === true
+  form.auto_sync_group_models_pricing = Boolean(channel.features_config?.auto_sync_group_models_pricing)
   domesticDefaultsTouched.value = true
   form.platforms = apiToForm(channel)
   if (allowAccountStatsRules.value) {
@@ -1852,7 +2305,14 @@ function closeDialog() {
 }
 
 async function handleSubmit() {
-  if (submitting.value || props.readOnly || props.groupsLoading || !props.groupsReady || syncingTimePricingSectionUids.size > 0) return
+  if (
+    submitting.value ||
+    props.readOnly ||
+    props.groupsLoading ||
+    !props.groupsReady ||
+    syncingTimePricingSectionUids.size > 0 ||
+    fillingDomesticPricingSectionUids.size > 0
+  ) return
   if (!form.name.trim()) {
     activeTab.value = 'basic'
     appStore.showError(t('admin.channels.nameRequired', 'Please enter a channel name'))
@@ -1879,6 +2339,17 @@ async function handleSubmit() {
         return
       }
     }
+  }
+
+  if (
+    form.restrict_models &&
+    form.status !== 'disabled' &&
+    !form.domestic_default_pricing_enabled &&
+    !hasAnyExplicitPricingRule.value
+  ) {
+    appStore.showError(t('admin.channels.form.restrictModelsEmptyPricingError'))
+    activeTab.value = enabledPlatformSections.value[0]?.platform ?? 'basic'
+    return
   }
 
   for (const section of form.platforms.filter(s => s.enabled)) {

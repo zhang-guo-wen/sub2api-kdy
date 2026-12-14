@@ -1047,24 +1047,24 @@ func TestResponsesSSEObserver_NoEnvelopeOvercountOrFalseCompletedAbort(t *testin
 	// With semantic delta counting, total observed bytes == 2000 bytes (~500 tokens).
 	buildStream := func() string {
 		var sb strings.Builder
-		sb.WriteString("event: response.created\n")
-		sb.WriteString(`data: {"type":"response.created","response":{"id":"resp_500","status":"in_progress","model":"gpt-5.1"}}` + "\n\n")
+		_, _ = sb.WriteString("event: response.created\n")
+		_, _ = sb.WriteString(`data: {"type":"response.created","response":{"id":"resp_500","status":"in_progress","model":"gpt-5.1"}}` + "\n\n")
 		var full strings.Builder
 		for i := 0; i < 500; i++ {
 			delta := "abcd" // 4 bytes (~1 token), 500 * 4 = 2000 bytes (~500 tokens)
-			full.WriteString(delta)
-			sb.WriteString("event: response.output_text.delta\n")
-			sb.WriteString(fmt.Sprintf(`data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":%q,"sequence_number":%d}`+"\n\n", delta, i+1))
+			_, _ = full.WriteString(delta)
+			_, _ = sb.WriteString("event: response.output_text.delta\n")
+			_, _ = fmt.Fprintf(&sb, `data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":%q,"sequence_number":%d}`+"\n\n", delta, i+1)
 		}
 		fullText := full.String()
-		sb.WriteString("event: response.output_text.done\n")
-		sb.WriteString(fmt.Sprintf(`data: {"type":"response.output_text.done","text":%q}`+"\n\n", fullText))
-		sb.WriteString("event: response.content_part.done\n")
-		sb.WriteString(fmt.Sprintf(`data: {"type":"response.content_part.done","part":{"type":"output_text","text":%q}}`+"\n\n", fullText))
-		sb.WriteString("event: response.output_item.done\n")
-		sb.WriteString(fmt.Sprintf(`data: {"type":"response.output_item.done","item":{"id":"msg_1","type":"message","content":[{"type":"output_text","text":%q}]}}`+"\n\n", fullText))
-		sb.WriteString("event: response.completed\n")
-		sb.WriteString(fmt.Sprintf(`data: {"type":"response.completed","response":{"id":"resp_500","status":"completed","model":"gpt-5.1","output":[{"type":"message","content":[{"type":"output_text","text":%q}]}],"usage":{"input_tokens":30,"output_tokens":500}}}`+"\n\n", fullText))
+		_, _ = sb.WriteString("event: response.output_text.done\n")
+		_, _ = fmt.Fprintf(&sb, `data: {"type":"response.output_text.done","text":%q}`+"\n\n", fullText)
+		_, _ = sb.WriteString("event: response.content_part.done\n")
+		_, _ = fmt.Fprintf(&sb, `data: {"type":"response.content_part.done","part":{"type":"output_text","text":%q}}`+"\n\n", fullText)
+		_, _ = sb.WriteString("event: response.output_item.done\n")
+		_, _ = fmt.Fprintf(&sb, `data: {"type":"response.output_item.done","item":{"id":"msg_1","type":"message","content":[{"type":"output_text","text":%q}]}}`+"\n\n", fullText)
+		_, _ = sb.WriteString("event: response.completed\n")
+		_, _ = fmt.Fprintf(&sb, `data: {"type":"response.completed","response":{"id":"resp_500","status":"completed","model":"gpt-5.1","output":[{"type":"message","content":[{"type":"output_text","text":%q}]}],"usage":{"input_tokens":30,"output_tokens":500}}}`+"\n\n", fullText)
 		return sb.String()
 	}
 
@@ -1292,13 +1292,13 @@ func TestIncompleteUsage_PreservesFinalOutputWhileRaisingProvisional(t *testing.
 
 	t.Run("gemini_preserves_authoritative_final_usage_and_raises_provisional", func(t *testing.T) {
 		finalUsage := &ClaudeUsage{InputTokens: 40, OutputTokens: 12}
-		filledOut, _, _, filledIn := fillIncompleteGeminiUsageWithCap(finalUsage, 180, reqBody, 0, false, 0, true)
+		filledOut, _, _, filledIn := fillIncompleteGeminiUsageWithCapForProtocol(finalUsage, 180, reqBody, 0, false, 0, true, incompleteProtocolGemini)
 		require.Zero(t, filledOut, "authoritative final output must never be overwritten by meter estimate")
 		require.Zero(t, filledIn)
 		require.Equal(t, 12, finalUsage.OutputTokens)
 
 		provisionalUsage := &ClaudeUsage{InputTokens: 40, OutputTokens: 1}
-		filledOut, _, _, _ = fillIncompleteGeminiUsageWithCap(provisionalUsage, 180, reqBody, 0, false, 0, false)
+		filledOut, _, _, _ = fillIncompleteGeminiUsageWithCapForProtocol(provisionalUsage, 180, reqBody, 0, false, 0, false, incompleteProtocolGemini)
 		require.Equal(t, 180, filledOut, "provisional output_tokens=1 must be raised to delivered meter estimate")
 		require.Equal(t, 180, provisionalUsage.OutputTokens)
 	})

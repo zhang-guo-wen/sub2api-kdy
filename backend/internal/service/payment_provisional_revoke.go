@@ -136,9 +136,10 @@ func (s *PaymentService) RevokeProvisionalDepositCredit(ctx context.Context, in 
 	//    what fulfillment added to the balance, even if the chain re-priced the
 	//    deposit or the multiplier changed afterwards.
 	var depositID sql.NullInt64
-	var orderID, userID sql.NullInt64
+	var orderID, userID, orderSubsiteID sql.NullInt64
 	var amount sql.NullFloat64
-	infoRows, err := client.QueryContext(txCtx, `SELECT d.id, d.order_id, o.user_id, o.amount
+	var orderCreatedAt sql.NullTime
+	infoRows, err := client.QueryContext(txCtx, `SELECT d.id, d.order_id, o.user_id, o.amount, o.subsite_id, o.created_at
 		  FROM deposit_transactions d
 		  LEFT JOIN payment_orders o ON o.id = d.order_id
 		 WHERE d.chain = $1 AND d.tx_hash = $2 AND d.log_index = $3`,
@@ -147,7 +148,7 @@ func (s *PaymentService) RevokeProvisionalDepositCredit(ctx context.Context, in 
 		return nil, fmt.Errorf("provisional revocation: read credited order: %w", err)
 	}
 	if infoRows.Next() {
-		err = infoRows.Scan(&depositID, &orderID, &userID, &amount)
+		err = infoRows.Scan(&depositID, &orderID, &userID, &amount, &orderSubsiteID, &orderCreatedAt)
 	}
 	if scanErr := infoRows.Err(); err == nil {
 		err = scanErr
@@ -222,20 +223,38 @@ func (s *PaymentService) RevokeProvisionalDepositCredit(ctx context.Context, in 
 	//    chain deposit for audit. Only write it when the deduction actually
 	//    happened (deleted users have no balance to explain).
 	if deducted > 0 {
-		now := time.Now()
-		ledger, err := tx.RedeemCode.Create().
-			SetType(RedeemTypeCryptoRevoke).
-			SetValue(-amount.Float64).
-			SetStatus(StatusUsed).
-			SetUsedBy(userID.Int64).
-			SetUsedAt(now).
-			SetNotes(provisionalRevokeLedgerNotes).
-			SetSourceRef(provisionalRevokeSourceRef(depositID.Int64, chain, txHash, in.LogIndex)).
-			Save(txCtx)
+		now := time.Now().UTC()
+		ledgerRows, err := tx.QueryContext(
+			txCtx,
+			`INSERT INTO redeem_codes (type, value, status, used_by, used_at, notes, source_ref, validity_days, created_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			 RETURNING id`,
+			RedeemTypeCryptoRevoke,
+			-amount.Float64,
+			StatusUsed,
+			userID.Int64,
+			now,
+			provisionalRevokeLedgerNotes,
+			provisionalRevokeSourceRef(depositID.Int64, chain, txHash, in.LogIndex),
+			30,
+			now,
+		)
 		if err != nil {
 			return nil, fmt.Errorf("provisional revocation: write balance ledger: %w", err)
 		}
-		result.LedgerID = ledger.ID
+		var ledgerID int64
+		if ledgerRows.Next() {
+			err = ledgerRows.Scan(&ledgerID)
+		} else if err = ledgerRows.Err(); err == nil {
+			err = sql.ErrNoRows
+		}
+		if closeErr := ledgerRows.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return nil, fmt.Errorf("provisional revocation: write balance ledger: %w", err)
+		}
+		result.LedgerID = ledgerID
 	}
 
 	// 5. Audit trail next to the original recharge order.
@@ -253,12 +272,12 @@ func (s *PaymentService) RevokeProvisionalDepositCredit(ctx context.Context, in 
 	if err != nil {
 		return nil, fmt.Errorf("provisional revocation: encode audit detail: %w", err)
 	}
-	if _, err := tx.PaymentAuditLog.Create().
-		SetOrderID(strconv.FormatInt(orderID.Int64, 10)).
-		SetAction(auditDepositProvisionalRevoked).
-		SetOperator("system").
-		SetDetail(string(detail)).
-		Save(txCtx); err != nil {
+	if _, err := CreatePaymentAuditLog(txCtx, tx, &PaymentAuditLog{
+		OrderID:  strconv.FormatInt(orderID.Int64, 10),
+		Action:   auditDepositProvisionalRevoked,
+		Operator: "system",
+		Detail:   string(detail),
+	}); err != nil {
 		return nil, fmt.Errorf("provisional revocation: write audit log: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -293,7 +312,16 @@ func (s *PaymentService) RevokeProvisionalDepositCredit(ctx context.Context, in 
 		s.reverseAffiliateRebateForProvisionalRevoke(ctx, orderID.Int64, chain, txHash, in.LogIndex)
 	}
 	if s.subsiteService != nil && orderID.Valid && orderID.Int64 > 0 && userID.Valid && userID.Int64 > 0 && amount.Valid && amount.Float64 > 0 {
-		s.reverseSubsiteCommissionForProvisionalRevoke(ctx, orderID.Int64, userID.Int64, amount.Float64, chain, txHash, in.LogIndex)
+		var subsiteIDPtr *int64
+		if orderSubsiteID.Valid && orderSubsiteID.Int64 > 0 {
+			sid := orderSubsiteID.Int64
+			subsiteIDPtr = &sid
+		}
+		createdAt := time.Now().Add(-30 * 24 * time.Hour)
+		if orderCreatedAt.Valid {
+			createdAt = orderCreatedAt.Time
+		}
+		s.reverseSubsiteCommissionForProvisionalRevoke(ctx, orderID.Int64, userID.Int64, subsiteIDPtr, createdAt, true, amount.Float64, chain, txHash, in.LogIndex)
 	}
 
 	return result, nil
@@ -348,19 +376,52 @@ func (s *PaymentService) reverseAffiliateRebateForProvisionalRevoke(ctx context.
 	}
 }
 
-func (s *PaymentService) reverseSubsiteCommissionForProvisionalRevoke(ctx context.Context, orderID, userID int64, amount float64, chain, txHash string, logIndex int) {
+func (s *PaymentService) reverseSubsiteCommissionForProvisionalRevoke(
+	ctx context.Context,
+	orderID, userID int64,
+	orderSubsiteID *int64,
+	orderCreatedAt time.Time,
+	orderMetaKnown bool,
+	amount float64,
+	chain, txHash string,
+	logIndex int,
+) {
 	if s == nil || s.subsiteService == nil || orderID <= 0 || userID <= 0 || amount <= 0 {
 		return
 	}
 	revCtx, cancel := detachPaymentMoneyContext(ctx, paymentMoneyContextTimeout)
 	defer cancel()
-	var orderSubsiteID *int64
-	orderCreatedAt := time.Now().Add(-30 * 24 * time.Hour)
-	if s.entClient != nil {
-		if order, err := s.entClient.PaymentOrder.Get(revCtx, orderID); err == nil && order != nil {
-			orderSubsiteID = order.SubsiteID
-			orderCreatedAt = order.CreatedAt
+	if !orderMetaKnown {
+		if s.entClient == nil {
+			lookupErr := errors.New("payment order lookup unavailable")
+			slog.Warn("[cryptopay] provisional revocation: subsite commission order lookup unavailable",
+				"order_id", orderID, "chain", chain, "tx", txHash, "log_index", logIndex, "error", lookupErr)
+			s.writeAuditLog(revCtx, orderID, "SUBSITE_COMMISSION_REVERSAL_FAILED", "system", map[string]any{
+				"source": "crypto_provisional_revoke",
+				"error":  psErrMsg(lookupErr),
+				"ratio":  1.0,
+			})
+			return
 		}
+		order, err := GetPaymentOrderByID(revCtx, s.entClient, orderID)
+		if err != nil || order == nil {
+			if err == nil {
+				err = errors.New("payment order not found")
+			}
+			slog.Warn("[cryptopay] provisional revocation: failed to load payment order for subsite commission reversal",
+				"order_id", orderID, "chain", chain, "tx", txHash, "log_index", logIndex, "error", err)
+			s.writeAuditLog(revCtx, orderID, "SUBSITE_COMMISSION_REVERSAL_FAILED", "system", map[string]any{
+				"source": "crypto_provisional_revoke",
+				"error":  psErrMsg(err),
+				"ratio":  1.0,
+			})
+			return
+		}
+		orderSubsiteID = order.SubsiteID
+		orderCreatedAt = order.CreatedAt
+	}
+	if orderCreatedAt.IsZero() {
+		orderCreatedAt = time.Now().Add(-30 * 24 * time.Hour)
 	}
 	refID := fmt.Sprintf("crypto_provisional_revoke:%d:%s:%s:%d", orderID, chain, txHash, logIndex)
 	reversed, err := s.subsiteService.ReverseCommissionForRefundOrder(

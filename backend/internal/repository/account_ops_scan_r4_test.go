@@ -3,6 +3,12 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"github.com/DATA-DOG/go-sqlmock"
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/stretchr/testify/require"
 	"io"
 	"net/http"
 	"strings"
@@ -10,15 +16,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
-	"github.com/DATA-DOG/go-sqlmock"
-	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/internal/config"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
-	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/stretchr/testify/require"
 )
 
 type r4ScanAccountRepo struct {
@@ -87,11 +84,11 @@ func (u *r4ScanHTTP) DoWithTLS(req *http.Request, proxy string, id int64, concur
 func TestR4RealProjectionScannerRefreshAndThreshold(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	t.Cleanup(func() { _ = client.Close() })
 	extra := `{"upstream_billing_provider":"sub2api","upstream_billing_user_id":7,"upstream_billing_probe_enabled":false,"upstream_billing_probe":{"status":"ok","upstream_kind":"sub2api"}}`
 	for i := 0; i < 3; i++ {
-		mock.ExpectQuery(`SELECT .*"accounts"\."status", "accounts"\."schedulable".*FROM "accounts"`).WillReturnRows(sqlmock.NewRows([]string{"id", "name", "platform", "type", "credentials", "extra", "session_window_end", "status", "schedulable", "proxy_id"}).AddRow(int64(9101), "synthetic-active", service.PlatformOpenAI, service.AccountTypeAPIKey, []byte(`{"api_key":"synthetic-r4-key","base_url":"https://example.invalid"}`), []byte(extra), nil, service.StatusActive, true, nil))
+		mock.ExpectQuery(`SELECT .*status, schedulable FROM accounts`).WillReturnRows(sqlmock.NewRows([]string{"id", "name", "platform", "type", "credentials", "credentials_cipher", "proxy_id", "extra", "session_window_end", "status", "schedulable"}).AddRow(int64(9101), "synthetic-active", service.PlatformOpenAI, service.AccountTypeAPIKey, []byte(`{"api_key":"synthetic-r4-key","base_url":"https://example.invalid"}`), nil, nil, []byte(extra), nil, service.StatusActive, true))
 	}
 	a := service.Account{ID: 9101, Name: "synthetic-active", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"api_key": "synthetic-r4-key", "base_url": "https://example.invalid"}}
 	require.NoError(t, json.Unmarshal([]byte(extra), &a.Extra))

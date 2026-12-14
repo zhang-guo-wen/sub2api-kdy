@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import AnnouncementBell from '../AnnouncementBell.vue'
 import { useAnnouncementStore } from '@/stores/announcements'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 import { bodyFindAll } from './overlay-helpers'
 
 const api = vi.hoisted(() => ({
@@ -103,7 +104,9 @@ describe('AnnouncementBell', () => {
     await rows[0].trigger('click')
     await flushPromises()
     expect(markAsRead).toHaveBeenCalledWith(1)
-    expect(document.body.querySelector('.markdown-body strong')?.textContent).toBe('Gateway')
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('.markdown-body strong')?.textContent).toBe('Gateway')
+    })
 
     // A read announcement opens without another request.
     markAsRead.mockClear()
@@ -128,7 +131,9 @@ describe('AnnouncementBell', () => {
     await flushPromises()
 
     expect(api.getById).toHaveBeenCalledWith(9)
-    expect(document.body.querySelector('.markdown-body strong')?.textContent).toBe('Full')
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('.markdown-body strong')?.textContent).toBe('Full')
+    })
   })
 
   it('keeps a failed detail visible instead of showing an empty body', async () => {
@@ -214,6 +219,9 @@ describe('AnnouncementBell', () => {
     await bodyFindAll('[data-test="announcement-row"]')[0].trigger('click')
     await flushPromises()
 
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('.markdown-body')).not.toBeNull()
+    })
     const body = document.body.querySelector('.markdown-body')
     expect(body?.querySelector('form')).toBeNull()
     expect(body?.querySelector('input')).toBeNull()
@@ -222,6 +230,36 @@ describe('AnnouncementBell', () => {
     expect(links[0]?.getAttribute('href')).toBe('https://partner.example.test/docs')
     expect(links[0]?.getAttribute('rel')).toBe('noopener noreferrer')
     expect(links[1]?.getAttribute('href')).toBeNull()
+  })
+
+  it('strips external tracking images on main host when logged-in user is tenant-isolated and subsite_id is stripped', async () => {
+    const appStore = useAppStore()
+    const authStore = useAuthStore()
+    appStore.cachedPublicSettings = { tenant_isolated: false } as any
+    authStore.user = { id: 77, role: 'user', tenant_isolated: true } as any
+    listResponse.value = [
+      {
+        id: 78,
+        // subsite_id intentionally omitted (stripped by white-label backend projection)
+        title: 'Tenant notice on main host',
+        content: '<p>Hello</p><img src="https://evil.example/beacon.png">',
+        notify_mode: 'silent',
+        read_at: '2026-10-31T12:00:00Z',
+        created_at: '2026-10-31T12:00:00Z',
+        updated_at: '2026-10-31T12:00:00Z',
+      },
+    ]
+    await open()
+
+    await bodyFindAll('[data-test="announcement-row"]')[0].trigger('click')
+    await flushPromises()
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('.markdown-body')).not.toBeNull()
+    })
+    const body = document.body.querySelector('.markdown-body')
+    expect(body?.textContent).toContain('Hello')
+    expect(body?.querySelector('img')).toBeNull()
   })
 
   it('reserves header trailing space for the close button with exactly one close trigger in slideover and detail modal', async () => {

@@ -190,13 +190,17 @@ type postUsageBillingParams struct {
 	IsSubscriptionBill       bool
 	NonBillableUpstreamError bool
 	AccountRateMultiplier    float64
-	APIKeyService            APIKeyQuotaUpdater
-	Platform                 string // 来自 APIKey 关联 Group 的平台标识
-	SubsiteHasFrozenRates    bool
-	SubsiteEffectiveRate     float64
-	SubsiteFloorRate         float64
-	SubsiteSpreadEligible    bool
-	SubsiteSnapshot          *SubsiteSelfOperatedSnapshot
+	// AccountQuotaTotalCost preserves the pre-waive upstream TotalCost for
+	// upstream account quota tracking when user-facing charges are waived on
+	// zero-output responses; when <= 0, falls back to Cost.TotalCost.
+	AccountQuotaTotalCost float64
+	APIKeyService         APIKeyQuotaUpdater
+	Platform              string // 来自 APIKey 关联 Group 的平台标识
+	SubsiteHasFrozenRates bool
+	SubsiteEffectiveRate  float64
+	SubsiteFloorRate      float64
+	SubsiteSpreadEligible bool
+	SubsiteSnapshot       *SubsiteSelfOperatedSnapshot
 	// DeductionKey identifies the committed billing request for balance-low
 	// notification dedup. It is set from the billing command so replays of the
 	// same deduction keep one notification key, while a later deduction that
@@ -245,8 +249,21 @@ func (p *postUsageBillingParams) shouldUpdateRateLimits() bool {
 	return p.Cost.ActualCost > 0 && p.APIKey.HasRateLimits() && p.APIKeyService != nil
 }
 
+func (p *postUsageBillingParams) accountQuotaBaseCost() float64 {
+	if p == nil || p.NonBillableUpstreamError {
+		return 0
+	}
+	if p.AccountQuotaTotalCost > 0 {
+		return p.AccountQuotaTotalCost
+	}
+	if p.Cost != nil && p.Cost.TotalCost > 0 {
+		return p.Cost.TotalCost
+	}
+	return 0
+}
+
 func (p *postUsageBillingParams) shouldUpdateAccountQuota() bool {
-	return p.Cost.TotalCost > 0 && p.Account.SupportsAccountQuota() && p.Account.HasAnyQuotaLimit()
+	return p.accountQuotaBaseCost() > 0 && p.Account != nil && p.Account.SupportsAccountQuota() && p.Account.HasAnyQuotaLimit()
 }
 
 // postUsageBilling is the legacy fallback billing path used when the unified
@@ -277,6 +294,8 @@ func postUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *bill
 				AllowPartialClamp: true,
 			}); err != nil {
 				slog.Error("deduct subsite bonus failed", "subsite_id", p.SubsiteSnapshot.SubsiteID, "user_id", p.User.ID, "error", err)
+			} else {
+				invalidateSubsiteBonusBalanceAfterMutation(billingCtx, deps, p.SubsiteSnapshot.SubsiteID, p.User.ID)
 			}
 		}
 	} else {
@@ -308,7 +327,7 @@ func postUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *bill
 	}
 
 	if p.shouldUpdateAccountQuota() {
-		accountCost := cost.TotalCost * p.AccountRateMultiplier
+		accountCost := p.accountQuotaBaseCost() * p.AccountRateMultiplier
 		if err := deps.accountRepo.IncrementQuotaUsed(billingCtx, p.Account.ID, accountCost); err != nil {
 			slog.Error("increment account quota used failed", "account_id", p.Account.ID, "cost", accountCost, "error", err)
 		}
@@ -341,17 +360,18 @@ func postUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *bill
 }
 
 func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string) string {
-	// Forced durable money-event IDs must win over client/local context IDs so
-	// standalone web_search / async video cannot collapse under a reused client id.
+	// Forced durable money-event IDs must win over local context IDs so
+	// standalone web_search / async video cannot collapse under a shared id.
 	if requestID := strings.TrimSpace(upstreamRequestID); requestID != "" {
 		if isForcedUsageBillingRequestID(requestID) {
 			return requestID
 		}
 	}
+	// Never use client-controlled X-Client-Request-Id as the billing dedup key:
+	// a client retrying after a $0 refusal or small request with the same header
+	// would collide with the prior fingerprint and drop billing for the real turn.
+	// usage_logs.client_request_id is still preserved by resolveUsageClientRequestID.
 	if ctx != nil {
-		if clientRequestID, _ := ctx.Value(ctxkey.ClientRequestID).(string); strings.TrimSpace(clientRequestID) != "" {
-			return "client:" + strings.TrimSpace(clientRequestID)
-		}
 		if requestID, _ := ctx.Value(ctxkey.RequestID).(string); strings.TrimSpace(requestID) != "" {
 			return "local:" + strings.TrimSpace(requestID)
 		}
@@ -482,9 +502,6 @@ func resolveUsageBillingPayloadFingerprint(ctx context.Context, requestPayloadHa
 		return payloadHash
 	}
 	if ctx != nil {
-		if clientRequestID, _ := ctx.Value(ctxkey.ClientRequestID).(string); strings.TrimSpace(clientRequestID) != "" {
-			return "client:" + strings.TrimSpace(clientRequestID)
-		}
 		if requestID, _ := ctx.Value(ctxkey.RequestID).(string); strings.TrimSpace(requestID) != "" {
 			return "local:" + strings.TrimSpace(requestID)
 		}
@@ -567,7 +584,7 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 		cmd.APIKeyRateLimitCost = p.Cost.ActualCost
 	}
 	if p.shouldUpdateAccountQuota() {
-		cmd.AccountQuotaCost = p.Cost.TotalCost * p.AccountRateMultiplier
+		cmd.AccountQuotaCost = p.accountQuotaBaseCost() * p.AccountRateMultiplier
 	}
 	if !p.NonBillableUpstreamError && cmd.TeamID != nil && *cmd.TeamID > 0 && usageLog != nil {
 		cmd.TeamUsageBucketDate = teamUsageBucketDate(usageLog.CreatedAt)
@@ -585,14 +602,7 @@ type usageBillingCoreOutcome struct {
 	syncBalanceForSubsiteSpread bool
 }
 
-func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog, p *postUsageBillingParams, deps *billingDeps, repo UsageBillingRepository) (applied bool, billingErr error) {
-	defer func() {
-		var account *Account
-		if p != nil {
-			account = p.Account
-		}
-		observeSmallUsage(ctx, usageLog, account, billingErr, applied)
-	}()
+func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog, p *postUsageBillingParams, deps *billingDeps, repo UsageBillingRepository) (bool, error) {
 	outcome, err := applyUsageBillingCore(ctx, nil, requestID, usageLog, p, deps, repo)
 	return outcome.applied, err
 }
@@ -681,8 +691,13 @@ func applyUsageBillingCore(ctx, applyBudgetCtx context.Context, requestID string
 	}()
 
 	if applyErr == nil && result != nil {
-		if result.Applied && IsSelfOperatedBonusOnly(p.SubsiteSnapshot) && usageLog != nil {
-			usageLog.SubsiteBonusDeducted = result.SubsiteBonusDeducted
+		if IsSelfOperatedBonusOnly(p.SubsiteSnapshot) && p.SubsiteSnapshot != nil && p.User != nil {
+			if result.Applied && usageLog != nil {
+				usageLog.SubsiteBonusDeducted = result.SubsiteBonusDeducted
+			}
+			if result.Applied || cmd.SubsiteBonusCost > 0 {
+				invalidateSubsiteBonusBalanceAfterMutation(ensurePostCommitCtx(), deps, p.SubsiteSnapshot.SubsiteID, p.User.ID)
+			}
 		}
 		evictExhaustedUsageAuthCaches(ensurePostCommitCtx(), p, result)
 	}
@@ -732,6 +747,19 @@ func applyUsageBillingCore(ctx, applyBudgetCtx context.Context, requestID string
 	}
 	outcome.applied = true
 	return outcome, nil
+}
+
+func invalidateSubsiteBonusBalanceAfterMutation(ctx context.Context, deps *billingDeps, subsiteID, userID int64) {
+	if deps == nil || subsiteID <= 0 || userID <= 0 {
+		return
+	}
+	if deps.billingCacheService != nil {
+		_ = deps.billingCacheService.InvalidateSubsiteBonusBalance(ctx, subsiteID, userID)
+		return
+	}
+	if deps.subsiteService != nil {
+		deps.subsiteService.InvalidateBonusBalanceCache(ctx, subsiteID, userID)
+	}
 }
 
 func evictExhaustedUsageAuthCaches(ctx context.Context, p *postUsageBillingParams, result *UsageBillingApplyResult) {
@@ -1135,10 +1163,10 @@ func shouldNotifyBalanceLow(p *postUsageBillingParams, deps *billingDeps, result
 }
 
 func shouldNotifyAccountQuota(p *postUsageBillingParams, deps *billingDeps) bool {
-	if p == nil || deps == nil || deps.balanceNotifyService == nil || p.Account == nil || p.Cost == nil {
+	if p == nil || deps == nil || deps.balanceNotifyService == nil || p.Account == nil {
 		return false
 	}
-	return p.Cost.TotalCost > 0 && p.Account.SupportsAccountQuota() && p.Account.HasAnyQuotaLimit()
+	return p.accountQuotaBaseCost() > 0 && p.Account.SupportsAccountQuota() && p.Account.HasAnyQuotaLimit()
 }
 
 func notifyBalanceLow(p *postUsageBillingParams, deps *billingDeps, result *UsageBillingApplyResult) {
@@ -1208,9 +1236,10 @@ func notifyAccountQuota(p *postUsageBillingParams, deps *billingDeps, result *Us
 			slog.Error("panic in notifyAccountQuota", "recover", r)
 		}
 	}()
-	if p.Cost.TotalCost <= 0 || p.Account == nil || !p.Account.SupportsAccountQuota() || !p.Account.HasAnyQuotaLimit() || deps.balanceNotifyService == nil {
+	baseCost := p.accountQuotaBaseCost()
+	if baseCost <= 0 || p.Account == nil || !p.Account.SupportsAccountQuota() || !p.Account.HasAnyQuotaLimit() || deps.balanceNotifyService == nil {
 		slog.Debug("notifyAccountQuota: skipped",
-			"total_cost", p.Cost.TotalCost,
+			"total_cost", baseCost,
 			"account_nil", p.Account == nil,
 			"supports_account_quota", p.Account != nil && p.Account.SupportsAccountQuota(),
 			"has_quota_limit", p.Account != nil && p.Account.HasAnyQuotaLimit(),
@@ -1218,7 +1247,7 @@ func notifyAccountQuota(p *postUsageBillingParams, deps *billingDeps, result *Us
 		)
 		return
 	}
-	accountCost := p.Cost.TotalCost * p.AccountRateMultiplier
+	accountCost := baseCost * p.AccountRateMultiplier
 	var quotaState *AccountQuotaState
 	if result != nil {
 		quotaState = result.QuotaState
@@ -1254,6 +1283,10 @@ func detachStreamUpstreamContext(ctx context.Context, stream bool) (context.Cont
 		return context.Background(), func() {}
 	}
 	if !stream {
+		// 非流式默认随客户端取消；入口显式开启后台等待时改为解绑，保留 API Key 租约取消语义并用专属上限。
+		if drain := NonStreamDisconnectDrainFromContext(ctx); drain != nil {
+			return drain.detachUpstreamContext(ctx)
+		}
 		return ctx, func() {}
 	}
 	return detachAPIKeyUpstreamContext(ctx)
@@ -1338,6 +1371,19 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 
 // RecordUsage 记录使用量并扣费（或更新订阅用量）
 func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInput) error {
+	if s != nil && input != nil {
+		fallbackModel := ""
+		outcome := RouteHealthOutcomeSuccess
+		if input.Result != nil {
+			fallbackModel = input.Result.Model
+			if input.Result.NonBillableUpstreamError || (input.Result.ClientDisconnect && input.Result.Usage.OutputTokens == 0) {
+				outcome = RouteHealthOutcomeNeutral
+			} else if input.Result.IncompleteStream && !input.Result.ClientDisconnect {
+				outcome = RouteHealthOutcomeFailure
+			}
+		}
+		settleRouteGroupOutcome(ctx, s.routeGroupHealthTracker(), input.APIKey, input.OriginalModel, fallbackModel, outcome)
+	}
 	return s.recordUsageCore(ctx, &recordUsageCoreInput{
 		Result:             input.Result,
 		APIKey:             input.APIKey,
@@ -1480,10 +1526,13 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	// Cache TTL Override: 确保计费时 token 分类与账号设置一致。
 	// 优先级：密钥 > 账号 > 全局（见 resolveCacheTTLUsageOverrideTarget）。
 	cacheTTLOverridden := false
+	effectiveCacheTTLHint := cacheCreationTTLHintForAPIKey(apiKey)
 	if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, apiKey, account); ok {
+		effectiveCacheTTLHint = overrideTarget
 		applyCacheTTLOverride(&result.Usage, overrideTarget)
 		cacheTTLOverridden = (result.Usage.CacheCreation5mTokens + result.Usage.CacheCreation1hTokens) > 0
 	}
+	reconcileClaudeIterationsCacheCreationTTL(&result.Usage, effectiveCacheTTLHint)
 
 	// 获取费率倍数（优先级：用户专属 > 分组默认 > 系统默认）
 	multiplier := 1.0
@@ -1524,6 +1573,10 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	}
 	baseMultiplier := multiplier
 	multiplier, imageMultiplier := computePeakAwareMultipliers(apiKey, baseMultiplier, pricingAt)
+	subsiteImageRes := resolveAPIKeyImageConfigWithSubsite(ctx, s.subsiteService, apiKey, user, apiKey.Group)
+	if subsiteImageRes.HasCustomImageRate {
+		imageMultiplier = subsiteImageRes.EffectiveImageRate
+	}
 	toolMultiplier := resolveToolRateMultiplier(apiKey, baseMultiplier)
 
 	// 确定计费模型
@@ -1607,10 +1660,12 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	// （余额 / 订阅 / key 额度 / 账号额度 / 账号统计成本全部照常），只在用量日志上打「Claude违规拒答」类型标记，
 	// 便于按用户、按类型查询。
 	claudeRefusal := result.Usage.Refusal
-	// Explicit upstream failures settle billing/preauthorization at zero and skip
-	// usage_logs / rollup writes so non-billable tokens do not pollute usage stats
-	// (issue #802). Diagnostics are emitted to structured logs and ops_error_logs.
-	nonBillableUpstreamError := result.NonBillableUpstreamError && result.ForcedBillingCost <= 0
+	zoSnap := resolveZeroOutputSnapshot(ctx)
+	// Explicit upstream failures (including HTTP >= 400 observed by capture) settle
+	// billing/preauthorization at zero and skip usage_logs / rollup writes so
+	// non-billable upstream errors never overcharge users even if IncompleteStream=true.
+	zoStatusMatchesAttempt := zoSnap != nil && (zoSnap.AccountID == 0 || zoSnap.AccountID == account.ID)
+	nonBillableUpstreamError := (result.NonBillableUpstreamError || (zoStatusMatchesAttempt && zoSnap.UpstreamStatus >= 400 && !result.PolicyRefusalBilled && !claudeRefusal)) && result.ForcedBillingCost <= 0
 	if nonBillableUpstreamError {
 		billingMode := string(BillingModeToken)
 		if cost != nil && strings.TrimSpace(cost.BillingMode) != "" {
@@ -1657,49 +1712,131 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 			usageLog.SubsiteBonusDeducted = 0
 		}
 	}
-	if claudeRefusal {
-		// 用量页「类型」列显示「Claude违规拒答」；Stream 标志保持真实值（入库时 legacy 字段沿用）。
-		usageLog.RequestType = RequestTypeClaudeRefusal
-	}
+	hasPromptTokens := result.Usage.InputTokens > 0 ||
+		result.Usage.CacheCreationInputTokens > 0 ||
+		result.Usage.CacheReadInputTokens > 0
+	hasNonTokenOutput := result.noOutputExpected ||
+		result.ImageCount > 0 ||
+		result.Usage.ImageOutputTokens > 0 ||
+		result.AudioUsage != nil ||
+		result.OCRPages > 0 ||
+		result.CacheStorageTokenHours > 0 ||
+		strings.HasPrefix(strings.TrimSpace(usageLog.RequestID), GeminiCachedContentUsageRequestIDPrefix) ||
+		((result.SearchCount > 0 || result.FetchCount > 0) && !hasPromptTokens) ||
+		isZeroOutputByDesignEndpoint(input.InboundEndpoint, input.UpstreamEndpoint)
+	// 落库前统一判定请求类型：Claude 违规拒答（type=6）优先级高于上游零输出（type=7）；
+	// 两者都保持真实 Stream 标志（入库时 legacy 字段沿用），计费逻辑完全不变。
+	usageLog.RequestType = resolveUsageLogRequestType(usageLogRequestTypeInput{
+		CurrentType:              usageLog.RequestType,
+		Stream:                   usageLog.Stream,
+		OpenAIWSMode:             usageLog.OpenAIWSMode,
+		ClaudeRefusal:            claudeRefusal,
+		PolicyRefusalBilled:      result.PolicyRefusalBilled,
+		ClientDisconnect:         result.ClientDisconnect,
+		NonBillableUpstreamError: nonBillableUpstreamError,
+		OutputTokens:             usageLog.OutputTokens,
+		UpstreamRequestID:        usageLogUpstreamRequestIDValue(usageLog.UpstreamRequestID),
+		HasNonTokenOutput:        hasNonTokenOutput,
+	})
 
 	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）。拒答和普通请求一样算。
+	preWaiveTotalCost := 0.0
+	if cost != nil {
+		preWaiveTotalCost = math.Max(cost.TotalCost-cacheStorageCost, 0)
+	}
 	if apiKey.GroupID != nil && !isCacheStorageOnlyResult(result) && !nonBillableUpstreamError {
 		applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
 			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
 			// Anthropic's input_tokens excludes cache_read and cache_creation (billed separately);
 			// OpenAI gateway uses actualInputTokens which also excludes cache_read for the same reason.
-			UsageTokens{
-				InputTokens:           result.Usage.InputTokens,
-				OutputTokens:          result.Usage.OutputTokens,
-				CacheCreationTokens:   result.Usage.CacheCreationInputTokens,
-				CacheCreation5mTokens: result.Usage.CacheCreation5mTokens,
-				CacheCreation1hTokens: result.Usage.CacheCreation1hTokens,
-				CacheReadTokens:       result.Usage.CacheReadInputTokens,
-				ImageOutputTokens:     result.Usage.ImageOutputTokens,
-				// An estimated cache read must be priced like the user's bill.
-				CacheReadEstimated: result.Usage.CacheReadEstimated,
-			},
-			cost.TotalCost-cacheStorageCost, pricingAt,
+			resolveClaudeUsageBillingTokens(result.Usage, effectiveCacheTTLHint),
+			preWaiveTotalCost, pricingAt,
 		)
 		addCacheStorageToAccountStatsCost(usageLog, cacheStorageCost)
+	}
+	if (claudeRefusal || result.PolicyRefusalBilled || usageLog.RequestType == RequestTypeClaudeRefusal) &&
+		usageLog.AccountStatsCost == nil && !nonBillableUpstreamError && preWaiveTotalCost > 0 {
+		v := preWaiveTotalCost
+		usageLog.AccountStatsCost = &v
 	}
 
 	subsiteFrozen := subsiteRes.Applied
 	subsiteEff := subsiteRes.EffectiveRate
 	subsiteFloor := subsiteRes.FloorRate
 	subsiteEligible := subsiteRes.EligibleForSpread
-	if result.ForcedBillingCost > 0 ||
-		(result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) && apiKey.Group != nil && apiKey.Group.ImageRateIndependent) ||
+	isPerImageCharge := result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken))
+	if result.ForcedBillingCost > 0 {
+		subsiteEligible = false
+	} else if isPerImageCharge && subsiteImageRes.HasCustomImageRate {
+		subsiteFrozen = true
+		subsiteEff = subsiteImageRes.EffectiveImageRate
+		subsiteFloor = subsiteImageRes.ImageFloorRate
+		subsiteEligible = subsiteImageRes.EligibleForSpread
+	} else if (isPerImageCharge && apiKey.Group != nil && apiKey.Group.ImageRateIndependent) ||
 		((result.OCRPages > 0 || result.SearchCount > 0 || result.FetchCount > 0) && apiKey.Group != nil && apiKey.Group.ToolRateIndependent) ||
 		(result.AudioUsage != nil && result.FixedToolBilling && isDeepSeekSpeechLabel(result.Model) && apiKey.Group != nil && apiKey.Group.ToolRateIndependent) {
 		subsiteEligible = false
 	}
 
+	accountQuotaTotalCost := 0.0
+	if !nonBillableUpstreamError && cost != nil {
+		accountQuotaTotalCost = cost.TotalCost
+	}
+	zoSettings := s.settingService.GetZeroOutputBillingSettings(ctx)
+	cancelGuard := s.settingService.ZeroOutputCancelGuard()
+	cancelGuardBlocked := false
+	if cancelGuard != nil && result.ClientDisconnect && usageLog.OutputTokens == 0 && !nonBillableUpstreamError {
+		cancelGuardBlocked, _, _ = cancelGuard.ShouldSkipNoneWaiver(ctx, user.ID, time.Now(), zoSettings)
+	}
+	zoDecision := evaluateZeroOutputBillingWaive(zeroOutputBillingWaiveInput{
+		UsageLog:                 usageLog,
+		Cost:                     cost,
+		Account:                  account,
+		Snapshot:                 zoSnap,
+		BillingSettings:          zoSettings,
+		CancelGuardBlocked:       cancelGuardBlocked,
+		ClientDisconnect:         result.ClientDisconnect,
+		IncompleteStream:         result.IncompleteStream,
+		ClaudeRefusal:            claudeRefusal,
+		PolicyRefusalBilled:      result.PolicyRefusalBilled,
+		NonBillableUpstreamError: nonBillableUpstreamError,
+		ForcedBillingCost:        result.ForcedBillingCost,
+		HasNonTokenOutput:        hasNonTokenOutput,
+		SearchCount:              result.SearchCount,
+		FetchCount:               result.FetchCount,
+		GeminiGroundingCharged:   result.geminiGroundingQueryCount > 0 && configuredGeminiGroundingPrice(apiKey) != nil,
+		AudioUsage:               result.AudioUsage,
+		OCRPages:                 result.OCRPages,
+		CacheStorageTokenHours:   result.CacheStorageTokenHours,
+	})
+	zeroOutputBillingWaived := zoDecision.WaiveUser
+	preWaiveDiagCost := 0.0
+	if zeroOutputBillingWaived {
+		preWaiveDiagCost = waiveZeroOutputUserBilling("service.gateway", account, user, usageLog, cost, preWaiveTotalCost, result.ClientDisconnect, zoDecision)
+		subsiteEligible = false
+		if zoDecision.ClearAccountStatsCost {
+			accountQuotaTotalCost = 0
+		}
+	}
+	if cancelGuard != nil && !nonBillableUpstreamError {
+		cancelGuard.ObserveRequest(ctx, user.ID, zeroOutputBillingWaived && result.ClientDisconnect, time.Now())
+	}
+	populateUsageLogDiagnosticMetadata(usageLogDiagMetadataInput{
+		UsageLog:            usageLog,
+		Snapshot:            zoSnap,
+		Account:             account,
+		Decision:            zoDecision,
+		ClientDisconnect:    result.ClientDisconnect,
+		IncompleteStream:    result.IncompleteStream,
+		TokensEstimated:     result.Usage.CacheReadEstimated || ((result.ClientDisconnect || result.IncompleteStream) && usageLog.InputTokens > 0 && (zoSnap == nil || (!zoSnap.HasRawUsage && len(zoSnap.RawUsageJSON) == 0))),
+		ClaudeRefusal:       claudeRefusal,
+		PolicyRefusalBilled: result.PolicyRefusalBilled,
+	})
+
 	if capturePreparedCachedContentCharge(ctx, usageLog, input, cost, accountRateMultiplier, isSubscriptionBilling, subsiteFrozen, subsiteEff, subsiteFloor, subsiteEligible, subsiteSnap) {
 		return nil
 	}
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
-		observeSmallUsage(ctx, usageLog, account, errSmallSimpleMode, false)
 		if !nonBillableUpstreamError {
 			writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
 			recordTeamUsageDailyBestEffort(ctx, s.teamUsageRecorder, usageLog)
@@ -1730,6 +1867,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		IsSubscriptionBill:       isSubscriptionBilling,
 		NonBillableUpstreamError: nonBillableUpstreamError,
 		AccountRateMultiplier:    accountRateMultiplier,
+		AccountQuotaTotalCost:    accountQuotaTotalCost,
 		APIKeyService:            input.APIKeyService,
 		Platform:                 quotaPlatform,
 		SubsiteHasFrozenRates:    subsiteFrozen,
@@ -1738,7 +1876,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		SubsiteSpreadEligible:    subsiteEligible,
 		SubsiteSnapshot:          subsiteSnap,
 	}
-	return applyAndLogUsageBilling(
+	billingErr := applyAndLogUsageBilling(
 		ctx,
 		requestID,
 		usageLog,
@@ -1748,6 +1886,14 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		s.usageLogRepo,
 		"service.gateway",
 	)
+	if shouldRecordZeroOutputDiagnosticAfterBilling(billingErr) {
+		recordZeroOutputDiagnosticWithMeta(ctx, s.usageLogRepo, usageLog, account, result.ClientDisconnect, "", hasNonTokenOutput, nonBillableUpstreamError, zeroOutputBillingWaived, zeroOutputDiagnosticMeta{
+			Snapshot:     zoSnap,
+			Decision:     zoDecision,
+			PreWaiveCost: preWaiveDiagCost,
+		})
+	}
+	return billingErr
 }
 
 var errUsageBillingAmbiguousCommitDuplicate = errors.New("usage billing retry matched duplicate after prior transient error (post-commit effects skipped)")
@@ -2004,13 +2150,6 @@ func applyUsageBillingWithTransientRetryDetailed(
 		ok, err := applyUsageBilling(ctx, requestID, usageLog, p, deps, repo)
 		return usageBillingCoreOutcome{applied: ok}, 1, err
 	}
-	defer func() {
-		var account *Account
-		if p != nil {
-			account = p.Account
-		}
-		observeSmallUsage(ctx, usageLog, account, billingErr, outcome.applied)
-	}()
 
 	hasRawCost := p != nil && p.Cost != nil
 	var rawActualCost float64
@@ -2398,6 +2537,35 @@ func (s *GatewayService) calculateImageCost(
 	return s.billingService.CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
 }
 
+func reconcileClaudeIterationsCacheCreationTTL(usage *ClaudeUsage, ttlHint string) {
+	if usage == nil || !usage.CacheCreationRecoveredFromIterations {
+		return
+	}
+	if (usage.CacheCreation5mTokens > 0 || usage.CacheCreation1hTokens > 0) &&
+		usage.CacheCreation5mTokens+usage.CacheCreation1hTokens < usage.CacheCreationInputTokens {
+		remainder := usage.CacheCreationInputTokens - (usage.CacheCreation5mTokens + usage.CacheCreation1hTokens)
+		if ttlHint == cacheTTLTarget1h {
+			usage.CacheCreation1hTokens += remainder
+		} else {
+			usage.CacheCreation5mTokens += remainder
+		}
+	}
+}
+
+func resolveClaudeUsageBillingTokens(usage ClaudeUsage, ttlHint string) UsageTokens {
+	reconcileClaudeIterationsCacheCreationTTL(&usage, ttlHint)
+	return UsageTokens{
+		InputTokens:           usage.InputTokens,
+		OutputTokens:          usage.OutputTokens,
+		CacheCreationTokens:   usage.CacheCreationInputTokens,
+		CacheReadTokens:       usage.CacheReadInputTokens,
+		CacheCreation5mTokens: usage.CacheCreation5mTokens,
+		CacheCreation1hTokens: usage.CacheCreation1hTokens,
+		ImageOutputTokens:     usage.ImageOutputTokens,
+		CacheReadEstimated:    usage.CacheReadEstimated,
+	}
+}
+
 // calculateTokenCost 计算 Token 计费：路径选择（分组/渠道定价 → 内置定价）
 // 统一交给 BillingService.CalculateTokenCostForRequest，与模型广场的阶梯表查询同源。
 func (s *GatewayService) calculateTokenCost(
@@ -2408,16 +2576,8 @@ func (s *GatewayService) calculateTokenCost(
 	multiplier float64,
 	pricingAt time.Time,
 ) *CostBreakdown {
-	tokens := UsageTokens{
-		InputTokens:           result.Usage.InputTokens,
-		OutputTokens:          result.Usage.OutputTokens,
-		CacheCreationTokens:   result.Usage.CacheCreationInputTokens,
-		CacheReadTokens:       result.Usage.CacheReadInputTokens,
-		CacheCreation5mTokens: result.Usage.CacheCreation5mTokens,
-		CacheCreation1hTokens: result.Usage.CacheCreation1hTokens,
-		ImageOutputTokens:     result.Usage.ImageOutputTokens,
-		CacheReadEstimated:    result.Usage.CacheReadEstimated,
-	}
+	ttlHint := cacheCreationTTLHintForAPIKey(apiKey)
+	tokens := resolveClaudeUsageBillingTokens(result.Usage, ttlHint)
 
 	var resolved *ResolvedPricing
 	if s.resolver != nil && apiKey.Group != nil {

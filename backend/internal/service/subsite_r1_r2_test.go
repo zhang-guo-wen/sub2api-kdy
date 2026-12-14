@@ -746,7 +746,7 @@ func TestSubsiteR1_InviteBindingAntiAbuse_CyclesAndBoundaries(t *testing.T) {
 	subRepo.userSubsite[108] = r1r2PtrInt64(10)
 	subCtx := WithSubsiteTenant(ctx, &SubsiteTenant{ID: 10, OwnerUserID: 1, Status: SubsiteStatusActive})
 	u108 := &User{ID: 108, SubsiteID: r1r2PtrInt64(10)}
-	require.True(t, authSvc.bindSubsitePostRegistrationWithCode(subCtx, u108, "INV101"))
+	require.True(t, authSvc.bindSubsitePostRegistrationWithAutoBound(subCtx, u108, "INV101", nil))
 	require.NotNil(t, affRepo.summaries[108].InviterID)
 	require.Equal(t, int64(101), *affRepo.summaries[108].InviterID, "explicit subsite invite code must win over owner auto-bind")
 
@@ -762,7 +762,7 @@ func TestSubsiteR1_InviteBindingAntiAbuse_CyclesAndBoundaries(t *testing.T) {
 	require.Nil(t, affRepo.summaries[303].InviterID, "disabled subsite must ignore explicit peer invite code")
 	disabledSubCtx := WithSubsiteTenant(ctx, &SubsiteTenant{ID: 30, OwnerUserID: 3, Status: SubsiteStatusActive, InviteRebateEnabled: false})
 	u303 := &User{ID: 303, SubsiteID: r1r2PtrInt64(30)}
-	require.True(t, authSvc.bindSubsitePostRegistrationWithCode(disabledSubCtx, u303, "INV302"))
+	require.True(t, authSvc.bindSubsitePostRegistrationWithAutoBound(disabledSubCtx, u303, "INV302", nil))
 	require.NotNil(t, affRepo.summaries[303].InviterID)
 	require.Equal(t, int64(3), *affRepo.summaries[303].InviterID, "disabled subsite must fall back to owner attribution")
 }
@@ -820,7 +820,8 @@ func TestSubsiteR1_EffectiveRebateRateDetailAndCodeCreationGate(t *testing.T) {
 	require.NoError(t, err)
 	require.InDelta(t, 3.0, d111.EffectiveRebateRatePercent, 1e-9)
 
-	// Subsite owner on main site sees main-site rate (7%), on own subsite domain sees subsite rate (10%).
+	// Subsite owner on main site sees main-site rate (7%), on own subsite domain sees
+	// effective subsite rate capped at global baseline (3%) since owner excess is not self-funded.
 	dOwnerMain, err := affSvc.GetAffiliateDetail(ctx, 1)
 	require.NoError(t, err)
 	require.InDelta(t, 7.0, dOwnerMain.EffectiveRebateRatePercent, 1e-9)
@@ -828,18 +829,28 @@ func TestSubsiteR1_EffectiveRebateRateDetailAndCodeCreationGate(t *testing.T) {
 	ownerSubCtx := WithSubsiteTenant(ctx, &SubsiteTenant{ID: 10, OwnerUserID: 1, Status: SubsiteStatusActive, InviteRebateEnabled: true})
 	dOwnerSub, err := affSvc.GetAffiliateDetail(ownerSubCtx, 1)
 	require.NoError(t, err)
-	require.InDelta(t, 10.0, dOwnerSub.EffectiveRebateRatePercent, 1e-9)
+	require.InDelta(t, 3.0, dOwnerSub.EffectiveRebateRatePercent, 1e-9)
 
 	// Enabled subsite allows creating custom invite code.
 	created, err := affSvc.CreateUserAffiliateCode(ctx, 102, "TEAM102", false)
 	require.NoError(t, err)
 	require.Equal(t, "TEAM102", created.Code)
 
-	// Disabling subsite invite rebate drops effective rate to 0% and blocks non-admin custom code creation.
+	// Disabling subsite invite rebate drops downstream effective rate to 0% and blocks non-admin
+	// downstream custom code creation, while the subsite owner still keeps platform baseline (3%)
+	// and can still create custom invite codes on their own subsite.
 	subRepo.subsites[10].InviteRebateEnabled = r1r2PtrBool(false)
 	d101Off, err := affSvc.GetAffiliateDetail(ctx, 101)
 	require.NoError(t, err)
 	require.InDelta(t, 0.0, d101Off.EffectiveRebateRatePercent, 1e-9)
+
+	dOwnerSubOff, err := affSvc.GetAffiliateDetail(ownerSubCtx, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 3.0, dOwnerSubOff.EffectiveRebateRatePercent, 1e-9)
+
+	ownerCreated, err := affSvc.CreateUserAffiliateCode(ownerSubCtx, 1, "OWNTEAM1", false)
+	require.NoError(t, err)
+	require.Equal(t, "OWNTEAM1", ownerCreated.Code)
 
 	_, err = affSvc.CreateUserAffiliateCode(ctx, 102, "BLOCKED1", false)
 	require.Error(t, err)
@@ -980,6 +991,83 @@ func TestSubsiteR1_RatePrecedence_SplitAndOwnerConfig(t *testing.T) {
 	require.InDelta(t, 10.0, amt, 1e-9)
 	require.True(t, affRepo.splitCalls[1].PlatformAmount.Equal(decimal.NewFromInt(3)))
 	require.True(t, affRepo.splitCalls[1].OwnerExcessAmount.Equal(decimal.NewFromInt(7)))
+
+	// Hybrid subsite owner as direct inviter when subsite unified rate (10%) > platform baseline (3%):
+	// owner earns pure platform baseline (3%) with ZERO self-funded excess deduction.
+	subRepo.userSubsite[103] = r1r2PtrInt64(10)
+	affRepo.summaries[1] = &AffiliateSummary{UserID: 1, AffCode: "OWN001"}
+	affRepo.summaries[103] = &AffiliateSummary{UserID: 103, AffCode: "INV103", InviterID: r1r2PtrInt64(1), CreatedAt: time.Now()}
+	ownerOrderID := int64(778)
+	amt, err = affSvc.AccrueInviteRebateForOrder(ctx, 103, 100, &ownerOrderID)
+	require.NoError(t, err)
+	require.InDelta(t, 3.0, amt, 1e-9)
+	require.Len(t, affRepo.splitCalls, 3)
+	require.True(t, affRepo.splitCalls[2].PlatformAmount.Equal(decimal.NewFromInt(3)))
+	require.True(t, affRepo.splitCalls[2].OwnerExcessAmount.IsZero(), "subsite owner must never self-fund excess rebate to themselves")
+	require.InDelta(t, 3.0, affRepo.splitCalls[2].EffectiveRatePercent, 1e-9)
+
+	// Displayed rate for subsite owner viewing their own subsite domain aligns with capped platform baseline (3%).
+	ownerCtx := WithSubsiteTenant(ctx, &SubsiteTenant{ID: 10, OwnerUserID: 1, Status: SubsiteStatusActive})
+	displayedRate, err := affSvc.resolveEffectiveRebateRatePercentForUser(ownerCtx, affRepo.summaries[1])
+	require.NoError(t, err)
+	require.InDelta(t, 3.0, displayedRate, 1e-9)
+
+	// When subsite unified rate (1%) < platform baseline (3%), downstream inviter earns 1%,
+	// while the subsite owner STILL earns pure platform baseline (3%) with 0 excess.
+	subRepo.subsites[10].InviteRebateRatePercent = r1r2PtrF64(1)
+	ownerOrderID2 := int64(779)
+	amt, err = affSvc.AccrueInviteRebateForOrder(ctx, 103, 100, &ownerOrderID2)
+	require.NoError(t, err)
+	require.InDelta(t, 3.0, amt, 1e-9)
+	require.Len(t, affRepo.splitCalls, 4)
+	require.True(t, affRepo.splitCalls[3].PlatformAmount.Equal(decimal.NewFromInt(3)))
+	require.True(t, affRepo.splitCalls[3].OwnerExcessAmount.IsZero())
+	require.InDelta(t, 3.0, affRepo.splitCalls[3].EffectiveRatePercent, 1e-9)
+	displayedRate, err = affSvc.resolveEffectiveRebateRatePercentForUser(ownerCtx, affRepo.summaries[1])
+	require.NoError(t, err)
+	require.InDelta(t, 3.0, displayedRate, 1e-9)
+
+	// Downstream inviter on the same subsite still follows the subsite's configured 1% rate.
+	downOrderID := int64(780)
+	amt, err = affSvc.AccrueInviteRebateForOrder(ctx, 102, 100, &downOrderID)
+	require.NoError(t, err)
+	require.InDelta(t, 1.0, amt, 1e-9)
+	require.Len(t, affRepo.splitCalls, 5)
+	require.True(t, affRepo.splitCalls[4].PlatformAmount.Equal(decimal.NewFromInt(1)))
+	require.True(t, affRepo.splitCalls[4].OwnerExcessAmount.IsZero())
+
+	// When a hybrid subsite owner turns off subsite invite_rebate_enabled (e.g. disabling downstream
+	// referrals), downstream inviters earn 0 while the subsite owner STILL earns platform baseline (3%).
+	subRepo.subsites[10].RebateMode = SubsiteRebateModeHybrid
+	subRepo.subsites[10].InviteRebateEnabled = r1r2PtrBool(false)
+	downOffOrderID := int64(781)
+	amt, err = affSvc.AccrueInviteRebateForOrder(ctx, 102, 100, &downOffOrderID)
+	require.NoError(t, err)
+	require.Zero(t, amt)
+	require.Len(t, affRepo.splitCalls, 5)
+
+	ownerOffOrderID := int64(782)
+	amt, err = affSvc.AccrueInviteRebateForOrder(ctx, 103, 100, &ownerOffOrderID)
+	require.NoError(t, err)
+	require.InDelta(t, 3.0, amt, 1e-9)
+	require.Len(t, affRepo.splitCalls, 6)
+	require.True(t, affRepo.splitCalls[5].PlatformAmount.Equal(decimal.NewFromInt(3)))
+	require.True(t, affRepo.splitCalls[5].OwnerExcessAmount.IsZero())
+	displayedRate, err = affSvc.resolveEffectiveRebateRatePercentForUser(ownerCtx, affRepo.summaries[1])
+	require.NoError(t, err)
+	require.InDelta(t, 3.0, displayedRate, 1e-9)
+
+	// When platform admin explicitly locks rebate_mode=spread_only with invite_rebate_enabled=false,
+	// both downstream inviters and owner accrual are suppressed.
+	subRepo.subsites[10].RebateMode = SubsiteRebateModeSpreadOnly
+	ownerSpreadOrderID := int64(783)
+	amt, err = affSvc.AccrueInviteRebateForOrder(ctx, 103, 100, &ownerSpreadOrderID)
+	require.NoError(t, err)
+	require.Zero(t, amt)
+	require.Len(t, affRepo.splitCalls, 6)
+	displayedRate, err = affSvc.resolveEffectiveRebateRatePercentForUser(ownerCtx, affRepo.summaries[1])
+	require.NoError(t, err)
+	require.Zero(t, displayedRate)
 }
 
 func TestSubsiteR2_SelfOperatedCRUD_AndTenantIsolation(t *testing.T) {
@@ -1130,14 +1218,15 @@ func TestSubsiteR2_SelfOperatedCRUD_AndTenantIsolation(t *testing.T) {
 		subsiteService: subSvc,
 	}
 
-	// Main-site user / main-site context / other-subsite context MUST NOT pass IsGroupAllowedForSubsiteAPIKey or canUserBindGroup
-	require.False(t, apiKeySvc.IsGroupAllowedForSubsiteAPIKey(ctxMain, &APIKey{User: userSub10}, grp10), "subsite user on main-site domain must not access self-operated group")
+	// Main-site user / other-subsite context MUST NOT pass IsGroupAllowedForSubsiteAPIKey;
+	// matching active subsite user IS allowed on both main host and matching active subsite host.
+	require.True(t, apiKeySvc.IsGroupAllowedForSubsiteAPIKey(ctxMain, &APIKey{User: userSub10}, grp10), "active subsite user on main-site host may access own self-operated group")
 	require.False(t, apiKeySvc.IsGroupAllowedForSubsiteAPIKey(ctxSub20, &APIKey{User: userSub10}, grp10), "subsite 10 user on subsite 20 domain must not access self-operated group")
 	require.False(t, apiKeySvc.IsGroupAllowedForSubsiteAPIKey(ctxSub10, &APIKey{User: userMain}, grp10), "main-site user must not access subsite 10 self-operated group")
 	require.False(t, apiKeySvc.IsGroupAllowedForSubsiteAPIKey(ctxSub10, &APIKey{User: userSub20}, grp10), "subsite 20 user must not access subsite 10 self-operated group")
 	require.True(t, apiKeySvc.IsGroupAllowedForSubsiteAPIKey(ctxSub10, &APIKey{User: userSub10}, grp10), "matching user + tenant must allow self-operated group")
 
-	// GetAvailableGroups strictly isolated by user.SubsiteID + request tenant
+	// GetAvailableGroups strictly isolated by user.SubsiteID (main host allows own active subsite self-operated groups, never cross-tenant)
 	availMain, err := apiKeySvc.GetAvailableGroups(ctxMain, 301)
 	require.NoError(t, err)
 	for _, g := range availMain {
@@ -1145,8 +1234,12 @@ func TestSubsiteR2_SelfOperatedCRUD_AndTenantIsolation(t *testing.T) {
 	}
 	availSub10OnMain, err := apiKeySvc.GetAvailableGroups(ctxMain, 101)
 	require.NoError(t, err)
-	for _, g := range availSub10OnMain {
-		require.Nil(t, g.SubsiteID, "subsite user on main-site domain must not see self-operated groups")
+	require.Len(t, availSub10OnMain, 1)
+	require.Equal(t, grp10.ID, availSub10OnMain[0].ID)
+	availSub10OnSub20, err := apiKeySvc.GetAvailableGroups(ctxSub20, 101)
+	require.NoError(t, err)
+	for _, g := range availSub10OnSub20 {
+		require.Nil(t, g.SubsiteID, "subsite 10 user on subsite 20 host must not see self-operated groups")
 	}
 	availSub10, err := apiKeySvc.GetAvailableGroups(ctxSub10, 101)
 	require.NoError(t, err)
@@ -1595,3 +1688,90 @@ func (r *r1r2UserSubRepo) ListActiveByUserID(_ context.Context, _ int64) ([]User
 }
 
 func r1r2PtrStr(s string) *string { return &s }
+
+type r1r2DeleteForSubsiteGroupRepo struct {
+	*r1r2GroupRepo
+	deletedForSubsite []struct {
+		groupID   int64
+		subsiteID int64
+	}
+}
+
+func (r *r1r2DeleteForSubsiteGroupRepo) DeleteForSubsite(_ context.Context, id, subsiteID int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	g, ok := r.groups[id]
+	if !ok || g.SubsiteID == nil || *g.SubsiteID != subsiteID {
+		return ErrGroupNotFound
+	}
+	delete(r.groups, id)
+	delete(r.groupAccts, id)
+	r.deletedForSubsite = append(r.deletedForSubsite, struct {
+		groupID   int64
+		subsiteID int64
+	}{groupID: id, subsiteID: subsiteID})
+	return nil
+}
+
+func TestSubsiteSelfOperatedDeleteGroup_CleansAccountBindingsAndPreservesIsolation(t *testing.T) {
+	ctx := context.Background()
+	sub10 := &Subsite{ID: 10, OwnerUserID: 1, Status: SubsiteStatusActive}
+	sub20 := &Subsite{ID: 20, OwnerUserID: 2, Status: SubsiteStatusActive}
+
+	baseGrpRepo := newR1R2GroupRepo()
+	grpRepo := &r1r2DeleteForSubsiteGroupRepo{r1r2GroupRepo: baseGrpRepo}
+	accRepo := newR1R2AccountRepo()
+	subRepo := newR1R2SubsiteRepo()
+	subRepo.subsites[10] = sub10
+	subRepo.subsites[20] = sub20
+	subSvc := NewSubsiteService(subRepo, nil, nil, nil, nil, nil)
+	consoleSvc := NewSubsiteConsoleService(subSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	consoleSvc.SetSelfOperatedDeps(accRepo, grpRepo, nil)
+
+	mainGrp := &Group{Name: "main-openai", Platform: PlatformOpenAI, Status: StatusActive, SubscriptionType: SubscriptionTypeStandard, RateMultiplier: 1}
+	require.NoError(t, grpRepo.Create(ctx, mainGrp))
+	grp10Old, err := consoleSvc.CreateOwnerSelfOperatedGroup(ctx, sub10, SubsiteSelfOperatedGroupCreateInput{
+		Name: "sub10-old", Platform: PlatformOpenAI, RateMultiplier: 1, SelfOperatedFundingMode: SubsiteFundingModeBalanceOnly,
+	})
+	require.NoError(t, err)
+	grp10Live, err := consoleSvc.CreateOwnerSelfOperatedGroup(ctx, sub10, SubsiteSelfOperatedGroupCreateInput{
+		Name: "sub10-live", Platform: PlatformOpenAI, RateMultiplier: 1, SelfOperatedFundingMode: SubsiteFundingModeBalanceOnly,
+	})
+	require.NoError(t, err)
+	grp20, err := consoleSvc.CreateOwnerSelfOperatedGroup(ctx, sub20, SubsiteSelfOperatedGroupCreateInput{
+		Name: "sub20-other", Platform: PlatformOpenAI, RateMultiplier: 1, SelfOperatedFundingMode: SubsiteFundingModeBalanceOnly,
+	})
+	require.NoError(t, err)
+
+	acc, err := consoleSvc.CreateOwnerSelfOperatedAccount(ctx, sub10, 1, SubsiteSelfOperatedAccountCreateInput{
+		Name:        "sub10-acc",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "test-key-must-not-leak-del"},
+		GroupIDs:    []int64{grp10Old.ID, grp10Live.ID},
+	})
+	require.NoError(t, err)
+	require.NoError(t, grpRepo.BindAccountsToGroup(ctx, grp10Old.ID, []int64{acc.ID}))
+
+	// Deleting grp10Old must invoke scoped cascade delete (DeleteForSubsite), not bare Delete.
+	require.NoError(t, consoleSvc.DeleteOwnerSelfOperatedGroup(ctx, sub10, grp10Old.ID))
+	require.Len(t, grpRepo.deletedForSubsite, 1)
+	require.Equal(t, grp10Old.ID, grpRepo.deletedForSubsite[0].groupID)
+	require.Equal(t, sub10.ID, grpRepo.deletedForSubsite[0].subsiteID)
+	require.Empty(t, grpRepo.groupAccts[grp10Old.ID])
+
+	// Updating the account with its remaining owned live group succeeds cleanly.
+	updated, err := consoleSvc.UpdateOwnerSelfOperatedAccount(ctx, sub10, acc.ID, SubsiteSelfOperatedAccountUpdateInput{
+		GroupIDs: &[]int64{grp10Live.ID},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int64{grp10Live.ID}, updated.GroupIDs)
+
+	// Explicitly submitting deleted, main-site, or foreign-subsite group IDs still fails closed.
+	for _, badID := range []int64{grp10Old.ID, mainGrp.ID, grp20.ID} {
+		_, err = consoleSvc.UpdateOwnerSelfOperatedAccount(ctx, sub10, acc.ID, SubsiteSelfOperatedAccountUpdateInput{
+			GroupIDs: &[]int64{badID},
+		})
+		require.ErrorIs(t, err, ErrSubsiteSelfOperatedIsolation, "bad group_id=%d must be rejected", badID)
+	}
+}

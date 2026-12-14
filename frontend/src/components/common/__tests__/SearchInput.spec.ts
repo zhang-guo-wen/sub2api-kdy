@@ -18,6 +18,7 @@ describe('SearchInput autofill contract', () => {
     const wrapper = mount(SearchInput, { props: { modelValue: '' } })
     const input = wrapper.get('input')
     expect(input.attributes('type')).toBe('search')
+    expect(input.attributes('enterkeyhint')).toBe('search')
     expect(input.attributes('name')).toBe('list-search')
     expect(input.attributes('autocomplete')).toBe('off')
     expect(input.attributes('autocorrect')).toBe('off')
@@ -72,5 +73,39 @@ describe('SearchInput autofill contract', () => {
     expect(wrapper.emitted('search')?.at(-1)).toEqual([''])
 
     wrapper.unmount()
+  })
+
+  it('unlocks readonly input even when tapping the outer container/icon and flushes immediately on Enter', async () => {
+    const wrapper = mount(SearchInput, { props: { modelValue: '' } })
+    const input = wrapper.get('input')
+    expect(input.attributes('readonly')).toBeDefined()
+
+    // Simulate mobile touch on wrapper/icon (target is not the <input> element itself)
+    await wrapper.trigger('touchstart')
+    expect(input.attributes('readonly')).toBeUndefined()
+    expect((input.element as HTMLInputElement).readOnly).toBe(false)
+
+    await wrapper.setProps({ modelValue: '#42001' })
+
+    // IME composing Enter must not prematurely submit
+    await input.trigger('keydown.enter', { isComposing: true })
+    expect(wrapper.emitted('submit')).toBeUndefined()
+
+    // Pressing Enter / mobile Search flushes search + submit immediately
+    await input.trigger('keydown.enter')
+    expect(wrapper.emitted('search')?.at(-1)).toEqual(['#42001'])
+    expect(wrapper.emitted('submit')?.at(-1)).toEqual(['#42001'])
+
+    wrapper.unmount()
+  })
+
+  it('supports controlSize="lg" to align height and radius with default Select controls', () => {
+    const defaultWrapper = mount(SearchInput, { props: { modelValue: '' } })
+    expect(defaultWrapper.get('input').classes()).toContain('rounded-lg')
+    defaultWrapper.unmount()
+
+    const lgWrapper = mount(SearchInput, { props: { modelValue: '', controlSize: 'lg' } })
+    expect(lgWrapper.get('input').classes()).toEqual(expect.arrayContaining(['h-10', 'rounded-xl']))
+    lgWrapper.unmount()
   })
 })

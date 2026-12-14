@@ -28,6 +28,7 @@ const {
     getGroupAutoSyncRule: vi.fn(),
     updateGroupAutoSyncRule: vi.fn(),
     listAssignableGroups: vi.fn(),
+    listGroupModels: vi.fn(),
     updateGroup: vi.fn(),
     batchUpdateGroups: vi.fn(),
     listAnnouncements: vi.fn(),
@@ -269,11 +270,32 @@ function mountView() {
   })
 }
 
+const ASYNC_TAB_READY_SELECTORS: Record<string, string> = {
+  'subsiteAdmin.tabs.tickets': '[data-testid="open-create-ticket-btn"]',
+  'subsiteAdmin.tabs.finance':
+    '[data-testid="open-create-redeem-btn"], [data-testid="subsite-panel-orders"], [data-testid="open-create-bonus-redeem-btn"]',
+  'subsiteAdmin.tabs.security': '[data-testid="subsite-panel-security"]',
+  'subsiteAdmin.tabs.affiliate': '[data-testid="subsite-panel-affiliate"]',
+  'subsiteAdmin.tabs.selfOperated': '[data-testid="subsite-panel-self-operated"]',
+  'subsiteAdmin.tabs.usage': '[data-testid="subsite-usage-charts"]',
+}
+
 async function clickTab(wrapper: ReturnType<typeof mountView>, label: string) {
   const tab = wrapper.findAll('[role="tab"]').find((el) => el.text().includes(label))
   expect(tab, `expected tab "${label}" to exist`).toBeTruthy()
   await tab!.trigger('mousedown', { button: 0 })
   await tab!.trigger('click')
+  await flushPromises()
+  const readySelector = ASYNC_TAB_READY_SELECTORS[label]
+  if (readySelector) {
+    await vi.waitFor(
+      async () => {
+        await flushPromises()
+        expect(wrapper.find(readySelector).exists()).toBe(true)
+      },
+      { timeout: 5000 },
+    )
+  }
   await flushPromises()
 }
 
@@ -329,6 +351,7 @@ describe('SubsiteAdminView', () => {
       ],
     })
     apiMock.listAssignableGroups.mockResolvedValue({ items: [] })
+    apiMock.listGroupModels.mockResolvedValue({ models: [] })
     apiMock.listUsers.mockResolvedValue({
       items: [
         {
@@ -2309,7 +2332,13 @@ describe('SubsiteAdminView', () => {
 
     await clickTab(wrapper, 'subsiteAdmin.tabs.finance')
     await wrapper.get('[data-testid="finance-subtab-bonusCodes"]').trigger('click')
-    await flushPromises()
+    await vi.waitFor(
+      async () => {
+        await flushPromises()
+        expect(wrapper.find('[data-testid="open-create-bonus-redeem-btn"]').exists()).toBe(true)
+      },
+      { timeout: 5000 },
+    )
     expect(apiMock.listBonusRedeemCodes).toHaveBeenCalledTimes(1)
 
     await wrapper.get('[data-testid="open-create-bonus-redeem-btn"]').trigger('click')
@@ -2942,8 +2971,13 @@ describe('SubsiteAdminView', () => {
     const ordersTabBtn = wrapper.findAll('button').find((b) => b.text().includes('subsiteAdmin.finance.subtabs.orders'))
     expect(ordersTabBtn).toBeTruthy()
     await ordersTabBtn!.trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="subsite-panel-orders"]').exists()).toBe(true)
+    await vi.waitFor(
+      async () => {
+        await flushPromises()
+        expect(wrapper.find('[data-testid="subsite-panel-orders"]').exists()).toBe(true)
+      },
+      { timeout: 5000 },
+    )
     expect(apiMock.listOrders).toHaveBeenCalled()
 
     // Users tab & Manage User modal open SubsiteClawbackDialog
@@ -3451,6 +3485,627 @@ describe('SubsiteAdminView', () => {
     expect(
       (wrapper.find('[data-testid="auto-sync-pricing-value"]').element as HTMLInputElement).value,
     ).toBe('35')
+    wrapper.unmount()
+  })
+
+  it('renders funding breakdown alongside total_spent in the Users tab for desktop and mobile cards', async () => {
+    apiMock.listUsers.mockResolvedValueOnce({
+      items: [
+        {
+          id: 910099,
+          email: 'transfer-user@example.test',
+          username: 'TransferUser',
+          status: 'active',
+          balance: 35,
+          bonus_balance: 0,
+          owner_net_funded: 50,
+          max_refundable_clawback: 35,
+          max_balance_clawback: 35,
+          total_spent: 15,
+          total_recharged: 0,
+          funding_breakdown: {
+            owner_transfer_in: 50,
+            owner_redeem_in: 0,
+            owner_clawback_out: 0,
+            owner_net_funded: 50,
+            user_recharged: 0,
+            total_funded: 50,
+          },
+          allowed_groups: null,
+          group_rates: {},
+          created_at: '2026-12-09T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+
+    expect(wrapper.get('[data-testid="mobile-user-total-funded-910099"]').text()).toBe('$50.00')
+    expect(wrapper.get('[data-testid="user-total-funded-910099"]').text()).toBe('$50.00')
+    expect(wrapper.get('[data-testid="user-funding-hints-910099"]').text()).toContain(
+      'subsiteAdmin.users.funding.shortTransfer $50.00',
+    )
+    expect(wrapper.text()).toContain('$15.00')
+    wrapper.unmount()
+  })
+
+  it('configures main-site distributed group image generation, validates floor, previews live retail price, and preserves Chinese spaces', async () => {
+    apiMock.listGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 21,
+          group_name: '主站生图分组',
+          platform: 'gemini',
+          floor_rate_multiplier: 1.0,
+          max_rate_multiplier: 0,
+          rate_multiplier: 1.2,
+          enabled: true,
+          configured: true,
+          display_name: '主站生图分组',
+          description: '',
+          hide_description: false,
+          sort_order: 1,
+          group_allow_image_generation: true,
+          group_allow_batch_image_generation: true,
+          group_image_rate_independent: true,
+          group_image_rate_multiplier: 1.5,
+          image_floor_rate_multiplier: 1.5,
+          group_image_price_1k: 0.1,
+          group_image_price_2k: 0.2,
+          group_image_price_4k: 0.4,
+          allow_image_generation: null,
+          effective_allow_image_generation: true,
+          image_rate_multiplier: null,
+          effective_image_rate_multiplier: 1.5,
+        },
+        {
+          group_id: 22,
+          group_name: '主站纯文本分组',
+          platform: 'openai',
+          floor_rate_multiplier: 1.0,
+          max_rate_multiplier: 0,
+          rate_multiplier: 1.2,
+          enabled: true,
+          configured: true,
+          display_name: '主站纯文本分组',
+          description: '',
+          hide_description: false,
+          sort_order: 2,
+          group_allow_image_generation: false,
+          effective_allow_image_generation: false,
+        },
+      ],
+      max_markup_ratio: 3.0,
+    })
+    apiMock.updateGroup.mockResolvedValue({
+      group_id: 21,
+      group_name: '主站生图分组',
+      platform: 'gemini',
+      floor_rate_multiplier: 1.0,
+      max_rate_multiplier: 0,
+      rate_multiplier: 1.2,
+      enabled: true,
+      configured: true,
+      display_name: '「分站」中文 生图通道',
+      description: '',
+      hide_description: false,
+      sort_order: 1,
+      group_allow_image_generation: true,
+      image_floor_rate_multiplier: 1.5,
+      allow_image_generation: false,
+      effective_allow_image_generation: false,
+      image_rate_multiplier: 2.5,
+      effective_image_rate_multiplier: 2.5,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+
+    // Open image-enabled group edit modal
+    await wrapper.get('[data-testid="edit-group-21"]').trigger('click')
+    await flushPromises()
+
+    // Base preview initially uses main-site independent image floor 1.5x -> 1K $0.10 * 1.5 = $0.1500
+    expect(wrapper.get('[data-testid="edit-group-image-config"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="edit-group-image-retail-1k"]').text()).toBe('$0.1500')
+
+    // Chinese name input preserves trailing spaces while typing (no v-model.trim IME breakage)
+    const displayNameInput = wrapper.get('[data-testid="edit-group-display-name-input"]')
+    await displayNameInput.setValue('「分站」中文 生图通道 ')
+    expect((displayNameInput.element as HTMLInputElement).value).toBe('「分站」中文 生图通道 ')
+
+    // Setting image rate below floor (1.4 < 1.5) shows error and disables save
+    const imageRateInput = wrapper.get('[data-testid="edit-group-image-rate-input"]')
+    await imageRateInput.setValue('1.4')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="edit-group-image-rate-error"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="edit-group-save-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Setting valid image rate 2.5 updates live retail preview -> 1K $0.10 * 2.5 = $0.2500
+    await imageRateInput.setValue('2.5')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="edit-group-image-rate-error"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="edit-group-image-retail-1k"]').text()).toBe('$0.2500')
+    expect(wrapper.get('[data-testid="edit-group-image-retail-4k"]').text()).toBe('$1.0000')
+
+    // Toggle subsite allow_image_generation off and submit
+    await wrapper.get('[data-testid="edit-group-allow-image-switch"]').trigger('click')
+    await wrapper.get('#subsite-group-form').trigger('submit')
+    await flushPromises()
+
+    expect(apiMock.updateGroup).toHaveBeenCalledWith(
+      21,
+      expect.objectContaining({
+        display_name: '「分站」中文 生图通道',
+        allow_image_generation: false,
+        image_rate_multiplier: 2.5,
+      }),
+    )
+
+    // Saving an unrelated description change on an image-enabled group omits untouched image fields
+    apiMock.updateGroup.mockClear()
+    await wrapper.get('[data-testid="edit-group-21"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="edit-group-display-name-input"]').setValue('「分站」仅改名称')
+    await wrapper.get('#subsite-group-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateGroup).toHaveBeenCalledTimes(1)
+    const untouchedPayload = apiMock.updateGroup.mock.calls[0][1]
+    expect(untouchedPayload.display_name).toBe('「分站」仅改名称')
+    expect('allow_image_generation' in untouchedPayload).toBe(false)
+    expect('image_rate_multiplier' in untouchedPayload).toBe(false)
+
+    // Opening upstream-disabled group shows read-only notice and omits image fields on save
+    await wrapper.get('[data-testid="edit-group-22"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="edit-group-image-main-disabled-notice"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="edit-group-allow-image-switch"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('displays owner wholesale discount badge and strikethrough standard floor in table and edit modal', async () => {
+    apiMock.listGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 31,
+          group_name: 'Claude Partner Pool',
+          platform: 'anthropic',
+          floor_rate_multiplier: 0.75,
+          base_floor_rate_multiplier: 0.8,
+          owner_discount_rate_multiplier: 0.75,
+          max_rate_multiplier: 0,
+          rate_multiplier: 0.8,
+          enabled: true,
+          configured: true,
+          display_name: 'Claude Partner Pool',
+          description: '',
+          hide_description: false,
+          sort_order: 1,
+        },
+        {
+          group_id: 32,
+          group_name: 'Standard Pool',
+          platform: 'openai',
+          floor_rate_multiplier: 1.0,
+          base_floor_rate_multiplier: 1.0,
+          owner_discount_rate_multiplier: null,
+          max_rate_multiplier: 0,
+          rate_multiplier: 1.2,
+          enabled: true,
+          configured: true,
+          display_name: 'Standard Pool',
+          description: '',
+          hide_description: false,
+          sort_order: 2,
+        },
+      ],
+      max_markup_ratio: 3.0,
+    })
+    apiMock.updateGroup.mockResolvedValue({
+      group_id: 31,
+      group_name: 'Claude Partner Pool',
+      platform: 'anthropic',
+      floor_rate_multiplier: 0.75,
+      base_floor_rate_multiplier: 0.8,
+      owner_discount_rate_multiplier: 0.75,
+      max_rate_multiplier: 0,
+      rate_multiplier: 0.76,
+      enabled: true,
+      configured: true,
+      display_name: 'Claude Partner Pool',
+      description: '',
+      hide_description: false,
+      sort_order: 1,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+
+    // Discounted group shows strikethrough base floor, active discounted floor, and wholesale badge
+    expect(wrapper.get('[data-testid="group-base-floor-31"]').text()).toContain('0.8')
+    expect(wrapper.get('[data-testid="group-effective-floor-31"]').text()).toContain('0.75')
+    expect(wrapper.get('[data-testid="group-owner-discount-badge-31"]').text()).toContain(
+      'subsiteAdmin.pricing.ownerDiscountBadge',
+    )
+    // Retail equal to main-site 0.80 earns +0.0500x spread against 0.75 wholesale floor
+    expect(wrapper.text()).toContain('+0.0500x')
+
+    // Non-discounted group does NOT show wholesale badge or strikethrough base floor
+    expect(wrapper.find('[data-testid="group-base-floor-32"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="group-owner-discount-badge-32"]').exists()).toBe(false)
+
+    // Open edit modal for discounted group: banner renders and allows setting retail 0.76 (>= 0.75, < 0.80)
+    await wrapper.get('[data-testid="edit-group-31"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="edit-group-owner-discount-banner"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="edit-group-base-floor"]').text()).toContain('0.8')
+    expect(wrapper.get('[data-testid="edit-group-discount-floor"]').text()).toContain('0.75')
+
+    const rateInput = wrapper.get('[data-testid="edit-group-rate-input"]')
+    await rateInput.setValue('0.74')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="edit-group-rate-error"]').exists()).toBe(true)
+
+    await rateInput.setValue('0.76')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="edit-group-rate-error"]').exists()).toBe(false)
+
+    await wrapper.get('#subsite-group-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateGroup).toHaveBeenCalledWith(
+      31,
+      expect.objectContaining({
+        rate_multiplier: 0.76,
+      }),
+    )
+
+    // Non-discounted group modal does NOT show discount banner
+    await wrapper.get('[data-testid="edit-group-32"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="edit-group-owner-discount-banner"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('does not coerce decimal rate inputs to 0 on Backspace across group edit, quick setup, auto-sync, and L2 exclusive rate', async () => {
+    apiMock.listGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 31,
+          group_name: 'LowRateGroup',
+          platform: 'anthropic',
+          floor_rate_multiplier: 0.05,
+          rate_multiplier: 0.08,
+          enabled: true,
+          configured: true,
+          display_name: 'LowRateGroup',
+          description: '',
+          hide_description: false,
+          sort_order: 1,
+          group_allow_image_generation: true,
+          group_image_rate_independent: true,
+          group_image_rate_multiplier: 0.05,
+          image_floor_rate_multiplier: 0.05,
+          image_rate_multiplier: 0.08,
+          effective_allow_image_generation: true,
+          effective_image_rate_multiplier: 0.08,
+        },
+      ],
+    })
+    apiMock.listAssignableGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 31,
+          group_name: 'LowRateGroup',
+          display_name: 'LowRateGroup',
+          platform: 'anthropic',
+          floor_rate_multiplier: 0.05,
+          rate_multiplier: 0.08,
+          enabled: true,
+          is_self_operated: false,
+        },
+      ],
+    })
+    apiMock.updateGroup.mockResolvedValue({ group_id: 31, rate_multiplier: 0.09 })
+    apiMock.setUserGroupRate.mockResolvedValue({ message: 'ok' })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+
+    // 1. Group edit modal rate input & image rate input
+    await wrapper.get('[data-testid="edit-group-31"]').trigger('click')
+    await flushPromises()
+
+    const rateInput = wrapper.get('[data-testid="edit-group-rate-input"]')
+    const rateEl = rateInput.element as HTMLInputElement
+    expect(rateEl.type).toBe('text')
+    expect(rateEl.getAttribute('inputmode')).toBe('decimal')
+
+    // Simulate Backspace on "0.08" -> "0.0" -> "0." -> "" (real @nuxt/ui UInput must NEVER snap to "0")
+    await rateInput.setValue('0.0')
+    await flushPromises()
+    expect(rateEl.value).toBe('0.0')
+
+    await rateInput.setValue('0.')
+    await flushPromises()
+    expect(rateEl.value).toBe('0.')
+
+    await rateInput.setValue('')
+    await flushPromises()
+    expect(rateEl.value).toBe('')
+    expect(wrapper.find('[data-testid="edit-group-rate-error"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="edit-group-save-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // Image rate input also preserves "0.0" without snapping to "0"
+    const imageRateInput = wrapper.get('[data-testid="edit-group-image-rate-input"]')
+    const imageRateEl = imageRateInput.element as HTMLInputElement
+    expect(imageRateEl.type).toBe('text')
+    await imageRateInput.setValue('0.0')
+    await flushPromises()
+    expect(imageRateEl.value).toBe('0.0')
+    await imageRateInput.setValue('0.09')
+    await flushPromises()
+
+    await rateInput.setValue('0.09')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="edit-group-rate-error"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="edit-group-save-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    await wrapper.get('#subsite-group-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateGroup).toHaveBeenCalledWith(31, expect.objectContaining({ rate_multiplier: 0.09 }))
+
+    // 2. Quick-setup pricing input preserves "0.0" without snapping to "0"
+    const quickInput = wrapper.get('[data-testid="owner-quick-pricing-value"]')
+    const quickEl = quickInput.element as HTMLInputElement
+    expect(quickEl.type).toBe('text')
+    await quickInput.setValue('0.0')
+    await flushPromises()
+    expect(quickEl.value).toBe('0.0')
+
+    // 3. L2 exclusive user rate input preserves "0.0" and "" without snapping to "0"
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+    await wrapper.get('[data-testid="manage-user-910001"]').trigger('click')
+    await flushPromises()
+
+    const userRateInput = wrapper.get('[data-testid="user-exclusive-rate-input"]')
+    const userRateEl = userRateInput.element as HTMLInputElement
+    expect(userRateEl.type).toBe('text')
+    expect(userRateEl.getAttribute('inputmode')).toBe('decimal')
+
+    await userRateInput.setValue('0.0')
+    await flushPromises()
+    expect(userRateEl.value).toBe('0.0')
+
+    await userRateInput.setValue('')
+    await flushPromises()
+    expect(userRateEl.value).toBe('')
+    expect(wrapper.find('[data-testid="user-exclusive-rate-error"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="user-exclusive-rate-submit"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    await userRateInput.setValue('0.09')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="user-exclusive-rate-error"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="user-exclusive-rate-submit"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    await wrapper.get('[data-testid="user-exclusive-rate-submit"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.setUserGroupRate).toHaveBeenCalledWith(910001, 31, 0.09)
+
+    wrapper.unmount()
+  })
+
+  it('Issue #945: manages per-group disabled_models blacklist and omits disabled_models on untouched edits', async () => {
+    apiMock.listGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 31,
+          group_name: 'OpenAI Core',
+          platform: 'openai',
+          floor_rate_multiplier: 1.0,
+          max_rate_multiplier: 0,
+          rate_multiplier: 1.2,
+          enabled: true,
+          configured: true,
+          display_name: 'OpenAI Sub',
+          description: '',
+          hide_description: false,
+          sort_order: 1,
+          disabled_models: ['gpt-4o'],
+        },
+      ],
+      max_markup_ratio: 3.0,
+    })
+    apiMock.listGroupModels.mockResolvedValue({
+      models: ['gpt-4o', 'gpt-5.4', 'gpt-5.4-mini'],
+    })
+    apiMock.updateGroup.mockResolvedValue({
+      group_id: 31,
+      group_name: 'OpenAI Core',
+      platform: 'openai',
+      floor_rate_multiplier: 1.0,
+      max_rate_multiplier: 0,
+      rate_multiplier: 1.2,
+      enabled: true,
+      configured: true,
+      display_name: 'OpenAI Sub',
+      description: '',
+      hide_description: false,
+      sort_order: 1,
+      disabled_models: ['gpt-5.4', 'o3-pro'],
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+
+    // Pricing table renders disabled models badge
+    expect(wrapper.get('[data-testid="pricing-group-disabled-models-badge-31"]').exists()).toBe(true)
+
+    // Opening edit modal loads candidate models and shows existing chip
+    await wrapper.get('[data-testid="edit-group-31"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.listGroupModels).toHaveBeenCalledWith(31)
+    expect(wrapper.get('[data-testid="disabled-model-chip-gpt-4o"]').exists()).toBe(true)
+
+    // Saving an unrelated display_name change omits disabled_models from payload
+    await wrapper.get('[data-testid="edit-group-display-name-input"]').setValue('OpenAI Sub Renamed')
+    await wrapper.get('#subsite-group-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateGroup).toHaveBeenCalledTimes(1)
+    const untouchedPayload = apiMock.updateGroup.mock.calls[0][1]
+    expect(untouchedPayload.display_name).toBe('OpenAI Sub Renamed')
+    expect('disabled_models' in untouchedPayload).toBe(false)
+
+    // Re-open, remove gpt-4o, toggle candidate gpt-5.4, add custom o3-pro, and save
+    apiMock.updateGroup.mockClear()
+    await wrapper.get('[data-testid="edit-group-31"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="remove-disabled-model-gpt-4o"]').trigger('click')
+    await wrapper.get('[data-testid="toggle-disabled-model-candidate-gpt-5.4"]').trigger('click')
+    await wrapper.get('[data-testid="edit-group-disabled-models-custom-input"]').setValue('o3-pro, GPT-5.4')
+    await wrapper.get('[data-testid="edit-group-disabled-models-add-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="disabled-model-chip-gpt-4o"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="disabled-model-chip-gpt-5.4"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="disabled-model-chip-o3-pro"]').exists()).toBe(true)
+
+    await wrapper.get('#subsite-group-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateGroup).toHaveBeenCalledWith(
+      31,
+      expect.objectContaining({
+        disabled_models: ['gpt-5.4', 'o3-pro'],
+      }),
+    )
+
+    wrapper.unmount()
+  })
+
+  it('jumps from Users tab username to Usage tab filtered by user_id and balance to Finance/Orders filtered by search without leaking main-site routes', async () => {
+    apiMock.listUsers.mockResolvedValue({
+      items: [
+        {
+          id: 910555,
+          email: 'jump-user@example.test',
+          username: 'jump_alice',
+          status: 'active',
+          balance: 42.5,
+          total_spent: 10,
+          created_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.listUsage.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 0 })
+    apiMock.getUsageStats.mockResolvedValue({
+      total_requests: 0,
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      total_cache_tokens: 0,
+      total_tokens: 0,
+      total_cost: 0,
+      total_actual_cost: 0,
+      average_duration_ms: 0,
+    })
+    apiMock.getUsageTrend.mockResolvedValue({ trend: [] })
+    apiMock.getUsageModels.mockResolvedValue({ models: [] })
+    apiMock.listOrders.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 0 })
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+    expect(wrapper.get('[data-testid="subsite-panel-users"]').isVisible()).toBe(true)
+
+    // Desktop click username -> switches to Usage tab with user_id=910555
+    await wrapper.get('[data-testid="subsite-user-usage-link-910555"]').trigger('click')
+    await vi.waitFor(
+      async () => {
+        await flushPromises()
+        expect(apiMock.listUsage).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            user_id: 910555,
+          }),
+        )
+      },
+      { timeout: 5000 },
+    )
+
+    expect(wrapper.find('[data-testid="subsite-panel-usage"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="subsite-panel-usage"]').isVisible()).toBe(true)
+
+    // Back to Users tab, click mobile balance -> switches to Finance/Orders filtered by email
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+    await wrapper.get('[data-testid="mobile-subsite-user-orders-link-910555"]').trigger('click')
+    await vi.waitFor(
+      async () => {
+        await flushPromises()
+        expect(apiMock.listOrders).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            search: 'jump-user@example.test',
+          }),
+        )
+      },
+      { timeout: 5000 },
+    )
+
+    expect(wrapper.get('[data-testid="subsite-panel-finance"]').isVisible()).toBe(true)
+    expect(wrapper.find('[data-testid="subsite-panel-orders"]').exists()).toBe(true)
+
+    // Ensure router stayed on local subsite route (no main-site /admin/* navigation)
+    expect(wrapper.vm.$route.path).not.toContain('/admin/')
+    wrapper.unmount()
+  })
+
+  it('keeps heavy tabs unmounted on initial overview load while rendering overview charts linked to selectedPeriod', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    // Heavy panels must NOT mount on initial overview render (#1047)
+    expect(wrapper.find('[data-testid="subsite-panel-usage"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="subsite-panel-finance"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="subsite-panel-security"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="subsite-panel-self-operated"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="subsite-panel-affiliate"]').exists()).toBe(false)
+
+    // Overview charts async component loads and links to selectedPeriod (#1043)
+    await vi.waitFor(
+      async () => {
+        await flushPromises()
+        expect(wrapper.find('[data-testid="subsite-overview-charts"]').exists()).toBe(true)
+      },
+      { timeout: 5000 },
+    )
+    expect(apiMock.getUsageTrend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        granularity: 'day',
+      }),
+    )
+    expect(apiMock.getUsageModels).toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="period-today"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.getUsageTrend).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        granularity: 'hour',
+      }),
+    )
+
     wrapper.unmount()
   })
 })

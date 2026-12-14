@@ -219,6 +219,35 @@ func TestUserBarkAuditOmitsDeviceKeyBody(t *testing.T) {
 	require.Equal(t, "x-bark-totp <redacted>", capture.logs[0].CredentialMasked)
 }
 
+func TestUserNotifyChannelAuditOmitsWebhookBody(t *testing.T) {
+	route := "PUT /api/v1/user/notify-channels/:channel"
+	require.Contains(t, auditBodyOmittedRoutes, route)
+	capture := &auditCaptureRepository{}
+	audit := service.NewAuditLogService(capture, nil)
+	audit.Start()
+	router := gin.New()
+	router.Use(gin.HandlerFunc(NewAuditLogMiddleware(audit)))
+	const hookURL = "https://open.feishu.cn/open-apis/bot/v2/hook/audit-webhook-secret"
+	router.PUT("/api/v1/user/notify-channels/:channel", func(c *gin.Context) {
+		var body struct {
+			WebhookURL string `json:"webhook_url"`
+		}
+		require.NoError(t, c.ShouldBindJSON(&body))
+		require.Equal(t, hookURL, body.WebhookURL)
+		c.Status(http.StatusOK)
+	})
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/user/notify-channels/feishu", bytes.NewBufferString(`{"webhook_url":"`+hookURL+`","secret":"signing-secret-val","enabled":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	audit.Stop()
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Len(t, capture.logs, 1)
+	require.Equal(t, "<credential-bearing body omitted>", capture.logs[0].RequestBody)
+	require.NotContains(t, capture.logs[0].RequestBody, "audit-webhook-secret")
+	require.NotContains(t, capture.logs[0].RequestBody, "signing-secret-val")
+}
+
 func TestTotpServerAuthorizationAuditOmitsCredentialBody(t *testing.T) {
 	capture := &auditCaptureRepository{}
 	audit := service.NewAuditLogService(capture, nil)
@@ -333,4 +362,36 @@ func TestOllamaCloudUsageSessionRouteOmitsAuditBody(t *testing.T) {
 	require.Len(t, logs, 1)
 	require.Equal(t, "<credential-bearing body omitted>", logs[0].RequestBody)
 	require.NotContains(t, logs[0].RequestBody, "audit-canary")
+}
+
+func TestZeroOutputDiagnosticReadIsAudited(t *testing.T) {
+	const route = "GET /api/v1/admin/usage/:id/zero-output-diagnostic"
+	require.Equal(t, "admin.usage.read_zero_output_diagnostic", auditSensitiveReads[route])
+
+	gin.SetMode(gin.TestMode)
+	repository := &auditCaptureRepository{}
+	auditService := service.NewAuditLogService(repository, nil)
+	auditService.Start()
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(string(ContextKeyUser), AuthSubject{UserID: PrimaryAdminUserID})
+		c.Set(string(ContextKeyUserRole), service.RoleAdmin)
+		c.Next()
+	})
+	router.Use(gin.HandlerFunc(NewAuditLogMiddleware(auditService)))
+	router.GET("/api/v1/admin/usage/:id/zero-output-diagnostic", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"code": 0})
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/usage/613074372/zero-output-diagnostic", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	auditService.Stop()
+
+	repository.mu.Lock()
+	logs := append([]*service.AuditLog(nil), repository.logs...)
+	repository.mu.Unlock()
+	require.Len(t, logs, 1)
+	require.Equal(t, "admin.usage.read_zero_output_diagnostic", logs[0].Action)
 }

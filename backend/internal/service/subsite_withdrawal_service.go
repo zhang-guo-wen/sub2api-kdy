@@ -11,6 +11,7 @@ import (
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	subemail "github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 	"github.com/shopspring/decimal"
 )
@@ -358,10 +359,10 @@ func buildPayoutAccountView(acc *SubsitePayoutAccount, verification SubsitePayou
 	return view
 }
 
-// verifyOwnerPayoutMutation verifies Email Code (only for owners without 2FA) OR TOTP OR Passkey
-// step-up grant before mutating payout destination settings. Must only be called AFTER all input
-// validation has succeeded so malformed requests never burn a single-use verify code.
-func (s *SubsiteConsoleService) verifyOwnerPayoutMutation(
+// precheckOwnerPayoutMutation validates all non-consuming verification prerequisites
+// (method, factor eligibility, non-empty code, or passkey step-up grant) without
+// burning single-use email codes or TOTP replay windows.
+func (s *SubsiteConsoleService) precheckOwnerPayoutMutation(
 	ctx context.Context,
 	owner *User,
 	sessionKey, verifyMethod, verifyCode string,
@@ -382,16 +383,13 @@ func (s *SubsiteConsoleService) verifyOwnerPayoutMutation(
 			return "", ErrSubsitePayoutEmailForbiddenWith2FA
 		}
 		if s.emailService == nil {
-			return "", ErrEmailNotConfigured
+			return "", subemail.ErrEmailNotConfigured
 		}
 		if strings.TrimSpace(owner.Email) == "" {
 			return "", ErrSubsitePayoutEmailUnavailable
 		}
 		if code == "" {
 			return "", ErrSubsitePayoutVerificationRequired
-		}
-		if err := s.emailService.VerifySubsitePayoutCode(ctx, owner.ID, owner.Email, code); err != nil {
-			return "", err
 		}
 		return SubsitePayoutVerifyMethodEmailCode, nil
 
@@ -404,9 +402,6 @@ func (s *SubsiteConsoleService) verifyOwnerPayoutMutation(
 		}
 		if code == "" {
 			return "", ErrSubsitePayoutVerificationRequired
-		}
-		if err := s.totpService.VerifyCode(ctx, owner.ID, code); err != nil {
-			return "", err
 		}
 		return SubsitePayoutVerifyMethodTOTP, nil
 
@@ -433,6 +428,45 @@ func (s *SubsiteConsoleService) verifyOwnerPayoutMutation(
 	default:
 		return "", ErrSubsitePayoutVerificationRequired
 	}
+}
+
+func (s *SubsiteConsoleService) consumeOwnerPayoutMutation(
+	ctx context.Context,
+	owner *User,
+	method, verifyCode string,
+) (string, error) {
+	code := strings.TrimSpace(verifyCode)
+	switch method {
+	case SubsitePayoutVerifyMethodEmailCode:
+		if err := s.emailService.VerifySubsitePayoutCode(ctx, owner.ID, owner.Email, code); err != nil {
+			return "", err
+		}
+		return SubsitePayoutVerifyMethodEmailCode, nil
+	case SubsitePayoutVerifyMethodTOTP:
+		if err := s.totpService.VerifyCode(ctx, owner.ID, code); err != nil {
+			return "", err
+		}
+		return SubsitePayoutVerifyMethodTOTP, nil
+	case SubsitePayoutVerifyMethodPasskey:
+		return SubsitePayoutVerifyMethodPasskey, nil
+	default:
+		return "", ErrSubsitePayoutVerificationRequired
+	}
+}
+
+// verifyOwnerPayoutMutation verifies Email Code (only for owners without 2FA) OR TOTP OR Passkey
+// step-up grant before mutating payout destination settings. Must only be called AFTER all input
+// validation has succeeded so malformed requests never burn a single-use verify code.
+func (s *SubsiteConsoleService) verifyOwnerPayoutMutation(
+	ctx context.Context,
+	owner *User,
+	sessionKey, verifyMethod, verifyCode string,
+) (string, error) {
+	method, err := s.precheckOwnerPayoutMutation(ctx, owner, sessionKey, verifyMethod, verifyCode)
+	if err != nil {
+		return "", err
+	}
+	return s.consumeOwnerPayoutMutation(ctx, owner, method, verifyCode)
 }
 
 // GetOwnerPayoutAccount returns the owner's configured payout methods and available
@@ -482,7 +516,7 @@ func (s *SubsiteConsoleService) SendOwnerPayoutVerifyCode(ctx context.Context, s
 		return nil, ErrServiceUnavailable
 	}
 	if s.emailService == nil {
-		return nil, ErrEmailNotConfigured
+		return nil, subemail.ErrEmailNotConfigured
 	}
 	owner, err := s.loadOwnerUser(ctx, subsite.OwnerUserID)
 	if err != nil {
@@ -503,8 +537,8 @@ func (s *SubsiteConsoleService) SendOwnerPayoutVerifyCode(ctx context.Context, s
 		return nil, err
 	}
 	return &SubsitePayoutSendVerifyCodeResult{
-		CooldownSeconds:  SubsitePayoutVerifyCodeCooldownSeconds,
-		ExpiresInSeconds: SubsitePayoutVerifyCodeTTLSeconds,
+		CooldownSeconds:  subemail.SubsitePayoutVerifyCodeCooldownSeconds,
+		ExpiresInSeconds: subemail.SubsitePayoutVerifyCodeTTLSeconds,
 		MaskedEmail:      logredact.MaskEmail(ownerEmail),
 	}, nil
 }
@@ -604,8 +638,9 @@ func (s *SubsiteConsoleService) UpdateOwnerPayoutAccount(
 	return buildPayoutAccountView(acc, s.buildPayoutVerificationInfo(ctx, owner, host, origin)), nil
 }
 
-// UploadOwnerPayoutAlipayQR validates the QR image payload and optional account name
-// first, then verifies Email Code / TOTP / Passkey, then persists the QR blob.
+// UploadOwnerPayoutAlipayQR enforces subsite/owner/verification prechecks and header-only
+// QR config validation (DecodeConfig) before consuming verification codes, then completes
+// verification BEFORE full raster image.Decode, and finally persists the QR blob.
 func (s *SubsiteConsoleService) UploadOwnerPayoutAlipayQR(
 	ctx context.Context,
 	subsite *Subsite,
@@ -616,41 +651,61 @@ func (s *SubsiteConsoleService) UploadOwnerPayoutAlipayQR(
 	if s == nil || subsite == nil {
 		return nil, ErrServiceUnavailable
 	}
+	if subsite.Status != SubsiteStatusActive {
+		return nil, ErrSubsiteInactive
+	}
 	wRepo, err := s.withdrawalRepo()
 	if err != nil {
 		return nil, err
 	}
 
-	// Step 1: Validate QR image bytes & optional account name FIRST.
-	validatedQR, err := ValidateSubsiteAlipayQRImage(input.ImageData)
+	// Step 1: Lightweight pre-auth, owner & verification-method prechecks (non-consuming, zero image decoding).
+	owner, err := s.loadOwnerUser(ctx, subsite.OwnerUserID)
 	if err != nil {
 		return nil, err
 	}
-	update := SubsitePayoutAlipayQRUpdate{
-		QR: *validatedQR,
+	method, err := s.precheckOwnerPayoutMutation(ctx, owner, sessionKey, input.VerifyMethod, input.VerifyCode)
+	if err != nil {
+		return nil, err
 	}
+
+	// Step 2: Lightweight account-name & header-only QR config validation (DecodeConfig only, no pixel decode)
+	// before consuming single-use email/TOTP verification codes.
+	var (
+		setAlipayName     bool
+		cleanedAlipayName string
+	)
 	if input.AlipayAccountName != nil {
 		cleanedName, nameErr := SanitizeSubsiteWithdrawalText(*input.AlipayAccountName, "alipay_account_name", SubsiteAlipayAccountNameMaxRunes, false)
 		if nameErr != nil {
 			return nil, nameErr
 		}
-		update.SetAlipayName = true
-		update.AlipayAccountName = cleanedName
+		setAlipayName = true
+		cleanedAlipayName = cleanedName
 	}
-
-	// Step 2: Load owner and execute verification gate.
-	owner, err := s.loadOwnerUser(ctx, subsite.OwnerUserID)
+	qrHeader, err := validateSubsiteAlipayQRConfig(input.ImageData)
 	if err != nil {
 		return nil, err
 	}
-	verifiedMethod, err := s.verifyOwnerPayoutMutation(ctx, owner, sessionKey, input.VerifyMethod, input.VerifyCode)
+
+	// Step 3: Execute verification gate BEFORE full image.Decode so unverified requests never allocate pixel buffers.
+	verifiedMethod, err := s.consumeOwnerPayoutMutation(ctx, owner, method, input.VerifyCode)
 	if err != nil {
 		return nil, err
 	}
-	update.VerifiedMethod = verifiedMethod
-	update.VerifiedAt = time.Now().UTC()
 
-	// Step 3: Persist.
+	// Step 4: Full raster decode & persist.
+	validatedQR, err := decodeValidatedSubsiteAlipayQR(input.ImageData, qrHeader)
+	if err != nil {
+		return nil, err
+	}
+	update := SubsitePayoutAlipayQRUpdate{
+		SetAlipayName:     setAlipayName,
+		AlipayAccountName: cleanedAlipayName,
+		QR:                *validatedQR,
+		VerifiedMethod:    verifiedMethod,
+		VerifiedAt:        time.Now().UTC(),
+	}
 	acc, err := wRepo.UpsertPayoutAlipayQR(ctx, subsite.ID, update)
 	if err != nil {
 		return nil, err

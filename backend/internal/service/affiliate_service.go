@@ -421,6 +421,29 @@ func (s *AffiliateService) BindInviterByCode(ctx context.Context, userID int64, 
 	return nil
 }
 
+// ResolveAffiliateInviterIDByCode resolves a valid affiliate code to its owner user ID.
+// Returns (0, nil) when the code is empty, malformed, or does not match any user.
+func (s *AffiliateService) ResolveAffiliateInviterIDByCode(ctx context.Context, rawCode string) (int64, error) {
+	if s == nil || s.repo == nil {
+		return 0, nil
+	}
+	code := strings.ToUpper(strings.TrimSpace(rawCode))
+	if code == "" || !isValidAffiliateCodeFormat(code) {
+		return 0, nil
+	}
+	summary, err := s.repo.GetAffiliateByCode(ctx, code)
+	if err != nil {
+		if errors.Is(err, ErrAffiliateProfileNotFound) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if summary == nil || summary.UserID <= 0 {
+		return 0, nil
+	}
+	return summary.UserID, nil
+}
+
 // BindInviterIfEmpty atomically binds inviterID for userID only if the user has
 // no existing inviter. Used by subsite registration attribution so new subsite
 // users are locked to the subsite owner without ever stealing existing users.
@@ -708,10 +731,6 @@ func (s *AffiliateService) AccrueInviteRebateForOrderDetailed(ctx context.Contex
 	if !s.IsEnabled(ctx) {
 		return AffiliateRebateAccrualDetail{}, nil
 	}
-	// 防套利互斥：分站未开启邀请返利（或 spread_only 未启用）时屏蔽充值邀请返利
-	if s.subsiteService != nil && s.subsiteService.ShouldSuppressAffiliateRebate(ctx, inviteeUserID) {
-		return AffiliateRebateAccrualDetail{}, nil
-	}
 
 	inviteeSummary, err := s.repo.EnsureUserAffiliate(ctx, inviteeUserID)
 	if err != nil {
@@ -761,33 +780,50 @@ func (s *AffiliateService) AccrueInviteRebateForOrderDetailed(ctx context.Contex
 				return AffiliateRebateAccrualDetail{}, getSubErr
 			}
 			if sub != nil && sub.Status != SubsiteStatusClosed {
-				if !sub.IsInviteRebateEnabled() {
+				isSubsiteOwnerInviter := *inviteeSummary.InviterID == sub.OwnerUserID
+				if isSubsiteAdminSpreadOnly(sub) {
+					return AffiliateRebateAccrualDetail{}, nil
+				}
+				if !isSubsiteOwnerInviter && !sub.IsInviteRebateEnabled() {
 					return AffiliateRebateAccrualDetail{}, nil
 				}
 				baselineRate := clampAffiliateRebateRate(s.globalRebateRatePercent(ctx))
-				effectiveRate := baselineRate
-				// Precedence for subsite invitees: per-user override > subsite unified > global baseline.
-				userOverride, rateErr := s.subsiteService.Repository().GetSubsiteUserInviteRate(ctx, sub.ID, *inviteeSummary.InviterID)
-				if rateErr != nil {
-					return AffiliateRebateAccrualDetail{}, rateErr
-				}
-				if userOverride != nil && !math.IsNaN(userOverride.RatePercent) && !math.IsInf(userOverride.RatePercent, 0) {
-					effectiveRate = clampAffiliateRebateRate(userOverride.RatePercent)
-				} else if sub.InviteRebateRatePercent != nil && !math.IsNaN(*sub.InviteRebateRatePercent) && !math.IsInf(*sub.InviteRebateRatePercent, 0) {
-					effectiveRate = clampAffiliateRebateRate(*sub.InviteRebateRatePercent)
-				}
-
 				baseDec := decimal.NewFromFloat(baseRechargeAmount)
 				hundred := decimal.NewFromInt(100)
-				effDec := decimal.NewFromFloat(effectiveRate)
 				baseRateDec := decimal.NewFromFloat(baselineRate)
-				platRateDec := effDec
-				if platRateDec.GreaterThan(baseRateDec) {
+
+				var platRateDec, excessRateDec decimal.Decimal
+				var effectiveCreditRate float64
+				if isSubsiteOwnerInviter {
+					// Subsite owners always earn the pure platform-funded baseline rate on
+					// their own direct invitees, regardless of their subsite's downstream
+					// invite switch, unified rate (higher or lower), or per-user overrides,
+					// and never self-fund owner excess from their own wallet/balance.
 					platRateDec = baseRateDec
-				}
-				excessRateDec := effDec.Sub(platRateDec)
-				if excessRateDec.IsNegative() {
 					excessRateDec = decimal.Zero
+					effectiveCreditRate = baselineRate
+				} else {
+					effectiveRate := baselineRate
+					// Precedence for subsite invitees: per-user override > subsite unified > global baseline.
+					userOverride, rateErr := s.subsiteService.Repository().GetSubsiteUserInviteRate(ctx, sub.ID, *inviteeSummary.InviterID)
+					if rateErr != nil {
+						return AffiliateRebateAccrualDetail{}, rateErr
+					}
+					if userOverride != nil && !math.IsNaN(userOverride.RatePercent) && !math.IsInf(userOverride.RatePercent, 0) {
+						effectiveRate = clampAffiliateRebateRate(userOverride.RatePercent)
+					} else if sub.InviteRebateRatePercent != nil && !math.IsNaN(*sub.InviteRebateRatePercent) && !math.IsInf(*sub.InviteRebateRatePercent, 0) {
+						effectiveRate = clampAffiliateRebateRate(*sub.InviteRebateRatePercent)
+					}
+					effDec := decimal.NewFromFloat(effectiveRate)
+					platRateDec = effDec
+					if platRateDec.GreaterThan(baseRateDec) {
+						platRateDec = baseRateDec
+					}
+					excessRateDec = effDec.Sub(platRateDec)
+					if excessRateDec.IsNegative() {
+						excessRateDec = decimal.Zero
+					}
+					effectiveCreditRate = effectiveRate
 				}
 				platformAmtDec := baseDec.Mul(platRateDec).Div(hundred).Truncate(8)
 				ownerExcessAmtDec := baseDec.Mul(excessRateDec).Div(hundred).Truncate(8)
@@ -803,7 +839,7 @@ func (s *AffiliateService) AccrueInviteRebateForOrderDetailed(ctx context.Contex
 						OwnerUserID:          sub.OwnerUserID,
 						PlatformAmount:       platformAmtDec,
 						OwnerExcessAmount:    ownerExcessAmtDec,
-						EffectiveRatePercent: effectiveRate,
+						EffectiveRatePercent: effectiveCreditRate,
 						BaselineRatePercent:  baselineRate,
 						FreezeHours:          freezeHours,
 						SourceOrderID:        sourceOrderID,
@@ -946,10 +982,24 @@ func (s *AffiliateService) resolveSubsiteAffiliateContext(ctx context.Context, u
 	return sub, true, nil
 }
 
+// isSubsiteAdminSpreadOnly reports whether the platform admin explicitly locked
+// the subsite to spread_only without enabling invite rebates. A subsite owner
+// toggling invite_rebate_enabled=false on a hybrid subsite only disables
+// downstream inviters and does not forfeit the owner's own platform baseline.
+func isSubsiteAdminSpreadOnly(sub *Subsite) bool {
+	if sub == nil {
+		return false
+	}
+	return sub.RebateMode == SubsiteRebateModeSpreadOnly && !sub.IsInviteRebateEnabled()
+}
+
 // resolveEffectiveRebateRatePercentForUser aligns GetAffiliateDetail's displayed
 // rebate percentage with AccrueInviteRebateForOrderDetailed:
-//   - Subsite context: 0 when global or subsite invite rebate is off; otherwise
-//     per-user subsite override > subsite unified rate > global baseline.
+//   - Subsite context: 0 when global affiliate is off or admin locked spread_only;
+//     for the subsite owner, always the platform baseline rate (regardless of the
+//     subsite's downstream invite switch/rate); for downstream inviters, 0 when
+//     subsite invite rebate is off, otherwise per-user override > subsite unified >
+//     global baseline.
 //   - Main-site context: inviter's exclusive rate > global rate.
 func (s *AffiliateService) resolveEffectiveRebateRatePercentForUser(ctx context.Context, summary *AffiliateSummary) (float64, error) {
 	if summary == nil || summary.UserID <= 0 {
@@ -962,20 +1012,27 @@ func (s *AffiliateService) resolveEffectiveRebateRatePercentForUser(ctx context.
 	if !inSubsite || sub == nil {
 		return s.resolveRebateRatePercent(ctx, summary), nil
 	}
-	if !s.IsEnabled(ctx) || !sub.IsInviteRebateEnabled() {
+	if !s.IsEnabled(ctx) || isSubsiteAdminSpreadOnly(sub) {
 		return 0, nil
 	}
+	baselineRate := clampAffiliateRebateRate(s.globalRebateRatePercent(ctx))
+	if summary.UserID == sub.OwnerUserID {
+		return baselineRate, nil
+	}
+	if !sub.IsInviteRebateEnabled() {
+		return 0, nil
+	}
+	effectiveRate := baselineRate
 	userOverride, err := s.subsiteService.Repository().GetSubsiteUserInviteRate(ctx, sub.ID, summary.UserID)
 	if err != nil {
 		return 0, err
 	}
 	if userOverride != nil && !math.IsNaN(userOverride.RatePercent) && !math.IsInf(userOverride.RatePercent, 0) {
-		return clampAffiliateRebateRate(userOverride.RatePercent), nil
+		effectiveRate = clampAffiliateRebateRate(userOverride.RatePercent)
+	} else if sub.InviteRebateRatePercent != nil && !math.IsNaN(*sub.InviteRebateRatePercent) && !math.IsInf(*sub.InviteRebateRatePercent, 0) {
+		effectiveRate = clampAffiliateRebateRate(*sub.InviteRebateRatePercent)
 	}
-	if sub.InviteRebateRatePercent != nil && !math.IsNaN(*sub.InviteRebateRatePercent) && !math.IsInf(*sub.InviteRebateRatePercent, 0) {
-		return clampAffiliateRebateRate(*sub.InviteRebateRatePercent), nil
-	}
-	return clampAffiliateRebateRate(s.globalRebateRatePercent(ctx)), nil
+	return effectiveRate, nil
 }
 
 // globalRebateRatePercent reads the system-wide rebate rate via SettingService,
@@ -1439,8 +1496,11 @@ func (s *AffiliateService) CreateUserAffiliateCode(ctx context.Context, userID i
 		if err != nil {
 			return nil, err
 		}
-		if inSubsite && sub != nil && !sub.IsInviteRebateEnabled() {
-			return nil, infraerrors.Forbidden("INVITE_REBATE_DISABLED", "invite rebate is disabled")
+		if inSubsite && sub != nil {
+			isOwner := userID == sub.OwnerUserID
+			if isSubsiteAdminSpreadOnly(sub) || (!isOwner && !sub.IsInviteRebateEnabled()) {
+				return nil, infraerrors.Forbidden("INVITE_REBATE_DISABLED", "invite rebate is disabled")
+			}
 		}
 	}
 	// 数量上限和跨表唯一都在 repo 的同一事务里加锁判断，这里不再先查一次。

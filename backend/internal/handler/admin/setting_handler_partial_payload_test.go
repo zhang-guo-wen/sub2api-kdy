@@ -8,6 +8,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
+	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
 	"github.com/stretchr/testify/require"
 )
 
@@ -141,25 +142,25 @@ func TestUpdateSettingsRetainsStoredTencentCaptchaCredentialsWhenInputsEmpty(t *
 // 部分载荷把它重置回中国站，会让已配国际站的部署在下一次任意保存后整体失效。
 func TestUpdateSettingsPartialPayloadKeepsTencentCaptchaRegion(t *testing.T) {
 	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
-		service.SettingKeyTencentCaptchaRegion: service.TencentCaptchaRegionINTL,
+		service.SettingKeyTencentCaptchaRegion: captcha.TencentCaptchaRegionINTL,
 	})
 
 	rec := doUpdateSettings(t, h, map[string]any{"risk_control_enabled": true}, nil)
 
 	require.Equal(t, http.StatusOK, rec.Code)
-	require.Equal(t, service.TencentCaptchaRegionINTL,
+	require.Equal(t, captcha.TencentCaptchaRegionINTL,
 		repo.values[service.SettingKeyTencentCaptchaRegion])
 }
 
 func TestUpdateSettingsNormalizesUnknownTencentCaptchaRegion(t *testing.T) {
 	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
-		service.SettingKeyTencentCaptchaRegion: service.TencentCaptchaRegionINTL,
+		service.SettingKeyTencentCaptchaRegion: captcha.TencentCaptchaRegionINTL,
 	})
 
 	rec := doUpdateSettings(t, h, map[string]any{"tencent_captcha_region": "sgp"}, nil)
 
 	require.Equal(t, http.StatusOK, rec.Code)
-	require.Equal(t, service.TencentCaptchaRegionCN,
+	require.Equal(t, captcha.TencentCaptchaRegionCN,
 		repo.values[service.SettingKeyTencentCaptchaRegion],
 		"未知站点必须落回中国站，不能写入无法识别的值")
 }
@@ -170,7 +171,7 @@ func TestUpdateSettingsWritesTencentCaptchaRegionWhenSent(t *testing.T) {
 	rec := doUpdateSettings(t, h, map[string]any{"tencent_captcha_region": "intl"}, nil)
 
 	require.Equal(t, http.StatusOK, rec.Code)
-	require.Equal(t, service.TencentCaptchaRegionINTL,
+	require.Equal(t, captcha.TencentCaptchaRegionINTL,
 		repo.values[service.SettingKeyTencentCaptchaRegion])
 }
 
@@ -338,30 +339,38 @@ func TestUpdateSettingsSubsiteEnabledDefaultToggleAndPartialOmit(t *testing.T) {
 func TestUpdateSettingsIssue953FeatureTogglesDefaultToggleAndPartialOmit(t *testing.T) {
 	h, repo := newStepUpSwitchTestHandler(t, map[string]string{})
 
-	// 1. Disabling all 4 toggles persists "false" and echoes false in response.
+	// 1. Disabling all 6 toggles persists "false" and echoes false in response.
 	rec := doUpdateSettings(t, h, map[string]any{
 		"ai_tools_enabled":                    false,
 		"personal_api_key_enabled":            false,
 		"api_key_create_verification_enabled": false,
 		"bark_notify_enabled":                 false,
+		"feishu_notify_enabled":               false,
+		"wecom_notify_enabled":                false,
 	}, nil)
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "false", repo.values[service.SettingKeyAIToolsEnabled])
 	require.Equal(t, "false", repo.values[service.SettingKeyPersonalAPIKeyEnabled])
 	require.Equal(t, "false", repo.values[service.SettingKeyAPIKeyCreateVerificationEnabled])
 	require.Equal(t, "false", repo.values[service.SettingKeyBarkNotifyEnabled])
+	require.Equal(t, "false", repo.values[service.SettingKeyFeishuNotifyEnabled])
+	require.Equal(t, "false", repo.values[service.SettingKeyWeComNotifyEnabled])
 	require.Contains(t, rec.Body.String(), `"ai_tools_enabled":false`)
 	require.Contains(t, rec.Body.String(), `"personal_api_key_enabled":false`)
 	require.Contains(t, rec.Body.String(), `"api_key_create_verification_enabled":false`)
 	require.Contains(t, rec.Body.String(), `"bark_notify_enabled":false`)
+	require.Contains(t, rec.Body.String(), `"feishu_notify_enabled":false`)
+	require.Contains(t, rec.Body.String(), `"wecom_notify_enabled":false`)
 
-	// 2. Partial update omitting all 4 toggles must preserve "false".
+	// 2. Partial update omitting all 6 toggles must preserve "false".
 	rec = doUpdateSettings(t, h, map[string]any{"site_name": "Updated Site"}, nil)
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "false", repo.values[service.SettingKeyAIToolsEnabled])
 	require.Equal(t, "false", repo.values[service.SettingKeyPersonalAPIKeyEnabled])
 	require.Equal(t, "false", repo.values[service.SettingKeyAPIKeyCreateVerificationEnabled])
 	require.Equal(t, "false", repo.values[service.SettingKeyBarkNotifyEnabled])
+	require.Equal(t, "false", repo.values[service.SettingKeyFeishuNotifyEnabled])
+	require.Equal(t, "false", repo.values[service.SettingKeyWeComNotifyEnabled])
 
 	// 3. Re-enabling persists "true" and audit diff tracks each toggle.
 	rec = doUpdateSettings(t, h, map[string]any{
@@ -369,12 +378,16 @@ func TestUpdateSettingsIssue953FeatureTogglesDefaultToggleAndPartialOmit(t *test
 		"personal_api_key_enabled":            true,
 		"api_key_create_verification_enabled": true,
 		"bark_notify_enabled":                 true,
+		"feishu_notify_enabled":               true,
+		"wecom_notify_enabled":                true,
 	}, nil)
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "true", repo.values[service.SettingKeyAIToolsEnabled])
 	require.Equal(t, "true", repo.values[service.SettingKeyPersonalAPIKeyEnabled])
 	require.Equal(t, "true", repo.values[service.SettingKeyAPIKeyCreateVerificationEnabled])
 	require.Equal(t, "true", repo.values[service.SettingKeyBarkNotifyEnabled])
+	require.Equal(t, "true", repo.values[service.SettingKeyFeishuNotifyEnabled])
+	require.Equal(t, "true", repo.values[service.SettingKeyWeComNotifyEnabled])
 
 	changed := diffSettings(
 		&service.SystemSettings{
@@ -382,12 +395,16 @@ func TestUpdateSettingsIssue953FeatureTogglesDefaultToggleAndPartialOmit(t *test
 			PersonalAPIKeyEnabled:           true,
 			APIKeyCreateVerificationEnabled: true,
 			BarkNotifyEnabled:               true,
+			FeishuNotifyEnabled:             true,
+			WeComNotifyEnabled:              true,
 		},
 		&service.SystemSettings{
 			AIToolsEnabled:                  false,
 			PersonalAPIKeyEnabled:           false,
 			APIKeyCreateVerificationEnabled: false,
 			BarkNotifyEnabled:               false,
+			FeishuNotifyEnabled:             false,
+			WeComNotifyEnabled:              false,
 		},
 		nil,
 		nil,
@@ -397,4 +414,6 @@ func TestUpdateSettingsIssue953FeatureTogglesDefaultToggleAndPartialOmit(t *test
 	require.Contains(t, changed, "personal_api_key_enabled")
 	require.Contains(t, changed, "api_key_create_verification_enabled")
 	require.Contains(t, changed, "bark_notify_enabled")
+	require.Contains(t, changed, "feishu_notify_enabled")
+	require.Contains(t, changed, "wecom_notify_enabled")
 }

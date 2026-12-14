@@ -251,7 +251,18 @@
         </template>
         <template #title><span id="bulk-edit-concurrency-label" class="setting-row__label-text">{{ t('admin.accounts.concurrency') }}</span></template>
         <template #control>
-          <UInput v-model.number="concurrency" id="bulk-edit-concurrency" type="number" min="1" :disabled="!enableConcurrency" aria-labelledby="bulk-edit-concurrency-label" @input="concurrency = Math.max(1, concurrency || 1)" class="w-28" />
+          <UInput
+            ref="concurrencyInputEl"
+            v-model.number="concurrency"
+            id="bulk-edit-concurrency"
+            data-testid="account-concurrency-input"
+            type="number"
+            min="1"
+            :required="enableConcurrency"
+            :disabled="!enableConcurrency"
+            aria-labelledby="bulk-edit-concurrency-label"
+            class="w-28"
+          />
         </template>
       </SettingRow>
       <SettingRow :label="t('admin.accounts.loadFactor')" :hint="t('admin.accounts.loadFactorHint')" :on="enableLoadFactor" test-id="bulk-edit-row-load-factor">
@@ -489,6 +500,28 @@
           :class="!enableCodexCLIOnlyAppServer && 'pointer-events-none opacity-50'"
         >
           <Toggle v-model="codexCLIOnlyAppServerEnabled" id="bulk-edit-openai-codex-app-server-toggle" />
+        </div>
+        </template>
+      </SettingRow>
+
+      <!-- OpenAI OAuth / Setup Token: Codex request zstd compression -->
+      <SettingRow
+        v-if="allOpenAIOAuth"
+        :label="t('admin.accounts.openai.codexRequestCompression')"
+        :hint="t('admin.accounts.openai.codexRequestCompressionDesc')"
+        :on="enableCodexRequestCompression"
+        test-id="bulk-edit-row-openai-codex-request-compression"
+      >
+        <template #leading>
+          <UCheckbox v-model="enableCodexRequestCompression" id="bulk-edit-openai-codex-request-compression-enabled" aria-controls="bulk-edit-openai-codex-request-compression" aria-labelledby="bulk-edit-openai-codex-request-compression-label" />
+        </template>
+        <template #title><span id="bulk-edit-openai-codex-request-compression-label" class="setting-row__label-text">{{ t('admin.accounts.openai.codexRequestCompression') }}</span></template>
+        <template #control>
+        <div
+          id="bulk-edit-openai-codex-request-compression"
+          :class="!enableCodexRequestCompression && 'pointer-events-none opacity-50'"
+        >
+          <Toggle v-model="codexRequestCompressionEnabled" id="bulk-edit-openai-codex-request-compression-toggle" />
         </div>
         </template>
       </SettingRow>
@@ -823,6 +856,44 @@
         </template>
       </SettingRow>
 
+      <!-- OpenAI API Key ignore default service_tier downgrade -->
+      <SettingRow
+        v-if="allOpenAIAPIKey"
+        :label="t('admin.accounts.openai.ignoreDefaultServiceTierDowngrade')"
+        :hint="t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeDesc')"
+        :on="enableOpenAIIgnoreDefaultServiceTierDowngrade"
+        test-id="bulk-edit-row-openai-ignore-default-service-tier-downgrade"
+      >
+        <template #leading>
+          <UCheckbox
+            v-model="enableOpenAIIgnoreDefaultServiceTierDowngrade"
+            id="bulk-edit-openai-ignore-default-service-tier-downgrade-enabled"
+            data-testid="bulk-edit-openai-ignore-default-service-tier-downgrade-enabled"
+            aria-controls="bulk-edit-openai-ignore-default-service-tier-downgrade-body"
+            aria-labelledby="bulk-edit-openai-ignore-default-service-tier-downgrade-label"
+          />
+        </template>
+        <template #title>
+          <span id="bulk-edit-openai-ignore-default-service-tier-downgrade-label" class="setting-row__label-text">
+            {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngrade') }}
+          </span>
+        </template>
+        <template #control>
+          <div
+            id="bulk-edit-openai-ignore-default-service-tier-downgrade-body"
+            :class="!enableOpenAIIgnoreDefaultServiceTierDowngrade && 'pointer-events-none opacity-50'"
+            role="group"
+            aria-labelledby="bulk-edit-openai-ignore-default-service-tier-downgrade-label"
+          >
+            <Toggle
+              v-model="openAIIgnoreDefaultServiceTierDowngradeEnabled"
+              data-testid="bulk-edit-openai-ignore-default-service-tier-downgrade-toggle"
+              :disabled="!enableOpenAIIgnoreDefaultServiceTierDowngrade"
+            />
+          </div>
+        </template>
+      </SettingRow>
+
       <!-- OpenAI images: size tier routing -->
       <SettingRow
         v-if="allOpenAIPassthroughCapable"
@@ -1103,6 +1174,8 @@
 <script setup lang="ts">
 import '@/components/admin/page/admin-page.css'
 import { ref, watch, computed } from 'vue'
+import { ensureSubmittableAccountConcurrency, type ConcurrencyInputLike } from '@/components/account/accountConcurrency'
+import { OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY } from '@/components/account/openaiServiceTierBilling'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
@@ -1309,6 +1382,7 @@ const enableGroups = ref(false)
 const enableOpenAIPassthrough = ref(false)
 const enableOpenAIFlattenNamespaces = ref(false)
 const enableOpenAILongContextBilling = ref(false)
+const enableOpenAIIgnoreDefaultServiceTierDowngrade = ref(false)
 const enableOpenAIImageSizeTiers = ref(false)
 const enableOpenAIEndpointCapabilities = ref(false)
 const enableOpenAIResponsesMode = ref(false)
@@ -1327,6 +1401,7 @@ const upstreamRateGuardModeOptions = computed(() => [
 ])
 const enableCodexCLIOnly = ref(false)
 const enableCodexCLIOnlyAppServer = ref(false)
+const enableCodexRequestCompression = ref(false)
 const enableOpenAICompactMode = ref(false)
 const enableOpenAICompactModelMapping = ref(false)
 const enableRpmLimit = ref(false)
@@ -1348,6 +1423,7 @@ const headerOverrideEnabled = ref(false)
 const headerOverrideRows = ref<HeaderOverrideRow[]>([])
 const proxyId = ref<number | null>(null)
 const concurrency = ref(1)
+const concurrencyInputEl = ref<ConcurrencyInputLike>(null)
 const loadFactor = ref<number | null>(null)
 const priority = ref(1)
 const rateMultiplier = ref(1)
@@ -1357,6 +1433,7 @@ const openaiPassthroughEnabled = ref(false)
 // Codex namespace 工具摊平兼容开关（仅 OAuth），缺省关闭即原样保留
 const openaiFlattenNamespacesEnabled = ref(false)
 const openAILongContextBillingEnabled = ref(false)
+const openAIIgnoreDefaultServiceTierDowngradeEnabled = ref(false)
 // 生图尺寸档位批量值：全选提交空列表表示不限。
 const openAIImageSizeTiers = ref<OpenAIImageSizeTier[]>([...OPENAI_IMAGE_SIZE_TIERS])
 const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>([
@@ -1369,6 +1446,7 @@ const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OF
 const upstreamBillingAutoProbeMode = ref<'enabled' | 'disabled'>('enabled')
 const codexCLIOnlyEnabled = ref(false)
 const codexCLIOnlyAppServerEnabled = ref(false)
+const codexRequestCompressionEnabled = ref(false)
 type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
 const enableCodexFingerprintMode = ref(false)
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
@@ -1669,6 +1747,12 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     extra.openai_long_context_billing_enabled = openAILongContextBillingEnabled.value
   }
 
+  if (enableOpenAIIgnoreDefaultServiceTierDowngrade.value && allOpenAIAPIKey.value) {
+    const extra = ensureExtra()
+    extra[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY] =
+      openAIIgnoreDefaultServiceTierDowngradeEnabled.value
+  }
+
   // extra 按 JSONB 合并写入，不限档位用空列表覆盖旧值。
   if (enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value) {
     ensureExtra()[OPENAI_IMAGE_SIZE_TIERS_EXTRA_KEY] = openAIImageSizeTiersPayload(openAIImageSizeTiers.value) ?? []
@@ -1796,6 +1880,11 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     extra.codex_cli_only_allow_app_server = codexCLIOnlyAppServerEnabled.value
   }
 
+  if (enableCodexRequestCompression.value) {
+    const extra = ensureExtra()
+    extra.codex_request_compression = codexRequestCompressionEnabled.value
+  }
+
   if (enableCodexFingerprintMode.value) {
     const extra = ensureExtra()
     // off 必须显式落键，不能靠删本地键表达。批量更新走 JSONB 顶层合并
@@ -1912,6 +2001,7 @@ const handleSubmit = async () => {
     enableOpenAIPassthrough.value ||
     enableOpenAIFlattenNamespaces.value ||
     (enableOpenAILongContextBilling.value && allOpenAIPassthroughCapable.value) ||
+    (enableOpenAIIgnoreDefaultServiceTierDowngrade.value && allOpenAIAPIKey.value) ||
     (enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value) ||
     (enableOpenAIEndpointCapabilities.value && allOpenAIAPIKey.value) ||
     (enableOpenAIResponsesMode.value && allOpenAIAPIKey.value) ||
@@ -1933,6 +2023,7 @@ const handleSubmit = async () => {
     enableUpstreamRateGuard.value ||
     enableCodexCLIOnly.value ||
     enableCodexCLIOnlyAppServer.value ||
+    enableCodexRequestCompression.value ||
     enableCodexFingerprintMode.value ||
     enableOpenAICompactMode.value ||
     enableOpenAICompactModelMapping.value ||
@@ -1977,6 +2068,13 @@ const handleSubmit = async () => {
     (upstreamRateGuardMaxRate.value == null || !Number.isFinite(upstreamRateGuardMaxRate.value) || upstreamRateGuardMaxRate.value < 0)
   ) {
     appStore.showError(t('admin.accounts.upstreamRateGuard.maxRateRequired'))
+    return
+  }
+
+  if (
+    enableConcurrency.value &&
+    !ensureSubmittableAccountConcurrency(concurrency.value, concurrencyInputEl.value)
+  ) {
     return
   }
 
@@ -2105,6 +2203,7 @@ watch(
       enableOpenAIPassthrough.value = false
       enableOpenAIFlattenNamespaces.value = false
       enableOpenAILongContextBilling.value = false
+      enableOpenAIIgnoreDefaultServiceTierDowngrade.value = false
       enableOpenAIImageSizeTiers.value = false
       enableOpenAIEndpointCapabilities.value = false
       enableOpenAIResponsesMode.value = false
@@ -2118,6 +2217,7 @@ watch(
       upstreamRateGuardAutoResume.value = true
       enableCodexCLIOnly.value = false
       enableCodexCLIOnlyAppServer.value = false
+      enableCodexRequestCompression.value = false
       enableCodexFingerprintMode.value = false
       codexFingerprintMode.value = 'off'
       enableOpenAICompactMode.value = false
@@ -2133,6 +2233,7 @@ watch(
       openaiPassthroughEnabled.value = false
       openaiFlattenNamespacesEnabled.value = false
       openAILongContextBillingEnabled.value = false
+      openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
       openAIImageSizeTiers.value = [...OPENAI_IMAGE_SIZE_TIERS]
       openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
       openAIResponsesMode.value = 'auto'
@@ -2156,6 +2257,7 @@ watch(
       upstreamBillingAutoProbeMode.value = 'enabled'
       codexCLIOnlyEnabled.value = false
       codexCLIOnlyAppServerEnabled.value = false
+      codexRequestCompressionEnabled.value = false
       openAICompactMode.value = 'auto'
       openAICompactModelMappings.value = []
       rpmLimitEnabled.value = false

@@ -118,7 +118,28 @@
           @cleanup="openCleanupDialog"
           @export="exportToExcel()"
           @export-csv="exportToExcel('csv')"
-        />
+        >
+          <template #header-actions>
+            <UButton
+              v-if="!isObserver && activeTab === 'usage'"
+              color="neutral"
+              variant="ghost"
+              size="sm"
+              icon="i-lucide-folder-down"
+              data-testid="admin-usage-export-tasks-trigger"
+              @click="asyncExport.openModal"
+            >
+              {{ t('usage.exportTasks.menuLabel') }}
+              <UBadge
+                v-if="asyncExport.activeCount.value > 0"
+                color="primary"
+                variant="soft"
+                size="sm"
+                :label="String(asyncExport.activeCount.value)"
+              />
+            </UButton>
+          </template>
+        </UsageFilters>
         <div v-show="activeTab === 'usage'" class="usage-detail-content rounded-b-xl">
           <InflightUsagePanel
             :open="inflightOpen"
@@ -146,6 +167,7 @@
           </InflightUsagePanel>
           <UsageTable
             :observer="isObserver"
+            :allow-zero-output-diagnostic="!isObserver"
             flat
             :data="usageLogs"
             :loading="tableLoading"
@@ -156,11 +178,12 @@
             :default-sort-order="'desc'"
             @sort="handleSort"
             @userClick="handleUserClick"
+            @inspectZeroOutput="openZeroOutputDiagnostic"
             @ipGeoBatchFailed="handleIpGeoBatchFailed"
           />
           <Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" />
         </div>
-        <div v-show="activeTab === 'errors'" class="usage-detail-content rounded-b-xl">
+        <div v-if="errorsMounted" v-show="activeTab === 'errors'" class="usage-detail-content rounded-b-xl">
           <OpsErrorLogTable
             flat
             :rows="errRows" :total="errTotal" :loading="errLoading"
@@ -189,7 +212,18 @@
       <OpsErrorDetailModal v-if="showErrorModal" v-model:show="showErrorModal" :error-id="selectedErrorId" :error-type="'request'" />
     </div>
   </AppLayout>
-  <UsageExportProgress :show="exportProgress.show" :progress="exportProgress.progress" :current="exportProgress.current" :total="exportProgress.total" :estimated-time="exportProgress.estimatedTime" @cancel="cancelExport" />
+  <UsageExportTasksModal
+    v-if="!isObserver && asyncExport.modalOpen.value"
+    :show="asyncExport.modalOpen.value"
+    :jobs="asyncExport.jobs.value"
+    :loading="asyncExport.loadingJobs.value"
+    :downloading-ids="asyncExport.downloadingIds.value"
+    :canceling-id="asyncExport.cancelingId.value"
+    @close="asyncExport.closeModal"
+    @refresh="() => asyncExport.refreshJobs()"
+    @download="asyncExport.triggerDownload"
+    @cancel="asyncExport.cancelJob"
+  />
   <UsageCleanupDialog
     v-if="!isObserver"
     :show="cleanupDialogVisible"
@@ -207,29 +241,47 @@
     :hide-actions="true"
     @close="showBalanceHistoryModal = false; balanceHistoryUser = null"
   />
+  <!-- Super-admin-only zero-output raw upstream diagnostic modal -->
+  <UsageZeroOutputDiagnosticModal
+    v-if="!isObserver && zeroOutputDiagVisible"
+    :show="zeroOutputDiagVisible"
+    :row="zeroOutputDiagRow"
+    @close="closeZeroOutputDiagnostic"
+    @view-ops-errors="handleViewCorrelatedOpsErrors"
+  />
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, reactive, computed, defineAsyncComponent, onMounted, onUnmounted, watch } from 'vue'
 import type { DropdownMenuItem } from '@nuxt/ui'
 import { useI18n } from 'vue-i18n'
-import { saveAs } from 'file-saver'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useAppStore } from '@/stores/app'; import { adminAPI } from '@/api/admin'; import { adminUsageAPI } from '@/api/admin/usage'
 import { useAuthStore } from '@/stores/auth'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
+import { useAsyncUsageExport } from '@/composables/useAsyncUsageExport'
 import { getViewCache, getViewCacheGeneration, isViewCacheGenerationCurrent, setViewCache } from '@/utils/viewCache'
-import { formatReasoningEffort } from '@/utils/format'
 import { buildErrorLogColumns } from '@/utils/errorLogColumns'
-import { resolveUsageRequestType, requestTypeToLegacyStream } from '@/utils/usageRequestType'
+import { requestTypeToLegacyStream } from '@/utils/usageRequestType'
 import AppLayout from '@/components/layout/AppLayout.vue'; import Pagination from '@/components/common/Pagination.vue'; import Select from '@/components/common/Select.vue'; import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import UsageStatsCards from '@/components/admin/usage/UsageStatsCards.vue'; import UsageFilters from '@/components/admin/usage/UsageFilters.vue'
-import UsageTable from '@/components/admin/usage/UsageTable.vue'; import UsageExportProgress from '@/components/admin/usage/UsageExportProgress.vue'
-import UserTokenRanking from '@/components/admin/usage/UserTokenRanking.vue'
+import UsageTable from '@/components/admin/usage/UsageTable.vue'
+import type UserTokenRankingComponent from '@/components/admin/usage/UserTokenRanking.vue'
 import InflightUsagePanel from '@/components/admin/usage/InflightUsagePanel.vue'
-import OpsErrorLogTable from '@/views/admin/ops/components/OpsErrorLogTable.vue'
 import { defineAsyncModal, useIdleModalPrewarm } from '@/composables/useAsyncModal'
+
+const UserTokenRanking = defineAsyncComponent(
+  () => import('@/components/admin/usage/UserTokenRanking.vue'),
+)
+const OpsErrorLogTable = defineAsyncComponent(
+  () => import('@/views/admin/ops/components/OpsErrorLogTable.vue'),
+)
+const usageExportTasksModal = defineAsyncModal(
+  () => import('@/components/usage/UsageExportTasksModal.vue'),
+  { name: 'UsageExportTasksModal', titleKey: 'usage.exportTasks.title', width: 'wide' },
+)
+const UsageExportTasksModal = usageExportTasksModal.component
 
 const usageCleanupDialog = defineAsyncModal(
   () => import('@/components/admin/usage/UsageCleanupDialog.vue'),
@@ -246,16 +298,22 @@ const opsErrorDetailModal = defineAsyncModal(
   { name: 'OpsErrorDetailModal', width: 'full' },
 )
 const OpsErrorDetailModal = opsErrorDetailModal.component
-const idleUsageModalsPrewarm = useIdleModalPrewarm([opsErrorDetailModal, usageCleanupDialog])
+const usageZeroOutputDiagnosticModal = defineAsyncModal(
+  () => import('@/components/admin/usage/UsageZeroOutputDiagnosticModal.vue'),
+  { name: 'UsageZeroOutputDiagnosticModal', titleKey: 'admin.usage.zeroOutputDiag.title', width: 'wide' },
+)
+const UsageZeroOutputDiagnosticModal = usageZeroOutputDiagnosticModal.component
+const idleUsageModalsPrewarm = useIdleModalPrewarm([opsErrorDetailModal, usageCleanupDialog, usageExportTasksModal])
 import { listErrorLogs } from '@/api/admin/ops'
 import type { OpsErrorLog } from '@/api/admin/ops'
 import ModelDistributionChart from '@/components/charts/ModelDistributionChart.vue'; import GroupDistributionChart from '@/components/charts/GroupDistributionChart.vue'; import TokenUsageTrend from '@/components/charts/TokenUsageTrend.vue'
 import EndpointDistributionChart from '@/components/charts/EndpointDistributionChart.vue'
 import Icon from '@/components/icons/Icon.vue'
 import AdminPageHeader from '@/components/admin/page/AdminPageHeader.vue'
-import type { AdminUsageLog, TrendDataPoint, ModelStat, GroupStat, EndpointStat, AdminUser } from '@/types'; import type { AdminUsageStatsResponse, AdminUsageQueryParams } from '@/api/admin/usage'
+import type { AdminUsageLog, TrendDataPoint, ModelStat, GroupStat, EndpointStat, AdminUser } from '@/types'; import type { AdminUsageStatsResponse, AdminUsageQueryParams, CreateAdminUsageExportRequest } from '@/api/admin/usage'
 
-const { t } = useI18n()
+const i18n = useI18n()
+const { t } = i18n
 const appStore = useAppStore()
 const authStore = useAuthStore()
 const isObserver = computed(() => authStore.isAdminObserver)
@@ -275,6 +333,7 @@ interface AdminUsageInitCache {
 const USAGE_CACHE_KEY = 'admin:usage:init'
 
 const route = useRoute()
+const router = typeof useRouter === 'function' ? useRouter() : null
 const hasRouteQueryFilters = Boolean(route.query.user_id || route.query.start_date || route.query.end_date)
 const initialPageSize = getPersistedPageSize()
 const cachedUsageInit = !hasRouteQueryFilters
@@ -286,7 +345,22 @@ const hydratedUsageLogs = Boolean(hydratedUsageCache && cachedUsageInit?.logs !=
 const usageStats = ref<AdminUsageStatsResponse | null>(hydratedUsageCache ? (cachedUsageInit?.stats ?? null) : null)
 const usageLogs = ref<AdminUsageLog[]>(hydratedUsageLogs ? (cachedUsageInit?.logs ?? []) : [])
 const loading = ref(false)
-const exporting = ref(false)
+const asyncExport = useAsyncUsageExport<CreateAdminUsageExportRequest>({
+  scopeKey: 'admin',
+  createJob: (payload) => adminUsageAPI.createExportJob(payload),
+  listJobs: (limit) =>
+    typeof adminUsageAPI.listExportJobs === 'function' ? adminUsageAPI.listExportJobs(limit) : Promise.resolve([]),
+  cancelJob: (jobId) => adminUsageAPI.cancelExportJob(jobId),
+  downloadJob: (jobId) => adminUsageAPI.downloadExportJob(jobId),
+  onNotify: {
+    info: (msg) => appStore.showInfo(msg),
+    success: (msg) => appStore.showSuccess(msg),
+    warning: (msg) => appStore.showWarning(msg),
+    error: (msg) => appStore.showError(msg),
+  },
+  t,
+})
+const exporting = computed(() => asyncExport.creating.value)
 const hasLoadedLogsOnce = ref(hydratedUsageLogs)
 const hasLoadedChartsOnce = ref(Boolean(hydratedUsageCache && (cachedUsageInit?.trendData !== undefined || cachedUsageInit?.groupStats !== undefined)))
 const trendData = ref<TrendDataPoint[]>(hydratedUsageCache ? (cachedUsageInit?.trendData ?? []) : [])
@@ -333,13 +407,11 @@ const showEndpointStatsLoading = useDelayedLoading(endpointStatsLoading, {
 })
 let abortController: AbortController | null = null
 let silentAbortController: AbortController | null = null
-let exportAbortController: AbortController | null = null
 let chartInitTimer: ReturnType<typeof setTimeout> | null = null
 let unmounted = false
 let chartReqSeq = 0
 let statsReqSeq = 0
 let modelStatsReqSeq = 0
-const exportProgress = reactive({ show: false, progress: 0, current: 0, total: 0, estimatedTime: '' })
 const cleanupDialogVisible = ref(false)
 // Balance history modal state
 const showBalanceHistoryModal = ref(false)
@@ -869,115 +941,42 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
 const handleIpGeoBatchFailed = () => {
   appStore.showError(t('usage.ipGeo.batchFailed'))
 }
-const cancelExport = () => exportAbortController?.abort()
 const openCleanupDialog = () => { if (!isObserver.value) cleanupDialogVisible.value = true }
-const getRequestTypeLabel = (log: AdminUsageLog): string => {
-  const requestType = resolveUsageRequestType(log)
-  if (requestType === 'cyber') return t('usage.cyber')
-  if (requestType === 'claude_refusal') return t('usage.claudeRefusal')
-  if (requestType === 'live') return t('usage.live')
-  if (requestType === 'ws_v2') return t('usage.ws')
-  if (requestType === 'stream') return t('usage.stream')
-  if (requestType === 'sync') return t('usage.sync')
-  return t('usage.unknown')
-}
-
-  // One page of the export with bounded retries. The loop below refuses to
-  // abort on the first hiccup: exports of ~10k rows used to fail at 2% because a
-  // single transient request error ended the whole run.
-  const fetchExportPage = async (page: number, size: number, signal: AbortSignal) => {
-    let lastError: unknown = null
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        return await adminUsageAPI.list(
-          buildUsageListParams(page, size, true, false),
-          { signal }
-        )
-      } catch (error) {
-        if (signal.aborted) throw error
-        lastError = error
-        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)))
-      }
-    }
-    throw lastError instanceof Error ? lastError : new Error('Export page failed')
-  }
-
-const neutralizeSpreadsheetFormula = (value: string): string => (/^[=+\-@\t\r]/.test(value) ? `'${value}` : value)
-const safeExportText = (value: string | null | undefined): string => {
-  if (!value) return ''
-  return neutralizeSpreadsheetFormula(value)
-}
 
 const exportToExcel = async (format: 'xlsx' | 'csv' = 'xlsx') => {
   if (isObserver.value) return
-  if (exporting.value) return; exporting.value = true; exportProgress.show = true
-  const c = new AbortController(); exportAbortController = c
+  if (exporting.value) return
+  const listParams = buildUsageListParams(1, 20, false, false)
+  let clientTZ = ''
   try {
-    let p = 1; let total = pagination.total; let exportedCount = 0; let pageSize = 1000
-    const XLSX = await import('xlsx')
-    const headers = [
-      t('usage.time'), t('admin.usage.user'), t('usage.apiKeyFilter'),
-      t('admin.usage.account'), t('usage.requestedModel'), t('usage.sentUpstreamModel'), t('usage.upstreamResponseModel'), t('usage.upstreamModelMismatch'), t('usage.requestedReasoningEffort'), t('usage.reasoningEffort'), t('admin.usage.group'),
-      t('usage.inboundEndpoint'), t('usage.upstreamEndpoint'),
-      t('usage.type'),
-      t('admin.usage.inputTokens'), t('admin.usage.outputTokens'),
-      t('admin.usage.cacheReadTokens'), t('admin.usage.cacheCreationTokens'),
-      t('admin.usage.inputCost'), t('admin.usage.outputCost'),
-      t('admin.usage.cacheReadCost'), t('admin.usage.cacheCreationCost'),
-      t('usage.rate'), t('usage.accountMultiplier'), t('usage.original'), t('usage.userBilled'), t('usage.accountBilled'),
-      t('usage.firstToken'), t('usage.duration'),
-      t('admin.usage.requestId'), 'X-Request-Id', 'X-Client-Request-Id', t('admin.usage.responseMsgId'), t('admin.usage.upstreamRequestId'), t('usage.userAgent'), t('admin.usage.ipAddress')
-    ]
-    const ws = XLSX.utils.aoa_to_sheet([headers])
-    while (true) {
-      const res = await fetchExportPage(p, pageSize, c.signal)
-
-      // Transient failures (timeout, 502, rate limit) are the reason exports
-      // died at 2%: one bad page aborted everything. Retry with backoff and
-      // only give up after the third attempt.
-
-      if (c.signal.aborted) break; if (p === 1) { total = res.total; exportProgress.total = total }
-      if (p > 1 && res.page_size && res.page_size !== pageSize) throw new Error('Pagination size changed during export')
-      pageSize = res.page_size || pageSize
-      const rows = (res.items || []).map((log: AdminUsageLog) => [
-        log.created_at, safeExportText(log.user?.email || log.user_summary?.email), safeExportText(log.api_key?.name || log.api_key_summary?.name), safeExportText(log.account?.name || log.account_summary?.name), safeExportText(log.model),
-        safeExportText(log.upstream_model || log.model), safeExportText(log.upstream_response_model), log.upstream_model_mismatch == null ? '' : t(log.upstream_model_mismatch ? 'common.yes' : 'common.no'), formatReasoningEffort(log.reasoning_effort), formatReasoningEffort(log.upstream_reasoning_effort || log.reasoning_effort), safeExportText(log.group?.name),
-        safeExportText(log.inbound_endpoint), safeExportText(log.upstream_endpoint), getRequestTypeLabel(log),
-        log.input_tokens, log.output_tokens, log.cache_read_tokens, log.cache_creation_tokens,
-        log.input_cost?.toFixed(6) || '0.000000', log.output_cost?.toFixed(6) || '0.000000',
-        log.cache_read_cost?.toFixed(6) || '0.000000', log.cache_creation_cost?.toFixed(6) || '0.000000',
-        log.rate_multiplier?.toPrecision(4) || '1.00', (log.account_rate_multiplier ?? 1).toPrecision(4),
-        log.total_cost?.toFixed(6) || '0.000000', log.actual_cost?.toFixed(6) || '0.000000',
-        ((log.account_stats_cost ?? log.total_cost) * (log.account_rate_multiplier ?? 1)).toFixed(6), log.first_token_ms ?? '', log.duration_ms,
-        safeExportText(log.request_id), safeExportText(log.response_request_id), safeExportText(log.client_request_id), safeExportText(log.response_msg_id), safeExportText(log.upstream_request_id), safeExportText(log.user_agent), safeExportText(log.ip_address)
-      ])
-      if (rows.length) {
-        XLSX.utils.sheet_add_aoa(ws, rows, { origin: -1 })
-      }
-      exportedCount += rows.length
-      exportProgress.current = exportedCount
-      exportProgress.progress = total > 0 ? Math.min(100, Math.round(exportedCount / total * 100)) : 0
-      if (exportedCount >= total) break
-      if (rows.length === 0) throw new Error('Incomplete usage export')
-      p++
-    }
-    if(!c.signal.aborted) {
-      const wb = XLSX.utils.book_new()
-      XLSX.utils.book_append_sheet(wb, ws, 'Usage')
-      const filename = `usage_${filters.value.start_date}_to_${filters.value.end_date}.xlsx`.replace(/:/g, '-')
-      if (format === 'csv') {
-        // BOM keeps Excel from mangling UTF-8 (Chinese columns would turn into
-        // mojibake otherwise).
-        const csv = XLSX.utils.sheet_to_csv(ws)
-        const csvName = filename.replace(/\.xlsx$/, '.csv')
-        saveAs(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' }), csvName)
-      } else {
-        saveAs(new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), filename)
-      }
-      appStore.showSuccess(t('usage.exportSuccess'))
-    }
-  } catch (error) { console.error('Failed to export:', error); appStore.showError('Export Failed') }
-  finally { if(exportAbortController === c) { exportAbortController = null; exporting.value = false; exportProgress.show = false } }
+    clientTZ = Intl.DateTimeFormat().resolvedOptions().timeZone || ''
+  } catch {
+    clientTZ = ''
+  }
+  const localeRef = (i18n as { locale?: { value?: string } }).locale
+  const payload: CreateAdminUsageExportRequest = {
+    format,
+    locale: String(localeRef?.value ?? 'zh'),
+    user_id: listParams.user_id,
+    team_id: listParams.team_id ?? undefined,
+    api_key_id: listParams.api_key_id,
+    account_id: listParams.account_id,
+    group_id: listParams.group_id,
+    model: listParams.model,
+    request_id: listParams.request_id,
+    request_type: listParams.request_type,
+    stream: listParams.stream,
+    native_compaction_v2: listParams.native_compaction_v2 ?? undefined,
+    billing_type: listParams.billing_type ?? undefined,
+    billing_mode: listParams.billing_mode ?? undefined,
+    upstream_model_mismatch: listParams.upstream_model_mismatch ?? undefined,
+    start_date: listParams.start_date || startDate.value,
+    end_date: listParams.end_date || endDate.value,
+    timezone: clientTZ || undefined,
+    sort_by: listParams.sort_by,
+    sort_order: listParams.sort_order,
+  }
+  await asyncExport.startExport(format, payload)
 }
 
 // Column visibility
@@ -1135,13 +1134,17 @@ const detailTabs = computed(() => [
 ].filter(tab => !isObserver.value || tab.key === 'usage'))
 const usageFiltersRef = ref<InstanceType<typeof UsageFilters> | null>(null)
 const rangeToolbarRef = ref<InstanceType<typeof DateRangePicker> | null>(null)
+const errorsMounted = ref(false)
 const rankingMounted = ref(false)
-const rankingRef = ref<InstanceType<typeof UserTokenRanking> | null>(null)
+const rankingRef = ref<InstanceType<typeof UserTokenRankingComponent> | null>(null)
 
 const switchTab = (tab: DetailTab) => {
   if (isObserver.value && tab !== 'usage') return
   activeTab.value = tab
-  if (tab === 'errors' && errRows.value.length === 0) loadAdminErrors()
+  if (tab === 'errors') {
+    errorsMounted.value = true
+    if (errRows.value.length === 0) loadAdminErrors()
+  }
   if (tab === 'ranking') rankingMounted.value = true
 }
 
@@ -1206,6 +1209,47 @@ const onErrPage = (p: number) => { errPage.value = p; loadAdminErrors() }
 const onErrPageSize = (s: number) => { errPageSize.value = s; errPage.value = 1; loadAdminErrors() }
 const openError = (id: number) => { selectedErrorId.value = id; showErrorModal.value = true }
 
+const zeroOutputDiagVisible = ref(false)
+const zeroOutputDiagRow = ref<AdminUsageLog | null>(null)
+const openZeroOutputDiagnostic = (row: AdminUsageLog) => {
+  if (isObserver.value) return
+  zeroOutputDiagRow.value = row
+  zeroOutputDiagVisible.value = true
+}
+const closeZeroOutputDiagnostic = () => {
+  zeroOutputDiagVisible.value = false
+  zeroOutputDiagRow.value = null
+}
+const handleViewCorrelatedOpsErrors = (clientRequestId: string) => {
+  const cleaned = clientRequestId.trim()
+  if (!cleaned) return
+  const createdAtRaw = zeroOutputDiagRow.value?.created_at
+  let timeRangeParam: '1h' | '6h' | '24h' = '1h'
+  if (createdAtRaw) {
+    const parsedTs = Date.parse(createdAtRaw)
+    if (Number.isFinite(parsedTs)) {
+      const ageMs = Date.now() - parsedTs
+      if (ageMs > 6 * 60 * 60 * 1000) {
+        timeRangeParam = '24h'
+      } else if (ageMs > 60 * 60 * 1000) {
+        timeRangeParam = '6h'
+      }
+    }
+  }
+  closeZeroOutputDiagnostic()
+  if (router && typeof router.push === 'function') {
+    void router.push({
+      path: '/admin/ops',
+      query: {
+        tr: timeRangeParam,
+        open_error_details: '1',
+        error_type: 'request',
+        client_request_id: cleaned,
+      },
+    })
+  }
+}
+
 // 列设置收进筛选卡的「更多」菜单（UsageFilters 渲染），默认显示全部列（行为与改前一致）。
 const columnMenuItems = computed<DropdownMenuItem[]>(() => (
   activeTab.value === 'ranking'
@@ -1233,6 +1277,9 @@ onMounted(() => {
   }, 120)
   loadSavedColumns()
   loadSavedErrColumns()
+  if (!isObserver.value) {
+    void asyncExport.refreshJobs(true)
+  }
   idleUsageModalsPrewarm.start()
 })
 onUnmounted(() => {
@@ -1244,7 +1291,6 @@ onUnmounted(() => {
   }
   abortController?.abort()
   silentAbortController?.abort()
-  exportAbortController?.abort()
 })
 
 watch(modelDistributionSource, (source) => {

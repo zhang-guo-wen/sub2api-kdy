@@ -16,7 +16,6 @@ import (
 	"syscall"
 	"time"
 
-	_ "github.com/Wei-Shaw/sub2api/ent/runtime"
 	"github.com/Wei-Shaw/sub2api/internal/atrestmigrate"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
@@ -59,14 +58,9 @@ func fmtStartup(v any) string {
 	}
 }
 
-func startOptionalBackgroundServices(startPluginManager, startPromptAudit func(context.Context) error) {
+func startOptionalBackgroundServices(startPromptAudit func(context.Context) error) {
 	if service.BackgroundJobsDisabled() {
 		return
-	}
-	if startPluginManager != nil {
-		if err := startPluginManager(context.Background()); err != nil {
-			log.Printf("Plugin manager started in degraded state: %v", err)
-		}
 	}
 	if startPromptAudit != nil {
 		if err := startPromptAudit(context.Background()); err != nil {
@@ -307,15 +301,11 @@ func runMainServer() {
 			}
 		}()
 	}
-	var startPluginManager func(context.Context) error
-	if app.PluginManager != nil {
-		startPluginManager = app.PluginManager.Start
-	}
 	var startPromptAudit func(context.Context) error
 	if app.PromptAudit != nil {
 		startPromptAudit = app.PromptAudit.Start
 	}
-	startOptionalBackgroundServices(startPluginManager, startPromptAudit)
+	startOptionalBackgroundServices(startPromptAudit)
 
 	// 启动服务器
 	go func() {

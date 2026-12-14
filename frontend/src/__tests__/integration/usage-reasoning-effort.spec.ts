@@ -148,6 +148,7 @@ vi.mock('vue-i18n', async () => {
 
 vi.mock('vue-router', () => ({
   useRoute: () => ({ query: {} }),
+  useRouter: () => ({ push: vi.fn() }),
 }))
 
 const layoutStub = { template: '<div><slot /></div>' }
@@ -285,7 +286,6 @@ describe('usage reasoning effort page display', () => {
         stubs: {
           ...sharedPageStubs,
           UsageFilters: adminFiltersStub,
-          UsageExportProgress: true,
           UsageCleanupDialog: true,
           UserBalanceHistoryModal: true,
           UserTokenRanking: true,
@@ -319,7 +319,6 @@ describe('usage reasoning effort page display', () => {
         stubs: {
           ...sharedPageStubs,
           UsageFilters: adminFiltersStub,
-          UsageExportProgress: true,
           UsageCleanupDialog: true,
           UserBalanceHistoryModal: true,
           UserTokenRanking: true,

@@ -63,7 +63,7 @@ const (
 	// 陈旧版本会被优先丢弃（HTTP 200 + 流内 server_is_overloaded）；非官方客户端配不出
 	// 官方身份时整体回退到本常量，因此它必须跟随官方 CLI 的当前发布版本，
 	// 落后多个版本会让这些请求稳定落在被优先丢弃的一侧。
-	codexCLIVersion = "0.146.0"
+	codexCLIVersion = "0.177.3"
 	// Codex 限额快照仅用于后台展示/诊断，不需要每个成功请求都立即落库。
 	openAICodexSnapshotPersistMinInterval = 30 * time.Second
 	// 配额自动暂停时，超过该时长仍未刷新的 used% 快照视为陈旧，不再据此暂停账号。
@@ -247,6 +247,10 @@ type OpenAIUsage struct {
 	// when no usage frame arrived (see incomplete_request_usage.go). It never comes
 	// from the upstream, so it is not part of the wire format.
 	CacheReadEstimated bool `json:"-"`
+	// Refusal preserves Anthropic stop_reason=refusal across OpenAI-gateway native
+	// Anthropic passthrough/compat paths so type=6 (claude_refusal) always takes
+	// precedence over type=7 (upstream_zero_output).
+	Refusal bool `json:"-"`
 }
 
 // OpenAIForwardResult represents the result of forwarding
@@ -311,6 +315,13 @@ type OpenAIForwardResult struct {
 	Duration            time.Duration
 	FirstTokenMs        *int
 	ClientDisconnect    bool
+	// IncompleteStream is true when an upstream stream ended before receiving
+	// any protocol terminal frame (used to keep issue #456 truncated-stream
+	// billing distinct from completed zero-output 200 responses).
+	IncompleteStream bool
+	// PolicyRefusalBilled marks an upstream policy/safety refusal whose
+	// zero-output input charge must be preserved (e.g. DeepSeek Safety 400).
+	PolicyRefusalBilled bool
 	ImageCount          int
 	ImageSize           string
 	ImageInputSize      string
@@ -493,6 +504,7 @@ type OpenAIGatewayService struct {
 	cfg                     *config.Config
 	codexDetector           CodexClientRestrictionDetector
 	schedulerSnapshot       *SchedulerSnapshotService
+	routeHealth             *RouteGroupHealthTracker
 	concurrencyService      *ConcurrencyService
 	billingService          *BillingService
 	rateLimitService        *RateLimitService
@@ -501,7 +513,6 @@ type OpenAIGatewayService struct {
 	authCacheInvalidator    atomic.Pointer[APIKeyAuthCacheInvalidator]
 	userGroupRateResolver   *userGroupRateResolver
 	httpUpstream            HTTPUpstream
-	pluginManager           *PluginManager
 	deferredService         *DeferredService
 	openAITokenProvider     *OpenAITokenProvider
 	grokTokenProvider       *GrokTokenProvider
@@ -535,6 +546,9 @@ type OpenAIGatewayService struct {
 	openaiModelTransientFailOpenCount   atomic.Int64
 	openaiProxyStreamCircuit            *openAIProxyStreamCircuit
 	openaiProxyStreamFailOpenLogAt      atomic.Int64
+	openaiSIWCCapabilityCacheOnce       sync.Once
+	openaiSIWCCapabilityCache           *openAISIWCCapabilityCache
+	openaiSIWCCapabilityFailOpenLogAt   atomic.Int64
 	modelAvailabilityDiagCache          modelAvailabilityDiagnosisCache
 	codexQuotaOverdraftOnce             sync.Once
 	codexQuotaOverdraft                 *CodexQuotaOverdraftCoordinator

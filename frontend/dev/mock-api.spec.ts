@@ -5,7 +5,6 @@ import { createMockApi, PreviewError } from './mock-api'
 import type { AccountListItem, AdminGroup, AdminUsageLog, AdminUser, ApiKey, DashboardStats, PaginatedResponse, UsageLog } from '../src/types'
 import type { UserDashboardStats } from '../src/api/usage'
 import type { MonitorMatrixResponse } from '../src/api/channelMonitorV2'
-import type { UserMonitorListResponse } from '../src/api/channelMonitor'
 import type { UserAvailableChannel } from '../src/api/channels'
 import type { CheckoutInfoResponse, CreateOrderResult, PaymentOrder } from '../src/types/payment'
 import type { KeyRotationGateStatus } from '../src/api/keyRotationGate'
@@ -40,7 +39,6 @@ describe('local demo API contracts', () => {
     expect(api.handle('GET', '/api/v1/admin/request-captures', query())).toMatchObject({ items: [], stats: { instance_id: 'local-demo' } })
     expect(api.handle('GET', '/api/v1/admin/serverless', query())).toMatchObject({ config: { enabled: false } })
     expect(() => api.handle('PUT', '/api/v1/admin/ops-automation', query(), {})).toThrow()
-    expect(() => api.handle('POST', '/api/v1/admin/ops-automation/reasoning/1/run', query(), {})).toThrow()
   })
   it('previews channel drilldown, searched catalogs and empty scopes without allowing channel writes', () => {
     const api = createMockApi(date)
@@ -263,29 +261,18 @@ describe('local demo API contracts', () => {
     expect(() => api.handle('GET', '/api/v1/usage', query('cursor_mode=true&inflight_only=true'))).toThrow('cursor cannot be combined with inflight_only')
   })
 
-  it('enables preview navigation, defaults monitor to V3 and keeps V1 switching local', () => {
+  it('enables preview navigation with V2/V3 monitor enabled', () => {
     const api = createMockApi(date)
     expect(api.handle('GET', '/api/v1/settings/public', query())).toMatchObject({
       channel_monitor_enabled: true,
-      channel_monitor_mode: 'v2',
       available_channels_enabled: true,
       payment_enabled: true,
       affiliate_enabled: true,
     })
-    expect(api.handle('PUT', '/api/v1/settings/public', query(), { channel_monitor_mode: 'v1' })).toMatchObject({ channel_monitor_mode: 'v1' })
-    expect(api.handle('GET', '/api/v1/settings/public', query())).toMatchObject({ channel_monitor_mode: 'v1' })
-    expect(() => api.handle('PUT', '/api/v1/settings/public', query(), { channel_monitor_mode: 'v3' })).toThrow('v1 或 v2')
-    api.handle('PUT', '/api/v1/settings/public', query(), { channel_monitor_mode: 'v2' })
   })
 
-  it('supplies realistic V1 and V2/V3 monitor states with filterable matrix data', () => {
+  it('supplies realistic V2/V3 monitor states with filterable matrix data', () => {
     const api = createMockApi(date)
-    const v1 = api.handle('GET', '/api/v1/channel-monitors', query()) as UserMonitorListResponse
-    expect(v1.items).toHaveLength(5)
-    expect(new Set(v1.items.map(item => item.primary_status))).toEqual(new Set(['operational', 'degraded', 'failed', 'error']))
-    expect(v1.items.every(item => item.name.includes('本地预览'))).toBe(true)
-    expect(api.handle('GET', `/api/v1/channel-monitors/${v1.items[0].id}/status`, query())).toMatchObject({ id: v1.items[0].id })
-
     const matrix = api.handle('GET', '/api/v1/channel-monitor-v2/matrix', query('range=90m&group_by=platform_group')) as MonitorMatrixResponse
     expect(matrix.items).toHaveLength(5)
     expect(matrix.items.map(item => item.health.overall)).toEqual(['healthy', 'healthy', 'warning', 'critical', 'unknown'])
@@ -471,16 +458,12 @@ describe('local demo API contracts', () => {
 
       // Remaining admin mount reads
       expect(api.handle('GET', '/api/v1/admin/excel-grants', query())).toEqual({ items: [] })
-      expect(api.handle('GET', '/api/v1/admin/system/mihomo', query())).toMatchObject({
-        installed: false, running: false, busy: false, supported: false, phase: 'idle', nodes: 0,
-      })
       expect(api.handle('GET', '/api/v1/admin/usage/connections', query('page=2&page_size=20'))).toEqual({
         items: [], has_more: false, page: 2, page_size: 20, retention_days: 7,
       })
       expect(api.handle('GET', '/api/v1/admin/affiliates/invites', query())).toMatchObject({ items: [], total: 0 })
       expect(api.handle('GET', '/api/v1/admin/affiliates/rebates', query())).toMatchObject({ items: [], total: 0 })
       expect(api.handle('GET', '/api/v1/admin/affiliates/transfers', query())).toMatchObject({ items: [], total: 0 })
-      expect(api.handle('GET', '/api/v1/admin/channel-monitors', query())).toMatchObject({ items: [], total: 0 })
 
       expect(fetchSpy).not.toHaveBeenCalled()
     } finally {
@@ -602,6 +585,23 @@ describe('local custom usage fixtures', () => {
     expect(api.handle('PUT', '/api/v1/user/bark', query(), { device_key: 'demo-key', enabled: true })).toEqual({ data: { configured: true, enabled: true } })
     expect(api.handle('GET', '/api/v1/user/bark', query())).toEqual({ data: { configured: true, enabled: true } })
     expect(api.handle('PUT', '/api/v1/user/bark', query(), { device_key: '', enabled: false })).toEqual({ data: { configured: false, enabled: false } })
+    expect(api.handle('GET', '/api/v1/user/notify-channels', query())).toEqual({
+      data: {
+        channels: [
+          { channel_type: 'feishu', configured: false, secret_configured: false, enabled: false },
+          { channel_type: 'wecom', configured: false, secret_configured: false, enabled: false },
+        ],
+      },
+    })
+    expect(api.handle('PUT', '/api/v1/user/notify-channels/feishu', query(), {
+      webhook_url: 'https://open.feishu.cn/open-apis/bot/v2/hook/demo-token',
+      secret: 'demo-secret',
+      enabled: true,
+    })).toEqual({ data: { channel_type: 'feishu', configured: true, secret_configured: true, enabled: true } })
+    expect(api.handle('POST', '/api/v1/user/notify-channels/feishu/test', query(), {})).toEqual({ data: { sent: true } })
+    expect(api.handle('DELETE', '/api/v1/user/notify-channels/feishu', query())).toEqual({
+      data: { channel_type: 'feishu', configured: false, secret_configured: false, enabled: false },
+    })
     expect(api.handle('GET', '/api/v1/user/passkeys', query())).toEqual([])
   })
 
@@ -621,7 +621,7 @@ describe('local custom usage fixtures', () => {
     ])
   })
 
-  it('serves payment dashboard, plugins, traffic, security, prompt-audit, ip-risk, ip-audit and pending oauth exchange fixtures', () => {
+  it('serves payment dashboard, traffic, security, prompt-audit, ip-risk, ip-audit and pending oauth exchange fixtures', () => {
     const api = createMockApi(date)
 
     expect(api.handle('GET', '/api/v1/admin/payment/dashboard', query('days=7'))).toMatchObject({
@@ -632,11 +632,6 @@ describe('local custom usage fixtures', () => {
       payment_methods: expect.any(Array),
       top_users: expect.any(Object),
     })
-
-    const plugins = api.handle('GET', '/api/v1/admin/plugins', query()) as Array<{ compatibility: { status: string }; bindings: unknown[] }>
-    expect(Array.isArray(plugins)).toBe(true)
-    expect(plugins[0]?.compatibility?.status).toBe('compatible')
-    expect(Array.isArray(plugins[0]?.bindings)).toBe(true)
 
     expect(api.handle('GET', '/api/v1/usage/traffic', query('period=month'))).toMatchObject({
       requests: expect.any(Number),
@@ -1916,6 +1911,15 @@ describe('local custom usage fixtures', () => {
     expect(() => api.handle('POST', '/api/v1/payment/invoices/preview', query(), {
       redeem_code_ids: [9105], category: 'normal', seller: 'default', tax_rate: 'EXEMPT',
     })).toThrow(expect.objectContaining({ reason: 'INVOICE_DISABLED' }))
+
+    // 6. Admin invoice list supports source=main|subsite and search by subsite name/domain
+    const subsiteAdminList = api.handle('GET', '/api/v1/admin/payment/invoices', query('source=subsite')) as PaginatedResponse<{ id: number; subsite_id?: number; subsite_name?: string; subsite_domain?: string }>
+    expect(subsiteAdminList.items.length).toBeGreaterThan(0)
+    expect(subsiteAdminList.items.every(i => Number(i.subsite_id || 0) > 0)).toBe(true)
+
+    const mainAdminList = api.handle('GET', '/api/v1/admin/payment/invoices', query('source=main')) as PaginatedResponse<{ id: number; subsite_id?: number }>
+    expect(mainAdminList.items.length).toBeGreaterThan(0)
+    expect(mainAdminList.items.every(i => !i.subsite_id)).toBe(true)
   })
 
   it('supports bare ID and #ID search with exact-ID-first ordering across admin users, usage search-users, and accounts', () => {
@@ -1943,5 +1947,61 @@ describe('local custom usage fixtures', () => {
       expect(accountsPage.items.length).toBeGreaterThan(0)
       expect(accountsPage.items[0].id).toBe(targetAccount.id)
     }
+  })
+
+  it('serves zero-output profile, enriched diagnostic, ops correlation filters, and zero-output settings updates', () => {
+    const api = createMockApi(date)
+
+    const profile = api.handle('GET', '/api/v1/admin/accounts/920001/zero-output-profile', query('hours=24')) as {
+      account_id: number
+      effective_policy: string
+      vendor_fingerprint: string
+      buckets: Array<{ progress: string; sample_upstream_request_ids: string[] }>
+      recommendation: string
+    }
+    expect(profile.account_id).toBe(920001)
+    expect(profile.effective_policy).toBe('bill_after_accepted')
+    expect(profile.buckets.length).toBeGreaterThanOrEqual(2)
+    expect(profile.buckets[0].sample_upstream_request_ids[0]).toContain('demo-upstream-')
+
+    const diag = api.handle('GET', '/api/v1/admin/usage/950002/zero-output-diagnostic', query()) as {
+      found: boolean
+      diagnostic: {
+        upstream_progress: string
+        waive_reason: string
+        pre_waive_cost: number
+        raw_usage_json: Record<string, unknown>
+      }
+    }
+    expect(diag.found).toBe(true)
+    expect(diag.diagnostic.upstream_progress).toBe('none')
+    expect(diag.diagnostic.waive_reason).toBe('client_cancel_before_accepted')
+    expect(diag.diagnostic.pre_waive_cost).toBeGreaterThan(0)
+    expect(diag.diagnostic.raw_usage_json).toBeTruthy()
+
+    const filteredOps = api.handle('GET', '/api/v1/admin/ops/errors', query('client_request_id=cli_20261204_session_8801_alpha')) as PaginatedResponse<{
+      id: number
+      duration_ms?: number | null
+      provider_error_code?: string | null
+    }>
+    expect(filteredOps.items).toHaveLength(1)
+    expect(filteredOps.items[0]).toMatchObject({
+      id: 8801,
+      duration_ms: 1840,
+      provider_error_code: 'overloaded_error',
+    })
+
+    const updated = api.handle('PUT', '/api/v1/admin/settings', query(), {
+      zero_output_client_cancel_default_policy: 'waive_always',
+      zero_output_cancel_guard_enabled: false,
+      zero_output_cancel_guard_hourly_threshold: 150,
+      zero_output_cancel_guard_ratio_threshold: 0.75,
+    }) as Record<string, unknown>
+    expect(updated).toMatchObject({
+      zero_output_client_cancel_default_policy: 'waive_always',
+      zero_output_cancel_guard_enabled: false,
+      zero_output_cancel_guard_hourly_threshold: 150,
+      zero_output_cancel_guard_ratio_threshold: 0.75,
+    })
   })
 })

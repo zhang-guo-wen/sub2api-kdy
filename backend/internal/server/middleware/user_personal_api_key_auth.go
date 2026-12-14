@@ -267,9 +267,15 @@ func authenticatePersonalAPIKey(
 		return
 	}
 
+	var subsiteIDCopy *int64
+	if user.SubsiteID != nil && *user.SubsiteID > 0 {
+		id := *user.SubsiteID
+		subsiteIDCopy = &id
+	}
 	c.Set(string(ContextKeyUser), AuthSubject{
 		UserID:      user.ID,
 		Concurrency: user.Concurrency,
+		SubsiteID:   subsiteIDCopy,
 	})
 	c.Set(string(ContextKeyUserRole), user.Role)
 	c.Set(ContextKeyAuthEmail, user.Email)
@@ -436,6 +442,7 @@ func matchPersonalAPIKeyForbiddenPath(target string) bool {
 		"/api/v1/user/2fa",
 		"/api/v1/user/notify-email",
 		"/api/v1/user/bark",
+		"/api/v1/user/notify-channels",
 		"/api/v1/user/security",
 		"/api/v1/user/aff/transfer",
 		"/api/v1/auth/revoke-all-sessions",

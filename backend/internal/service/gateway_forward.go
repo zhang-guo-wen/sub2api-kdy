@@ -301,6 +301,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 	}
 
+	// 将 messages[*].content 裸字符串归一化为单元素文本块数组（跳过空串 ""，
+	// 不触碰已有数组与 cache_control），避免多轮滑动断点退化为字符串后触发上游前缀失配。
+	if err := replaceBody(normalizeMessageContentBlocks(body)); err != nil {
+		return nil, err
+	}
+
 	// 强制执行 cache_control 块数量限制（最多 4 个）
 	if err := replaceBody(enforceCacheControlLimit(body)); err != nil {
 		return nil, err
@@ -469,9 +475,13 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		// 记录本次实际发送的 wire body；只有请求成功后才写回 ParsedRequest，避免 400 retry 基于已签名 CCH 再改写。
 		lastWireBody = wireBody
 
+		// 发送请求前清理已过期的 BodyTop 缓存槽，避免等待上游 TTFB 期间钉住重写前的旧请求体。
+		EvictStaleBodyTopSlots(c, body)
 		// 发送请求
 		upstreamReq = applySelfOperatedAccountOutboundGuard(upstreamReq, account)
+		upstreamStart := time.Now()
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
+		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		releaseUpstreamRequestPayload(upstreamReq, resp)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
@@ -484,6 +494,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					gone = anthropicClientGoneResult(account, wireBody, originalModel, mappedModel, reqStream, startTime, nil)
 				}
 				return gone, newAnthropicClientGoneError(anthropicGoneRequest, err)
+			}
+			if upstream.drainEnded() {
+				return nil, err
 			}
 			// A transport failure has no upstream HTTP status. Return a typed
 			// failover error so the request handler can try the next account in
@@ -881,6 +894,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err := replaceBody(lastWireBody); err != nil {
 			return nil, err
 		}
+		EvictStaleBodyTopSlots(c, body)
 	}
 	lastWireBody = nil
 
@@ -892,17 +906,18 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool
+	var incompleteStream bool
 	var nonBillableUpstreamError bool
 	if reqStream {
 		writerSizeBeforeStream := c.Writer.Size()
 		modelMaxOutputTokens := resolveModelMaxOutputTokens(s.billingService, account, reqModel, originalModel)
-		incompleteOutputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokens(body), modelMaxOutputTokens)
+		incompleteOutputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolAnthropic), modelMaxOutputTokens)
 		var estimatedInputTokens int
 		var hasEstimatedInputTokens bool
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if !IsStreamInputUsageObserved(ctx, c) && len(body) > 0 {
-				estimatedInputTokens = estimateRequestInputTokens(body)
+				estimatedInputTokens = estimateRequestInputTokensForProtocol(body, incompleteProtocolAnthropic, reqModel, originalModel)
 				hasEstimatedInputTokens = true
 			}
 			body = nil
@@ -978,6 +993,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		usage = streamResult.usage
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
+		incompleteStream = streamResult.incompleteStream
 		nonBillableUpstreamError = streamResult.nonBillableUpstreamError
 	} else {
 		nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, reqModel)
@@ -985,6 +1001,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			// 上游已受理，客户端在最终 JSON 读完前离开：没有 usage 可读，输入按估算计费。
 			if upstream.departedClient(err) {
 				return anthropicClientGoneResult(account, body, originalModel, mappedModel, false, startTime, resp), newAnthropicClientGoneError(anthropicGoneRequest, err)
+			}
+			if upstream.drainEnded() {
+				return nil, err
 			}
 			return nil, normalizeAnthropicNonStreamingReadError(c, resp, err)
 		}
@@ -1009,6 +1028,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,
 		ClientDisconnect:              clientDisconnect,
+		IncompleteStream:              incompleteStream,
 		NonBillableUpstreamError:      nonBillableUpstreamError,
 		SearchCount:                   usage.WebSearchRequests,
 	}, nil

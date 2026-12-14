@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/addresses"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/ledger"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/nativeprice"
@@ -27,9 +26,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/sweeper"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/usdtrate"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/wallet"
-	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
 )
 
@@ -179,7 +176,7 @@ var watchedTokens = map[string][]TokenConfig{
 }
 
 func cryptoWorkersAllowed() bool {
-	return !service.BackgroundJobsDisabled() && !mode.ReadOnly()
+	return !mode.BackgroundJobsDisabled() && !mode.ReadOnly()
 }
 
 // tokenDecimals resolves a token contract's decimals for a chain, falling
@@ -305,7 +302,7 @@ func evmContracts(chain string) []string {
 // the scanner worker, the ledger and the sweeper.
 type Service struct {
 	db       *sql.DB
-	settings *service.SettingService
+	settings SettingStore
 	creditor ledger.Creditor
 
 	mu                sync.RWMutex
@@ -373,16 +370,16 @@ type Service struct {
 // NewService builds the facade and starts the scan worker when enabled.
 func NewService(
 	db *sql.DB,
-	settings *service.SettingService,
-	creditor ledger.Creditor,
-	addressSvc *addresses.Service,
-	appConfig *config.Config,
-	statusRedis ...*redis.Client,
+	settings SettingStore,
+	creditor Creditor,
+	addressSvc *AddressService,
+	opts ...ServiceOptions,
 ) *Service {
-	var masterKey string
-	if appConfig != nil && appConfig.Totp.HasPersistentEncryptionKey() {
-		masterKey = appConfig.Totp.EncryptionKey
+	var opt ServiceOptions
+	if len(opts) > 0 {
+		opt = opts[0]
 	}
+	masterKey := strings.TrimSpace(opt.MasterKey)
 	s := &Service{
 		db:           db,
 		settings:     settings,
@@ -392,8 +389,8 @@ func NewService(
 		addresses:    addressSvc,
 		gasSequencer: sweeper.NewGasSequencer(4),
 	}
-	if len(statusRedis) > 0 && statusRedis[0] != nil {
-		s.depositNetworkStatus = newDepositNetworkMonitor(redisNetworkStatusStore{rdb: statusRedis[0].WithTimeout(depositNetworkIOTimeout)}, time.Now)
+	if opt.StatusRedis != nil {
+		s.depositNetworkStatus = newDepositNetworkMonitor(redisNetworkStatusStore{rdb: opt.StatusRedis.WithTimeout(depositNetworkIOTimeout)}, time.Now)
 	}
 	s.wallet.EnableSecurityMonitoring()
 	s.hotResolver = &hotAddressResolver{svc: s}
@@ -402,7 +399,7 @@ func NewService(
 	}
 	s.reload(context.Background())
 	s.startConfigPoller(context.Background(), 15*time.Second)
-	if masterKey != "" && cryptoWorkersAllowed() && service.CryptoInstanceEnabled() {
+	if masterKey != "" && cryptoWorkersAllowed() && mode.InstanceEnabled() {
 		securityCtx, cancel := context.WithCancel(context.Background())
 		s.securityCancel = cancel
 		go s.securityMonitor(securityCtx)
@@ -453,7 +450,7 @@ func (s *Service) reloadLocked(ctx context.Context) error {
 	if closed {
 		return context.Canceled
 	}
-	cfg, err := LoadConfig(ctx, NewServiceSettingStore(s.settings))
+	cfg, err := LoadConfig(ctx, s.settings)
 	var fingerprint string
 	if err == nil {
 		fingerprint, err = configFingerprint(cfg)
@@ -493,7 +490,7 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 	cfg.Enabled = hdEnabled
 	sharedEnabled := cfg.SharedAddressEnabled()
 	var drainChains []string
-	if service.CryptoInstanceEnabled() && cfg.SharedAddress != nil && s.db != nil {
+	if mode.InstanceEnabled() && cfg.SharedAddress != nil && s.db != nil {
 		drainCtx, cancelDrain := context.WithTimeout(ctx, 5*time.Second)
 		activeChains, err := s.activeSharedOrderChains(drainCtx, cfg)
 		cancelDrain()
@@ -511,8 +508,8 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 			}
 		}
 	}
-	hdScanEnabled := hdEnabled && service.CryptoInstanceEnabled()
-	scanEnabled := (hdEnabled || sharedEnabled || len(drainChains) > 0) && service.CryptoInstanceEnabled()
+	hdScanEnabled := hdEnabled && mode.InstanceEnabled()
+	scanEnabled := (hdEnabled || sharedEnabled || len(drainChains) > 0) && mode.InstanceEnabled()
 
 	// A queued run must not retain an executor built from obsolete config.
 	// The feed is cheap to build; its quote cache lives inside the provider.
@@ -603,7 +600,7 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 		time.Duration(cfg.NodeStatusTickSeconds)*time.Second,
 		time.Duration(cfg.NodeStatusCacheTTLSeconds)*time.Second,
 	)
-	if service.CryptoInstanceEnabled() {
+	if mode.InstanceEnabled() {
 		s.pools = poolsForConfig(cfg, s.pools)
 		s.startRPCDiscoveryLocked()
 	} else {
@@ -702,6 +699,8 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 	// Finality is decided by the chain's safe/finalized tag, so a wider
 	// interval trades detection latency for lower RPC usage without lowering safety.
 	s.worker = scanner.NewWorker(s.db, pools, chainConfigs, cursor, depositHandler, addressLister, cfg.MinWorkerScanInterval(), 2000)
+	s.worker.SetStaleCursorMaxAge(scanner.DefaultStaleCursorMaxAge)
+	s.worker.SetOnCursorFastForward(func(chain string) { s.monitor().clearChain(chain) })
 	s.worker.SetRecentReplayConfig(
 		time.Duration(cfg.RecentReplayIntervalSeconds)*time.Second,
 		uint64(cfg.RecentReplayWindow),
@@ -939,7 +938,7 @@ func (s *Service) buildAddressLister(cfg CryptoConfig, hdEnabled, sharedEnabled 
 // emergency shared-address rotations or disables within 5s even when background
 // jobs are disabled, while keeping zero overhead on active scanner hosts.
 func (s *Service) freshConfig(ctx context.Context) CryptoConfig {
-	if s != nil && s.settings != nil && !service.CryptoInstanceEnabled() {
+	if s != nil && s.settings != nil && !mode.InstanceEnabled() {
 		s.mu.RLock()
 		stale := time.Since(s.configCheckedAt) >= 5*time.Second
 		s.mu.RUnlock()
@@ -1717,44 +1716,6 @@ func scanDepositRecord(rows *sql.Rows) (DepositRecord, error) {
 	}
 	r.RevokeReason = revokeReason
 	return r, nil
-}
-
-// ListDeposits returns recent deposit observations, optionally filtered.
-func (s *Service) ListDeposits(ctx context.Context, chain, status string, limit int) ([]DepositRecord, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	query := `SELECT id, chain, tx_hash, log_index, from_address, to_address,
-		       token, amount::text, status, reason, created_at,
-		       COALESCE(CAST(native_price_usd AS TEXT), ''), native_price_at, COALESCE(native_price_source, ''),
-		       provisional,
-		       COALESCE((SELECT o.amount FROM payment_orders o WHERE o.id = deposit_transactions.order_id), 0) AS provisional_amount,
-		       credited_at, revoked_at, COALESCE(revoke_reason, '')
-	            FROM deposit_transactions WHERE 1=1`
-	args := []any{}
-	if chain != "" {
-		args = append(args, chain)
-		query += fmt.Sprintf(" AND chain = $%d", len(args))
-	}
-	if status != "" {
-		args = append(args, status)
-		query += fmt.Sprintf(" AND status = $%d", len(args))
-	}
-	query += ` ORDER BY id DESC LIMIT ` + fmt.Sprintf("%d", limit)
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("list deposits: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	var out []DepositRecord
-	for rows.Next() {
-		r, err := scanDepositRecord(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
 }
 
 // DepositSummary totals the deposit ledger for the console header.
@@ -2678,7 +2639,7 @@ func (s *Service) reloadIfConfigChanged(ctx context.Context) (bool, error) {
 	if closed {
 		return false, context.Canceled
 	}
-	stored, err := LoadConfig(ctx, NewServiceSettingStore(s.settings))
+	stored, err := LoadConfig(ctx, s.settings)
 	var fingerprint string
 	if err == nil {
 		fingerprint, err = configFingerprint(stored)

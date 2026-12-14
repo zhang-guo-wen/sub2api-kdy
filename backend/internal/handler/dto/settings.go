@@ -319,6 +319,7 @@ type SystemSettings struct {
 	OpenAIAdvancedSchedulerEnabled                         bool    `json:"openai_advanced_scheduler_enabled"`
 	OpenAIAdvancedSchedulerStickyWeightedEnabled           bool    `json:"openai_advanced_scheduler_sticky_weighted_enabled"`
 	OpenAIAdvancedSchedulerSubscriptionPriorityEnabled     bool    `json:"openai_advanced_scheduler_subscription_priority_enabled"`
+	OpenAICapabilityAutoDetectEnabled                      bool    `json:"openai_capability_auto_detect_enabled"`
 	OpenAIAdvancedSchedulerLBTopK                          string  `json:"openai_advanced_scheduler_lb_top_k"`
 	OpenAIAdvancedSchedulerWeightPriority                  string  `json:"openai_advanced_scheduler_weight_priority"`
 	OpenAIAdvancedSchedulerWeightLoad                      string  `json:"openai_advanced_scheduler_weight_load"`
@@ -393,12 +394,9 @@ type SystemSettings struct {
 	AccountQuotaNotifyEmails        []NotifyEmailEntry `json:"account_quota_notify_emails"`
 
 	// Channel Monitor feature switch
-	ChannelMonitorEnabled                bool   `json:"channel_monitor_enabled"`
-	ChannelMonitorMode                   string `json:"channel_monitor_mode"`
-	ChannelMonitorDefaultIntervalSeconds int    `json:"channel_monitor_default_interval_seconds"`
-	ChannelMonitorHideThroughput         bool   `json:"channel_monitor_hide_throughput"`
-	ChannelMonitorShowQuota              bool   `json:"channel_monitor_show_quota"`
-	ChannelMonitorHideUserRanking        bool   `json:"channel_monitor_hide_user_ranking"`
+	ChannelMonitorEnabled         bool `json:"channel_monitor_enabled"`
+	ChannelMonitorHideThroughput  bool `json:"channel_monitor_hide_throughput"`
+	ChannelMonitorHideUserRanking bool `json:"channel_monitor_hide_user_ranking"`
 
 	// Grok model mapping policy (admin settings; empty account mapping falls back to these).
 	GrokDefaultTextModel           string `json:"grok_default_text_model"`
@@ -409,10 +407,9 @@ type SystemSettings struct {
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
 
 	// Model Plaza feature (public group/model pricing showcase)
-	ModelPlazaEnabled       bool   `json:"model_plaza_enabled"`
-	ModelPlazaRequireAuth   bool   `json:"model_plaza_require_auth"`
-	ModelPlazaDescription   string `json:"model_plaza_description"`
-	PluginManagementEnabled bool   `json:"plugin_management_enabled"`
+	ModelPlazaEnabled     bool   `json:"model_plaza_enabled"`
+	ModelPlazaRequireAuth bool   `json:"model_plaza_require_auth"`
+	ModelPlazaDescription string `json:"model_plaza_description"`
 
 	// 风控中心功能开关
 	RiskControlEnabled bool `json:"risk_control_enabled"`
@@ -456,6 +453,22 @@ type SystemSettings struct {
 
 	// 用户端 Bark 推送通知开关（默认开启）
 	BarkNotifyEnabled bool `json:"bark_notify_enabled"`
+
+	// 用户端飞书机器人通知开关（默认开启）
+	FeishuNotifyEnabled bool `json:"feishu_notify_enabled"`
+
+	// 用户端企业微信机器人通知开关（默认开启）
+	WeComNotifyEnabled bool `json:"wecom_notify_enabled"`
+
+	// 零输出客户端取消默认计费策略与 1h 高撤单软保护
+	ZeroOutputClientCancelDefaultPolicy  string  `json:"zero_output_client_cancel_default_policy"`
+	ZeroOutputCancelGuardEnabled         bool    `json:"zero_output_cancel_guard_enabled"`
+	ZeroOutputCancelGuardHourlyThreshold int     `json:"zero_output_cancel_guard_hourly_threshold"`
+	ZeroOutputCancelGuardRatioThreshold  float64 `json:"zero_output_cancel_guard_ratio_threshold"`
+
+	// 出站 max_output_tokens 自动钳制保护
+	MaxOutputTokensCapEnabled bool `json:"max_output_tokens_cap_enabled"`
+	MaxOutputTokensGlobalCap  int  `json:"max_output_tokens_global_cap"`
 }
 
 type DefaultSubscriptionSetting struct {
@@ -519,6 +532,7 @@ type PublicSettings struct {
 	InvoiceEnabled                      bool                     `json:"invoice_enabled"`
 	CryptoEnabled                       bool                     `json:"crypto_enabled"`
 	Version                             string                   `json:"version,omitempty"`
+	CodexClientVersion                  string                   `json:"codex_client_version"`
 	// 服务器全局时区（IANA 名称与当前 UTC 偏移，如 "Asia/Shanghai" / "+08:00"）。
 	// 高峰时段等按服务器本地时间判定的窗口，前端展示时据此标注，避免用户按浏览器本地时间误读。
 	ServerTimezone              string  `json:"server_timezone"`
@@ -528,18 +542,14 @@ type PublicSettings struct {
 	BalanceLowNotifyThreshold   float64 `json:"balance_low_notify_threshold"`
 	BalanceLowNotifyRechargeURL string  `json:"balance_low_notify_recharge_url"`
 
-	ChannelMonitorEnabled                bool   `json:"channel_monitor_enabled"`
-	ChannelMonitorMode                   string `json:"channel_monitor_mode"`
-	ChannelMonitorDefaultIntervalSeconds int    `json:"channel_monitor_default_interval_seconds"`
-	ChannelMonitorHideThroughput         bool   `json:"channel_monitor_hide_throughput"`
-	ChannelMonitorShowQuota              bool   `json:"channel_monitor_show_quota"`
-	ChannelMonitorHideUserRanking        bool   `json:"channel_monitor_hide_user_ranking"`
+	ChannelMonitorEnabled         bool `json:"channel_monitor_enabled"`
+	ChannelMonitorHideThroughput  bool `json:"channel_monitor_hide_throughput"`
+	ChannelMonitorHideUserRanking bool `json:"channel_monitor_hide_user_ranking"`
 
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
 
-	ModelPlazaEnabled       bool `json:"model_plaza_enabled"`
-	ModelPlazaRequireAuth   bool `json:"model_plaza_require_auth"`
-	PluginManagementEnabled bool `json:"plugin_management_enabled"`
+	ModelPlazaEnabled     bool `json:"model_plaza_enabled"`
+	ModelPlazaRequireAuth bool `json:"model_plaza_require_auth"`
 
 	AffiliateEnabled bool `json:"affiliate_enabled"`
 
@@ -554,6 +564,8 @@ type PublicSettings struct {
 	PersonalAPIKeyEnabled           bool `json:"personal_api_key_enabled"`
 	APIKeyCreateVerificationEnabled bool `json:"api_key_create_verification_enabled"`
 	BarkNotifyEnabled               bool `json:"bark_notify_enabled"`
+	FeishuNotifyEnabled             bool `json:"feishu_notify_enabled"`
+	WeComNotifyEnabled              bool `json:"wecom_notify_enabled"`
 
 	// Site theme (read-only here; the primary admin edits it via /admin/settings/theme).
 	ThemePrimary     string  `json:"theme_primary"`

@@ -16,6 +16,7 @@
           @update:filters="handleFiltersUpdate"
           @change="debouncedReload"
           @update:searchQuery="debouncedReload"
+          @search="handleImmediateSearch"
         >
           <template #actions>
             <AccountBulkActionsBar
@@ -121,6 +122,20 @@
           :description="t('admin.accounts.listPendingSyncHint')"
           :actions="[{ label: t('admin.accounts.listPendingSyncAction'), color: 'warning', variant: 'outline', size: 'xs', onClick: syncPendingListChanges }]"
         />
+        <GroupUpstreamCacheStrip
+          v-if="selectedNumericGroupId > 0"
+          class="mt-2.5"
+          :data="groupCacheSummary"
+          :fallback-group-id="selectedNumericGroupId"
+          :fallback-group-name="selectedGroupMeta?.name ?? null"
+          :fallback-platform="selectedGroupMeta?.platform ?? null"
+          :window-minutes="cacheWindowMinutes"
+          :loading="groupCacheLoading"
+          :error="groupCacheError"
+          @update:window-minutes="handleCacheWindowChange"
+          @refresh="() => refreshCacheStats({ force: true })"
+          @select-account="handleSelectCacheSummaryAccount"
+        />
       </template>
       <template #table>
         <div ref="accountTableRef" class="accounts-table-stage" :class="{ 'accounts-table-stage--grouped': groupByUpstream && !tableLoading && accounts.length > 0 }">
@@ -201,7 +216,7 @@
                 :privacy-mode="row.extra?.privacy_mode || row.parent_privacy_mode"
                 :subscription-expires-at="row.credentials?.subscription_expires_at || row.parent_subscription_expires_at" />
               <div
-                v-if="upstreamKindOf(row) || getAntigravityTierLabel(row)"
+                v-if="upstreamKindOf(row) || getAntigravityTierLabel(row) || getVendorFingerprintBadge(row) || getZeroOutputPolicyBadge(row)"
                 class="flex flex-wrap items-center gap-1"
               >
                 <UpstreamKindBadge v-if="upstreamKindOf(row)" :kind="upstreamKindOf(row)!" />
@@ -214,6 +229,22 @@
                 >
                   {{ getAntigravityTierLabel(row) }}
                 </UBadge>
+                <span
+                  v-if="getVendorFingerprintBadge(row)"
+                  data-testid="account-vendor-fingerprint-badge"
+                  class="inline-flex h-[22px] items-center whitespace-nowrap rounded-md bg-elevated px-1.5 py-0.5 font-mono text-[10px] font-medium leading-4 text-toned ring-1 ring-inset ring-default"
+                  :title="t('admin.accounts.zeroOutputBilling.vendorFingerprintLabel')"
+                >
+                  {{ getVendorFingerprintBadge(row) }}
+                </span>
+                <span
+                  v-if="getZeroOutputPolicyBadge(row)"
+                  data-testid="account-zero-output-policy-badge"
+                  :class="['inline-flex h-[22px] items-center whitespace-nowrap rounded-md px-1.5 py-0.5 text-[10px] font-medium leading-4 ring-1 ring-inset', getZeroOutputPolicyBadge(row)!.className]"
+                  :title="t('admin.accounts.zeroOutputBilling.policyLabel')"
+                >
+                  {{ getZeroOutputPolicyBadge(row)!.label }}
+                </span>
               </div>
               <div
                 v-if="getOpenAICompactMeta(row)"
@@ -291,6 +322,32 @@
           </template>
           <template #cell-groups="{ row }">
             <AccountGroupsCell :groups="accountGroupsForRow(row)" :max-display="3" />
+          </template>
+          <template #header-cache_rate>
+            <div class="flex min-w-[116px] items-center gap-1 whitespace-nowrap">
+              <span>{{ t('admin.accounts.columns.cacheRate') }}</span>
+              <button
+                type="button"
+                class="inline-flex h-5 cursor-pointer items-center rounded-md bg-elevated px-1.5 font-mono text-[10px] font-medium text-muted ring-1 ring-inset ring-default transition-colors hover:text-highlighted"
+                :title="t('admin.accounts.cacheRate.windowSelectorLabel')"
+                data-testid="cache-rate-header-window-cycle"
+                @click.stop="cycleCacheWindow"
+              >
+                {{ cacheWindowShortLabel }}
+              </button>
+              <span @click.stop>
+                <HelpTooltip :content="t('admin.accounts.cacheRate.columnHint')" width-class="w-72" />
+              </span>
+            </div>
+          </template>
+          <template #cell-cache_rate="{ row }">
+            <AccountCacheRateCell
+              :stats="cacheStatsByAccountId[String(row.id)] ?? null"
+              :window-minutes="cacheWindowMinutes"
+              :group-label="selectedGroupLabel"
+              :loading="cacheStatsLoading"
+              :error="cacheStatsError"
+            />
           </template>
           <template #header-usage="{ column }">
             <div class="flex items-center">
@@ -448,6 +505,45 @@
               />
             </div>
           </template>
+          <template #empty>
+            <div
+              v-if="!embedded && subsiteSelfOperatedMatch"
+              class="mx-auto flex max-w-md flex-col items-center gap-3 rounded-xl border border-default bg-elevated/50 px-5 py-6 text-center"
+              data-testid="accounts-subsite-self-operated-hint"
+            >
+              <div class="inline-flex size-10 items-center justify-center rounded-full bg-primary/10 text-primary">
+                <UIcon name="i-lucide-network" class="size-5" aria-hidden="true" />
+              </div>
+              <div class="space-y-1">
+                <p class="text-sm font-semibold text-highlighted">
+                  {{ t('admin.accounts.subsiteSelfOperatedHint.title', {
+                    id: subsiteSelfOperatedMatch.id,
+                    name: subsiteSelfOperatedMatch.name
+                  }) }}
+                </p>
+                <p class="text-xs leading-relaxed text-muted">
+                  {{ t('admin.accounts.subsiteSelfOperatedHint.description', {
+                    subsite: subsiteSelfOperatedMatch.subsite_name || `#${subsiteSelfOperatedMatch.subsite_id}`,
+                    subsiteId: subsiteSelfOperatedMatch.subsite_id
+                  }) }}
+                </p>
+              </div>
+              <UButton
+                size="sm"
+                color="primary"
+                variant="soft"
+                icon="i-lucide-arrow-right"
+                trailing
+                :label="t('admin.accounts.subsiteSelfOperatedHint.action')"
+                data-testid="accounts-go-subsite-self-operated"
+                @click="() => goToSubsiteSelfOperatedAccount(subsiteSelfOperatedMatch)"
+              />
+            </div>
+            <div v-else class="flex flex-col items-center gap-2">
+              <UIcon name="i-lucide-inbox" class="size-8 text-dimmed" />
+              <p class="text-sm text-muted">{{ t('empty.noData') }}</p>
+            </div>
+          </template>
         </DataTable>
         </DefineAccountTable>
 
@@ -560,11 +656,31 @@
                   <UBadge v-if="group.issueCount > 0" color="error" variant="subtle" size="sm" class="tabular-nums">
                     {{ t('admin.accounts.upstreamGrouping.issueCount', { count: group.issueCount }) }}
                   </UBadge>
+                  <UDropdownMenu
+                    v-if="authStore.isAdmin && !authStore.isAdminObserver && group.accounts.length > 0"
+                    :items="getUpstreamGroupActionItems(group)"
+                    :content="{ align: 'end' }"
+                    :ui="{ content: 'w-44' }"
+                    data-test="upstream-group-batch-dropdown"
+                  >
+                    <UButton
+                      size="xs"
+                      color="neutral"
+                      variant="outline"
+                      icon="i-lucide-sliders-horizontal"
+                      trailing-icon="i-lucide-chevron-down"
+                      class="rounded-xl"
+                      data-test="upstream-group-batch-trigger"
+                      :label="t('admin.accounts.upstreamGrouping.groupActions')"
+                      @click.stop
+                    />
+                  </UDropdownMenu>
                   <UButton
                     size="xs"
                     :color="activeUpstreamHostFilter === group.key ? 'primary' : 'neutral'"
                     :variant="activeUpstreamHostFilter === group.key ? 'soft' : 'outline'"
                     :icon="activeUpstreamHostFilter === group.key ? 'i-lucide-filter-x' : 'i-lucide-filter'"
+                    class="rounded-xl"
                     data-test="upstream-group-filter"
                     :label="activeUpstreamHostFilter === group.key ? t('admin.accounts.upstreamGrouping.clearFilter') : t('admin.accounts.upstreamGrouping.onlyThisUpstream')"
                     @click.stop="toggleUpstreamHostFilter(group.key)"
@@ -623,6 +739,9 @@
       :account="detailAccount"
       :groups="detailAccount ? accountGroupsForRow(detailAccount) : []"
       :today-stats="detailAccount ? (todayStatsByAccountId[String(detailAccount.id)] ?? null) : null"
+      :cache-stats="detailAccount ? (cacheStatsByAccountId[String(detailAccount.id)] ?? null) : null"
+      :cache-window-minutes="cacheWindowMinutes"
+      :cache-group-label="selectedGroupLabel"
       :show-timer="authStore.isAdmin && !authStore.isAdminObserver"
       :timer-refresh-key="timerRefreshKey"
       :timer-summary="detailAccount ? (timerSummariesByAccountId[String(detailAccount.id)] ?? null) : null"
@@ -692,6 +811,8 @@ import SchedulableTimerControl from '@/components/account/SchedulableTimerContro
 import timerZh from '@/components/account/schedulableTimer.zh'
 import timerEn from '@/components/account/schedulableTimer.en'
 import { adminAPI } from '@/api/admin'
+import type { AdminSelfOperatedAccount } from '@/api/admin/subsites'
+import { SILENT_STEP_UP } from '@/api/silentStepUp'
 import { schedulableTimersAPI, type TimerSummary } from '@/api/admin/schedulableTimers'
 import { useTableLoader } from '@/composables/useTableLoader'
 import { useSwipeSelect, type SwipeSelectVirtualContext } from '@/composables/useSwipeSelect'
@@ -715,17 +836,21 @@ import type { SelectOption } from '@/components/common/Select.vue'
 import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.vue'
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
 import AccountTodayStatsCell from '@/components/account/AccountTodayStatsCell.vue'
+import AccountCacheRateCell from '@/components/account/AccountCacheRateCell.vue'
+import GroupUpstreamCacheStrip from '@/components/admin/account/GroupUpstreamCacheStrip.vue'
 import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
 import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
 import UpstreamBillingRateCell from '@/components/account/UpstreamBillingRateCell.vue'
 import UpstreamBalanceCell from '@/components/account/UpstreamBalanceCell.vue'
 import UpstreamKindBadge from '@/components/account/UpstreamKindBadge.vue'
+import { normalizeVendorFingerprint, normalizeZeroOutputClientCancelPolicy } from '@/utils/zeroOutputBilling'
 import { upstreamKindOf } from '@/components/account/upstreamBalance'
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import AdminPageHeader from '@/components/admin/page/AdminPageHeader.vue'
 import AdminRowAction from '@/components/admin/page/AdminRowAction.vue'
 import type { DropdownMenuItem } from '@nuxt/ui'
 import { fetchAllAccountIds } from '@/utils/accountSelection'
+import { parsePositiveSearchId } from '@/utils/searchId'
 import { shouldConfirmImmediateSchedulableToggle } from '@/utils/schedulableTimerState'
 import { getViewCache, getViewCacheGeneration, invalidateViewCache, isViewCacheGenerationCurrent, setViewCache } from '@/utils/viewCache'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
@@ -821,7 +946,7 @@ import type { BadgeProps } from '@nuxt/ui'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { sanitizeUrl } from '@/utils/url'
 import { formatMultiplier } from '@/utils/formatters'
-import type { Account, AccountListItem, AccountPlatform, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, Proxy as AccountProxy, AdminGroup, WindowStats, ClaudeModel, UpstreamBillingProbeSnapshot } from '@/types'
+import type { Account, AccountCacheStats, AccountCacheWindowMinutes, AccountListItem, AccountPlatform, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, Proxy as AccountProxy, AdminGroup, GroupCacheSummaryResponse, WindowStats, ClaudeModel, UpstreamBillingProbeSnapshot } from '@/types'
 import { confirm } from '@/composables/useConfirmation'
 
 const { t } = useI18n({ useScope: 'local', messages: { zh: { admin: { accounts: { timer: timerZh } } }, en: { admin: { accounts: { timer: timerEn } } } } })
@@ -978,6 +1103,7 @@ const ACCOUNT_SORTABLE_KEYS = new Set([
   'priority',
   'rate_multiplier',
   'upstream_billing_rate',
+  'upstream_balance',
   'last_used_at',
   'created_at',
   'expires_at'
@@ -1017,6 +1143,30 @@ const todayStatsLoading = ref(false)
 const todayStatsError = ref<string | null>(null)
 const todayStatsReqSeq = ref(0)
 const pendingTodayStatsRefresh = ref(false)
+const CACHE_WINDOW_STORAGE_KEY = 'account-cache-rate-window'
+const loadSavedCacheWindow = (): AccountCacheWindowMinutes => {
+  try {
+    const raw = Number(localStorage.getItem(CACHE_WINDOW_STORAGE_KEY))
+    if (raw === 5 || raw === 15 || raw === 60) return raw
+  } catch {
+    // Ignore storage read errors.
+  }
+  return 5
+}
+const cacheWindowMinutes = ref<AccountCacheWindowMinutes>(loadSavedCacheWindow())
+const cacheWindowShortLabel = computed(() => (cacheWindowMinutes.value === 60 ? '1h' : `${cacheWindowMinutes.value}m`))
+const cacheStatsByAccountId = ref<Record<string, AccountCacheStats>>({})
+const cacheStatsLoading = ref(false)
+const cacheStatsError = ref<string | null>(null)
+const cacheStatsReqSeq = ref(0)
+let cacheStatsETag: string | null = null
+let cacheStatsETagContext = ''
+let cacheStatsAbortController: AbortController | null = null
+const groupCacheSummary = ref<GroupCacheSummaryResponse | null>(null)
+const groupCacheLoading = ref(false)
+const groupCacheError = ref<string | null>(null)
+let groupCacheETag: string | null = null
+let groupCacheETagContext = ''
 const timerSummariesByAccountId = ref<Record<string, TimerSummary>>({})
 const timerSummariesReqSeq = ref(0)
 const timerSummaryRevisionByAccountId = new Map<number, number>()
@@ -1235,6 +1385,224 @@ const refreshTodayStatsBatch = async () => {
   }
 }
 
+const selectedNumericGroupId = computed<number>(() => {
+  const raw = String(params.group ?? '').trim()
+  if (!raw || raw === ACCOUNT_UNGROUPED_GROUP_QUERY_VALUE) return 0
+  const parsed = Number(raw)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 0
+})
+
+const selectedGroupMeta = computed<AdminGroup | null>(() => {
+  if (selectedNumericGroupId.value <= 0) return null
+  return groupsByID.value.get(selectedNumericGroupId.value) ?? null
+})
+
+const selectedGroupLabel = computed<string | null>(() => {
+  if (selectedNumericGroupId.value <= 0) return null
+  const meta = selectedGroupMeta.value
+  return meta ? `#${meta.id} ${meta.name}` : `#${selectedNumericGroupId.value}`
+})
+
+const buildEmptyCacheStats = (): AccountCacheStats => ({
+  requests: 0,
+  cache_hit_requests: 0,
+  input_tokens: 0,
+  cache_read_tokens: 0,
+  cache_creation_tokens: 0,
+  cache_rate: null,
+  request_hit_rate: null
+})
+
+const resetCacheStatsEtags = () => {
+  cacheStatsETag = null
+  cacheStatsETagContext = ''
+  groupCacheETag = null
+  groupCacheETagContext = ''
+}
+
+const refreshCacheStats = async (options: { force?: boolean } = {}) => {
+  const groupId = selectedNumericGroupId.value
+  const windowMinutes = cacheWindowMinutes.value
+  const columnHidden = hiddenColumns.has('cache_rate')
+
+  if (groupId <= 0) {
+    groupCacheSummary.value = null
+    groupCacheError.value = null
+    groupCacheLoading.value = false
+    groupCacheETag = null
+    groupCacheETagContext = ''
+    if (columnHidden) {
+      cacheStatsLoading.value = false
+      cacheStatsError.value = null
+      return
+    }
+  }
+
+  const accountIDs = accounts.value.map(account => account.id)
+  if (groupId <= 0 && accountIDs.length === 0) {
+    cacheStatsByAccountId.value = {}
+    cacheStatsLoading.value = false
+    cacheStatsError.value = null
+    return
+  }
+
+  cacheStatsAbortController?.abort()
+  const controller = new AbortController()
+  cacheStatsAbortController = controller
+  const reqSeq = ++cacheStatsReqSeq.value
+
+  if (groupId > 0) {
+    if (typeof adminAPI.accounts.getGroupCacheSummary !== 'function') {
+      groupCacheLoading.value = false
+      cacheStatsLoading.value = false
+      return
+    }
+    const ctxKey = `${groupId}:${windowMinutes}`
+    if (groupCacheETagContext !== ctxKey) {
+      groupCacheETag = null
+      groupCacheETagContext = ctxKey
+      if (groupCacheSummary.value && groupCacheSummary.value.group.id !== groupId) {
+        groupCacheSummary.value = null
+      }
+    }
+    groupCacheLoading.value = true
+    groupCacheError.value = null
+    cacheStatsLoading.value = true
+    cacheStatsError.value = null
+
+    try {
+      const result = await adminAPI.accounts.getGroupCacheSummary(groupId, {
+        windowMinutes,
+        etag: options.force ? null : groupCacheETag,
+        signal: controller.signal
+      })
+      if (reqSeq !== cacheStatsReqSeq.value) return
+      if (result.etag) groupCacheETag = result.etag
+      if (!result.notModified && result.data) {
+        groupCacheSummary.value = result.data
+        const nextStats: Record<string, AccountCacheStats> = {}
+        for (const item of result.data.accounts ?? []) {
+          nextStats[String(item.account_id)] = {
+            requests: item.requests,
+            cache_hit_requests: item.cache_hit_requests,
+            input_tokens: item.input_tokens,
+            cache_read_tokens: item.cache_read_tokens,
+            cache_creation_tokens: item.cache_creation_tokens,
+            cache_rate: item.cache_rate,
+            request_hit_rate: item.request_hit_rate
+          }
+        }
+        for (const id of accountIDs) {
+          const key = String(id)
+          if (!nextStats[key]) {
+            nextStats[key] = buildEmptyCacheStats()
+          }
+        }
+        cacheStatsByAccountId.value = nextStats
+      }
+    } catch (error) {
+      const errObj = error as { name?: string; code?: string }
+      if (errObj.name === 'AbortError' || errObj.name === 'CanceledError' || errObj.code === 'ERR_CANCELED') {
+        return
+      }
+      if (reqSeq !== cacheStatsReqSeq.value) return
+      if (isSilentStepUpReadError(error)) {
+        groupCacheError.value = t('stepUp.silentReadBlocked')
+        cacheStatsError.value = t('stepUp.silentReadBlocked')
+      } else {
+        groupCacheError.value = 'Failed'
+        cacheStatsError.value = 'Failed'
+        console.error('Failed to load group upstream cache summary:', error)
+      }
+    } finally {
+      if (cacheStatsAbortController === controller) cacheStatsAbortController = null
+      if (reqSeq === cacheStatsReqSeq.value) {
+        groupCacheLoading.value = false
+        cacheStatsLoading.value = false
+      }
+    }
+    return
+  }
+
+  if (typeof adminAPI.accounts.getBatchCacheStats !== 'function') {
+    cacheStatsLoading.value = false
+    return
+  }
+
+  const batchCtxKey = `${[...accountIDs].sort((a, b) => a - b).join(',')}:${windowMinutes}`
+  if (cacheStatsETagContext !== batchCtxKey) {
+    cacheStatsETag = null
+    cacheStatsETagContext = batchCtxKey
+  }
+  cacheStatsLoading.value = true
+  cacheStatsError.value = null
+
+  try {
+    const result = await adminAPI.accounts.getBatchCacheStats(accountIDs, {
+      groupId: 0,
+      windowMinutes,
+      etag: options.force ? null : cacheStatsETag,
+      signal: controller.signal
+    })
+    if (reqSeq !== cacheStatsReqSeq.value) return
+    if (result.etag) cacheStatsETag = result.etag
+    if (!result.notModified && result.data) {
+      const serverStats = result.data.stats ?? {}
+      const nextStats: Record<string, AccountCacheStats> = {}
+      for (const accountID of accountIDs) {
+        const key = String(accountID)
+        nextStats[key] = serverStats[key] ?? buildEmptyCacheStats()
+      }
+      cacheStatsByAccountId.value = nextStats
+    }
+  } catch (error) {
+    const errObj = error as { name?: string; code?: string }
+    if (errObj.name === 'AbortError' || errObj.name === 'CanceledError' || errObj.code === 'ERR_CANCELED') {
+      return
+    }
+    if (reqSeq !== cacheStatsReqSeq.value) return
+    if (isSilentStepUpReadError(error)) {
+      cacheStatsError.value = t('stepUp.silentReadBlocked')
+    } else {
+      cacheStatsError.value = 'Failed'
+      console.error('Failed to load account cache stats:', error)
+    }
+  } finally {
+    if (cacheStatsAbortController === controller) cacheStatsAbortController = null
+    if (reqSeq === cacheStatsReqSeq.value) {
+      cacheStatsLoading.value = false
+    }
+  }
+}
+
+const handleCacheWindowChange = (nextWindow: AccountCacheWindowMinutes) => {
+  if (cacheWindowMinutes.value === nextWindow) return
+  cacheWindowMinutes.value = nextWindow
+  try {
+    localStorage.setItem(CACHE_WINDOW_STORAGE_KEY, String(nextWindow))
+  } catch {
+    // Ignore storage write errors.
+  }
+  resetCacheStatsEtags()
+  void refreshCacheStats({ force: true })
+}
+
+const cycleCacheWindow = () => {
+  const order: AccountCacheWindowMinutes[] = [5, 15, 60]
+  const next = order[(order.indexOf(cacheWindowMinutes.value) + 1) % order.length]
+  handleCacheWindowChange(next)
+}
+
+const handleSelectCacheSummaryAccount = (accountId: number) => {
+  const existing = accounts.value.find(item => item.id === accountId)
+  if (existing) {
+    detailAccountId.value = existing.id
+    return
+  }
+  params.search = `#${accountId}`
+  handleImmediateSearch(`#${accountId}`)
+}
+
 const autoRefreshIntervalLabel = (sec: number) => {
   if (sec === 5) return t('admin.accounts.refreshInterval5s')
   if (sec === 10) return t('admin.accounts.refreshInterval10s')
@@ -1377,6 +1745,11 @@ const toggleColumn = (key: string) => {
       console.error('Failed to load account today stats after showing column:', error)
     })
   }
+  if (key === 'cache_rate' && wasHidden) {
+    refreshCacheStats({ force: true }).catch((error) => {
+      console.error('Failed to load account cache stats after showing column:', error)
+    })
+  }
   if (key === 'scheduler_score') {
     // The server only returns scheduler scores when this column is visible, so reload the current page immediately.
     syncAccountListDerivedParams()
@@ -1396,6 +1769,10 @@ const syncAccountListDerivedParams = () => {
   requestParams.include_scheduler_score = shouldIncludeSchedulerScore() ? '1' : '0'
 }
 
+const lastLoadedSearch = ref('')
+const subsiteSelfOperatedMatch = ref<AdminSelfOperatedAccount | null>(null)
+let subsiteLookupSeq = 0
+
 const {
   items: accounts,
   loading,
@@ -1403,11 +1780,15 @@ const {
   pagination,
   load: baseLoad,
   reload: baseReload,
-  debouncedReload: baseDebouncedReload,
   handlePageChange: baseHandlePageChange,
   handlePageSizeChange: baseHandlePageSizeChange
 } = useTableLoader<AccountListItem, any>({
-  fetchFn: adminAPI.accounts.list,
+  fetchFn: async (page, pageSize, queryParams, options) => {
+    const submittedSearch = String(queryParams?.search ?? '').trim()
+    const res = await adminAPI.accounts.list(page, pageSize, queryParams, options)
+    lastLoadedSearch.value = submittedSearch
+    return res
+  },
   initialParams: {
     platform: '',
     type: '',
@@ -1463,7 +1844,8 @@ const isDefaultAccountsQuery = () => (
   !params.privacy_mode &&
   !params.group &&
   !params.search &&
-  !(params as Record<string, unknown>).upstream_host
+  !(params as Record<string, unknown>).upstream_host &&
+  !(params as Record<string, unknown>).has_upstream_balance
 )
 
 const persistAccountsCache = (cacheGen: number) => {
@@ -1615,6 +1997,7 @@ const refreshTimerSummariesBatch = async () => {
 }
 
 const load = async (options: AccountLoadOptions = {}) => {
+  clearPendingReloadDebounce()
   const requestParams = params as any
   const cacheGen = getViewCacheGeneration()
   bumpListMutationEpoch()
@@ -1629,11 +2012,13 @@ const load = async (options: AccountLoadOptions = {}) => {
   persistAccountsCache(cacheGen)
   await Promise.all([
     options.refreshTodayStats !== false ? refreshTodayStatsBatch() : Promise.resolve(),
+    refreshCacheStats(),
     refreshTimerSummariesBatch()
   ])
 }
 
 const reload = async () => {
+  clearPendingReloadDebounce()
   invalidateViewCache('admin:accounts')
   invalidateViewCache('admin:dashboard:init')
   const cacheGen = getViewCacheGeneration()
@@ -1646,12 +2031,13 @@ const reload = async () => {
   if (!isViewCacheGenerationCurrent(cacheGen)) return
   hasLoadedOnce.value = true
   persistAccountsCache(cacheGen)
-  await Promise.all([refreshTodayStatsBatch(), refreshTimerSummariesBatch()])
+  await Promise.all([refreshTodayStatsBatch(), refreshCacheStats({ force: true }), refreshTimerSummariesBatch()])
 }
 
 const buildUpstreamBillingRateFilters = () => {
   const rawParams = toRaw(params) as Record<string, unknown>
   const upstreamHost = typeof rawParams.upstream_host === 'string' ? rawParams.upstream_host : ''
+  const hasUpstreamBalance = Boolean(rawParams.has_upstream_balance)
   return {
     platform: typeof rawParams.platform === 'string' ? rawParams.platform : '',
     type: typeof rawParams.type === 'string' ? rawParams.type : '',
@@ -1660,6 +2046,7 @@ const buildUpstreamBillingRateFilters = () => {
     search: typeof rawParams.search === 'string' ? rawParams.search : '',
     privacy_mode: typeof rawParams.privacy_mode === 'string' ? rawParams.privacy_mode : '',
     ...(upstreamHost ? { upstream_host: upstreamHost } : {}),
+    ...(hasUpstreamBalance ? { has_upstream_balance: true } : {}),
     sort_by: sortState.sort_by,
     sort_order: sortState.sort_order
   }
@@ -1772,6 +2159,14 @@ const refreshUpstreamBillingSortedList = async (force = false) => {
 
 useIntervalFn(() => { void refreshUpstreamBillingRates() }, 5 * 60_000, { immediate: false })
 
+let reloadDebounceTimer: ReturnType<typeof setTimeout> | null = null
+const clearPendingReloadDebounce = () => {
+  if (reloadDebounceTimer !== null) {
+    clearTimeout(reloadDebounceTimer)
+    reloadDebounceTimer = null
+  }
+}
+
 const debouncedReload = () => {
   bumpListMutationEpoch()
   clearSelection()
@@ -1779,8 +2174,90 @@ const debouncedReload = () => {
   hasPendingListSync.value = false
   resetAutoRefreshCache()
   pendingTodayStatsRefresh.value = true
-  baseDebouncedReload()
+  clearPendingReloadDebounce()
+  reloadDebounceTimer = setTimeout(() => {
+    reloadDebounceTimer = null
+    void baseReload()
+  }, 300)
 }
+
+const handleImmediateSearch = (value?: unknown) => {
+  if (typeof value === 'string' && params.search !== value) {
+    params.search = value
+  }
+  clearPendingReloadDebounce()
+  bumpListMutationEpoch()
+  clearSelection()
+  syncAccountListDerivedParams()
+  hasPendingListSync.value = false
+  resetAutoRefreshCache()
+  pendingTodayStatsRefresh.value = true
+  void baseReload()
+}
+
+const lookupSubsiteSelfOperatedAccount = async () => {
+  if (loading.value || accounts.value.length > 0 || !hasLoadedOnce.value) {
+    subsiteLookupSeq += 1
+    subsiteSelfOperatedMatch.value = null
+    return
+  }
+  const parsedId = parsePositiveSearchId(lastLoadedSearch.value)
+  if (parsedId === null || parsedId !== parsePositiveSearchId(params.search)) {
+    subsiteLookupSeq += 1
+    subsiteSelfOperatedMatch.value = null
+    return
+  }
+  const canCheckSubsite = Boolean(authStore.isAdmin && !authStore.isAdminObserver && appStore.subsiteEnabled)
+  if (!canCheckSubsite || typeof adminAPI.subsites?.listSelfOperatedAccounts !== 'function') {
+    subsiteLookupSeq += 1
+    subsiteSelfOperatedMatch.value = null
+    return
+  }
+  if (subsiteSelfOperatedMatch.value?.id === parsedId) return
+
+  const seq = ++subsiteLookupSeq
+  subsiteSelfOperatedMatch.value = null
+  try {
+    const res = await adminAPI.subsites.listSelfOperatedAccounts(
+      { page: 1, page_size: 5, search: String(parsedId) },
+      SILENT_STEP_UP
+    )
+    if (seq !== subsiteLookupSeq) return
+    subsiteSelfOperatedMatch.value = (res?.items ?? []).find((item) => item.id === parsedId) ?? null
+  } catch {
+    if (seq !== subsiteLookupSeq) return
+    subsiteSelfOperatedMatch.value = null
+  }
+}
+
+const goToSubsiteSelfOperatedAccount = (match: AdminSelfOperatedAccount | null) => {
+  if (!match) return
+  void router.push({
+    path: '/admin/subsites',
+    query: {
+      tab: 'self-operated',
+      subtab: 'accounts',
+      search: String(match.id)
+    }
+  })
+}
+
+watch(
+  () => params.search,
+  (nextSearch) => {
+    if (subsiteSelfOperatedMatch.value && parsePositiveSearchId(nextSearch) !== subsiteSelfOperatedMatch.value.id) {
+      subsiteLookupSeq += 1
+      subsiteSelfOperatedMatch.value = null
+    }
+  }
+)
+
+watch(
+  [() => accounts.value.length, () => loading.value, lastLoadedSearch, () => hasLoadedOnce.value],
+  () => {
+    void lookupSubsiteSelfOperatedAccount()
+  }
+)
 
 const handlePageChange = (page: number) => {
   bumpListMutationEpoch()
@@ -1822,6 +2299,9 @@ watch(loading, (isLoading, wasLoading) => {
     pendingTodayStatsRefresh.value = false
     refreshTodayStatsBatch().catch((error) => {
       console.error('Failed to refresh account today stats after table load:', error)
+    })
+    refreshCacheStats().catch((error) => {
+      console.error('Failed to refresh account cache stats after table load:', error)
     })
     refreshTimerSummariesBatch().catch((error) => {
       console.error('Failed to refresh account schedulable timer summaries after table load:', error)
@@ -1970,7 +2450,7 @@ const refreshAccountsIncrementally = async () => {
     }
     upstreamBillingNow.value = Date.now()
 
-    await Promise.all([refreshTodayStatsBatch(), refreshTimerSummariesBatch()])
+    await Promise.all([refreshTodayStatsBatch(), refreshCacheStats(), refreshTimerSummariesBatch()])
   } catch (error) {
     console.error('Auto refresh failed:', error)
   } finally {
@@ -2215,6 +2695,31 @@ function getAntigravityTierLabel(row: any): string | null {
   }
 }
 
+function getVendorFingerprintBadge(row: any): string {
+  return normalizeVendorFingerprint(row?.extra?.upstream_vendor_fingerprint)
+}
+
+function getZeroOutputPolicyBadge(row: any): { label: string; className: string } | null {
+  const policy = normalizeZeroOutputClientCancelPolicy(row?.extra?.zero_output_client_cancel_policy)
+  if (!policy) return null
+  if (policy === 'waive_always') {
+    return {
+      label: t('admin.accounts.zeroOutputBilling.policyShort.waive_always'),
+      className: 'bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-500/30',
+    }
+  }
+  if (policy === 'bill_always') {
+    return {
+      label: t('admin.accounts.zeroOutputBilling.policyShort.bill_always'),
+      className: 'bg-rose-50 text-rose-700 ring-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-500/30',
+    }
+  }
+  return {
+    label: t('admin.accounts.zeroOutputBilling.policyShort.bill_after_accepted'),
+    className: 'bg-sky-50 text-sky-700 ring-sky-200 dark:bg-sky-500/15 dark:text-sky-300 dark:ring-sky-500/30',
+  }
+}
+
 // 账号显示邮箱:优先账号自身(extra/credentials),影子账号回退母账号 parent_email。
 // 供名称单元格 v-if/标题/文本三处共用,避免同一回退链在模板里重复三次。
 function accountDisplayEmail(row: any): string {
@@ -2293,6 +2798,7 @@ const allColumns = computed(() => {
     { key: 'capacity', label: t('admin.accounts.columns.capacity'), sortable: false },
     { key: 'status', label: t('admin.accounts.columns.status'), sortable: true },
     { key: 'schedulable', label: t('admin.accounts.columns.schedulable'), sortable: true },
+    { key: 'cache_rate', label: t('admin.accounts.columns.cacheRate'), sortable: false },
     { key: 'today_stats', label: t('admin.accounts.columns.todayStats'), sortable: false }
   ]
   if (!authStore.isSimpleMode) {
@@ -2305,8 +2811,7 @@ const allColumns = computed(() => {
     { key: 'scheduler_score', label: t('admin.accounts.columns.schedulerScore'), sortable: false },
     { key: 'rate_multiplier', label: t('admin.accounts.columns.billingRateMultiplier'), sortable: true },
     { key: 'upstream_billing_rate', label: t('admin.accounts.columns.upstreamBillingRate'), sortable: true },
-    // Sorting happens on the server, which has no balance sort yet, so this column is not sortable.
-    { key: 'upstream_balance', label: t('admin.accounts.columns.upstreamBalance'), sortable: false },
+    { key: 'upstream_balance', label: t('admin.accounts.columns.upstreamBalance'), sortable: true },
     { key: 'last_used_at', label: t('admin.accounts.columns.lastUsed'), sortable: true },
     { key: 'created_at', label: t('admin.accounts.columns.createdAt'), sortable: true },
     { key: 'expires_at', label: t('admin.accounts.columns.expiresAt'), sortable: true },
@@ -2493,6 +2998,36 @@ const consumeAccountEditQuery = () => {
 }
 
 watch(() => route?.query?.account, consumeAccountEditQuery, { immediate: true })
+
+const parseGroupFilterQuery = (query: Record<string, unknown> | undefined): string => {
+  if (!query) return ''
+  const raw = query.group ?? query.group_id
+  const val = Array.isArray(raw) ? raw[0] : raw
+  if (typeof val !== 'string' && typeof val !== 'number') return ''
+  const normalized = String(val).trim()
+  if (normalized === ACCOUNT_UNGROUPED_GROUP_QUERY_VALUE) return normalized
+  const parsed = Number(normalized)
+  return Number.isInteger(parsed) && parsed > 0 ? String(parsed) : ''
+}
+
+const syncGroupFilterFromRoute = (shouldReload: boolean) => {
+  if (!route) return
+  const queryGroup = parseGroupFilterQuery(route.query as Record<string, unknown>)
+  if (!queryGroup || params.group === queryGroup) return
+  params.group = queryGroup
+  resetCacheStatsEtags()
+  if (shouldReload && hasLoadedOnce.value) {
+    void reload()
+  }
+}
+
+syncGroupFilterFromRoute(false)
+watch(
+  () => [route?.query?.group, route?.query?.group_id],
+  () => {
+    syncGroupFilterFromRoute(true)
+  }
+)
 const handleRowMoreIntent = (account: Pick<AccountListItem, 'id'>) => {
   scheduleAccountDetailPrefetch(account)
   void accountTestModal.preload()
@@ -2762,6 +3297,7 @@ const buildBulkEditFilterSnapshot = () => {
   const rawParams = toRaw(params) as Record<string, unknown>
   const sortOrder: AccountSortOrder = rawParams.sort_order === 'desc' ? 'desc' : 'asc'
   const upstreamHost = typeof rawParams.upstream_host === 'string' ? rawParams.upstream_host : ''
+  const hasUpstreamBalance = Boolean(rawParams.has_upstream_balance)
   return {
     platform: typeof rawParams.platform === 'string' ? rawParams.platform : '',
     type: typeof rawParams.type === 'string' ? rawParams.type : '',
@@ -2770,6 +3306,7 @@ const buildBulkEditFilterSnapshot = () => {
     search: typeof rawParams.search === 'string' ? rawParams.search : '',
     privacy_mode: typeof rawParams.privacy_mode === 'string' ? rawParams.privacy_mode : '',
     ...(upstreamHost ? { upstream_host: upstreamHost } : {}),
+    ...(hasUpstreamBalance ? { has_upstream_balance: true } : {}),
     sort_by: typeof rawParams.sort_by === 'string' ? rawParams.sort_by : '',
     sort_order: sortOrder
   }
@@ -2814,10 +3351,140 @@ const toggleCollapseAllUpstreamGroups = () => {
   }
 }
 
+const updateStatusInList = (accountIds: number[], status: 'active' | 'inactive') => {
+  if (accountIds.length === 0) return
+  invalidateViewCache('admin:accounts')
+  invalidateViewCache('admin:dashboard:init')
+  bumpListMutationEpoch()
+  const idSet = new Set(accountIds)
+  accounts.value = accounts.value.map((account) =>
+    idSet.has(account.id) ? ({ ...account, status } as Account) : account
+  )
+}
+
+type UpstreamGroupBatchAction = 'enable' | 'disable' | 'enable_schedulable' | 'disable_schedulable'
+
+const handleUpstreamGroupBatchAction = async (
+  group: UpstreamAccountGroup<AccountListItem>,
+  action: UpstreamGroupBatchAction
+) => {
+  if (!authStore.isAdmin || authStore.isAdminObserver) return
+  const accountIds = group.accounts.map((acc) => acc.id)
+  if (!accountIds.length) return
+  const host = group.isDefault ? t('admin.accounts.upstreamGrouping.defaultHost') : group.host
+  const count = accountIds.length
+  const confirmKeyMap: Record<UpstreamGroupBatchAction, string> = {
+    enable: 'admin.accounts.upstreamGrouping.confirmEnableMessage',
+    disable: 'admin.accounts.upstreamGrouping.confirmDisableMessage',
+    enable_schedulable: 'admin.accounts.upstreamGrouping.confirmEnableSchedulableMessage',
+    disable_schedulable: 'admin.accounts.upstreamGrouping.confirmDisableSchedulableMessage'
+  }
+  const confirmed = await confirm(t(confirmKeyMap[action], { host, count }))
+  if (!confirmed) return
+
+  const isSchedulableAction = action === 'enable_schedulable' || action === 'disable_schedulable'
+  const updates: Record<string, unknown> = isSchedulableAction
+    ? { schedulable: action === 'enable_schedulable' }
+    : { status: action === 'enable' ? 'active' : 'inactive' }
+
+  try {
+    const result = await adminAPI.accounts.bulkUpdate(accountIds, updates)
+    invalidateViewCache('admin:accounts')
+    invalidateViewCache('admin:dashboard:init')
+    if (isSchedulableAction) {
+      timerRefreshKey.value++
+      void refreshTimerSummariesBatch()
+    }
+    const { successIds, successCount, failedCount, hasIds, hasCounts } =
+      normalizeBulkSchedulableResult(result, accountIds)
+    if (!hasIds && !hasCounts) {
+      appStore.showError(t('admin.accounts.bulkSchedulableResultUnknown'))
+      void load().catch((error) => {
+        console.error('Failed to refresh accounts:', error)
+      })
+      return
+    }
+    if (successIds.length > 0) {
+      if (isSchedulableAction) {
+        updateSchedulableInList(successIds, action === 'enable_schedulable')
+      } else {
+        updateStatusInList(successIds, action === 'enable' ? 'active' : 'inactive')
+      }
+    }
+    if (successCount > 0 && failedCount === 0) {
+      if (isSchedulableAction) {
+        appStore.showSuccess(
+          action === 'enable_schedulable'
+            ? t('admin.accounts.bulkSchedulableEnabled', { count: successCount })
+            : t('admin.accounts.bulkSchedulableDisabled', { count: successCount })
+        )
+      } else {
+        appStore.showSuccess(
+          action === 'enable'
+            ? t('admin.accounts.upstreamGrouping.bulkStatusEnabled', { count: successCount })
+            : t('admin.accounts.upstreamGrouping.bulkStatusDisabled', { count: successCount })
+        )
+      }
+    }
+    if (failedCount > 0) {
+      appStore.showError(
+        isSchedulableAction
+          ? t('admin.accounts.bulkSchedulablePartial', { success: successCount, failed: failedCount })
+          : t('admin.accounts.upstreamGrouping.bulkStatusPartial', { success: successCount, failed: failedCount })
+      )
+    }
+  } catch (error) {
+    console.error('Failed to run upstream group batch action:', error)
+    appStore.showError(t('common.error'))
+  }
+}
+
+const getUpstreamGroupActionItems = (group: UpstreamAccountGroup<AccountListItem>) => [
+  [
+    {
+      label: t('admin.accounts.upstreamGrouping.enableAll'),
+      icon: 'i-lucide-circle-check',
+      onSelect: () => {
+        void handleUpstreamGroupBatchAction(group, 'enable')
+      }
+    },
+    {
+      label: t('admin.accounts.upstreamGrouping.disableAll'),
+      icon: 'i-lucide-ban',
+      onSelect: () => {
+        void handleUpstreamGroupBatchAction(group, 'disable')
+      }
+    }
+  ],
+  [
+    {
+      label: t('admin.accounts.upstreamGrouping.enableSchedulableAll'),
+      icon: 'i-lucide-play',
+      onSelect: () => {
+        void handleUpstreamGroupBatchAction(group, 'enable_schedulable')
+      }
+    },
+    {
+      label: t('admin.accounts.upstreamGrouping.disableSchedulableAll'),
+      icon: 'i-lucide-pause',
+      onSelect: () => {
+        void handleUpstreamGroupBatchAction(group, 'disable_schedulable')
+      }
+    }
+  ]
+]
+
 const handleFiltersUpdate = (newFilters: Record<string, unknown>) => {
+  const prevGroup = params.group
   Object.assign(params, newFilters)
   if (!(params as Record<string, unknown>).upstream_host) {
     delete (params as Record<string, unknown>).upstream_host
+  }
+  if (!(params as Record<string, unknown>).has_upstream_balance) {
+    delete (params as Record<string, unknown>).has_upstream_balance
+  }
+  if (params.group !== prevGroup) {
+    resetCacheStatsEtags()
   }
 }
 
@@ -3005,8 +3672,14 @@ const accountMatchesCurrentFilters = (account: Account) => {
       return false
     }
   }
-  const search = String(filters.search || '').trim().toLowerCase()
-  if (search && !account.name.toLowerCase().includes(search)) return false
+  const rawSearch = String(filters.search || '').trim()
+  if (rawSearch) {
+    const parsedSearchId = parsePositiveSearchId(rawSearch)
+    const search = rawSearch.toLowerCase()
+    const matchesId = parsedSearchId !== null && account.id === parsedSearchId
+    const matchesName = account.name.toLowerCase().includes(search)
+    if (!matchesId && !matchesName) return false
+  }
   return true
 }
 const mergeRuntimeFields = (oldAccount: Account, updatedAccount: Account): Account => ({
@@ -3530,6 +4203,8 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  clearPendingReloadDebounce()
+  subsiteLookupSeq += 1
   clearTimeout(timerListRefresh)
   if (accountDetailPrefetchTimer !== null) {
     clearTimeout(accountDetailPrefetchTimer)
@@ -3537,6 +4212,7 @@ onUnmounted(() => {
   }
   idleAccountModalsPrewarm.cancel()
   upstreamBillingRateAbortController?.abort()
+  cacheStatsAbortController?.abort()
   if (usageBatchFlushTimer !== null) {
     clearTimeout(usageBatchFlushTimer)
     usageBatchFlushTimer = null
@@ -3556,11 +4232,32 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+/* Keep the expanded filter tray and table seated snugly beneath the teleported toolbar. */
+:global(.console-frame .signal-main:has(> .accounts-workspace)) {
+  padding-top: 12px;
+}
+
+@media (max-width: 639px) {
+  :global(.console-frame .signal-main:has(> .accounts-workspace)) {
+    padding-top: 10px;
+  }
+}
+
 .accounts-workspace {
   width: 100%;
   max-width: none;
   min-width: 0;
   gap: 12px;
+}
+
+/* Collapse empty teleported header/filter wrappers so TablePageLayout never inserts a ghost gap. */
+.accounts-workspace :deep(.layout-section-fixed:first-child:not(:has(*))),
+.accounts-workspace :deep(.layout-section-fixed:has(> .account-table-filters--idle):not(:has(> :not(.account-table-filters)))) {
+  display: none;
+}
+
+.accounts-workspace :deep(.account-table-filters--idle + *) {
+  margin-top: 0;
 }
 
 .accounts-workspace :deep(.layout-section-scrollable),

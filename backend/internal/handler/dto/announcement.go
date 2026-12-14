@@ -5,7 +5,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/service/announcement"
 )
 
 type Announcement struct {
@@ -15,8 +15,11 @@ type Announcement struct {
 	Status         string `json:"status"`
 	NotifyMode     string `json:"notify_mode"`
 	ShowOnSubsites bool   `json:"show_on_subsites"`
+	SubsiteID      *int64 `json:"subsite_id,omitempty"`
+	SubsiteName    string `json:"subsite_name,omitempty"`
+	SubsiteDomain  string `json:"subsite_domain,omitempty"`
 
-	Targeting service.AnnouncementTargeting `json:"targeting"`
+	Targeting announcement.AnnouncementTargeting `json:"targeting"`
 
 	StartsAt *time.Time `json:"starts_at,omitempty"`
 	EndsAt   *time.Time `json:"ends_at,omitempty"`
@@ -46,7 +49,7 @@ type UserAnnouncement struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-func AnnouncementFromService(a *service.Announcement) *Announcement {
+func AnnouncementFromService(a *announcement.Announcement) *Announcement {
 	if a == nil {
 		return nil
 	}
@@ -57,6 +60,7 @@ func AnnouncementFromService(a *service.Announcement) *Announcement {
 		Status:         a.Status,
 		NotifyMode:     a.NotifyMode,
 		ShowOnSubsites: a.ShowOnSubsites,
+		SubsiteID:      a.SubsiteID,
 		Targeting:      a.Targeting,
 		StartsAt:       a.StartsAt,
 		EndsAt:         a.EndsAt,
@@ -68,7 +72,7 @@ func AnnouncementFromService(a *service.Announcement) *Announcement {
 }
 
 // UserAnnouncementListFromService drops the body so the timeline stays small.
-func UserAnnouncementListFromService(a *service.UserAnnouncement) *UserAnnouncement {
+func UserAnnouncementListFromService(a *announcement.UserAnnouncement) *UserAnnouncement {
 	out := UserAnnouncementFromService(a)
 	if out == nil {
 		return nil
@@ -88,7 +92,7 @@ func announcementExcerpt(content string) string {
 	return string([]rune(text)[:announcementExcerptRunes])
 }
 
-func UserAnnouncementFromService(a *service.UserAnnouncement) *UserAnnouncement {
+func UserAnnouncementFromService(a *announcement.UserAnnouncement) *UserAnnouncement {
 	if a == nil {
 		return nil
 	}

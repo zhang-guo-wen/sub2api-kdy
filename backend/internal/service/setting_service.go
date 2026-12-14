@@ -13,7 +13,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
-	"github.com/Wei-Shaw/sub2api/internal/requestcapture"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -172,6 +172,46 @@ type SettingRepository interface {
 	Delete(ctx context.Context, key string) error
 }
 
+// SettingPrefixPruner is an optional extension implemented by SettingRepository
+// to prune expired high-cardinality runtime ledger rows in bounded batches.
+type SettingPrefixPruner interface {
+	PruneExpiredByKeyPrefix(ctx context.Context, prefix string, olderThan time.Time, limit int) (int64, error)
+}
+
+const (
+	cryptoSweepAlertKeyPrefix = "crypto.sweep.alert.v1."
+	ticketReplyEmailKeyPrefix = "ticket_reply_email:"
+)
+
+// NonConfigSettingKeyPrefixes returns every high-cardinality runtime ledger or
+// outbox key prefix stored in the settings table that is never read as system
+// configuration via GetAll().
+//
+// Each prefix ends with a namespace separator (':' or '.') so it cannot match
+// sibling configuration keys.
+func NonConfigSettingKeyPrefixes() []string {
+	emailPrefixes := NotificationEmailRecordKeyPrefixes()
+	out := make([]string, 0, len(emailPrefixes)+3)
+	out = append(out, emailPrefixes...)
+	out = append(out,
+		notificationEmailPreferenceKeyPrefix,
+		cryptoSweepAlertKeyPrefix,
+		ticketReplyEmailKeyPrefix,
+	)
+	return out
+}
+
+// IsNonConfigSettingKey reports whether key belongs to a high-cardinality
+// runtime ledger or outbox namespace excluded from GetAll().
+func IsNonConfigSettingKey(key string) bool {
+	for _, prefix := range NonConfigSettingKeyPrefixes() {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // DefaultSubscriptionGroupReader validates group references used by default subscriptions.
 type DefaultSubscriptionGroupReader interface {
 	GetByID(ctx context.Context, id int64) (*Group, error)
@@ -184,7 +224,6 @@ type WebSearchManagerBuilder func(cfg *WebSearchEmulationConfig, proxyURLs map[i
 // SettingService 系统设置服务
 type SettingService struct {
 	requestCaptureRuntime *captureRuntime
-	smallRequestRecorder  *requestcapture.SmallRecorder
 	scopedAdminKeyRepo    ScopedAdminKeyRepository
 	settingRepo           SettingRepository
 	defaultSubGroupReader DefaultSubscriptionGroupReader
@@ -294,6 +333,14 @@ type SettingService struct {
 	gatewayIPNoticeCache      atomic.Pointer[cachedGatewayIPNotice]
 	gatewayIPNoticeMu         sync.Mutex
 	gatewayIPNoticeRefreshing atomic.Bool
+
+	zeroOutputBillingCache    atomic.Value // *cachedZeroOutputBillingSettings
+	zeroOutputBillingSF       singleflight.Group
+	zeroOutputCancelGuardOnce sync.Once
+	zeroOutputCancelGuard     *ZeroOutputCancelGuard
+
+	maxOutputTokensCapCache atomic.Value // *cachedMaxOutputTokensCapSettings
+	maxOutputTokensCapSF    singleflight.Group
 
 	// Cross-instance settings invalidation. settingsVersion is bumped on every
 	// settings change this process observes (local write or peer broadcast) and
@@ -632,7 +679,7 @@ func (s *SettingService) GetAllSettings(ctx context.Context) (*SystemSettings, e
 	if err != nil {
 		return nil, fmt.Errorf("get all settings: %w", err)
 	}
-	relays := ParseSMTPRelaysForAdmin(settings[SettingKeySMTPRelays])
+	relays := email.ParseSMTPRelaysForAdmin(settings[SettingKeySMTPRelays])
 
 	return s.parseSettingsWithRelays(settings, relays), nil
 }

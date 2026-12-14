@@ -1,8 +1,14 @@
 <template>
-  <div class="channel-signal-timeline mt-4 border-t border-default pt-3">
-    <div class="channel-signal-timeline__legend mb-2 flex justify-between text-[10px] font-semibold uppercase tracking-widest text-dimmed">
-      <span>{{ t('monitorCommon.history60pts', { n: length }) }}</span>
-      <span class="tabular-nums">{{ t('monitorCommon.nextUpdateIn', { n: countdownSeconds }) }}</span>
+  <div class="channel-signal-timeline mt-4">
+    <div class="channel-signal-timeline__legend mb-2 flex min-h-[22px] items-center justify-between gap-2 text-[11px] font-medium text-dimmed">
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
+        <span class="whitespace-nowrap">{{ t('monitorCommon.history60pts', { n: length }) }}</span>
+        <slot name="legend-extra" />
+      </div>
+      <span v-if="typeof countdownSeconds === 'number'" class="shrink-0 whitespace-nowrap tabular-nums">
+        {{ t('monitorCommon.nextUpdateIn', { n: countdownSeconds }) }}
+      </span>
+      <slot v-else name="legend-right" />
     </div>
 
     <div ref="barsRef" class="v3-timeline-bars" @mouseleave="handleBarsMouseLeave">
@@ -17,8 +23,8 @@
           class="v3-bar-hitbox"
           :class="{
             'is-active': hoveredBarIndex === index,
-            'is-neighbor': barDistance(index) === 1,
-            'is-pressed': hoveredBarIndex !== null && barDistance(index) > 0,
+            'is-neighbor': hasActiveBar && barDistance(index) === 1,
+            'is-pressed': hasActiveBar && barDistance(index) > 0,
           }"
           :aria-label="bar.title || '-'"
           :aria-expanded="hoveredBarIndex === index && Boolean(bar.title)"
@@ -26,7 +32,7 @@
           @blur="handleBarBlur"
           @click="toggleHoveredBar(index, $event)"
         >
-          <span class="v3-bar-visual" :style="barMotionStyle(index)" aria-hidden="true">
+          <span class="v3-bar-visual" aria-hidden="true">
             <span
               v-if="bar.colorClass"
               class="v3-soft-glass-bar"
@@ -35,28 +41,28 @@
             />
           </span>
         </button>
-
-        <Teleport to="body">
-          <Transition name="v3-timeline-tooltip">
-            <div
-              v-if="hoveredBarIndex === index && bar.title"
-              class="v3-timeline-tooltip rounded-lg"
-              :class="{
-                'is-clamped': tooltipPosition.x !== '-50%',
-                'is-bottom': tooltipPosition.placement === 'bottom',
-              }"
-              :data-placement="tooltipPosition.placement"
-              role="tooltip"
-              :style="tooltipStyle"
-            >
-              {{ bar.title }}
-            </div>
-          </Transition>
-        </Teleport>
       </div>
     </div>
 
-    <div class="channel-signal-timeline__axis mt-1 flex justify-between text-[9px] uppercase tracking-widest text-dimmed">
+    <Teleport to="body">
+      <Transition name="v3-timeline-tooltip">
+        <div
+          v-if="activeTooltipBar && activeTooltipBar.title"
+          class="v3-timeline-tooltip rounded-xl"
+          :class="{
+            'is-clamped': tooltipPosition.x !== '-50%',
+            'is-bottom': tooltipPosition.placement === 'bottom',
+          }"
+          :data-placement="tooltipPosition.placement"
+          role="tooltip"
+          :style="tooltipStyle"
+        >
+          {{ activeTooltipBar.title }}
+        </div>
+      </Transition>
+    </Teleport>
+
+    <div class="channel-signal-timeline__axis mt-1.5 flex justify-between text-[10px] font-medium uppercase tracking-wider text-dimmed">
       <span>{{ t('monitorCommon.past') }}</span>
       <span>{{ t('monitorCommon.now') }}</span>
     </div>
@@ -64,14 +70,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { MonitorMatrixBucket } from '@/api/channelMonitorV2'
 import { formatMonitorMs, formatMonitorPercent, monitorBarClass } from '@/features/channel-monitor-v2/monitorFormat'
 
 const props = withDefaults(defineProps<{
   buckets?: MonitorMatrixBucket[]
-  countdownSeconds: number
+  countdownSeconds?: number
   length?: number
   anchorBucketStart?: string
   bucketSeconds?: number
@@ -98,7 +104,7 @@ function setHoveredBar(index: number, event?: Event) {
 
   const rect = target.getBoundingClientRect()
   const viewportGutter = 16
-  const maxTooltipWidth = Math.min(280, window.innerWidth - viewportGutter * 2)
+  const maxTooltipWidth = Math.min(360, window.innerWidth - viewportGutter * 2)
   const center = rect.left + rect.width / 2
   const placement: 'top' | 'bottom' = rect.top < 96 ? 'bottom' : 'top'
   const top = placement === 'bottom' ? rect.bottom + 8 : rect.top - 8
@@ -154,46 +160,39 @@ function handleWindowScroll() {
   if (hoveredBarIndex.value !== null) clearHoveredBar()
 }
 
-onMounted(() => {
+let listenersAttached = false
+
+function attachGlobalListeners() {
+  if (listenersAttached || typeof document === 'undefined' || typeof window === 'undefined') return
+  listenersAttached = true
   document.addEventListener('keydown', handleDocumentKeydown)
   document.addEventListener('pointerdown', handleDocumentPointerDown)
   window.addEventListener('scroll', handleWindowScroll, true)
-})
+}
 
-onBeforeUnmount(() => {
+function detachGlobalListeners() {
+  if (!listenersAttached || typeof document === 'undefined' || typeof window === 'undefined') return
+  listenersAttached = false
   document.removeEventListener('keydown', handleDocumentKeydown)
   document.removeEventListener('pointerdown', handleDocumentPointerDown)
   window.removeEventListener('scroll', handleWindowScroll, true)
+}
+
+watch(
+  hoveredBarIndex,
+  (next) => {
+    if (next !== null) attachGlobalListeners()
+    else detachGlobalListeners()
+  },
+  { flush: 'sync' },
+)
+
+onBeforeUnmount(() => {
+  detachGlobalListeners()
 })
 
 function barDistance(index: number) {
   return hoveredBarIndex.value === null ? 0 : Math.abs(index - hoveredBarIndex.value)
-}
-
-function barMotionStyle(index: number) {
-  const distance = barDistance(index)
-  if (hoveredBarIndex.value === null) {
-    return {
-      '--bar-scale-x': '1',
-      '--bar-scale-y': '1',
-      '--bar-opacity': '1',
-      '--bar-lift': '0px',
-    }
-  }
-
-  // Keep the hit target fixed. Only the visual layer responds, so its
-  // transformed bounds can never move the pointer between neighboring bars.
-  const pressure = Math.exp(-distance / 2.8)
-  const scaleY = distance === 0 ? 1.1 : 1 - 0.06 * pressure
-  const opacity = distance === 0 ? 1 : 0.8 + (0.2 * (1 - pressure))
-  return {
-    // Keep every slot's horizontal footprint fixed so edge bars cannot expand
-    // the page or move the pointer between neighboring hit targets.
-    '--bar-scale-x': '1',
-    '--bar-scale-y': scaleY.toFixed(3),
-    '--bar-opacity': opacity.toFixed(3),
-    '--bar-lift': distance === 0 ? '-1px' : '0px',
-  }
 }
 
 const STATUS_STYLE = {
@@ -267,6 +266,11 @@ const displayBars = computed<TimelineBar[]>(() => {
   return bars
 })
 
+const activeTooltipBar = computed(() =>
+  hoveredBarIndex.value !== null ? (displayBars.value[hoveredBarIndex.value] ?? null) : null,
+)
+const hasActiveBar = computed(() => Boolean(activeTooltipBar.value?.colorClass))
+
 const tooltipStyle = computed(() => ({
   '--tooltip-left': `${tooltipPosition.value.left}px`,
   '--tooltip-top': `${tooltipPosition.value.top}px`,
@@ -287,10 +291,16 @@ const tooltipStyle = computed(() => ({
 .v3-timeline-bars {
 	display: flex;
 	position: relative;
-	height: 20px;
+	height: 18px;
 	width: 100%;
-	gap: 4px;
+	gap: 5px;
 	isolation: isolate;
+}
+
+@media (max-width: 639px) {
+	.v3-timeline-bars {
+		gap: 3px;
+	}
 }
 
 .v3-bar-slot {
@@ -321,17 +331,9 @@ const tooltipStyle = computed(() => ({
 	align-items: flex-end;
 	width: 100%;
 	height: 100%;
-	transform-origin: center bottom;
-	opacity: var(--bar-opacity, 1);
+	opacity: 1;
 	pointer-events: none;
-	transition: opacity 150ms var(--motion-out, cubic-bezier(0.23, 1, 0.32, 1));
-}
-
-@media (hover: hover) and (pointer: fine) {
-	.v3-bar-visual {
-		transform: translateY(var(--bar-lift, 0px)) scaleX(var(--bar-scale-x, 1)) scaleY(var(--bar-scale-y, 1));
-		transition: transform 200ms var(--motion-out, cubic-bezier(0.23, 1, 0.32, 1)), opacity 160ms var(--motion-out, cubic-bezier(0.23, 1, 0.32, 1));
-	}
+	transition: opacity 120ms var(--motion-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .v3-bar-hitbox:focus-visible {
@@ -340,17 +342,21 @@ const tooltipStyle = computed(() => ({
 	border-radius: 4px;
 }
 
-.v3-bar-hitbox.is-active {
-	z-index: 3;
+.v3-bar-hitbox.is-pressed .v3-bar-visual {
+	opacity: 0.48;
+}
+
+.v3-bar-hitbox.is-neighbor .v3-bar-visual {
+	opacity: 0.7;
+}
+
+.v3-bar-hitbox.is-active .v3-bar-visual {
+	opacity: 1;
 }
 
 .v3-bar-hitbox.is-active .v3-soft-glass-bar {
-	filter: saturate(1.12) brightness(1.06);
-	outline: 1px solid rgb(255 255 255 / 0.4);
-}
-
-.v3-bar-hitbox.is-pressed {
-	z-index: 2;
+	filter: saturate(1.14) brightness(1.08);
+	box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.42);
 }
 
 .v3-timeline-tooltip {
@@ -359,18 +365,18 @@ const tooltipStyle = computed(() => ({
 	top: var(--tooltip-top, 0px);
 	z-index: 50;
 	width: max-content;
-	max-width: min(280px, calc(100vw - 32px));
+	max-width: min(360px, calc(100vw - 32px));
 	transform: translateX(var(--tooltip-x, -50%)) translateY(var(--tooltip-y, -100%));
-	border: 1px solid rgb(255 255 255 / 0.84);
-	background: rgb(15 23 42 / 0.92);
-	padding: 6px 9px;
+	border: 1px solid rgb(255 255 255 / 0.16);
+	background: #0f172a;
+	padding: 7px 11px;
 	color: rgb(248 250 252);
-	font-size: 10px;
+	font-size: 11px;
 	font-weight: 600;
-	line-height: 1.35;
+	line-height: 1.4;
 	letter-spacing: 0;
 	white-space: normal;
-	box-shadow: var(--app-shadow-popover, 0 10px 24px rgb(15 23 42 / 0.2));
+	box-shadow: 0 12px 28px -8px rgb(15 23 42 / 0.42);
 	pointer-events: none;
 }
 
@@ -381,9 +387,9 @@ const tooltipStyle = computed(() => ({
 	width: 7px;
 	height: 7px;
 	transform: translateX(-50%) rotate(45deg);
-	border-right: 1px solid rgb(255 255 255 / 0.84);
-	border-bottom: 1px solid rgb(255 255 255 / 0.84);
-	background: rgb(15 23 42 / 0.92);
+	border-right: 1px solid rgb(255 255 255 / 0.16);
+	border-bottom: 1px solid rgb(255 255 255 / 0.16);
+	background: #0f172a;
 	content: '';
 }
 
@@ -392,8 +398,8 @@ const tooltipStyle = computed(() => ({
 	bottom: auto;
 	border-right: 0;
 	border-bottom: 0;
-	border-top: 1px solid rgb(255 255 255 / 0.84);
-	border-left: 1px solid rgb(255 255 255 / 0.84);
+	border-top: 1px solid rgb(255 255 255 / 0.16);
+	border-left: 1px solid rgb(255 255 255 / 0.16);
 }
 
 .v3-timeline-tooltip.is-clamped::after {
@@ -401,16 +407,16 @@ const tooltipStyle = computed(() => ({
 }
 
 .v3-timeline-tooltip-enter-active {
-	transition: opacity 120ms var(--motion-out, cubic-bezier(0.23, 1, 0.32, 1)), transform 140ms var(--motion-out, cubic-bezier(0.23, 1, 0.32, 1));
+	transition: opacity 110ms var(--motion-out, cubic-bezier(0.23, 1, 0.32, 1)), transform 120ms var(--motion-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .v3-timeline-tooltip-leave-active {
-	transition: opacity 90ms var(--motion-out, cubic-bezier(0.23, 1, 0.32, 1));
+	transition: opacity 80ms var(--motion-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .v3-timeline-tooltip-enter-from {
 	opacity: 0;
-	transform: translateX(var(--tooltip-x, -50%)) translateY(calc(var(--tooltip-y, -100%) + 3px)) scale(0.96);
+	transform: translateX(var(--tooltip-x, -50%)) translateY(calc(var(--tooltip-y, -100%) + 3px));
 }
 
 .v3-timeline-tooltip-leave-to {
@@ -419,8 +425,7 @@ const tooltipStyle = computed(() => ({
 
 @media (prefers-reduced-motion: reduce) {
   .v3-bar-visual {
-    transform: none;
-    transition: opacity 120ms ease;
+    transition: opacity 100ms ease;
   }
 
   .v3-timeline-tooltip-enter-active,

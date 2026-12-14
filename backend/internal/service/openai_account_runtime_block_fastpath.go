@@ -109,6 +109,21 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIRequestScopedCapacityShed("", responseBody) {
 		return false
 	}
+	// Subscription-sharing (SIWC) / Codex capability and hosted-search rejections
+	// are feature mismatches rather than credential or account outages. Record the
+	// unsupported capability for auto-detected routing and fail over without
+	// cooling down or disabling the account for ordinary text/image/file requests.
+	if account != nil && account.Platform == PlatformOpenAI {
+		if isOpenAISubscriptionSharingUnsupportedCapabilityError(statusCode, responseBody) {
+			if s != nil {
+				s.RecordOpenAISIWCUnsupportedCapability(ctx, account, statusCode, responseBody)
+			}
+			return false
+		}
+		if isOpenAISIWCSearchIncompleteError(statusCode, responseBody) {
+			return false
+		}
+	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
@@ -441,12 +456,16 @@ func (s *OpenAIGatewayService) getOpenAIAccountModelTransientState() *openAIAcco
 }
 
 func canonicalOpenAIAccountSchedulingModel(account *Account, requestedModel string) string {
+	return canonicalOpenAIAccountSchedulingModelForRequest(account, requestedModel, false)
+}
+
+func canonicalOpenAIAccountSchedulingModelForRequest(account *Account, requestedModel string, requireCompact bool) string {
 	model := strings.TrimSpace(requestedModel)
 	if account == nil || model == "" {
 		return model
 	}
 	if account.IsOpenAI() {
-		return resolveOpenAIAccountUpstreamModelForRequest(account, model, false)
+		return resolveOpenAIAccountUpstreamModelForRequest(account, model, requireCompact)
 	}
 	if mapped := strings.TrimSpace(account.GetMappedModel(model)); mapped != "" {
 		return mapped

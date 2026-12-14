@@ -12,17 +12,13 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/authidentity"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
-	dbuser "github.com/Wei-Shaw/sub2api/ent/user"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
-	"github.com/Wei-Shaw/sub2api/internal/repository"
+	"github.com/Wei-Shaw/sub2api/internal/repository" //nolint:depguard // Exercise AuthService email-bind flow against real ent/sqlite repository implementations.
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/stretchr/testify/require"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	_ "modernc.org/sqlite"
 )
 
@@ -86,12 +82,19 @@ CREATE TABLE IF NOT EXISTS user_provider_default_grants (
 	grant_reason TEXT NOT NULL DEFAULT 'first_bind',
 	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	UNIQUE(user_id, provider_type, grant_reason)
+);
+CREATE TABLE IF NOT EXISTS user_allowed_groups (
+	user_id INTEGER NOT NULL,
+	group_id INTEGER NOT NULL,
+	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (user_id, group_id)
 )`)
 	require.NoError(t, err)
 
-	drv := entsql.OpenDB(dialect.SQLite, db)
+	drv := dbent.OpenDB(dbent.DialectSQLite, db)
 	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
 	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, service.EnsureAuthIdentitySQLiteTables(context.Background(), db))
 
 	// 这些用例按阶段 A 的旧行为断言（新 identity 的明文列可被回读）；
 	// 阶段 B 默认只写 hash 的行为由 auth_identity_subject_dual_write_test.go 覆盖。
@@ -113,7 +116,7 @@ CREATE TABLE IF NOT EXISTS user_provider_default_grants (
 	settingRepo := &emailBindSettingRepoStub{values: settings}
 	settingSvc := service.NewSettingService(settingRepo, cfg)
 
-	var emailSvc *service.EmailService
+	var emailSvc *email.EmailService
 	if emailCache != nil {
 		emailSvc = service.NewEmailService(settingRepo, emailCache)
 	}
@@ -139,15 +142,7 @@ func TestAuthServiceBindEmailIdentity_UpdatesEmailAndAppliesFirstBindDefaults(t 
 	}, cache, assigner)
 
 	ctx := context.Background()
-	user, err := client.User.Create().
-		SetEmail("legacy-user" + service.LinuxDoConnectSyntheticEmailDomain).
-		SetUsername("legacy-user").
-		SetPasswordHash("old-hash").
-		SetBalance(2.5).
-		SetConcurrency(1).
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	user, err := service.CreateUserSQL(ctx, client, &service.User{Email: "legacy-user" + service.LinuxDoConnectSyntheticEmailDomain, Username: "legacy-user", PasswordHash: "old-hash", Balance: 2.5, Concurrency: 1, Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
 
 	updatedUser, err := svc.BindEmailIdentity(ctx, user.ID, "  NewEmail@Example.com  ", "123456", "new-password")
@@ -155,21 +150,14 @@ func TestAuthServiceBindEmailIdentity_UpdatesEmailAndAppliesFirstBindDefaults(t 
 	require.NotNil(t, updatedUser)
 	require.Equal(t, "newemail@example.com", updatedUser.Email)
 
-	storedUser, err := client.User.Get(ctx, user.ID)
+	storedUser, err := service.GetUserByIDSQL(ctx, client, user.ID)
 	require.NoError(t, err)
 	require.Equal(t, "newemail@example.com", storedUser.Email)
 	require.Equal(t, 11.0, storedUser.Balance)
 	require.Equal(t, 5, storedUser.Concurrency)
 	require.True(t, svc.CheckPassword("new-password", storedUser.PasswordHash))
 
-	identityCount, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.UserIDEQ(user.ID),
-			authidentity.ProviderTypeEQ("email"),
-			authidentity.ProviderKeyEQ("email"),
-			authidentity.ProviderSubjectEQ("newemail@example.com"),
-		).
-		Count(ctx)
+	identityCount, err := service.CountAuthIdentitiesForUser(ctx, client, user.ID, "email", []string{"email"}, service.AuthSubjectMatch{Plaintext: "newemail@example.com"})
 	require.NoError(t, err)
 	require.Equal(t, 1, identityCount)
 
@@ -191,32 +179,16 @@ func TestAuthServiceBindEmailIdentity_RejectsExistingEmailOnAnotherUser(t *testi
 	svc, _, client := newAuthServiceForEmailBind(t, nil, cache, nil)
 
 	ctx := context.Background()
-	sourceUser, err := client.User.Create().
-		SetEmail("source-user" + service.OIDCConnectSyntheticEmailDomain).
-		SetUsername("source-user").
-		SetPasswordHash("old-hash").
-		SetBalance(1).
-		SetConcurrency(1).
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	sourceUser, err := service.CreateUserSQL(ctx, client, &service.User{Email: "source-user" + service.OIDCConnectSyntheticEmailDomain, Username: "source-user", PasswordHash: "old-hash", Balance: 1, Concurrency: 1, Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
-	_, err = client.User.Create().
-		SetEmail("taken@example.com").
-		SetUsername("taken-user").
-		SetPasswordHash("hash").
-		SetBalance(1).
-		SetConcurrency(1).
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	_, err = service.CreateUserSQL(ctx, client, &service.User{Email: "taken@example.com", Username: "taken-user", PasswordHash: "hash", Balance: 1, Concurrency: 1, Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
 
 	updatedUser, err := svc.BindEmailIdentity(ctx, sourceUser.ID, "taken@example.com", "123456", "new-password")
 	require.ErrorIs(t, err, service.ErrEmailExists)
 	require.Nil(t, updatedUser)
 
-	storedUser, err := client.User.Get(ctx, sourceUser.ID)
+	storedUser, err := service.GetUserByIDSQL(ctx, client, sourceUser.ID)
 	require.NoError(t, err)
 	require.Equal(t, "source-user"+service.OIDCConnectSyntheticEmailDomain, storedUser.Email)
 	require.Equal(t, 0, countProviderGrantRecords(t, client, sourceUser.ID, "email", "first_bind"))
@@ -256,7 +228,7 @@ func TestAuthServiceBindEmailIdentity_RejectsAliasOfExistingEmailOnAnotherUser(t
 	require.ErrorIs(t, err, service.ErrEmailExists)
 	require.Nil(t, updatedUser)
 
-	storedUser, err := client.User.Get(ctx, sourceUser.ID)
+	storedUser, err := service.GetUserByIDSQL(ctx, client, sourceUser.ID)
 	require.NoError(t, err)
 	require.Equal(t, "source-user"+service.OIDCConnectSyntheticEmailDomain, storedUser.Email)
 	require.Equal(t, "old-hash", storedUser.PasswordHash)
@@ -318,13 +290,11 @@ func TestAuthServiceBindEmailIdentity_AllowsOnlyOneConcurrentAliasVariant(t *tes
 	require.Equal(t, 1, successes)
 	require.Equal(t, 1, conflicts)
 
-	boundCount, err := client.User.Query().
-		Where(dbuser.EmailIn(
-			"inbox-"+unique+"+one@gmail.com",
-			"inbox-"+unique+"+two@gmail.com",
-		)).
-		Count(ctx)
+	c1, err := service.CountUsersByEmailSQL(ctx, client, "inbox-"+unique+"+one@gmail.com")
 	require.NoError(t, err)
+	c2, err := service.CountUsersByEmailSQL(ctx, client, "inbox-"+unique+"+two@gmail.com")
+	require.NoError(t, err)
+	boundCount := c1 + c2
 	require.Equal(t, 1, boundCount)
 }
 
@@ -354,7 +324,7 @@ func TestAuthServiceBindEmailIdentity_RejectsNewAliasWhenAnotherUserSharesCurren
 	require.ErrorIs(t, err, service.ErrEmailExists)
 	require.Nil(t, updatedUser)
 
-	storedUser, err := client.User.Get(ctx, currentUser.ID)
+	storedUser, err := service.GetUserByIDSQL(ctx, client, currentUser.ID)
 	require.NoError(t, err)
 	require.Equal(t, "inbox+own@gmail.com", storedUser.Email)
 }
@@ -377,15 +347,7 @@ func TestAuthServiceBindEmailIdentity_RollsBackWhenFirstBindDefaultsFail(t *test
 
 	ctx := context.Background()
 	originalEmail := "legacy-rollback" + service.LinuxDoConnectSyntheticEmailDomain
-	user, err := client.User.Create().
-		SetEmail(originalEmail).
-		SetUsername("legacy-rollback").
-		SetPasswordHash("old-hash").
-		SetBalance(2.5).
-		SetConcurrency(1).
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	user, err := service.CreateUserSQL(ctx, client, &service.User{Email: originalEmail, Username: "legacy-rollback", PasswordHash: "old-hash", Balance: 2.5, Concurrency: 1, Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
 
 	updatedUser, err := svc.BindEmailIdentity(ctx, user.ID, "rollback@example.com", "123456", "new-password")
@@ -393,21 +355,14 @@ func TestAuthServiceBindEmailIdentity_RollsBackWhenFirstBindDefaultsFail(t *test
 	require.ErrorContains(t, err, "temporary assign failure")
 	require.Nil(t, updatedUser)
 
-	storedUser, err := client.User.Get(ctx, user.ID)
+	storedUser, err := service.GetUserByIDSQL(ctx, client, user.ID)
 	require.NoError(t, err)
 	require.Equal(t, originalEmail, storedUser.Email)
 	require.Equal(t, "old-hash", storedUser.PasswordHash)
 	require.Equal(t, 2.5, storedUser.Balance)
 	require.Equal(t, 1, storedUser.Concurrency)
 
-	identityCount, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.UserIDEQ(user.ID),
-			authidentity.ProviderTypeEQ("email"),
-			authidentity.ProviderKeyEQ("email"),
-			authidentity.ProviderSubjectEQ("rollback@example.com"),
-		).
-		Count(ctx)
+	identityCount, err := service.CountAuthIdentitiesForUser(ctx, client, user.ID, "email", []string{"email"}, service.AuthSubjectMatch{Plaintext: "rollback@example.com"})
 	require.NoError(t, err)
 	require.Equal(t, 0, identityCount)
 
@@ -426,15 +381,7 @@ func TestAuthServiceBindEmailIdentity_RejectsReservedEmail(t *testing.T) {
 	svc, _, client := newAuthServiceForEmailBind(t, nil, cache, nil)
 
 	ctx := context.Background()
-	user, err := client.User.Create().
-		SetEmail("source-user@example.com").
-		SetUsername("source-user").
-		SetPasswordHash("old-hash").
-		SetBalance(1).
-		SetConcurrency(1).
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	user, err := service.CreateUserSQL(ctx, client, &service.User{Email: "source-user@example.com", Username: "source-user", PasswordHash: "old-hash", Balance: 1, Concurrency: 1, Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
 
 	updatedUser, err := svc.BindEmailIdentity(ctx, user.ID, "reserved"+service.LinuxDoConnectSyntheticEmailDomain, "123456", "new-password")
@@ -462,56 +409,37 @@ func TestAuthServiceBindEmailIdentity_ReplacesBoundEmailAndSkipsFirstBindDefault
 	hashedPassword, err := svc.HashPassword("current-password")
 	require.NoError(t, err)
 
-	user, err := client.User.Create().
-		SetEmail("current@example.com").
-		SetUsername("bound-user").
-		SetPasswordHash(hashedPassword).
-		SetBalance(7.5).
-		SetConcurrency(3).
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	user, err := service.CreateUserSQL(ctx, client, &service.User{Email: "current@example.com", Username: "bound-user", PasswordHash: hashedPassword, Balance: 7.5, Concurrency: 3, Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
-	require.NoError(t, client.AuthIdentity.Create().
-		SetUserID(user.ID).
-		SetProviderType("email").
-		SetProviderKey("email").
-		SetProviderSubject("current@example.com").
-		SetVerifiedAt(time.Now().UTC()).
-		SetMetadata(map[string]any{"source": "test"}).
-		Exec(ctx))
+	nowVerified := time.Now().UTC()
+	curSubj := "current@example.com"
+	_, err = service.CreateAuthIdentity(ctx, client, &service.AuthIdentity{
+		UserID:          user.ID,
+		ProviderType:    "email",
+		ProviderKey:     "email",
+		ProviderSubject: &curSubj,
+		VerifiedAt:      &nowVerified,
+		Metadata:        map[string]any{"source": "test"},
+	})
+	require.NoError(t, err)
 
 	updatedUser, err := svc.BindEmailIdentity(ctx, user.ID, "new@example.com", "123456", "current-password")
 	require.NoError(t, err)
 	require.NotNil(t, updatedUser)
 	require.Equal(t, "new@example.com", updatedUser.Email)
 
-	storedUser, err := client.User.Get(ctx, user.ID)
+	storedUser, err := service.GetUserByIDSQL(ctx, client, user.ID)
 	require.NoError(t, err)
 	require.Equal(t, "new@example.com", storedUser.Email)
 	require.Equal(t, 7.5, storedUser.Balance)
 	require.Equal(t, 3, storedUser.Concurrency)
 	require.True(t, svc.CheckPassword("current-password", storedUser.PasswordHash))
 
-	newIdentityCount, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.UserIDEQ(user.ID),
-			authidentity.ProviderTypeEQ("email"),
-			authidentity.ProviderKeyEQ("email"),
-			authidentity.ProviderSubjectEQ("new@example.com"),
-		).
-		Count(ctx)
+	newIdentityCount, err := service.CountAuthIdentitiesForUser(ctx, client, user.ID, "email", []string{"email"}, service.AuthSubjectMatch{Plaintext: "new@example.com"})
 	require.NoError(t, err)
 	require.Equal(t, 1, newIdentityCount)
 
-	oldIdentityCount, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.UserIDEQ(user.ID),
-			authidentity.ProviderTypeEQ("email"),
-			authidentity.ProviderKeyEQ("email"),
-			authidentity.ProviderSubjectEQ("current@example.com"),
-		).
-		Count(ctx)
+	oldIdentityCount, err := service.CountAuthIdentitiesForUser(ctx, client, user.ID, "email", []string{"email"}, service.AuthSubjectMatch{Plaintext: "current@example.com"})
 	require.NoError(t, err)
 	require.Equal(t, 0, oldIdentityCount)
 
@@ -533,53 +461,34 @@ func TestAuthServiceBindEmailIdentity_RejectsWrongCurrentPasswordForBoundEmail(t
 	hashedPassword, err := svc.HashPassword("current-password")
 	require.NoError(t, err)
 
-	user, err := client.User.Create().
-		SetEmail("current@example.com").
-		SetUsername("bound-user").
-		SetPasswordHash(hashedPassword).
-		SetBalance(1).
-		SetConcurrency(1).
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	user, err := service.CreateUserSQL(ctx, client, &service.User{Email: "current@example.com", Username: "bound-user", PasswordHash: hashedPassword, Balance: 1, Concurrency: 1, Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
-	require.NoError(t, client.AuthIdentity.Create().
-		SetUserID(user.ID).
-		SetProviderType("email").
-		SetProviderKey("email").
-		SetProviderSubject("current@example.com").
-		SetVerifiedAt(time.Now().UTC()).
-		SetMetadata(map[string]any{"source": "test"}).
-		Exec(ctx))
+	nowVerified := time.Now().UTC()
+	curSubj := "current@example.com"
+	_, err = service.CreateAuthIdentity(ctx, client, &service.AuthIdentity{
+		UserID:          user.ID,
+		ProviderType:    "email",
+		ProviderKey:     "email",
+		ProviderSubject: &curSubj,
+		VerifiedAt:      &nowVerified,
+		Metadata:        map[string]any{"source": "test"},
+	})
+	require.NoError(t, err)
 
 	updatedUser, err := svc.BindEmailIdentity(ctx, user.ID, "new@example.com", "123456", "wrong-password")
 	require.ErrorIs(t, err, service.ErrPasswordIncorrect)
 	require.Nil(t, updatedUser)
 
-	storedUser, err := client.User.Get(ctx, user.ID)
+	storedUser, err := service.GetUserByIDSQL(ctx, client, user.ID)
 	require.NoError(t, err)
 	require.Equal(t, "current@example.com", storedUser.Email)
 	require.True(t, svc.CheckPassword("current-password", storedUser.PasswordHash))
 
-	oldIdentityCount, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.UserIDEQ(user.ID),
-			authidentity.ProviderTypeEQ("email"),
-			authidentity.ProviderKeyEQ("email"),
-			authidentity.ProviderSubjectEQ("current@example.com"),
-		).
-		Count(ctx)
+	oldIdentityCount, err := service.CountAuthIdentitiesForUser(ctx, client, user.ID, "email", []string{"email"}, service.AuthSubjectMatch{Plaintext: "current@example.com"})
 	require.NoError(t, err)
 	require.Equal(t, 1, oldIdentityCount)
 
-	newIdentityCount, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.UserIDEQ(user.ID),
-			authidentity.ProviderTypeEQ("email"),
-			authidentity.ProviderKeyEQ("email"),
-			authidentity.ProviderSubjectEQ("new@example.com"),
-		).
-		Count(ctx)
+	newIdentityCount, err := service.CountAuthIdentitiesForUser(ctx, client, user.ID, "email", []string{"email"}, service.AuthSubjectMatch{Plaintext: "new@example.com"})
 	require.NoError(t, err)
 	require.Equal(t, 0, newIdentityCount)
 }
@@ -600,24 +509,18 @@ func TestAuthServiceBindEmailIdentity_BackfillsLegacyPlaintextRowWhenDualWriteDi
 	require.NoError(t, err)
 
 	const email = "legacy-rebind@example.com"
-	user, err := client.User.Create().
-		SetEmail(email).
-		SetUsername("legacy-bind-user").
-		SetPasswordHash(hashedPassword).
-		SetBalance(1).
-		SetConcurrency(1).
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	user, err := service.CreateUserSQL(ctx, client, &service.User{Email: email, Username: "legacy-bind-user", PasswordHash: hashedPassword, Balance: 1, Concurrency: 1, Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
-	legacyIdentity, err := client.AuthIdentity.Create().
-		SetUserID(user.ID).
-		SetProviderType("email").
-		SetProviderKey("email").
-		SetProviderSubject(email).
-		SetVerifiedAt(time.Now().UTC()).
-		SetMetadata(map[string]any{"source": "legacy"}).
-		Save(ctx)
+	nowVerified := time.Now().UTC()
+	emailSubj := email
+	legacyIdentity, err := service.CreateAuthIdentity(ctx, client, &service.AuthIdentity{
+		UserID:          user.ID,
+		ProviderType:    "email",
+		ProviderKey:     "email",
+		ProviderSubject: &emailSubj,
+		VerifiedAt:      &nowVerified,
+		Metadata:        map[string]any{"source": "legacy"},
+	})
 	require.NoError(t, err)
 	require.Nil(t, legacyIdentity.ProviderSubjectHash)
 
@@ -625,13 +528,7 @@ func TestAuthServiceBindEmailIdentity_BackfillsLegacyPlaintextRowWhenDualWriteDi
 	require.NoError(t, err)
 	require.NotNil(t, updatedUser)
 
-	identities, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.ProviderTypeEQ("email"),
-			authidentity.ProviderKeyEQ("email"),
-			service.AuthIdentitySubjectLookupPredicate("email", email),
-		).
-		All(ctx)
+	identities, err := service.ListAuthIdentitiesByProviderKeysAndSubject(ctx, client, "email", []string{"email"}, service.NewAuthIdentitySubjectMatch("email", email))
 	require.NoError(t, err)
 	require.Len(t, identities, 1)
 	require.Equal(t, legacyIdentity.ID, identities[0].ID)
@@ -650,35 +547,23 @@ func TestAuthServiceRecordSuccessfulLogin_BackfillsLegacyPlaintextEmailIdentityA
 
 	// 场景 1：历史明文行在登录回填时原地补写 hash/prefix，不产生重复行。
 	const legacyEmail = "login-legacy@example.com"
-	legacyUser, err := client.User.Create().
-		SetEmail(legacyEmail).
-		SetUsername("login-legacy-user").
-		SetPasswordHash(hashedPassword).
-		SetBalance(1).
-		SetConcurrency(1).
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	legacyUser, err := service.CreateUserSQL(ctx, client, &service.User{Email: legacyEmail, Username: "login-legacy-user", PasswordHash: hashedPassword, Balance: 1, Concurrency: 1, Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
-	legacyRow, err := client.AuthIdentity.Create().
-		SetUserID(legacyUser.ID).
-		SetProviderType("email").
-		SetProviderKey("email").
-		SetProviderSubject(legacyEmail).
-		SetVerifiedAt(time.Now().UTC()).
-		SetMetadata(map[string]any{"source": "legacy"}).
-		Save(ctx)
+	nowVerified := time.Now().UTC()
+	legacySubj := legacyEmail
+	legacyRow, err := service.CreateAuthIdentity(ctx, client, &service.AuthIdentity{
+		UserID:          legacyUser.ID,
+		ProviderType:    "email",
+		ProviderKey:     "email",
+		ProviderSubject: &legacySubj,
+		VerifiedAt:      &nowVerified,
+		Metadata:        map[string]any{"source": "legacy"},
+	})
 	require.NoError(t, err)
 
 	svc.RecordSuccessfulLogin(ctx, legacyUser.ID)
 
-	onlyRow, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.ProviderTypeEQ("email"),
-			authidentity.ProviderKeyEQ("email"),
-			service.AuthIdentitySubjectLookupPredicate("email", legacyEmail),
-		).
-		Only(ctx)
+	onlyRow, err := service.GetAuthIdentityByProviderSubject(ctx, client, "email", "email", service.NewAuthIdentitySubjectMatch("email", legacyEmail))
 	require.NoError(t, err)
 	require.Equal(t, legacyRow.ID, onlyRow.ID)
 	require.NotNil(t, onlyRow.ProviderSubjectHash)
@@ -687,42 +572,30 @@ func TestAuthServiceRecordSuccessfulLogin_BackfillsLegacyPlaintextEmailIdentityA
 
 	// 场景 2：已有历史双行（一条明文 hash=NULL，一条 hash-only）的用户登录回填时自动去重收敛为 1 行。
 	const dupEmail = "login-dup@example.com"
-	dupUser, err := client.User.Create().
-		SetEmail(dupEmail).
-		SetUsername("login-dup-user").
-		SetPasswordHash(hashedPassword).
-		SetBalance(1).
-		SetConcurrency(1).
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	dupUser, err := service.CreateUserSQL(ctx, client, &service.User{Email: dupEmail, Username: "login-dup-user", PasswordHash: hashedPassword, Balance: 1, Concurrency: 1, Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
-	_, err = client.AuthIdentity.Create().
-		SetUserID(dupUser.ID).
-		SetProviderType("email").
-		SetProviderKey("email").
-		SetProviderSubject(dupEmail).
-		SetMetadata(map[string]any{"source": "legacy"}).
-		Save(ctx)
+	dupSubj := dupEmail
+	_, err = service.CreateAuthIdentity(ctx, client, &service.AuthIdentity{
+		UserID:          dupUser.ID,
+		ProviderType:    "email",
+		ProviderKey:     "email",
+		ProviderSubject: &dupSubj,
+		Metadata:        map[string]any{"source": "legacy"},
+	})
 	require.NoError(t, err)
-	hashRow, err := client.AuthIdentity.Create().
-		SetUserID(dupUser.ID).
-		SetProviderType("email").
-		SetProviderKey("email").
-		SetProviderSubjectHash(service.HashAuthIdentitySubject("email", dupEmail)).
-		SetMetadata(map[string]any{"source": "new"}).
-		Save(ctx)
+	dupHash := service.HashAuthIdentitySubject("email", dupEmail)
+	hashRow, err := service.CreateAuthIdentity(ctx, client, &service.AuthIdentity{
+		UserID:              dupUser.ID,
+		ProviderType:        "email",
+		ProviderKey:         "email",
+		ProviderSubjectHash: &dupHash,
+		Metadata:            map[string]any{"source": "new"},
+	})
 	require.NoError(t, err)
 
 	svc.RecordSuccessfulLogin(ctx, dupUser.ID)
 
-	healed, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.ProviderTypeEQ("email"),
-			authidentity.ProviderKeyEQ("email"),
-			service.AuthIdentitySubjectLookupPredicate("email", dupEmail),
-		).
-		Only(ctx)
+	healed, err := service.GetAuthIdentityByProviderSubject(ctx, client, "email", "email", service.NewAuthIdentitySubjectMatch("email", dupEmail))
 	require.NoError(t, err)
 	require.Equal(t, hashRow.ID, healed.ID)
 }
@@ -805,7 +678,7 @@ func TestAuthServiceEmailIdentityBinding_RejectsEmailOutsideRegistrationSuffixWh
 	require.ErrorIs(t, err, service.ErrEmailSuffixNotAllowed)
 	require.Nil(t, updatedUser)
 
-	storedUser, err := client.User.Get(ctx, user.ID)
+	storedUser, err := service.GetUserByIDSQL(ctx, client, user.ID)
 	require.NoError(t, err)
 	require.Equal(t, "legacy-user"+service.OIDCConnectSyntheticEmailDomain, storedUser.Email)
 }
@@ -830,7 +703,7 @@ func TestAuthServiceBindEmailIdentity_AllowsEmailInsideRegistrationSuffixWhiteli
 	require.NotNil(t, updatedUser)
 	require.Equal(t, "member@qq.com", updatedUser.Email)
 
-	storedUser, err := client.User.Get(ctx, user.ID)
+	storedUser, err := service.GetUserByIDSQL(ctx, client, user.ID)
 	require.NoError(t, err)
 	require.Equal(t, "member@qq.com", storedUser.Email)
 }
@@ -874,7 +747,7 @@ func TestAuthServiceBindEmailIdentity_RegistrationSuffixWhitelistWildcard(t *tes
 		require.ErrorIs(t, err, service.ErrEmailSuffixNotAllowed)
 		require.Nil(t, updatedUser)
 
-		storedUser, err := client.User.Get(ctx, user.ID)
+		storedUser, err := service.GetUserByIDSQL(ctx, client, user.ID)
 		require.NoError(t, err)
 		require.Equal(t, "legacy-wildcard"+service.OIDCConnectSyntheticEmailDomain, storedUser.Email)
 	})
@@ -901,18 +774,10 @@ func TestAuthServiceBindEmailIdentity_AllowsAnyEmailWhenRegistrationSuffixWhitel
 	require.Equal(t, "anyone@gmail.com", updatedUser.Email)
 }
 
-func createEmailBindTestUser(t *testing.T, client *dbent.Client, email, username, passwordHash string) *dbent.User {
+func createEmailBindTestUser(t *testing.T, client *dbent.Client, email, username, passwordHash string) *service.User {
 	t.Helper()
 
-	user, err := client.User.Create().
-		SetEmail(email).
-		SetUsername(username).
-		SetPasswordHash(passwordHash).
-		SetBalance(1).
-		SetConcurrency(1).
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(context.Background())
+	user, err := service.CreateUserSQL(context.Background(), client, &service.User{Email: email, Username: username, PasswordHash: passwordHash, Balance: 1, Concurrency: 1, Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
 	return user
 }

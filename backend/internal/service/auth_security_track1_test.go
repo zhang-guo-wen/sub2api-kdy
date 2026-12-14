@@ -5,23 +5,19 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"net/netip"
-	"strings"
-	"testing"
-	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/authidentity"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
 )
 
 type track1UserRepoStub struct {
@@ -325,8 +321,9 @@ func TestOAuthLoginBlocksPasskeyOnlyAndDualFactorWithZeroPre2FAWrites(t *testing
 	t.Cleanup(func() { _ = db.Close() })
 	_, err = db.Exec("PRAGMA foreign_keys = ON")
 	require.NoError(t, err)
-	entClient := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(entsql.OpenDB(dialect.SQLite, db))))
+	entClient := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(dbent.OpenDB(dbent.DialectSQLite, db))))
 	t.Cleanup(func() { _ = entClient.Close() })
+	require.NoError(t, EnsureAuthIdentitySQLiteTables(ctx, db))
 
 	authSvc := NewAuthService(entClient, userRepo, nil, &track1RefreshCacheSpy{}, cfg, settingSvc, nil, nil, nil, nil, nil, nil, nil)
 	authSvc.SetLoginTwoFactorPolicy(totpSvc)
@@ -346,7 +343,7 @@ func TestOAuthLoginBlocksPasskeyOnlyAndDualFactorWithZeroPre2FAWrites(t *testing
 	require.Equal(t, int64(101), user.ID)
 	require.Equal(t, 0, userRepo.updateCalled, "must not mutate user before 2FA")
 	require.Empty(t, passkeyOnlyUser.Username)
-	identCount, countErr := entClient.AuthIdentity.Query().Where(authidentity.ProviderTypeEQ("github")).Count(ctx)
+	identCount, countErr := authQueryCount(ctx, entClient, `SELECT COUNT(*) FROM auth_identities WHERE provider_type = $1`, "github")
 	require.NoError(t, countErr)
 	require.Zero(t, identCount, "must NOT write auth_identities before 2FA")
 
@@ -363,14 +360,7 @@ func TestOAuthLoginBlocksPasskeyOnlyAndDualFactorWithZeroPre2FAWrites(t *testing
 	require.NotNil(t, user)
 	require.Equal(t, 0, userRepo.updateCalled)
 
-	// 3. Legacy LoginOrRegisterOAuth must also reject existing passkey-only user.
-	token, user, err := authSvc.LoginOrRegisterOAuth(ctx, passkeyOnlyUser.Email, "new-name")
-	require.ErrorIs(t, err, ErrLoginTOTPRequired)
-	require.Empty(t, token)
-	require.NotNil(t, user)
-	require.Equal(t, 0, userRepo.updateCalled)
-
-	// 4. Fail-closed when passkey repository errors.
+	// 3. Fail-closed when passkey repository errors.
 	passkeyRepo.err = errors.New("passkey db down")
 	pair, user, err = authSvc.LoginOrRegisterVerifiedEmailOAuth(ctx, EmailOAuthIdentityInput{
 		ProviderType:    "google",

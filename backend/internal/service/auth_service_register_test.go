@@ -11,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	subemail "github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/stretchr/testify/require"
 )
 
@@ -72,7 +73,7 @@ func (s *settingRepoStub) Delete(ctx context.Context, key string) error {
 }
 
 type emailCacheStub struct {
-	data *VerificationCodeData
+	data *subemail.VerificationCodeData
 	err  error
 }
 
@@ -173,14 +174,14 @@ func (s *refreshTokenCacheStub) IsTokenInFamily(context.Context, string, string)
 	return false, nil
 }
 
-func (s *emailCacheStub) GetVerificationCode(ctx context.Context, email string) (*VerificationCodeData, error) {
+func (s *emailCacheStub) GetVerificationCode(ctx context.Context, email string) (*subemail.VerificationCodeData, error) {
 	if s.err != nil {
 		return nil, s.err
 	}
 	return s.data, nil
 }
 
-func (s *emailCacheStub) SetVerificationCode(ctx context.Context, email string, data *VerificationCodeData, ttl time.Duration) error {
+func (s *emailCacheStub) SetVerificationCode(ctx context.Context, email string, data *subemail.VerificationCodeData, ttl time.Duration) error {
 	return nil
 }
 
@@ -188,11 +189,11 @@ func (s *emailCacheStub) DeleteVerificationCode(ctx context.Context, email strin
 	return nil
 }
 
-func (s *emailCacheStub) GetNotifyVerifyCode(ctx context.Context, email string) (*VerificationCodeData, error) {
+func (s *emailCacheStub) GetNotifyVerifyCode(ctx context.Context, email string) (*subemail.VerificationCodeData, error) {
 	return nil, nil
 }
 
-func (s *emailCacheStub) SetNotifyVerifyCode(ctx context.Context, email string, data *VerificationCodeData, ttl time.Duration) error {
+func (s *emailCacheStub) SetNotifyVerifyCode(ctx context.Context, email string, data *subemail.VerificationCodeData, ttl time.Duration) error {
 	return nil
 }
 
@@ -200,11 +201,11 @@ func (s *emailCacheStub) DeleteNotifyVerifyCode(ctx context.Context, email strin
 	return nil
 }
 
-func (s *emailCacheStub) GetPasswordResetToken(ctx context.Context, email string) (*PasswordResetTokenData, error) {
+func (s *emailCacheStub) GetPasswordResetToken(ctx context.Context, email string) (*subemail.PasswordResetTokenData, error) {
 	return nil, nil
 }
 
-func (s *emailCacheStub) SetPasswordResetToken(ctx context.Context, email string, data *PasswordResetTokenData, ttl time.Duration) error {
+func (s *emailCacheStub) SetPasswordResetToken(ctx context.Context, email string, data *subemail.PasswordResetTokenData, ttl time.Duration) error {
 	return nil
 }
 
@@ -228,7 +229,7 @@ func (s *emailCacheStub) IncrNotifyCodeUserRate(ctx context.Context, userID int6
 	return 0, nil
 }
 
-func newAuthService(repo *userRepoStub, settings map[string]string, emailCache EmailCache, quotaRepo UserPlatformQuotaRepository) *AuthService {
+func newAuthService(repo *userRepoStub, settings map[string]string, emailCache subemail.EmailCache, quotaRepo UserPlatformQuotaRepository) *AuthService {
 	cfg := &config.Config{
 		JWT: config.JWTConfig{
 			Secret:     "test-secret",
@@ -245,7 +246,7 @@ func newAuthService(repo *userRepoStub, settings map[string]string, emailCache E
 		settingService = NewSettingService(&settingRepoStub{values: settings}, cfg)
 	}
 
-	var emailService *EmailService
+	var emailService *subemail.EmailService
 	if emailCache != nil {
 		emailService = NewEmailService(&settingRepoStub{values: settings}, emailCache)
 	}
@@ -357,7 +358,7 @@ func TestAuthService_Register_EmailVerifyRequired(t *testing.T) {
 func TestAuthService_Register_EmailVerifyInvalid(t *testing.T) {
 	repo := &userRepoStub{}
 	cache := &emailCacheStub{
-		data: &VerificationCodeData{Code: "expected", Attempts: 0},
+		data: &subemail.VerificationCodeData{Code: "expected", Attempts: 0},
 	}
 	service := newAuthService(repo, map[string]string{
 		SettingKeyRegistrationEnabled: "true",
@@ -365,7 +366,7 @@ func TestAuthService_Register_EmailVerifyInvalid(t *testing.T) {
 	}, cache, nil)
 
 	_, _, err := service.RegisterWithVerification(context.Background(), "user@test.com", "password", "wrong", "", "", "")
-	require.ErrorIs(t, err, ErrInvalidVerifyCode)
+	require.ErrorIs(t, err, subemail.ErrInvalidVerifyCode)
 	require.ErrorContains(t, err, "verify code")
 }
 
@@ -425,13 +426,15 @@ func TestAuthService_Register_ReservedEmail(t *testing.T) {
 
 func TestAuthService_Register_EmailSuffixNotAllowed(t *testing.T) {
 	repo := &userRepoStub{domainCounts: map[string]int{"other.com": 1}}
+	cache := &emailCacheStub{data: &subemail.VerificationCodeData{Code: "123456", ExpiresAt: time.Now().Add(time.Minute)}}
 	service := newAuthService(repo, map[string]string{
 		SettingKeyRegistrationEnabled:                 "true",
+		SettingKeyEmailVerifyEnabled:                  "true",
 		SettingKeyRegistrationEmailSuffixWhitelist:    `["@example.com","@company.com"]`,
 		SettingKeyRegistrationEmailDomainQuotaEnabled: "true",
-	}, nil, nil)
+	}, cache, nil)
 
-	_, _, err := service.Register(context.Background(), "user@other.com", "password")
+	_, _, err := service.RegisterWithVerification(context.Background(), "user@other.com", "password", "123456", "", "", "")
 	require.ErrorIs(t, err, ErrEmailDomainRegistrationLimit)
 	appErr := infraerrors.FromError(err)
 	require.Equal(t, "EMAIL_DOMAIN_REGISTRATION_LIMIT", appErr.Reason)
@@ -440,27 +443,60 @@ func TestAuthService_Register_EmailSuffixNotAllowed(t *testing.T) {
 
 func TestAuthService_Register_NonWhitelistDomainAllowsFirstAccount(t *testing.T) {
 	repo := &userRepoStub{nextID: 9, domainCounts: map[string]int{"custom.example": 0}}
+	cache := &emailCacheStub{data: &subemail.VerificationCodeData{Code: "123456", ExpiresAt: time.Now().Add(time.Minute)}}
 	svc := newAuthService(repo, map[string]string{
 		SettingKeyRegistrationEnabled:                 "true",
+		SettingKeyEmailVerifyEnabled:                  "true",
 		SettingKeyRegistrationEmailSuffixWhitelist:    `["@example.com"]`,
 		SettingKeyRegistrationEmailDomainQuotaEnabled: "true",
-	}, nil, nil)
+	}, cache, nil)
 
-	_, user, err := svc.Register(context.Background(), "first@custom.example", "password")
+	_, user, err := svc.RegisterWithVerification(context.Background(), "first@custom.example", "password", "123456", "", "", "")
 	require.NoError(t, err)
 	require.Equal(t, int64(9), user.ID)
 }
 
 func TestAuthService_Register_NonWhitelistDomainRejectsSecondAccount(t *testing.T) {
 	repo := &userRepoStub{domainCounts: map[string]int{"custom.example": 1}}
+	cache := &emailCacheStub{data: &subemail.VerificationCodeData{Code: "123456", ExpiresAt: time.Now().Add(time.Minute)}}
 	svc := newAuthService(repo, map[string]string{
 		SettingKeyRegistrationEnabled:                 "true",
+		SettingKeyEmailVerifyEnabled:                  "true",
+		SettingKeyRegistrationEmailSuffixWhitelist:    `["@example.com"]`,
+		SettingKeyRegistrationEmailDomainQuotaEnabled: "true",
+	}, cache, nil)
+
+	_, _, err := svc.RegisterWithVerification(context.Background(), "second@sub.custom.example", "password", "123456", "", "", "")
+	require.ErrorIs(t, err, ErrEmailDomainRegistrationLimit)
+}
+
+// Issue #1015: 关闭注册邮箱验证时必须禁用非白名单域名限量豁免，严格执行白名单，
+// 防止任意未验证随机域名绕过白名单注册；同时放行白名单内域名。
+func TestAuthService_Register_EmailVerifyDisabledDisablesDomainQuotaExemption(t *testing.T) {
+	repo := &userRepoStub{nextID: 19, domainCounts: map[string]int{"mmmmeodqwjdowcqw.com": 0}}
+	svc := newAuthService(repo, map[string]string{
+		SettingKeyRegistrationEnabled:                 "true",
+		SettingKeyEmailVerifyEnabled:                  "false",
 		SettingKeyRegistrationEmailSuffixWhitelist:    `["@example.com"]`,
 		SettingKeyRegistrationEmailDomainQuotaEnabled: "true",
 	}, nil, nil)
 
-	_, _, err := svc.Register(context.Background(), "second@sub.custom.example", "password")
-	require.ErrorIs(t, err, ErrEmailDomainRegistrationLimit)
+	// Non-whitelist random domain must be rejected with ErrEmailSuffixNotAllowed.
+	_, _, err := svc.Register(context.Background(), "123@mmmmeodqwjdowcqw.com", "password")
+	require.ErrorIs(t, err, ErrEmailSuffixNotAllowed)
+	appErr := infraerrors.FromError(err)
+	require.Equal(t, "EMAIL_SUFFIX_NOT_ALLOWED", appErr.Reason)
+	require.Empty(t, repo.created)
+	require.Zero(t, repo.domainLimitedCreates)
+
+	// Guard path must also reject directly (defends against concurrent setting flips).
+	err = svc.createUserWithRegistrationEmailGuard(context.Background(), &User{Email: "123@mmmmeodqwjdowcqw.com"})
+	require.ErrorIs(t, err, ErrEmailSuffixNotAllowed)
+
+	// Whitelisted suffix still registers normally.
+	_, user, err := svc.Register(context.Background(), "ok@example.com", "password")
+	require.NoError(t, err)
+	require.Equal(t, int64(19), user.ID)
 }
 
 // 域名限量注册开关默认关闭：白名单外域名保持 PR5423 之前的严格拒绝语义，
@@ -557,6 +593,7 @@ func TestAuthService_SendVerifyCode_EmailSuffixNotAllowed(t *testing.T) {
 	repo := &userRepoStub{domainCounts: map[string]int{"other.com": 1}}
 	service := newAuthService(repo, map[string]string{
 		SettingKeyRegistrationEnabled:                 "true",
+		SettingKeyEmailVerifyEnabled:                  "true",
 		SettingKeyRegistrationEmailSuffixWhitelist:    `["@example.com","@company.com"]`,
 		SettingKeyRegistrationEmailDomainQuotaEnabled: "true",
 	}, nil, nil)
@@ -571,6 +608,7 @@ func TestAuthService_SendVerifyCode_NonWhitelistDomainLimit(t *testing.T) {
 	repo := &userRepoStub{domainCounts: map[string]int{"custom.example": 1}}
 	svc := newAuthService(repo, map[string]string{
 		SettingKeyRegistrationEnabled:                 "true",
+		SettingKeyEmailVerifyEnabled:                  "true",
 		SettingKeyRegistrationEmailSuffixWhitelist:    `["@example.com"]`,
 		SettingKeyRegistrationEmailDomainQuotaEnabled: "true",
 	}, nil, nil)
@@ -583,6 +621,7 @@ func TestAuthService_SendVerifyCodeAsync_NonWhitelistDomainLimit(t *testing.T) {
 	repo := &userRepoStub{domainCounts: map[string]int{"custom.example": 1}}
 	svc := newAuthService(repo, map[string]string{
 		SettingKeyRegistrationEnabled:                 "true",
+		SettingKeyEmailVerifyEnabled:                  "true",
 		SettingKeyRegistrationEmailSuffixWhitelist:    `["@example.com"]`,
 		SettingKeyRegistrationEmailDomainQuotaEnabled: "true",
 	}, nil, nil)
@@ -731,7 +770,7 @@ func TestAuthService_GenerateToken_UsesExpireHourWhenMinutesZero(t *testing.T) {
 	require.NotNil(t, claims.IssuedAt)
 	require.NotNil(t, claims.ExpiresAt)
 
-	require.WithinDuration(t, claims.IssuedAt.Time.Add(24*time.Hour), claims.ExpiresAt.Time, 2*time.Second)
+	require.WithinDuration(t, claims.IssuedAt.Add(24*time.Hour), claims.ExpiresAt.Time, 2*time.Second)
 }
 
 func TestAuthService_GenerateToken_UsesMinutesWhenConfigured(t *testing.T) {
@@ -756,7 +795,7 @@ func TestAuthService_GenerateToken_UsesMinutesWhenConfigured(t *testing.T) {
 	require.NotNil(t, claims.IssuedAt)
 	require.NotNil(t, claims.ExpiresAt)
 
-	require.WithinDuration(t, claims.IssuedAt.Time.Add(90*time.Minute), claims.ExpiresAt.Time, 2*time.Second)
+	require.WithinDuration(t, claims.IssuedAt.Add(90*time.Minute), claims.ExpiresAt.Time, 2*time.Second)
 }
 
 func TestAuthService_Register_AssignsDefaultSubscriptions(t *testing.T) {

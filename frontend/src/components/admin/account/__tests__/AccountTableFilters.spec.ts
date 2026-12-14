@@ -1,9 +1,10 @@
-import { nextTick } from 'vue'
+import { defineComponent, h, nextTick } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 
 import Select from '@/components/common/Select.vue'
 import SearchInput from '@/components/common/SearchInput.vue'
+import { provideDashboardFrame } from '@/components/layout/dashboardFrame'
 import AccountTableFilters from '../AccountTableFilters.vue'
 
 vi.mock('vue-i18n', () => ({
@@ -43,6 +44,16 @@ describe('AccountTableFilters', () => {
     wrapper.getComponent(SearchInput).vm.$emit('search', 'grok')
     await nextTick()
     expect(wrapper.emitted('update:searchQuery')).toEqual([['grok']])
+    expect(wrapper.emitted('change')).toBeUndefined()
+    expect(wrapper.emitted('search')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('forwards explicit SearchInput submit as search without emitting change', async () => {
+    const wrapper = mountFilters()
+    wrapper.getComponent(SearchInput).vm.$emit('submit', '#42001')
+    await nextTick()
+    expect(wrapper.emitted('search')).toEqual([['#42001']])
     expect(wrapper.emitted('change')).toBeUndefined()
     wrapper.unmount()
   })
@@ -163,5 +174,93 @@ describe('AccountTableFilters', () => {
       external_scope: 'retained'
     })
     wrapper.unmount()
+  })
+
+  it('toggles, displays, clears, and resets has_upstream_balance filter', async () => {
+    const wrapper = mount(AccountTableFilters, {
+      props: {
+        searchQuery: '',
+        filters: {
+          ...filters(),
+          has_upstream_balance: false
+        },
+        groups: [{ id: 12, name: 'Core pool' } as any],
+        'onUpdate:filters': (value: any) => wrapper.setProps({ filters: value })
+      },
+      global: { stubs }
+    })
+
+    await wrapper.get('[data-test="account-has-upstream-balance-toggle"]').trigger('click')
+    await nextTick()
+    expect(wrapper.emitted('update:filters')?.[0]?.[0]).toMatchObject({
+      has_upstream_balance: true
+    })
+    expect(wrapper.find('[data-filter-key="has_upstream_balance"]').exists()).toBe(true)
+
+    await wrapper.get('[data-filter-key="has_upstream_balance"]').trigger('click')
+    await nextTick()
+    expect(wrapper.emitted('update:filters')?.[1]?.[0]).toMatchObject({
+      has_upstream_balance: false
+    })
+    expect(wrapper.find('[data-filter-key="has_upstream_balance"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('integrates active filter summary into the expanded tray and marks idle state inside dashboard frame', async () => {
+    const FrameHost = defineComponent({
+      setup() {
+        provideDashboardFrame()
+        return () =>
+          h(AccountTableFilters, {
+            searchQuery: '',
+            filters: {
+              platform: '',
+              type: '',
+              status: '',
+              privacy_mode: '',
+              group: '',
+              has_upstream_balance: false
+            },
+            groups: [{ id: 12, name: 'Core pool' } as any]
+          })
+      }
+    })
+
+    const idleWrapper = mount(FrameHost, {
+      global: { stubs: { ...stubs, PageToolbar: true } }
+    })
+    expect(idleWrapper.get('.account-table-filters').classes()).toContain('account-table-filters--idle')
+    expect(idleWrapper.get('[data-test="account-filter-tray"]').classes()).not.toContain('account-filter-tray--inline-toolbar')
+    idleWrapper.unmount()
+
+    const activeWrapper = mountFilters()
+    const tray = activeWrapper.get('[data-test="account-filter-tray"]')
+    expect(activeWrapper.get('.account-table-filters').classes()).not.toContain('account-table-filters--idle')
+    expect(tray.classes()).toContain('account-filter-tray--summary-only')
+    expect(tray.classes()).not.toContain('account-filter-tray--expanded')
+    expect(activeWrapper.get('.account-filter-summary').classes()).not.toContain('account-filter-summary--attached')
+
+    await activeWrapper.get('.account-filter-toggle').trigger('click')
+    await nextTick()
+
+    expect(tray.classes()).toContain('account-filter-tray--expanded')
+    expect(tray.classes()).not.toContain('account-filter-tray--summary-only')
+    expect(activeWrapper.get('.account-filter-summary').classes()).toContain('account-filter-summary--attached')
+    activeWrapper.unmount()
+
+    const embeddedWrapper = mount(AccountTableFilters, {
+      props: {
+        searchQuery: '',
+        filters: { platform: '', type: '', status: '', group: '' },
+        groups: [{ id: 12, name: 'Core pool' } as any],
+        embedded: true,
+        hidePrivacyMode: true
+      },
+      global: { stubs }
+    })
+    expect(embeddedWrapper.get('.account-table-filters').classes()).not.toContain('account-table-filters--idle')
+    expect(embeddedWrapper.get('[data-test="account-filter-tray"]').classes()).toContain('account-filter-tray--inline-toolbar')
+    expect(embeddedWrapper.get('#account-advanced-filters').classes()).toContain('account-filter-panel--no-privacy')
+    embeddedWrapper.unmount()
   })
 })

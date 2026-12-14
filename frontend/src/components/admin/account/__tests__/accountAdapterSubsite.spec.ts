@@ -120,6 +120,11 @@ import AccountTableFilters from '../AccountTableFilters.vue'
 import AccountBulkActionsBar from '../AccountBulkActionsBar.vue'
 import AccountActionMenu from '../AccountActionMenu.vue'
 import AccountDetailSlideover from '../AccountDetailSlideover.vue'
+import {
+  normalizeSubsiteGroupToGroup,
+  sanitizeSubsiteAccountExtra,
+  SUBSITE_ADMIN_ONLY_EXTRA_KEYS,
+} from '@/components/user/subsite/subsiteAccountsAdapter'
 
 const BaseDialogStub = defineComponent({
   name: 'BaseDialog',
@@ -639,5 +644,120 @@ describe('accountAdapter capabilities, cache & subsite zero-adminAPI invariants'
     menuWrapper.unmount()
 
     expectZeroAdminAPICalls()
+  })
+
+  it('prunes cross-platform group_ids when switching platform in CreateAccountModal subsite mode', async () => {
+    armForbiddenAdminMocks()
+    const subsiteGroups: Group[] = [
+      { id: 8101, name: 'Subsite Anthropic', platform: 'anthropic' } as Group,
+      { id: 8102, name: 'Subsite OpenAI', platform: 'openai' } as Group,
+    ]
+    const subsiteAdapter: AccountFormAdapter = {
+      mode: 'subsite',
+      capabilities: { ...DEFAULT_SUBSITE_FORM_CAPABILITIES },
+      createAccount: vi.fn().mockResolvedValue(makeSubsiteAccount()),
+      updateAccount: vi.fn().mockResolvedValue(makeSubsiteAccount()),
+    }
+
+    const wrapper = mount(CreateAccountModal, {
+      props: {
+        show: true,
+        groups: subsiteGroups,
+        proxies: [],
+        adapter: subsiteAdapter,
+      },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          GroupSelector: {
+            name: 'GroupSelector',
+            props: ['modelValue', 'strictPlatformMatch', 'groups', 'platform'],
+            emits: ['update:modelValue'],
+            template:
+              '<div data-testid="group-selector-stub" :data-value="(modelValue || []).join(\',\')" />',
+          },
+          ModelWhitelistSelector: ModelWhitelistCaptureStub,
+          Select: {
+            name: 'Select',
+            props: ['modelValue', 'options'],
+            emits: ['update:modelValue'],
+            template: '<div data-testid="select-stub" />',
+          },
+          HintFormField: { template: '<div><slot /></div>' },
+        },
+      },
+    })
+    await flushPromises()
+
+    // Select an anthropic self-operated group while on default platform 'anthropic'
+    const vm = wrapper.vm as unknown as { form: { platform: string; group_ids: number[] } }
+    vm.form.group_ids = [8101]
+    await flushPromises()
+    expect(vm.form.group_ids).toEqual([8101])
+
+    // Switch platform to 'openai' -> hidden anthropic group 8101 must be dropped automatically
+    vm.form.platform = 'openai'
+    await flushPromises()
+    expect(vm.form.group_ids).toEqual([])
+
+    wrapper.unmount()
+    expectZeroAdminAPICalls()
+  })
+
+  it('strips server-managed upstream_balance_pause key and preserves group long_context_pricing_enabled', () => {
+    expect(SUBSITE_ADMIN_ONLY_EXTRA_KEYS.has('upstream_balance_pause')).toBe(true)
+    const sanitized = sanitizeSubsiteAccountExtra({
+      upstream_balance_pause: { at: '2026-12-11T00:00:00Z', reason: 'low_balance', threshold: 1 },
+      upstream_balance_alert_state: { alerting: true },
+      upstream_balance_alert: {
+        enabled: true,
+        threshold: 5,
+        auto_pause_enabled: true,
+        auto_pause_threshold: 1,
+        auto_pause_confirm_count: 3,
+        auto_resume_enabled: true,
+      },
+    })
+    expect(sanitized).toEqual({
+      upstream_balance_alert: {
+        enabled: true,
+        threshold: 5,
+        auto_pause_enabled: true,
+        auto_pause_threshold: 1,
+        auto_pause_confirm_count: 3,
+        auto_resume_enabled: true,
+      },
+    })
+
+    const enabledGroup = normalizeSubsiteGroupToGroup({
+      id: 901,
+      name: 'LongCtx Group',
+      platform: 'anthropic',
+      rate_multiplier: 1.2,
+      is_exclusive: false,
+      status: 'active',
+      long_context_pricing_enabled: true,
+      self_operated_funding_mode: 'bonus_only',
+      account_count: 1,
+      active_account_count: 1,
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    })
+    expect(enabledGroup.long_context_pricing_enabled).toBe(true)
+
+    const defaultGroup = normalizeSubsiteGroupToGroup({
+      id: 902,
+      name: 'Default Group',
+      platform: 'anthropic',
+      rate_multiplier: 1,
+      is_exclusive: false,
+      status: 'active',
+      self_operated_funding_mode: 'bonus_only',
+      account_count: 0,
+      active_account_count: 0,
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    })
+    expect(defaultGroup.long_context_pricing_enabled).toBe(false)
   })
 })

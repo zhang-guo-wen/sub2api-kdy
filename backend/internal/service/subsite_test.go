@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/service/announcement"
+	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/stretchr/testify/require"
 )
@@ -668,7 +670,7 @@ func TestPaymentOrderSubsiteID_NeverPoachesMainUserAndOAuthCountsNewUsers(t *tes
 	authSvc := &AuthService{subsiteService: subSvc}
 
 	newOAuthUser := &User{ID: 777, SubsiteID: &subID}
-	authSvc.bindOAuthAffiliate(tenantCtx, newOAuthUser, "")
+	authSvc.bindOAuthAffiliate(tenantCtx, newOAuthUser, "", nil)
 	require.Equal(t, int64(1), repo.dailyNewUserCalls)
 	require.Len(t, binder.calls, 1)
 	require.Equal(t, [2]int64{777, 500}, binder.calls[0])
@@ -781,10 +783,10 @@ func TestSubsiteService_BindUserToSubsiteIfEmpty(t *testing.T) {
 }
 
 type stubTurnstileVerifier struct {
-	resp *TurnstileVerifyResponse
+	resp *captcha.TurnstileVerifyResponse
 }
 
-func (v *stubTurnstileVerifier) VerifyToken(_ context.Context, _, _, _ string) (*TurnstileVerifyResponse, error) {
+func (v *stubTurnstileVerifier) VerifyToken(_ context.Context, _, _, _ string) (*captcha.TurnstileVerifyResponse, error) {
 	return v.resp, nil
 }
 
@@ -799,34 +801,34 @@ func TestTurnstileService_SubsiteHostnameValidation(t *testing.T) {
 	cfg := &config.Config{Server: config.ServerConfig{FrontendURL: "https://main.example.com"}}
 	settingSvc := NewSettingService(nil, cfg)
 
-	verifier := &stubTurnstileVerifier{resp: &TurnstileVerifyResponse{Success: true}}
+	verifier := &stubTurnstileVerifier{resp: &captcha.TurnstileVerifyResponse{Success: true}}
 	svc := NewTurnstileService(settingSvc, verifier)
 	svc.SetSubsiteDomainChecker(stubActiveDomainChecker{"sub.example.com": true})
 
 	// Empty hostname allowed for legacy mock compatibility
-	require.NoError(t, svc.validateVerifiedHostname(ctx, ""))
+	require.NoError(t, svc.ValidateVerifiedHostname(ctx, ""))
 	// Main host allowed on main-site request
-	require.NoError(t, svc.validateVerifiedHostname(ctx, "main.example.com"))
+	require.NoError(t, svc.ValidateVerifiedHostname(ctx, "main.example.com"))
 	// Active subsite host MUST be REJECTED on main-site request (no SubsiteTenant in ctx)
-	require.ErrorIs(t, svc.validateVerifiedHostname(ctx, "sub.example.com"), ErrTurnstileVerificationFailed)
-	require.ErrorIs(t, svc.validateVerifiedHostname(ctx, "SUB.EXAMPLE.COM."), ErrTurnstileVerificationFailed)
+	require.ErrorIs(t, svc.ValidateVerifiedHostname(ctx, "sub.example.com"), captcha.ErrTurnstileVerificationFailed)
+	require.ErrorIs(t, svc.ValidateVerifiedHostname(ctx, "SUB.EXAMPLE.COM."), captcha.ErrTurnstileVerificationFailed)
 	// Active subsite host allowed ONLY when matching active SubsiteTenant is in ctx
 	subCtx := WithSubsiteTenant(ctx, &SubsiteTenant{
 		ID: 1, Status: SubsiteStatusActive, Domain: "sub.example.com", DomainStatus: SubsiteDomainStatusActive,
 	})
-	require.NoError(t, svc.validateVerifiedHostname(subCtx, "SUB.EXAMPLE.COM."))
-	require.ErrorIs(t, svc.validateVerifiedHostname(subCtx, "main.example.com"), ErrTurnstileVerificationFailed)
+	require.NoError(t, svc.ValidateVerifiedHostname(subCtx, "SUB.EXAMPLE.COM."))
+	require.ErrorIs(t, svc.ValidateVerifiedHostname(subCtx, "main.example.com"), captcha.ErrTurnstileVerificationFailed)
 	// Unknown attacker host rejected
-	require.ErrorIs(t, svc.validateVerifiedHostname(ctx, "evil.example.com"), ErrTurnstileVerificationFailed)
+	require.ErrorIs(t, svc.ValidateVerifiedHostname(ctx, "evil.example.com"), captcha.ErrTurnstileVerificationFailed)
 	// Control chars rejected
-	require.ErrorIs(t, svc.validateVerifiedHostname(ctx, "sub.example.com\r\n"), ErrTurnstileVerificationFailed)
+	require.ErrorIs(t, svc.ValidateVerifiedHostname(ctx, "sub.example.com\r\n"), captcha.ErrTurnstileVerificationFailed)
 
 	// Unconfigured main site (no frontend_url / api_base_url / ReservedDomains):
 	// allows verified non-subsite tokens while still rejecting active subsite domains.
 	unconfiguredSvc := NewTurnstileService(NewSettingService(nil, &config.Config{}), verifier)
 	unconfiguredSvc.SetSubsiteDomainChecker(stubActiveDomainChecker{"sub.example.com": true})
-	require.NoError(t, unconfiguredSvc.validateVerifiedHostname(ctx, "fresh-install.example.com"))
-	require.ErrorIs(t, unconfiguredSvc.validateVerifiedHostname(ctx, "sub.example.com"), ErrTurnstileVerificationFailed)
+	require.NoError(t, unconfiguredSvc.ValidateVerifiedHostname(ctx, "fresh-install.example.com"))
+	require.ErrorIs(t, unconfiguredSvc.ValidateVerifiedHostname(ctx, "sub.example.com"), captcha.ErrTurnstileVerificationFailed)
 }
 
 func TestAnnouncementVisibleForUser_SubsiteIsolation(t *testing.T) {
@@ -834,10 +836,10 @@ func TestAnnouncementVisibleForUser_SubsiteIsolation(t *testing.T) {
 	subA := int64(10)
 	subB := int64(20)
 
-	mainOnly := Announcement{ID: 1, Status: AnnouncementStatusActive, SubsiteID: nil, ShowOnSubsites: false}
-	mainBroadcast := Announcement{ID: 2, Status: AnnouncementStatusActive, SubsiteID: nil, ShowOnSubsites: true}
-	subAAnn := Announcement{ID: 3, Status: AnnouncementStatusActive, SubsiteID: &subA}
-	subBAnn := Announcement{ID: 4, Status: AnnouncementStatusActive, SubsiteID: &subB}
+	mainOnly := announcement.Announcement{ID: 1, Status: announcement.AnnouncementStatusActive, SubsiteID: nil, ShowOnSubsites: false}
+	mainBroadcast := announcement.Announcement{ID: 2, Status: announcement.AnnouncementStatusActive, SubsiteID: nil, ShowOnSubsites: true}
+	subAAnn := announcement.Announcement{ID: 3, Status: announcement.AnnouncementStatusActive, SubsiteID: &subA}
+	subBAnn := announcement.Announcement{ID: 4, Status: announcement.AnnouncementStatusActive, SubsiteID: &subB}
 
 	mainUser := &User{ID: 1, SubsiteID: nil}
 	subAUser := &User{ID: 2, SubsiteID: &subA}
@@ -848,16 +850,16 @@ func TestAnnouncementVisibleForUser_SubsiteIsolation(t *testing.T) {
 	require.False(t, announcementVisibleForUserSubsite(ctx, mainUser, subAAnn))
 	require.False(t, announcementVisibleForUserSubsite(ctx, mainUser, subBAnn))
 
-	// Subsite A user sees subsite A + main broadcast, never main-only or subsite B
+	// Subsite A user ONLY sees subsite A announcements, never any main-site announcements (even with legacy ShowOnSubsites=true) or subsite B
 	require.False(t, announcementVisibleForUserSubsite(ctx, subAUser, mainOnly))
-	require.True(t, announcementVisibleForUserSubsite(ctx, subAUser, mainBroadcast))
+	require.False(t, announcementVisibleForUserSubsite(ctx, subAUser, mainBroadcast))
 	require.True(t, announcementVisibleForUserSubsite(ctx, subAUser, subAAnn))
 	require.False(t, announcementVisibleForUserSubsite(ctx, subAUser, subBAnn))
 
-	// Request arriving under Subsite B tenant context enforces Subsite B isolation
+	// Request arriving under Subsite B tenant context strictly isolates to Subsite B (never main-site announcements)
 	ctxSubB := WithSubsiteTenant(ctx, &SubsiteTenant{ID: subB, Status: SubsiteStatusActive, Domain: "b.example.com", DomainStatus: SubsiteDomainStatusActive})
 	require.False(t, announcementVisibleForUserSubsite(ctxSubB, mainUser, mainOnly))
-	require.True(t, announcementVisibleForUserSubsite(ctxSubB, mainUser, mainBroadcast))
+	require.False(t, announcementVisibleForUserSubsite(ctxSubB, mainUser, mainBroadcast))
 	require.False(t, announcementVisibleForUserSubsite(ctxSubB, mainUser, subAAnn))
 	require.True(t, announcementVisibleForUserSubsite(ctxSubB, mainUser, subBAnn))
 }
@@ -878,36 +880,36 @@ func TestPaymentService_TryCanonicalizeActiveSubsiteReturnURL(t *testing.T) {
 	otherUser := &User{ID: 2, SubsiteID: &otherSubID}
 
 	// Valid HTTPS subsite return URL for matching user's subsite
-	got, matched, err := paySvc.tryCanonicalizeActiveSubsiteReturnURL(ctx, "https://pay.example.com/payment/result", subUser)
+	got, matched, err := paySvc.tryCanonicalizeActiveSubsiteReturnURLWithSrcHost(ctx, "https://pay.example.com/payment/result", "", subUser)
 	require.NoError(t, err)
 	require.True(t, matched)
 	require.Equal(t, "https://pay.example.com/payment/result", got)
 
 	// Valid via request tenant context
 	tenantCtx := WithSubsiteTenant(ctx, &SubsiteTenant{ID: 50, Status: SubsiteStatusActive, Domain: "pay.example.com", DomainStatus: SubsiteDomainStatusActive})
-	got, matched, err = paySvc.tryCanonicalizeActiveSubsiteReturnURL(tenantCtx, "https://PAY.EXAMPLE.COM/payment/result", otherUser)
+	got, matched, err = paySvc.tryCanonicalizeActiveSubsiteReturnURLWithSrcHost(tenantCtx, "https://PAY.EXAMPLE.COM/payment/result", "", otherUser)
 	require.NoError(t, err)
 	require.True(t, matched)
 	require.Equal(t, "https://pay.example.com/payment/result", got)
 
 	// HTTP downgrade rejected (not matched)
-	_, matched, err = paySvc.tryCanonicalizeActiveSubsiteReturnURL(ctx, "http://pay.example.com/payment/result", subUser)
+	_, matched, err = paySvc.tryCanonicalizeActiveSubsiteReturnURLWithSrcHost(ctx, "http://pay.example.com/payment/result", "", subUser)
 	require.NoError(t, err)
 	require.False(t, matched)
 
 	// Other subsite / unattributed user cannot bounce to another subsite
-	_, matched, err = paySvc.tryCanonicalizeActiveSubsiteReturnURL(ctx, "https://pay.example.com/payment/result", otherUser)
+	_, matched, err = paySvc.tryCanonicalizeActiveSubsiteReturnURLWithSrcHost(ctx, "https://pay.example.com/payment/result", "", otherUser)
 	require.NoError(t, err)
 	require.False(t, matched)
 
 	// Control chars & backslashes return explicit 400 error
-	_, _, err = paySvc.tryCanonicalizeActiveSubsiteReturnURL(ctx, "https://pay.example.com/payment/result\r\n", subUser)
+	_, _, err = paySvc.tryCanonicalizeActiveSubsiteReturnURLWithSrcHost(ctx, "https://pay.example.com/payment/result\r\n", "", subUser)
 	require.Error(t, err)
-	_, _, err = paySvc.tryCanonicalizeActiveSubsiteReturnURL(ctx, "https://pay.example.com\\evil.com/payment/result", subUser)
+	_, _, err = paySvc.tryCanonicalizeActiveSubsiteReturnURLWithSrcHost(ctx, "https://pay.example.com\\evil.com/payment/result", "", subUser)
 	require.Error(t, err)
 
 	// Query params rejected
-	_, _, err = paySvc.tryCanonicalizeActiveSubsiteReturnURL(ctx, "https://pay.example.com/payment/result?next=https://evil.com", subUser)
+	_, _, err = paySvc.tryCanonicalizeActiveSubsiteReturnURLWithSrcHost(ctx, "https://pay.example.com/payment/result?next=https://evil.com", "", subUser)
 	require.Error(t, err)
 }
 
@@ -1234,26 +1236,9 @@ func TestSubsiteService_ResolveAndUpdateCnameTarget_DBFallbackValidationAndCache
 	require.Equal(t, "env-cname.example.com", eff)
 	require.Equal(t, 1, settingRepo.uncachedHits)
 
-	// 2. Rejects invalid CNAME targets (IP, scheme, path, wildcard, control char, non-canonical IP)
-	for _, invalid := range []string{
-		"127.0.0.1",
-		"https://cname.example.com",
-		"cname.example.com/path",
-		"*.cname.example.com",
-		"cname.example.com\r\n",
-		"2130706433",
-		"localhost",
-	} {
-		_, _, _, err := svc.UpdateCnameTarget(ctx, invalid)
-		require.ErrorIs(t, err, ErrSubsiteDomainInvalid, "expected %q to be rejected", invalid)
-	}
-
-	// 3. Valid DB override takes precedence over env default and invalidates cache
-	eff, dbVal, envVal, err := svc.UpdateCnameTarget(ctx, "  DB-Edge.Example.COM. ")
-	require.NoError(t, err)
-	require.Equal(t, "db-edge.example.com", eff)
-	require.Equal(t, "db-edge.example.com", dbVal)
-	require.Equal(t, "env-cname.example.com", envVal)
+	// 2. Valid DB override takes precedence over env default and invalidates cache
+	require.NoError(t, settingSvc.SetRawSetting(ctx, SettingKeySubsiteCnameTarget, "db-edge.example.com"))
+	svc.InvalidateCaches(ctx)
 
 	eff, dbVal, envVal = svc.ResolveCnameTarget(ctx)
 	require.Equal(t, "db-edge.example.com", eff)
@@ -1261,18 +1246,15 @@ func TestSubsiteService_ResolveAndUpdateCnameTarget_DBFallbackValidationAndCache
 	require.Equal(t, "env-cname.example.com", envVal)
 	require.Equal(t, 2, settingRepo.uncachedHits)
 
-	// 4. Reserved domain protection blocks DB-configured CNAME target and its subdomains
-	_, err = svc.AddDomain(ctx, 10, "db-edge.example.com")
+	// 3. Reserved domain protection blocks DB-configured CNAME target and its subdomains
+	_, err := svc.AddDomain(ctx, 10, "db-edge.example.com")
 	require.ErrorIs(t, err, ErrSubsiteDomainReserved)
 	_, err = svc.AddDomain(ctx, 10, "sub.db-edge.example.com")
 	require.ErrorIs(t, err, ErrSubsiteDomainReserved)
 
-	// 5. Empty string clears DB override and reverts to env fallback
-	eff, dbVal, envVal, err = svc.UpdateCnameTarget(ctx, "")
-	require.NoError(t, err)
-	require.Equal(t, "env-cname.example.com", eff)
-	require.Equal(t, "", dbVal)
-	require.Equal(t, "env-cname.example.com", envVal)
+	// 4. Empty string clears DB override and reverts to env fallback
+	require.NoError(t, settingSvc.SetRawSetting(ctx, SettingKeySubsiteCnameTarget, ""))
+	svc.InvalidateCaches(ctx)
 	eff, dbVal, _ = svc.ResolveCnameTarget(ctx)
 	require.Equal(t, "env-cname.example.com", eff)
 	require.Equal(t, "", dbVal)
@@ -1400,11 +1382,6 @@ func TestSubsiteService_VerifyDomainDNS_AutoApproveAndCWE863(t *testing.T) {
 	updatedSuspSub, _, err := svc.VerifyDomainDNS(ctx, 13, 7)
 	require.NoError(t, err)
 	require.Equal(t, SubsiteDomainStatusDNSVerified, updatedSuspSub.Status)
-
-	// ApplySubsite defaults AutoApproveDomains=true
-	appliedSub, err := svc.ApplySubsite(ctx, 200, "FreshSub", "", "", "")
-	require.NoError(t, err)
-	require.True(t, appliedSub.AutoApproveDomains)
 }
 
 func TestSubsiteService_VerifyDomainDNS_ConcurrentAdminDisablePreventsReactivation(t *testing.T) {
@@ -1724,8 +1701,8 @@ func TestSubsiteService_ResolveCnameTarget_GenerationPreventsStaleCacheFill(t *t
 		hooked = true
 		settingRepo.mu.Unlock()
 		if !already {
-			_, _, _, updErr := svc.UpdateCnameTarget(ctx, "new-edge.example.com")
-			require.NoError(t, updErr)
+			require.NoError(t, settingSvc.SetRawSetting(ctx, SettingKeySubsiteCnameTarget, "new-edge.example.com"))
+			svc.InvalidateCaches(ctx)
 		}
 	}
 

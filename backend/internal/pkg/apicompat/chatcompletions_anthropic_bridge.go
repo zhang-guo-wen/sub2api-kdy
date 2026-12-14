@@ -47,8 +47,9 @@ import (
 // Chat providers do not accept that vendor extension, so the historical
 // default keeps thinking blocks scoped to assistant tool-call messages.
 type AnthropicToChatCompletionsOptions struct {
-	PreserveThinking    bool
-	PreserveSafetyCheck bool
+	PreserveThinking           bool
+	PreserveSafetyCheck        bool
+	PreservePromptCacheOptions bool
 }
 
 func AnthropicToChatCompletionsRequest(req *AnthropicRequest) (*ChatCompletionsRequest, error) {
@@ -122,19 +123,35 @@ func AnthropicToChatCompletionsRequestWithOptions(req *AnthropicRequest, opts *A
 		}
 	}
 
-	// Reasoning effort: output_config.effort maps 1:1 (max→xhigh). thinking.type
-	// itself is ignored (the Responses bridge behaves identically).
-	effort := "medium"
-	if req.OutputConfig != nil && req.OutputConfig.Effort != "" {
-		effort = req.OutputConfig.Effort
+	// Reasoning effort: output_config.effort maps 1:1 (max→xhigh for OpenAI).
+	// For DeepSeek / PreserveThinking upstreams, forward client effort
+	// verbatim (including max/ultra/xhigh/minimal/medium/low/high) so DeepSeek
+	// applies its own official mapping table, and honor thinking.type=disabled
+	// via DeepSeek's native thinking toggle (omitting reasoning_effort).
+	if preserveThinking {
+		if req.Thinking != nil && req.Thinking.Type == "disabled" {
+			out.Thinking = &AnthropicThinking{Type: "disabled"}
+		} else if req.OutputConfig != nil && req.OutputConfig.Effort != "" {
+			out.ReasoningEffort = req.OutputConfig.Effort
+		} else {
+			out.ReasoningEffort = "medium"
+		}
+	} else {
+		effort := "medium"
+		if req.OutputConfig != nil && req.OutputConfig.Effort != "" {
+			effort = req.OutputConfig.Effort
+		}
+		out.ReasoningEffort = mapAnthropicEffortToResponses(effort)
 	}
-	out.ReasoningEffort = mapAnthropicEffortToResponses(effort)
 
 	parallelToolCalls := true
 	out.ParallelToolCalls = &parallelToolCalls
 
 	if opts != nil && opts.PreserveSafetyCheck {
 		out.SafetyCheck = cloneRawSafetyCheck(req.SafetyCheck)
+	}
+	if opts != nil && opts.PreservePromptCacheOptions {
+		out.PromptCacheOptions = promptCacheOptionsFromAnthropic(req)
 	}
 
 	return out, nil

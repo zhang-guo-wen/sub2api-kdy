@@ -8,7 +8,7 @@ const observerAuth = vi.hoisted(() => ({ isAdminObserver: false }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => observerAuth }))
 beforeEach(() => { observerAuth.isAdminObserver = false })
 
-const { list, exportList, getStats, getSnapshotV2, getById, getModelStats, listErrorLogs, routeQuery, aoaToSheet, sheetAddAoa, saveAs, xlsxWrite } = vi.hoisted(() => {
+const { list, exportList, createAdminExportJob, listAdminExportJobs, cancelAdminExportJob, downloadAdminExportJob, getStats, getSnapshotV2, getById, getModelStats, listErrorLogs, routeQuery } = vi.hoisted(() => {
   vi.stubGlobal('localStorage', {
     getItem: vi.fn(() => null),
     setItem: vi.fn(),
@@ -17,17 +17,17 @@ const { list, exportList, getStats, getSnapshotV2, getById, getModelStats, listE
 
   return {
     list: vi.fn(),
-		exportList: vi.fn(),
+    exportList: vi.fn(),
+    createAdminExportJob: vi.fn(),
+    listAdminExportJobs: vi.fn(),
+    cancelAdminExportJob: vi.fn(),
+    downloadAdminExportJob: vi.fn(),
     getStats: vi.fn(),
     getSnapshotV2: vi.fn(),
     getById: vi.fn(),
     getModelStats: vi.fn(),
     listErrorLogs: vi.fn(),
     routeQuery: {} as Record<string, string>,
-		aoaToSheet: vi.fn(() => ({})),
-		sheetAddAoa: vi.fn(),
-		saveAs: vi.fn(),
-		xlsxWrite: vi.fn(() => new Uint8Array([1, 2, 3])),
   }
 })
 
@@ -65,20 +65,12 @@ vi.mock('@/api/admin', () => ({
 
 vi.mock('@/api/admin/usage', () => ({
   adminUsageAPI: {
-		list: exportList,
+    list: exportList,
+    createExportJob: createAdminExportJob,
+    listExportJobs: listAdminExportJobs,
+    cancelExportJob: cancelAdminExportJob,
+    downloadExportJob: downloadAdminExportJob,
   },
-}))
-
-vi.mock('file-saver', () => ({ saveAs }))
-
-vi.mock('xlsx', () => ({
-	utils: {
-		aoa_to_sheet: aoaToSheet,
-		sheet_add_aoa: sheetAddAoa,
-		book_new: vi.fn(() => ({})),
-		book_append_sheet: vi.fn(),
-	},
-	write: xlsxWrite,
 }))
 
 vi.mock('@/api/admin/ops', () => ({
@@ -108,9 +100,14 @@ vi.mock('vue-i18n', async () => {
   }
 })
 
+const routerPushMock = vi.fn()
+
 vi.mock('vue-router', () => ({
   useRoute: () => ({
     query: routeQuery
+  }),
+  useRouter: () => ({
+    push: routerPushMock
   })
 }))
 
@@ -183,7 +180,7 @@ const GroupDistributionChartStub = {
 const mountRouteFilteredUsageView = () => mount(UsageView, {
   global: { stubs: {
     AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
-    UsageTable: true, UsageExportProgress: true, UsageCleanupDialog: true,
+    UsageTable: true, UsageCleanupDialog: true,
     UserBalanceHistoryModal: true, Pagination: true, Select: true,
     DateRangePicker: true, Icon: true, TokenUsageTrend: true,
     ModelDistributionChart: true, GroupDistributionChart: true,
@@ -237,6 +234,7 @@ describe('admin UsageView route filters', () => {
     expect(listErrorLogs).not.toHaveBeenCalled()
     expect(getById).not.toHaveBeenCalled()
     expect(exportList).not.toHaveBeenCalled()
+    expect(createAdminExportJob).not.toHaveBeenCalled()
     expect(vm.activeTab).toBe('usage')
     expect(vm.visibleColumns.map((column: { key: string }) => column.key)).not.toEqual(expect.arrayContaining(['ip_address', 'endpoint', 'request_id', 'response_msg_id']))
     wrapper.unmount()
@@ -515,7 +513,7 @@ describe('admin UsageView distribution metric toggles', () => {
     const wrapper = mount(UsageView, {
       global: { stubs: {
         AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
-        UsageTable: true, UsageExportProgress: true, UsageCleanupDialog: true,
+        UsageTable: true, UsageCleanupDialog: true,
         UserBalanceHistoryModal: true, AuditLogModal: true, Pagination: true, Select: true,
         DateRangePicker: true, Icon: true, TokenUsageTrend: true,
         ModelDistributionChart: ModelDistributionChartStub, GroupDistributionChart: GroupDistributionChartStub,
@@ -547,7 +545,6 @@ describe('admin UsageView distribution metric toggles', () => {
           UsageStatsCards: true,
           UsageFilters: UsageFiltersStub,
           UsageTable: true,
-          UsageExportProgress: true,
           UsageCleanupDialog: true,
           UserBalanceHistoryModal: true,
           Pagination: true,
@@ -618,7 +615,6 @@ describe('admin UsageView request ID column visibility', () => {
           UsageStatsCards: true,
           UsageFilters: UsageFiltersStub,
           UsageTable: UsageTableStub,
-          UsageExportProgress: true,
           UsageCleanupDialog: true,
           UserBalanceHistoryModal: true,
           AuditLogModal: true,
@@ -660,7 +656,6 @@ describe('admin UsageView request ID column visibility', () => {
           UsageStatsCards: true,
           UsageFilters: UsageFiltersStub,
           UsageTable: UsageTableStub,
-          UsageExportProgress: true,
           UsageCleanupDialog: true,
           UserBalanceHistoryModal: true,
           AuditLogModal: true,
@@ -721,7 +716,6 @@ describe('admin UsageView handleUserClick', () => {
           UsageStatsCards: true,
           UsageFilters: UsageFiltersStub,
           UsageTable: UsageTableStub,
-          UsageExportProgress: true,
           UsageCleanupDialog: true,
           UserBalanceHistoryModal: true,
           AuditLogModal: true,
@@ -775,7 +769,7 @@ describe('admin UsageView errors tab filter forwarding', () => {
     const wrapper = mount(UsageView, {
       global: { stubs: {
         AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
-        UsageTable: true, UsageExportProgress: true, UsageCleanupDialog: true,
+        UsageTable: true, UsageCleanupDialog: true,
         UserBalanceHistoryModal: true, AuditLogModal: true, Pagination: true, Select: true,
         DateRangePicker: true, Icon: true, TokenUsageTrend: true,
         ModelDistributionChart: true, GroupDistributionChart: true, EndpointDistributionChart: true,
@@ -835,7 +829,7 @@ describe('admin UsageView ranking tab', () => {
     const wrapper = mount(UsageView, {
       global: { stubs: {
         AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
-        UsageTable: true, UsageExportProgress: true, UsageCleanupDialog: true,
+        UsageTable: true, UsageCleanupDialog: true,
         UserBalanceHistoryModal: true, Pagination: true, Select: true,
         DateRangePicker: true, Icon: true, TokenUsageTrend: true,
         ModelDistributionChart: true, GroupDistributionChart: true, EndpointDistributionChart: true,
@@ -893,94 +887,85 @@ describe('admin UsageView model audit export', () => {
 		})
 		getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
 		getModelStats.mockReset().mockResolvedValue({ models: [] })
-		aoaToSheet.mockClear()
-		sheetAddAoa.mockClear()
-		saveAs.mockClear()
-		xlsxWrite.mockClear()
+		createAdminExportJob.mockReset().mockResolvedValue({
+			id: 701,
+			scope: 'admin',
+			actor_user_id: 1,
+			format: 'xlsx',
+			locale: 'zh',
+			status: 'pending',
+			total_rows: 0,
+			processed_rows: 0,
+			truncated: false,
+			file_name: 'usage_2026-08-03_to_2026-08-04.xlsx',
+			content_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+			file_size_bytes: 0,
+			created_at: '2026-08-04T00:00:00Z',
+			updated_at: '2026-08-04T00:00:00Z',
+		})
+		listAdminExportJobs.mockReset().mockResolvedValue([])
+		cancelAdminExportJob.mockReset()
+		downloadAdminExportJob.mockReset()
 	})
 
 	afterEach(() => {
 		vi.useRealTimers()
 	})
 
-	it('exports requested, sent, response, and mismatch as separate admin columns', async () => {
+	it('queues server-side async Excel and CSV exports with active filters', async () => {
 		const wrapper = mountRouteFilteredUsageView()
 		vi.advanceTimersByTime(120)
 		await flushPromises()
 		;(wrapper.vm as any).filters.native_compaction_v2 = true
+		;(wrapper.vm as any).filters.upstream_model_mismatch = true
 
-		await (wrapper.vm as any).exportToExcel()
+		await (wrapper.vm as any).exportToExcel('xlsx')
 		await flushPromises()
 
-		expect(exportList).toHaveBeenCalledWith(
-			expect.objectContaining({ native_compaction_v2: true }),
-			expect.anything()
+		expect(createAdminExportJob).toHaveBeenCalledWith(
+			expect.objectContaining({
+				format: 'xlsx',
+				native_compaction_v2: true,
+				upstream_model_mismatch: true,
+			})
 		)
+		expect(exportList).not.toHaveBeenCalled()
 
-		const headers = aoaToSheet.mock.calls[0][0][0]
-		expect(headers.slice(4, 8)).toEqual([
-			'Requested model',
-			'Sent upstream model',
-			'Upstream response model',
-			'Upstream model mismatch',
-		])
-		const row = sheetAddAoa.mock.calls[0][1][0]
-		expect(row.slice(4, 8)).toEqual(['gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4', 'Yes'])
-		expect(saveAs).toHaveBeenCalledTimes(1)
-	})
-
-	it('neutralizes spreadsheet formula prefixes in exported response ID columns', async () => {
-		const wrapper = mountRouteFilteredUsageView()
-		vi.advanceTimersByTime(120)
+		await (wrapper.vm as any).exportToExcel('csv')
 		await flushPromises()
-		exportList.mockResolvedValueOnce({
-			items: [
-				{
-					id: 99,
-					model: 'claude-opus-5-5',
-					created_at: '2026-08-04T00:00:00Z',
-					request_id: 'client:=CMD|calc',
-					response_request_id: '=HYPERLINK("https://example.com")',
-					client_request_id: '+1+1',
-					response_msg_id: '@SUM(A1:A2)',
-					upstream_request_id: '-upstream',
-				},
-			],
-			total: 1,
-			pages: 1,
-			page_size: 1000,
-		})
-
-		await (wrapper.vm as any).exportToExcel()
-		await flushPromises()
-
-		const row = sheetAddAoa.mock.calls[0][1][0]
-		expect(row.slice(-7, -2)).toEqual([
-			'client:=CMD|calc',
-			'\'=HYPERLINK("https://example.com")',
-			'\'+1+1',
-			'\'@SUM(A1:A2)',
-			'\'-upstream',
-		])
+		expect(createAdminExportJob).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				format: 'csv',
+				native_compaction_v2: true,
+			})
+		)
 		wrapper.unmount()
 	})
 
-	it('exports later pages when the backend caps each page at 50', async () => {
-		const wrapper = mountRouteFilteredUsageView()
-		vi.advanceTimersByTime(120)
-		await flushPromises()
-		exportList.mockImplementation(async ({ page }) => ({
-			items: Array.from({ length: page === 3 ? 1 : 50 }, (_, index) => ({
-				id: (page - 1) * 50 + index + 1, model: 'example', created_at: '2026-08-04T00:00:00Z'
-			})),
-			total: 101, pages: 3, page_size: 50,
-		}))
-		await (wrapper.vm as any).exportToExcel()
-		expect(exportList.mock.calls.map(([params]) => [params.page, params.page_size])).toEqual([
-			[1, 1000], [2, 50], [3, 50],
+	it('restores in-progress admin export tasks on mount after page refresh', async () => {
+		listAdminExportJobs.mockResolvedValueOnce([
+			{
+				id: 702,
+				scope: 'admin',
+				actor_user_id: 1,
+				format: 'xlsx',
+				locale: 'zh',
+				status: 'running',
+				total_rows: 0,
+				processed_rows: 5000,
+				truncated: false,
+				file_name: 'usage_2026-08-03_to_2026-08-04.xlsx',
+				content_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+				file_size_bytes: 0,
+				created_at: '2026-08-04T00:00:00Z',
+				updated_at: '2026-08-04T00:00:05Z',
+			},
 		])
-		expect(sheetAddAoa.mock.calls.reduce((total, [, rows]) => total + rows.length, 0)).toBe(101)
-		expect(saveAs).toHaveBeenCalledTimes(1)
+		const wrapper = mountRouteFilteredUsageView()
+		await flushPromises()
+
+		expect(listAdminExportJobs).toHaveBeenCalledWith(20)
+		expect((wrapper.vm as any).asyncExport.activeCount.value).toBe(1)
 		wrapper.unmount()
 	})
 })
@@ -1023,7 +1008,7 @@ describe('admin UsageView refresh window', () => {
   const mountWithSlider = (stub: unknown) => mount(UsageView, {
     global: { stubs: {
       AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
-      UsageTable: true, UsageExportProgress: true, UsageCleanupDialog: true,
+      UsageTable: true, UsageCleanupDialog: true,
       UserBalanceHistoryModal: true, Pagination: true, Select: true,
       DateRangePicker: stub, Icon: true, TokenUsageTrend: true,
       ModelDistributionChart: true, GroupDistributionChart: true,
@@ -1077,10 +1062,10 @@ describe('admin UsageView manual query', () => {
     getModelStats.mockReset().mockResolvedValue({ models: [] })
     listErrorLogs.mockReset().mockResolvedValue({ items: [], total: 0, pages: 0 })
     getById.mockReset()
-    aoaToSheet.mockClear()
-    sheetAddAoa.mockClear()
-    saveAs.mockClear()
-    xlsxWrite.mockClear()
+    createAdminExportJob.mockReset()
+    listAdminExportJobs.mockReset().mockResolvedValue([])
+    cancelAdminExportJob.mockReset()
+    downloadAdminExportJob.mockReset()
   })
 
   afterEach(() => {
@@ -1151,6 +1136,23 @@ describe('admin UsageView manual query', () => {
   })
 
   it('exports with applied filters, not unsaved draft values', async () => {
+    createAdminExportJob.mockReset().mockResolvedValue({
+      id: 703,
+      scope: 'admin',
+      actor_user_id: 1,
+      format: 'xlsx',
+      locale: 'zh',
+      status: 'pending',
+      total_rows: 0,
+      processed_rows: 0,
+      truncated: false,
+      file_name: 'usage.xlsx',
+      content_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      file_size_bytes: 0,
+      created_at: '2026-08-04T00:00:00Z',
+      updated_at: '2026-08-04T00:00:00Z',
+    })
+    listAdminExportJobs.mockReset().mockResolvedValue([])
     const wrapper = await mountView()
     const vm = wrapper.vm as any
     const panel = wrapper.findComponent(UsageFiltersStub)
@@ -1160,19 +1162,17 @@ describe('admin UsageView manual query', () => {
 
     await vm.exportToExcel()
     await flushPromises()
-    expect(exportList).toHaveBeenCalledWith(
+    expect(createAdminExportJob).toHaveBeenCalledWith(
       expect.not.objectContaining({ model: 'draft-only' }),
-      expect.anything(),
     )
 
-    exportList.mockClear()
+    createAdminExportJob.mockClear()
     panel.vm.$emit('query')
     await flushPromises()
     await vm.exportToExcel()
     await flushPromises()
-    expect(exportList).toHaveBeenCalledWith(
+    expect(createAdminExportJob).toHaveBeenCalledWith(
       expect.objectContaining({ model: 'draft-only' }),
-      expect.anything(),
     )
     wrapper.unmount()
   })

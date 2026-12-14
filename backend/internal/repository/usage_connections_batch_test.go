@@ -228,6 +228,9 @@ func (c *connTraceFakeConn) QueryContext(ctx context.Context, query string, name
 	for i, n := range named {
 		args[i] = n.Value
 	}
+	if strings.Contains(strings.ToUpper(query), "INSERT INTO") {
+		c.fake.record(connTraceStmt{Kind: "query", Query: query, Args: args, Tx: c.tx})
+	}
 	c.fake.mu.Lock()
 	queryHook := c.fake.queryHook
 	c.fake.mu.Unlock()
@@ -422,7 +425,7 @@ func TestConnectionTraceBatch_SingleRecordIsOneAsyncCommitTransaction(t *testing
 	require.Equal(t, []driver.Value{
 		rec.TraceID, rec.StartedAt, rec.RequestID, rec.ClientRequestID, rec.UserID, rec.APIKeyID, rec.AccountID, rec.GroupID,
 		rec.Model, rec.Path, rec.ClientIP, rec.UserAgent, rec.Stream, string(detail), rec.Source, rec.Host,
-		"", rec.Method, "", "", rec.UpstreamStatus, rec.NetworkError,
+		"", rec.Method, "", rec.TLSVersion, rec.UpstreamStatus, rec.NetworkError,
 	}, stmts[2].Args)
 }
 
@@ -847,7 +850,7 @@ func TestConnectionTraceBatch_UsageLogWritesStaySynchronous(t *testing.T) {
 
 	stmts := fake.statements()
 	require.Len(t, stmts, 1, "usage logs are a plain statement, no transaction wrapper")
-	require.Equal(t, "exec", stmts[0].Kind)
+	require.Equal(t, "query", stmts[0].Kind)
 	require.NotContains(t, strings.ToLower(stmts[0].Query), "synchronous_commit")
 }
 
@@ -896,7 +899,7 @@ func TestTrafficEventBatch_RunsInAsyncCommitTransaction(t *testing.T) {
 	require.Contains(t, stmts[2].Query, "INSERT INTO user_traffic_events")
 	require.Contains(t, stmts[2].Query, "ON CONFLICT (event_id) DO NOTHING")
 	require.Contains(t, stmts[2].Query, "INSERT INTO user_traffic_hourly")
-	require.Len(t, stmts[2].Args, len(events)*15)
+	require.Len(t, stmts[2].Args, len(events)*16)
 }
 
 func TestTrafficEventBatch_SingleEventUsesTheSamePath(t *testing.T) {

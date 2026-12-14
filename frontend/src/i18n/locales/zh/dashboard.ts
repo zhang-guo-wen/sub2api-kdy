@@ -12,10 +12,9 @@ export default {
     loadFailed: '账户概览暂时加载失败',
     welcomeMessage: '欢迎回来！这是您账户的概览。',
     balance: '余额',
-    subsiteBonus: {
+    bonusWallet: {
       title: '赠金钱包',
       subtitle: '仅限用于标记「仅使用赠金」的分组消费',
-      balance: '当前赠金余额',
       totalRedeemed: '累计兑换入账',
       totalConsumed: '累计消费消耗',
       isolationHint: '赠金余额不可划转、不可提现，也不可用于购买订阅套餐。',
@@ -43,12 +42,9 @@ export default {
     todayRequests: '今日请求',
     todayCost: '今日消费',
     todayTokens: '今日 Token',
-    totalTokens: '近 30 天 Token',
     last30Days: '近 30 天',
-    cacheToday: '今日缓存',
     performance: '性能指标',
     avgResponse: '平均响应',
-    averageTime: '平均时间',
     timeRange: '时间范围',
     granularity: '粒度',
     day: '按天',
@@ -58,7 +54,6 @@ export default {
     platformBreakdown: '按平台拆分',
     platformBreakdownEmpty: '暂无平台用量',
     platformCount: '{count} 个平台',
-    platformOther: '其他',
     platformQuota: {
       title: '配额用量',
       daily: '日',
@@ -82,21 +77,15 @@ export default {
     output: '输出',
     cache: '缓存',
     recentUsage: '最近使用',
-    last7Days: '近 7 天',
     noUsageRecords: '暂无使用记录',
     startUsingApi: '开始使用 API 后，您的使用历史将显示在这里。',
     viewAllUsage: '查看全部',
     quickActions: '快捷操作',
     createApiKey: '创建 API 密钥',
-    generateNewKey: '生成新的 API 密钥',
     batchImageAgent: '批量生图助手',
-    batchImageAgentDesc: '复制给 Agent 的任务说明',
     infiniteCanvas: '无限画布',
-    infiniteCanvasDesc: '侧边栏内直接作图、视频和对话',
     viewUsage: '查看使用记录',
-    checkDetailedLogs: '查看详细的使用日志',
     redeemCode: '兑换码',
-    addBalanceWithCode: '使用兑换码充值',
     adminWorkbench: {
       quickHint: '高频管理与运维入口',
       accountPoolHealthy: '全部正常',
@@ -195,7 +184,6 @@ export default {
     providerCN: '国产模型',
     providerOther: '其他',
     selectGroup: '选择分组',
-    selfOperatedBadge: '专属渠道',
     fundingModeBonusOnly: '仅使用赠金',
     fundingModeBalanceOnly: '仅使用余额',
     smartRouting: '智能路由',
@@ -415,7 +403,6 @@ export default {
     usageDialog: {
       open: '用量明细',
       title: '密钥用量明细',
-      subtitle: '仅统计这把密钥自身的请求与消耗，不展示账号成本或上游信息',
       today: '今日消耗',
       range: '所选范围',
       requests: '请求',
@@ -530,11 +517,13 @@ export default {
       },
       codexModelCatalog: {
         mode: '目录来源',
-        remote: '远程目录（Codex 0.156.0+）',
-        local: '本地文件（旧版客户端）',
+        remote: '远程目录（自动刷新）',
+        local: '本地文件',
         oversized: '完整目录超过远程加载的 1 MiB 限制，已改为本地文件。请下载目录并保存到配置中的路径。',
         title: 'Codex 模型目录',
-        description: 'Codex 会使用配置中的认证信息加载并刷新远程目录。使用本地文件模式时，请在下方获取目录并保存到配置中的路径。',
+        description: '远程目录由支持此功能的 Codex 客户端自动刷新。模型列表取决于当前 API 密钥所属的分组。使用本地文件时，请下载目录并保存到配置中的路径。',
+        clientVersion: '网关生效的 Codex 版本',
+        viewModels: '查看目录中的模型',
         fetch: '获取目录',
         retry: '重试',
         download: '下载目录',
@@ -649,7 +638,7 @@ export default {
     rateLimit7d: '7天限额 (USD)',
     anthropicCacheTtlMode: 'Anthropic 缓存 TTL',
     anthropicCacheTtlModeHint:
-      '仅对该密钥打到 Anthropic 平台上游时生效，同时决定请求里写的缓存 TTL 和计费用的 TTL。强制 1h / 强制 5m = 按所选 TTL 发送并计费；关闭 = 不改写，按上游返回的计费；跟随全局 = 交给账号和全局设置决定。优先级：密钥 > 账号 > 全局。',
+      '仅对 Claude / Anthropic 请求生效，决定缓存 TTL 与对应计费档位。强制 1h / 强制 5m 按所选 TTL 生效；关闭不改写请求；跟随全局按站点默认配置生效。',
     anthropicCacheTtlInherit: '跟随全局设置',
     anthropicCacheTtlOff: '关闭（不注入）',
     anthropicCacheTtl1h: '强制 1 小时缓存',
@@ -733,6 +722,30 @@ export default {
     exportWaiting: '导出已限流，等待继续…',
     exportRateLimited: '导出仍被限流，请缩短日期范围或稍后重试。',
     exportRecordsChanged: '导出期间使用记录发生变化，请重试或选择已结束的日期范围。',
+    exportTasks: {
+      title: '导出任务',
+      menuLabel: '导出任务',
+      asyncNotice: '导出任务在服务端后台异步生成，刷新或离开页面不会中断；生成的文件保留 24 小时。',
+      submittedHint: '导出任务已提交，后台生成中，刷新页面不受影响',
+      completedReady: '导出完成（共 {count} 条），已开始下载',
+      completedTruncated: '导出完成（已截断至上限 {count} 条），已开始下载',
+      emptyTitle: '暂无导出任务',
+      emptyHint: '点击「导出 Excel」或「导出 CSV」后，任务将在此显示进度并支持随时下载。',
+      rowsLabel: '已处理 {count} 条',
+      expiresAt: '有效期至 {time}',
+      truncatedBadge: '已达单次上限',
+      download: '下载',
+      downloadFailed: '下载导出文件失败，请重试',
+      cancelFailed: '取消导出任务失败，请重试',
+      status: {
+        pending: '排队中',
+        running: '生成中',
+        completed: '已完成',
+        failed: '失败',
+        canceled: '已取消',
+        expired: '已过期'
+      }
+    },
     statsBusy: '统计繁忙，稍后自动重试',
     statsBusyGaveUp: '统计仍然繁忙，当前显示的是上一次的数据，请稍后点击刷新',
     model: '模型',
@@ -788,6 +801,7 @@ export default {
     compactionOnly: '仅原生压缩',
     cyber: '安全策略',
     claudeRefusal: 'Claude违规拒答',
+    upstreamZeroOutput: '上游零输出',
     live: 'Live',
     unknown: '未知',
     in: '输入',
@@ -795,6 +809,12 @@ export default {
     cacheHit: '缓存命中',
     cacheCreate: '缓存创建',
     cacheHitRate: '缓存命中率',
+    cacheHitRateBadge: '缓存 {rate}%',
+    legendInput: '输入',
+    legendOutput: '输出',
+    legendCacheCreation: '缓存创建',
+    legendCacheRead: '缓存读取',
+    legendCacheHitRate: '缓存命中率',
     inputTokenPrice: '输入单价',
     outputTokenPrice: '输出单价',
     perMillionTokens: '/ 1M Token',
@@ -863,7 +883,7 @@ export default {
     },
     tabs: { usage: '用量明细', errors: '错误请求', ranking: '用户排行' },
     ranking: {
-      subtitle: '按当前时间范围与筛选统计的脱敏用量排行（已隐藏他人完整账号信息）',
+      subtitle: '按当前时间范围与筛选统计的用量排行',
       selfBadge: '我',
       selfRankSummary: '当前我的排名：第 {rank} 名',
       userCount: '共 {count} 位上榜',
@@ -889,13 +909,13 @@ export default {
       categories: {
         auth: '认证失败', rate_limit: '限流', quota: '余额/订阅',
         invalid_request: '参数错误', service_unavailable: '服务暂时不可用',
-        upstream: '上游错误', internal: '平台错误', other: '其他', cyber: '安全策略',
+        upstream: '模型服务错误', internal: '平台错误', other: '其他', cyber: '安全策略',
         client_disconnected: '用户主动断开',
       },
       detail: {
         title: '错误请求详情',
-        responseBody: '上游响应内容',
-        upstreamStatus: '上游状态码',
+        responseBody: '响应内容',
+        upstreamStatus: '服务状态码',
         loadFailed: '加载详情失败，请稍后重试',
       },
     },
@@ -990,47 +1010,6 @@ export default {
   },
 
   // Channel Status (user-facing read-only view)
-  channelStatus: {
-    title: '渠道状态',
-    description: '查看渠道可用性、延迟和近期状态',
-    searchPlaceholder: '搜索渠道...',
-    allProviders: '全部供应商',
-    loadError: '加载渠道状态失败',
-    detailLoadError: '加载渠道详情失败',
-    detailTitle: '渠道详情',
-    closeDetail: '关闭',
-    windowTab: {
-      '7d': '7 天',
-      '15d': '15 天',
-      '30d': '30 天'
-    },
-    overall: {
-      operational: 'OPERATIONAL',
-      degraded: 'DEGRADED',
-      unavailable: 'UNAVAILABLE'
-    },
-    columns: {
-      name: '名称',
-      provider: '供应商',
-      groupName: '分组',
-      primaryModel: '主模型',
-      availability7d: '7 天可用率',
-      latency: '延迟 (ms)'
-    },
-    detailColumns: {
-      model: '模型',
-      latestStatus: '最新状态',
-      latestLatency: '最新延迟 (ms)',
-      availability7d: '7 天可用率',
-      availability15d: '15 天可用率',
-      availability30d: '30 天可用率',
-      avgLatency7d: '7 天平均延迟 (ms)'
-    },
-    empty: {
-      title: '暂无可显示的渠道',
-      description: '管理员尚未配置可监控的渠道。'
-    }
-  },
 
   // Available Channels (user-facing)
   availableChannels: {
@@ -1044,12 +1023,9 @@ export default {
     public: '公开',
     exclusiveTooltip: '管理员授权给你的专属分组',
     publicTooltip: '对所有用户公开的分组',
-    selfOperated: '专属渠道',
-    selfOperatedTooltip: '由当前站点独立配置的专属渠道分组',
     fundingModeBonusOnly: '仅使用赠金',
     fundingModeBalanceOnly: '仅使用余额',
     fundingModeBonusOnlyTooltip: '仅扣减赠金余额，不扣常规余额',
-    fundingModeBalanceOnlyTooltip: '仅扣减账户常规余额，不扣赠金余额',
     columns: {
       name: '渠道名',
       description: '描述',
@@ -1082,7 +1058,6 @@ export default {
   modelPlaza: {
     title: '模型广场',
     description: '按分组浏览可用模型与价格',
-    loading: '加载中...',
     empty: '暂无可展示的分组',
     loadFailed: '加载模型广场失败',
     noSearchResult: '没有匹配的模型',
@@ -1107,6 +1082,10 @@ export default {
       noModels: '该分组暂未配置模型',
       noPricing: '未配置定价',
       peakNote: '高峰时段 {window} 计费倍率 ×{multiplier}',
+      independentRateItemImage: '生图 ×{multiplier}',
+      independentRateItemVideo: '视频 ×{multiplier}',
+      independentRateItemTool: '工具 ×{multiplier}',
+      independentRateNote: '独立计费倍率：{items}（按固定倍率计费，不随分组或个人倍率变动）',
       longContextDisabledNote: '该分组未启用长上下文阶梯计费，超阈值请求仍按基础档计费，官方阶梯仅供参考'
     },
     table: {
@@ -1329,8 +1308,7 @@ export default {
     subscriptionRefreshFailed: '兑换成功，但订阅状态刷新失败。',
     pleaseEnterCode: '请输入兑换码',
     errors: {
-      REDEEM_CODE_SITE_MISMATCH: '该兑换码不支持在当前站点或账号使用，请确认兑换码来源后重试。',
-      REDEEM_CODE_SUBSITE_MISMATCH: '该兑换码不支持在当前站点或账号使用，请确认兑换码来源后重试。'
+      REDEEM_CODE_SITE_MISMATCH: '该兑换码不支持在当前站点或账号使用，请确认兑换码来源后重试。'
     }
   },
 
@@ -1346,23 +1324,14 @@ export default {
     },
     accountBalance: '账户余额',
     concurrencyLimit: '并发限制',
-    rpmLimit: 'RPM 限制',
-    rpmUnlimited: '不限制',
     memberSince: '注册时间',
-    overviewTitle: '账户总览',
-    overviewDescription: '快速查看账号状态、资料来源与常用设置。',
     basicsTitle: '资料与头像',
     basicsDescription: '维护公开展示信息，并保持头像与昵称风格一致。',
     linkedProfileSources: '资料来源',
     linkedProfileSourcesDescription: '部分头像和昵称可能同步自第三方登录方式。',
-    securityTitle: '安全设置',
-    securityDescription: '密码、双因素认证和通知提醒集中放在右侧。',
     administrator: '管理员',
     user: '用户',
     username: '用户名',
-    email: '邮箱',
-    status: '状态',
-    role: '角色',
     enterUsername: '输入用户名',
     editProfile: '编辑个人资料',
     updateProfile: '更新资料',
@@ -1500,10 +1469,7 @@ export default {
       deviceKeyHint: 'Key 会加密存储，保存后不再显示明文',
       keepKeyHint: '已保存的 Key 不会回显。留空保存仅更新推送开关；填写新 Key 才会替换，清除请使用“清除”按钮。',
       loadFailed: 'Bark 配置读取失败，刷新成功后才能修改。',
-      totpRequired: '修改 Bark 配置后，原设备会先收到一条变更通知；Key 会加密存储，保存后不再显示明文。',
-      configureTotp: '前往个人资料设置 2FA',
       changeVerificationHint: '保存、更换 Key、切换推送或清除配置均需当次 2FA；已有 Key 会先收到变更通知，通知失败时不会修改。',
-      verifyChangeHint: '验证本次 Bark 配置变更。请输入当前账号的 6 位 2FA 验证码；已有 Key 会先收到通知，通过后才保存。',
       configured: '已配置',
       notConfigured: '未配置',
       enabled: '启用推送',
@@ -1511,9 +1477,40 @@ export default {
       clear: '清除',
       saved: '已保存',
       cleared: '已清除',
-      test: '发送测试推送',
-      testSent: '测试推送已发送，请查看手机',
-      testFailed: '测试推送失败，请检查 Key 是否正确',
+    },
+    webhookChannels: {
+      loadFailed: '机器人通知配置读取失败，刷新成功后才能修改。',
+      configured: '已配置',
+      notConfigured: '未配置',
+      webhookUrl: 'Webhook 地址',
+      keepUrlHint: '已保存的 Webhook 地址不会回显。留空保存仅更新通知开关或签名密钥；填写新地址才会替换，清除请点击「清除」。',
+      signingSecret: '签名密钥（可选）',
+      signingSecretPlaceholder: '若飞书机器人开启了签名校验，请填写签名密钥',
+      keepSecretPlaceholder: '已配置，留空保持不变',
+      signingSecretHint: '可选，用于飞书自定义机器人 HMAC-SHA256 签名校验；加密存储且保存后不回显。更换 Webhook 地址且未填写新密钥时会自动清空旧密钥。',
+      clearSecret: '清除已保存的签名密钥',
+      enabled: '启用通知',
+      save: '保存',
+      clear: '清除',
+      test: '发送测试通知',
+      testing: '发送中...',
+      saveBeforeTest: '修改配置后请先保存，再发送测试通知',
+      saved: '通知渠道配置已保存',
+      cleared: '通知渠道配置已清除',
+      testSent: '测试通知已发送，请查看群聊消息',
+      testFailed: '测试通知发送失败，请检查 Webhook 地址和签名密钥',
+      feishu: {
+        title: '飞书机器人通知',
+        description: '通过飞书 / Lark 自定义群机器人接收余额不足、充值到账及分组订阅提醒',
+        urlPlaceholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx',
+        urlHint: '仅支持官方 HTTPS 地址（open.feishu.cn 或 open.larksuite.com），加密存储且保存后不再回显明文。',
+      },
+      wecom: {
+        title: '企业微信机器人通知',
+        description: '通过企业微信群机器人接收余额不足、充值到账及分组订阅提醒',
+        urlPlaceholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxxxxxx',
+        urlHint: '仅支持官方 HTTPS 地址（qyapi.weixin.qq.com），加密存储且保存后不再回显明文。',
+      },
     },
     // 「创建 API Key 时需要验证身份」开关（个人资料 → 安全区）。
     keyVerification: {
@@ -1580,7 +1577,7 @@ export default {
       examplesToggleShow: 'API 接入示例',
       examplesToggleHide: '收起示例',
       examplesTitle: '快速接入示例',
-      examplesHint: '支持 Bearer Token 与 X-API-Key 两种请求头，可直接接入上游渠道管理或自动化脚本。',
+      examplesHint: '支持 Bearer Token 与 X-API-Key 两种请求头，可直接接入第三方工具或自动化脚本。',
       headerModeBearer: 'Bearer 请求头',
       headerModeApiKey: 'X-API-Key 请求头',
       exampleProfileLabel: '查询账户与余额',
@@ -1609,14 +1606,14 @@ export default {
       confirmEnableWritePlainAction: '确认开启',
       confirmDisableWriteAction: '确认收回为只读',
       revealTitle: '请立即复制并保存个人接口密钥',
-      revealWarning: '此密钥仅显示一次，关闭弹窗后无法再次查看。请立即复制到你的服务器或上游渠道配置中。',
+      revealWarning: '此密钥仅显示一次，关闭弹窗后无法再次查看，请立即复制保存。',
       copyKey: '复制密钥',
       copiedKey: '已复制',
       copyFailed: '复制失败，请手动选中复制',
       revealDone: '我已妥善保存',
       revealWaitHint: '请确认已保存密钥后再关闭',
       deleteTitle: '删除个人接口密钥',
-      deleteConfirm: '删除后该个人接口密钥将立即失效，依赖此密钥的服务器或上游渠道管理会立刻收到 401，确定删除吗？',
+      deleteConfirm: '删除后该个人接口密钥将立即失效，依赖此密钥的脚本或服务会立刻收到 401，确定删除吗？',
       confirmDeleteAction: '确认删除',
       createdSuccess: '个人接口密钥已创建',
       regeneratedSuccess: '个人接口密钥已重置，旧密钥已立即失效',
@@ -1693,10 +1690,6 @@ export default {
   },
 
   // Table
-  table: {
-    expandActions: '展开更多操作',
-    collapseActions: '收起操作'
-  },
 
   // Pagination
   pagination: {

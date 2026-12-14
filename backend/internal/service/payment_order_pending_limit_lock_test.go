@@ -9,13 +9,10 @@ import (
 	"testing"
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
-	"github.com/stretchr/testify/require"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/stretchr/testify/require"
 )
 
 func newPaymentOrderPostgresMockService(t *testing.T) (*PaymentService, sqlmock.Sqlmock) {
@@ -25,7 +22,7 @@ func newPaymentOrderPostgresMockService(t *testing.T) (*PaymentService, sqlmock.
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	t.Cleanup(func() { _ = client.Close() })
 
 	return &PaymentService{entClient: client}, mock
@@ -94,11 +91,7 @@ func TestCreateOrderTx_LockAndPendingCheckAllowOrderUnderCap(t *testing.T) {
 func TestCreateOrderInTx_EnforcesPendingLimitInRealTransaction(t *testing.T) {
 	ctx := context.Background()
 	client := newPaymentConfigServiceTestClient(t)
-	user, err := client.User.Create().
-		SetEmail("pending-limit@example.com").
-		SetPasswordHash("hash").
-		SetUsername("pending-limit").
-		Save(ctx)
+	user, err := CreateUserSQL(ctx, client, &User{Email: "pending-limit@example.com", PasswordHash: "hash", Username: "pending-limit"})
 	require.NoError(t, err)
 
 	svc := &PaymentService{entClient: client}
@@ -121,7 +114,7 @@ func TestCreateOrderInTx_EnforcesPendingLimitInRealTransaction(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, infraerrors.Code(err))
 	require.Equal(t, "TOO_MANY_PENDING", infraerrors.Reason(err))
 
-	pending, err := client.PaymentOrder.Query().Count(ctx)
+	pending, err := testCountAllPaymentOrders(ctx, client)
 	require.NoError(t, err)
 	require.Equal(t, 2, pending, "the rejected order must not be inserted")
 }
@@ -131,4 +124,37 @@ func TestPaymentOrderCreateLockKeyIsNamespacedPerUser(t *testing.T) {
 	require.Equal(t, "payment-order-create:7", paymentOrderCreateLockKey(7))
 	// The namespace keeps the key from colliding with locks hashed from bare ids.
 	require.NotEqual(t, "7", paymentOrderCreateLockKey(7))
+}
+
+func TestCreateOrderInTx_LocksUserForShareAndReadsLiveSubsiteID(t *testing.T) {
+	svc, mock := newPaymentOrderPostgresMockService(t)
+	ctx := context.Background()
+
+	// Stale pre-tx user had SubsiteID=nil, but live DB row locked FOR SHARE has subsite_id=99.
+	// Subscription order MUST be rejected cleanly so concurrent migration cannot race.
+	mock.ExpectBegin()
+	expectPaymentOrderCreateUserLock(mock, 7)
+	expectPendingOrderCount(mock, 7, 0)
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT subsite_id FROM users WHERE id = $1 AND deleted_at IS NULL FOR SHARE")).
+		WithArgs(int64(7)).
+		WillReturnRows(sqlmock.NewRows([]string{"subsite_id"}).AddRow(int64(99)))
+	mock.ExpectRollback()
+
+	_, err := svc.createOrderInTx(
+		ctx,
+		CreateOrderRequest{
+			UserID:      7,
+			PaymentType: payment.TypeAlipay,
+			OrderType:   payment.OrderTypeSubscription,
+		},
+		&User{ID: 7, Email: "race@example.com", Username: "race", SubsiteID: nil},
+		nil,
+		&PaymentConfig{MaxPendingOrders: 5, DailyLimit: 0, OrderTimeoutMin: 30},
+		10, 10, 0, 10,
+		nil,
+	)
+	require.Error(t, err)
+	require.Equal(t, http.StatusNotFound, infraerrors.Code(err))
+	require.Equal(t, "PLAN_NOT_AVAILABLE", infraerrors.Reason(err))
+	require.NoError(t, mock.ExpectationsWereMet())
 }

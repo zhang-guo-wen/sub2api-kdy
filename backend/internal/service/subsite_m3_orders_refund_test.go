@@ -7,24 +7,20 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"math"
-	"strconv"
-	"strings"
-	"sync"
-	"testing"
-	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
-	"github.com/Wei-Shaw/sub2api/ent/paymentauditlog"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
 )
 
 type m3ClawbackRecord struct {
@@ -118,20 +114,18 @@ func (r *m3OrdersSubsiteRepo) GetSubsitePaymentOrderByID(ctx context.Context, su
 	if subsiteID <= 0 || ownerUserID <= 0 || orderID <= 0 || r.entClient == nil {
 		return nil, ErrSubsiteOrderNotFound
 	}
-	o, err := r.entClient.PaymentOrder.Get(ctx, orderID)
+	o, err := GetPaymentOrderByID(ctx, r.entClient, orderID)
 	if err != nil {
 		return nil, ErrSubsiteOrderNotFound
 	}
-	u, err := r.entClient.User.Get(ctx, o.UserID)
+	u, err := GetUserByIDSQL(ctx, r.entClient, o.UserID)
 	if err != nil {
 		return nil, ErrSubsiteOrderNotFound
 	}
 	if o.SubsiteID == nil || *o.SubsiteID != subsiteID || u.SubsiteID == nil || *u.SubsiteID != subsiteID || u.Role == RoleAdmin || o.UserID == ownerUserID {
 		return nil, ErrSubsiteOrderNotFound
 	}
-	logs, _ := r.entClient.PaymentAuditLog.Query().
-		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(orderID, 10))).
-		All(ctx)
+	logs, _ := testListPaymentAuditLogs(ctx, r.entClient, orderID)
 	meta := BuildOrderRefundMetaFromAuditLogs(o, logs)
 	bal := u.Balance
 	r.mu.Lock()
@@ -233,7 +227,7 @@ func (r *m3OrdersSubsiteRepo) ownerNetFundedLocked(userID int64) decimal.Decimal
 }
 
 func (r *m3OrdersSubsiteRepo) GetSubsiteUserClawbackPreview(ctx context.Context, subsiteID, ownerUserID, userID int64) (*SubsiteUserClawbackPreview, error) {
-	u, err := r.entClient.User.Get(ctx, userID)
+	u, err := GetUserByIDSQL(ctx, r.entClient, userID)
 	if err != nil || u.SubsiteID == nil || *u.SubsiteID != subsiteID || u.Role == RoleAdmin || u.ID == ownerUserID {
 		return nil, ErrSubsiteUserNotMember
 	}
@@ -276,7 +270,7 @@ func (r *m3OrdersSubsiteRepo) ClawbackUserBonusAtomic(ctx context.Context, input
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	u, err := r.entClient.User.Get(ctx, input.TargetUserID)
+	u, err := GetUserByIDSQL(ctx, r.entClient, input.TargetUserID)
 	if err != nil || u.SubsiteID == nil || *u.SubsiteID != input.SubsiteID || u.Role == RoleAdmin || u.ID == input.OwnerUserID {
 		return nil, ErrSubsiteUserNotMember
 	}
@@ -343,7 +337,7 @@ func (r *m3OrdersSubsiteRepo) ClawbackUserBalanceAtomic(ctx context.Context, inp
 		if rec.Channel != "balance" || rec.UserID != input.TargetUserID || rec.ZeroOut || !rec.RequestedAmount.Equal(reqAmt) || rec.Reason != input.Reason {
 			return nil, infraerrors.Conflict("CLAWBACK_IDEMPOTENCY_CONFLICT", "idempotency_key already used with different clawback parameters")
 		}
-		u, err := r.entClient.User.Get(ctx, input.TargetUserID)
+		u, err := GetUserByIDSQL(ctx, r.entClient, input.TargetUserID)
 		if err != nil {
 			return nil, err
 		}
@@ -376,7 +370,7 @@ func (r *m3OrdersSubsiteRepo) ClawbackUserBalanceAtomic(ctx context.Context, inp
 		}, nil
 	}
 
-	u, err := r.entClient.User.Get(ctx, input.TargetUserID)
+	u, err := GetUserByIDSQL(ctx, r.entClient, input.TargetUserID)
 	if err != nil || u.SubsiteID == nil || *u.SubsiteID != input.SubsiteID || u.Role == RoleAdmin || u.ID == input.OwnerUserID {
 		return nil, ErrSubsiteUserNotMember
 	}
@@ -405,11 +399,11 @@ func (r *m3OrdersSubsiteRepo) ClawbackUserBalanceAtomic(ctx context.Context, inp
 	ownerRefF, _ := ownerRefunded.Float64()
 	debtOffF, _ := debtOffset.Float64()
 
-	if _, err := r.entClient.User.UpdateOneID(input.TargetUserID).AddBalance(-dedF).Save(ctx); err != nil {
+	if _, err := AddUserBalanceSQL(ctx, r.entClient, input.TargetUserID, -dedF, false); err != nil {
 		return nil, err
 	}
 	if ownerRefF > 0 {
-		if _, err := r.entClient.User.UpdateOneID(input.OwnerUserID).AddBalance(ownerRefF).Save(ctx); err != nil {
+		if _, err := AddUserBalanceSQL(ctx, r.entClient, input.OwnerUserID, ownerRefF, false); err != nil {
 			return nil, err
 		}
 	}
@@ -455,7 +449,7 @@ type m3AvailableBalanceUserRepo struct {
 }
 
 func (r *m3AvailableBalanceUserRepo) GetByID(ctx context.Context, id int64) (*User, error) {
-	stored, err := r.clientFor(ctx).User.Get(ctx, id)
+	stored, err := GetUserByIDSQL(ctx, r.clientFor(ctx), id)
 	if err != nil {
 		return nil, err
 	}
@@ -475,7 +469,7 @@ func (r *m3AvailableBalanceUserRepo) DeductAvailableBalance(ctx context.Context,
 	if tx := dbent.TxFromContext(ctx); tx != nil {
 		c = tx.Client()
 	}
-	u, err := c.User.Get(ctx, id)
+	u, err := GetUserByIDSQL(ctx, c, id)
 	if err != nil {
 		return 0, err
 	}
@@ -484,7 +478,7 @@ func (r *m3AvailableBalanceUserRepo) DeductAvailableBalance(ctx context.Context,
 	if deducted <= 0 {
 		return 0, nil
 	}
-	if _, err := c.User.UpdateOneID(id).AddBalance(-deducted).Save(ctx); err != nil {
+	if _, err := AddUserBalanceSQL(ctx, c, id, -deducted, false); err != nil {
 		return 0, err
 	}
 	return deducted, nil
@@ -497,9 +491,9 @@ type m3OrderRefundHarness struct {
 	authInvalidator *fakeAuthCacheInvalidator
 	billingCache    *liveBalanceAdjustmentCacheStub
 	subsite         *Subsite
-	owner           *dbent.User
-	customer        *dbent.User
-	inst            *dbent.PaymentProviderInstance
+	owner           *User
+	customer        *User
+	inst            *PaymentProviderInstance
 	consoleSvc      *SubsiteConsoleService
 	paymentSvc      *PaymentService
 }
@@ -517,40 +511,27 @@ func newM3OrderRefundHarness(t *testing.T, initialCustomerBalance float64, subsi
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	_, err = sqlDB.Exec("PRAGMA foreign_keys = ON")
 	require.NoError(t, err)
-	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(entsql.OpenDB(dialect.SQLite, sqlDB))))
+	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(dbent.OpenDB(dbent.DialectSQLite, sqlDB))))
 	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, EnsurePaymentSQLiteTables(ctx, sqlDB))
 	_, err = client.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_audit_logs_order_action_uniq ON payment_audit_logs(order_id, action)")
 	require.NoError(t, err)
 
 	subID := int64(10)
-	owner, err := client.User.Create().
-		SetEmail("owner10@sub.test").
-		SetPasswordHash("hash").
-		SetUsername("owner10").
-		SetRole(RoleUser).
-		SetSubsiteID(subID).
-		SetBalance(200).
-		Save(ctx)
+	owner, err := CreateUserSQL(ctx, client, &User{Email: "owner10@sub.test", PasswordHash: "hash", Username: "owner10", Role: RoleUser, SubsiteID: UserPtr[int64](subID), Balance: 200})
 	require.NoError(t, err)
 
-	customer, err := client.User.Create().
-		SetEmail("cust10@sub.test").
-		SetPasswordHash("hash").
-		SetUsername("cust10").
-		SetRole(RoleUser).
-		SetSubsiteID(subID).
-		SetBalance(initialCustomerBalance).
-		Save(ctx)
+	customer, err := CreateUserSQL(ctx, client, &User{Email: "cust10@sub.test", PasswordHash: "hash", Username: "cust10", Role: RoleUser, SubsiteID: UserPtr[int64](subID), Balance: initialCustomerBalance})
 	require.NoError(t, err)
 
-	inst, err := client.PaymentProviderInstance.Create().
-		SetProviderKey(payment.TypeStripe).
-		SetName("stripe-m3-test").
-		SetConfig("{}").
-		SetSupportedTypes("stripe").
-		SetEnabled(true).
-		SetRefundEnabled(true).
-		Save(ctx)
+	inst, err := CreatePaymentProviderInstance(ctx, client, &PaymentProviderInstance{
+		ProviderKey:    payment.TypeStripe,
+		Name:           "stripe-m3-test",
+		Config:         "{}",
+		SupportedTypes: "stripe",
+		Enabled:        true,
+		RefundEnabled:  true,
+	})
 	require.NoError(t, err)
 
 	subRepo := newM3OrdersSubsiteRepo(client)
@@ -604,32 +585,31 @@ func newM3OrderRefundHarness(t *testing.T, initialCustomerBalance float64, subsi
 	}
 }
 
-func (h *m3OrderRefundHarness) createBalanceOrder(t *testing.T, user *dbent.User, subsiteID *int64, outTradeNo string, amount float64) *dbent.PaymentOrder {
+func (h *m3OrderRefundHarness) createBalanceOrder(t *testing.T, user *User, subsiteID *int64, outTradeNo string, amount float64) *PaymentOrder {
 	t.Helper()
-	b := h.client.PaymentOrder.Create().
-		SetUserID(user.ID).
-		SetUserEmail(user.Email).
-		SetUserName(user.Username).
-		SetAmount(amount).
-		SetPayAmount(amount).
-		SetFeeRate(0).
-		SetRechargeCode("RC-" + outTradeNo).
-		SetOutTradeNo(outTradeNo).
-		SetPaymentType(payment.TypeStripe).
-		SetPaymentTradeNo("pi_secret_" + outTradeNo).
-		SetOrderType(payment.OrderTypeBalance).
-		SetStatus(OrderStatusCompleted).
-		SetExpiresAt(time.Now().Add(time.Hour)).
-		SetPaidAt(time.Now()).
-		SetCompletedAt(time.Now()).
-		SetClientIP("10.0.0.55").
-		SetSrcHost("sub10.example.com").
-		SetProviderInstanceID(strconv.FormatInt(h.inst.ID, 10)).
-		SetProviderKey(payment.TypeStripe)
-	if subsiteID != nil {
-		b = b.SetSubsiteID(*subsiteID)
-	}
-	order, err := b.Save(context.Background())
+	now := time.Now()
+	order, err := CreatePaymentOrder(context.Background(), h.client, &PaymentOrder{
+		UserID:             user.ID,
+		UserEmail:          user.Email,
+		UserName:           user.Username,
+		Amount:             amount,
+		PayAmount:          amount,
+		FeeRate:            0,
+		RechargeCode:       "RC-" + outTradeNo,
+		OutTradeNo:         outTradeNo,
+		PaymentType:        payment.TypeStripe,
+		PaymentTradeNo:     "pi_secret_" + outTradeNo,
+		OrderType:          payment.OrderTypeBalance,
+		Status:             OrderStatusCompleted,
+		ExpiresAt:          now.Add(time.Hour),
+		PaidAt:             testPtr(now),
+		CompletedAt:        testPtr(now),
+		ClientIP:           "10.0.0.55",
+		SrcHost:            "sub10.example.com",
+		ProviderInstanceID: testPtr(strconv.FormatInt(h.inst.ID, 10)),
+		ProviderKey:        testPtr(payment.TypeStripe),
+		SubsiteID:          subsiteID,
+	})
 	require.NoError(t, err)
 	return order
 }
@@ -639,33 +619,13 @@ func TestSubsiteM3_ChannelC_RefundRequestTenantIsolationAndValidation(t *testing
 	h := newM3OrderRefundHarness(t, 100, SubsiteStatusActive)
 
 	otherSubID := int64(99)
-	otherUser, err := h.client.User.Create().
-		SetEmail("other@sub99.test").
-		SetPasswordHash("hash").
-		SetUsername("other99").
-		SetRole(RoleUser).
-		SetSubsiteID(otherSubID).
-		SetBalance(100).
-		Save(ctx)
+	otherUser, err := CreateUserSQL(ctx, h.client, &User{Email: "other@sub99.test", PasswordHash: "hash", Username: "other99", Role: RoleUser, SubsiteID: UserPtr[int64](otherSubID), Balance: 100})
 	require.NoError(t, err)
 
-	mainUser, err := h.client.User.Create().
-		SetEmail("main@main.test").
-		SetPasswordHash("hash").
-		SetUsername("mainuser").
-		SetRole(RoleUser).
-		SetBalance(100).
-		Save(ctx)
+	mainUser, err := CreateUserSQL(ctx, h.client, &User{Email: "main@main.test", PasswordHash: "hash", Username: "mainuser", Role: RoleUser, Balance: 100})
 	require.NoError(t, err)
 
-	adminUser, err := h.client.User.Create().
-		SetEmail("admin@sub10.test").
-		SetPasswordHash("hash").
-		SetUsername("admin10").
-		SetRole(RoleAdmin).
-		SetSubsiteID(h.subsite.ID).
-		SetBalance(100).
-		Save(ctx)
+	adminUser, err := CreateUserSQL(ctx, h.client, &User{Email: "admin@sub10.test", PasswordHash: "hash", Username: "admin10", Role: RoleAdmin, SubsiteID: UserPtr[int64](h.subsite.ID), Balance: 100})
 	require.NoError(t, err)
 
 	foreignOrder := h.createBalanceOrder(t, otherUser, &otherSubID, "sub2_foreign_99", 50)
@@ -749,21 +709,21 @@ func TestSubsiteM3_ChannelC_RefundRequestTenantIsolationAndValidation(t *testing
 
 	// 4. Order detail & audit log redaction strips provider/trade/admin/error secrets
 	baseTime := time.Now().UTC()
-	_, err = h.client.PaymentAuditLog.Create().
-		SetOrderID(strconv.FormatInt(ownedOrder.ID, 10)).
-		SetAction("ORDER_PAID").
-		SetOperator(payment.TypeAlipay).
-		SetDetail(`{"tradeNo":"2026secretTradeNo","paidAmount":50,"expectedProvider":"alipay","rechargeCode":"RC-SECRET"}`).
-		SetCreatedAt(baseTime.Add(-time.Minute)).
-		Save(ctx)
+	_, err = CreatePaymentAuditLog(ctx, h.client, &PaymentAuditLog{
+		OrderID:   strconv.FormatInt(ownedOrder.ID, 10),
+		Action:    "ORDER_PAID",
+		Operator:  payment.TypeAlipay,
+		Detail:    `{"tradeNo":"2026secretTradeNo","paidAmount":50,"expectedProvider":"alipay","rechargeCode":"RC-SECRET"}`,
+		CreatedAt: baseTime.Add(-time.Minute),
+	})
 	require.NoError(t, err)
-	_, err = h.client.PaymentAuditLog.Create().
-		SetOrderID(strconv.FormatInt(ownedOrder.ID, 10)).
-		SetAction("REFUND_REJECTED").
-		SetOperator("admin").
-		SetDetail(`{"adminId":888,"reason":"nope","error":"raw gateway err","refundAmount":25}`).
-		SetCreatedAt(baseTime).
-		Save(ctx)
+	_, err = CreatePaymentAuditLog(ctx, h.client, &PaymentAuditLog{
+		OrderID:   strconv.FormatInt(ownedOrder.ID, 10),
+		Action:    "REFUND_REJECTED",
+		Operator:  "admin",
+		Detail:    `{"adminId":888,"reason":"nope","error":"raw gateway err","refundAmount":25}`,
+		CreatedAt: baseTime,
+	})
 	require.NoError(t, err)
 
 	detail, err := h.consoleSvc.GetOwnerPaymentOrderDetail(ctx, h.subsite, ownedOrder.ID)
@@ -778,10 +738,11 @@ func TestSubsiteM3_ChannelC_RefundRequestTenantIsolationAndValidation(t *testing
 	}
 
 	// 5. Raw provider/SQL failed_reason is redacted to a standardized safe message for subsite owners (CWE-200).
-	_, err = h.client.PaymentOrder.UpdateOneID(ownedOrder.ID).
-		SetStatus(OrderStatusRefundFailed).
-		SetFailedReason("pq: relation payment_orders error; stripe merchant acct_secret_12345 failed on 10.254.0.1:5432").
-		Save(ctx)
+	_, err = h.client.ExecContext(ctx, `UPDATE payment_orders SET status = $1, failed_reason = $2 WHERE id = $3`,
+		OrderStatusRefundFailed,
+		"pq: relation payment_orders error; stripe merchant acct_secret_12345 failed on 10.254.0.1:5432",
+		ownedOrder.ID,
+	)
 	require.NoError(t, err)
 	failedDetail, err := h.consoleSvc.GetOwnerPaymentOrderDetail(ctx, h.subsite, ownedOrder.ID)
 	require.NoError(t, err)
@@ -1018,7 +979,7 @@ func TestSubsiteM3_ChannelB_BalanceClawbackPreviewDebtLiveCacheAndRace(t *testin
 	ctx := context.Background()
 	h := newM3OrderRefundHarness(t, 50, SubsiteStatusActive)
 	// Customer has frozen_balance=20 (must NOT be subtracted!), unsettled=10 -> available=40.
-	_, err := h.client.User.UpdateOneID(h.customer.ID).SetFrozenBalance(20).Save(ctx)
+	_, err := h.client.ExecContext(ctx, `UPDATE users SET frozen_balance = $1, updated_at = $2 WHERE id = $3`, 20, time.Now().UTC(), h.customer.ID)
 	require.NoError(t, err)
 
 	h.subRepo.bonusByUser[h.customer.ID] = decimal.NewFromInt(12)
@@ -1068,10 +1029,10 @@ func TestSubsiteM3_ChannelB_BalanceClawbackPreviewDebtLiveCacheAndRace(t *testin
 	require.InDelta(t, 20.0, res1.MaxDeductibleRemaining, 1e-9)
 
 	// Verify DB balances, monotonic billing cache lowering + owner invalidation, auth invalidation, audit log.
-	custAfter, err := h.client.User.Get(ctx, h.customer.ID)
+	custAfter, err := GetUserByIDSQL(ctx, h.client, h.customer.ID)
 	require.NoError(t, err)
 	require.InDelta(t, 35.0, custAfter.Balance, 1e-9)
-	ownerAfter, err := h.client.User.Get(ctx, h.owner.ID)
+	ownerAfter, err := GetUserByIDSQL(ctx, h.client, h.owner.ID)
 	require.NoError(t, err)
 	require.InDelta(t, 210.0, ownerAfter.Balance, 1e-9)
 
@@ -1184,7 +1145,7 @@ func TestSubsiteM3_ChannelB_BalanceClawbackPreviewDebtLiveCacheAndRace(t *testin
 	// Scenario 6 (replay 48h later after +$100 top-up): DB balance is $130 (spendable $120) and cache
 	// is $120 -> replaying old idempotency key computes current TargetSpendableBalance=$120 and NEVER
 	// lowers $120 back to $20 or double-deducts!
-	_, err = h.client.User.UpdateOneID(h.customer.ID).AddBalance(100).Save(ctx)
+	_, err = AddUserBalanceSQL(ctx, h.client, h.customer.ID, 100, false)
 	require.NoError(t, err)
 	require.NoError(t, h.billingCache.SetUserBalance(ctx, h.customer.ID, 120.0))
 	topupReplay, err := h.consoleSvc.ClawbackUserBalance(ctx, h.subsite, h.owner.ID, h.customer.ID, SubsiteBalanceClawbackInput{
@@ -1200,7 +1161,7 @@ func TestSubsiteM3_ChannelB_BalanceClawbackPreviewDebtLiveCacheAndRace(t *testin
 	require.InDelta(t, 120.0, cachedBal, 1e-9, "replay after top-up must never clobber new balance or double-deduct")
 
 	// Restore customer balance back to 30 before concurrent race below.
-	_, err = h.client.User.UpdateOneID(h.customer.ID).AddBalance(-100).Save(ctx)
+	_, err = AddUserBalanceSQL(ctx, h.client, h.customer.ID, -100, false)
 	require.NoError(t, err)
 
 	// With BalanceMergeSettlementEnabled=false, replay invalidates both target and owner caches safely.
@@ -1266,7 +1227,7 @@ func TestSubsiteM3_ChannelB_BalanceClawbackPreviewDebtLiveCacheAndRace(t *testin
 
 func TestSubsiteM3_SanitizePaymentAuditOperatorAndDetails(t *testing.T) {
 	now := time.Now().UTC()
-	logs := []*dbent.PaymentAuditLog{
+	logs := []*PaymentAuditLog{
 		{ID: 1, Action: "ORDER_CREATED", Operator: "user:42", Detail: `{"paymentAmount":50,"creditedAmount":50,"paymentType":"alipay","orderType":"balance"}`, CreatedAt: now},
 		{ID: 2, Action: "ORDER_PAID", Operator: "easypay", Detail: `{"tradeNo":"secret-trade","paidAmount":50}`, CreatedAt: now},
 		{ID: 3, Action: "REFUND_REJECTED", Operator: "admin", Detail: `{"adminId":99,"reason":"nope","error":"raw provider err","refundAmount":25}`, CreatedAt: now},

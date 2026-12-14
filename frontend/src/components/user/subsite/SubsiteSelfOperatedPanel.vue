@@ -54,15 +54,39 @@
               {{ t('subsiteAdmin.selfOperated.groups.description') }}
             </p>
           </div>
-          <UButton
-            color="primary"
-            icon="i-lucide-plus"
-            class="w-full shrink-0 justify-center sm:w-auto"
-            :disabled="readOnly"
-            :label="t('subsiteAdmin.selfOperated.groups.createButton')"
-            data-testid="open-create-self-operated-group-btn"
-            @click="openCreateGroupDialog"
-          />
+          <div class="flex flex-wrap items-center gap-2 sm:shrink-0">
+            <UButton
+              color="neutral"
+              variant="outline"
+              icon="i-lucide-refresh-cw"
+              square
+              :loading="groupsLoading"
+              :disabled="groupsLoading"
+              :title="t('common.refresh')"
+              :aria-label="t('common.refresh')"
+              data-testid="refresh-self-operated-groups-btn"
+              @click="() => loadGroups()"
+            />
+            <UButton
+              color="neutral"
+              variant="outline"
+              icon="i-lucide-arrow-up-down"
+              class="shrink-0 justify-center"
+              :disabled="readOnly"
+              :label="t('subsiteAdmin.pricing.sortOrder.button')"
+              data-testid="open-self-operated-group-sort-btn"
+              @click="openSortModal"
+            />
+            <UButton
+              color="primary"
+              icon="i-lucide-plus"
+              class="flex-1 justify-center sm:flex-none sm:shrink-0"
+              :disabled="readOnly"
+              :label="t('subsiteAdmin.selfOperated.groups.createButton')"
+              data-testid="open-create-self-operated-group-btn"
+              @click="openCreateGroupDialog"
+            />
+          </div>
         </div>
 
         <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center">
@@ -247,6 +271,41 @@
             </div>
           </template>
 
+          <template #cell-concurrency="{ row }">
+            <div
+              class="flex items-center gap-1.5 whitespace-nowrap"
+              :data-testid="`self-operated-group-concurrency-${row.id}`"
+            >
+              <template v-if="typeof row.current_concurrency === 'number'">
+                <UBadge
+                  :color="row.current_concurrency > 0 ? 'primary' : 'neutral'"
+                  variant="subtle"
+                  size="sm"
+                  class="gap-1.5 font-mono tabular-nums"
+                  :title="t('subsiteAdmin.selfOperated.groups.concurrencyCapacityHint', {
+                    current: row.current_concurrency,
+                    max: row.max_concurrency ?? 0,
+                  })"
+                >
+                  <span
+                    class="size-1.5 shrink-0 rounded-full"
+                    :class="row.current_concurrency > 0 ? 'bg-primary animate-pulse motion-reduce:animate-none' : 'bg-muted/60'"
+                    aria-hidden="true"
+                  />
+                  <span>{{ row.current_concurrency }}</span>
+                  <span v-if="typeof row.max_concurrency === 'number' && row.max_concurrency > 0" class="text-muted">
+                    / {{ row.max_concurrency }}
+                  </span>
+                </UBadge>
+              </template>
+              <span
+                v-else
+                class="text-xs text-dimmed"
+                :title="t('subsiteAdmin.selfOperated.groups.concurrencyUnavailable')"
+              >--</span>
+            </div>
+          </template>
+
           <template #cell-status="{ row }">
             <div class="flex items-center gap-2">
               <USwitch
@@ -273,6 +332,17 @@
                 :label="t('subsiteAdmin.selfOperated.groups.bindAccountsButton')"
                 :data-testid="`bind-self-operated-group-accounts-${row.id}`"
                 @click="openBindAccountsDialog(row)"
+              />
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="outline"
+                icon="i-lucide-list-ordered"
+                :disabled="readOnly || (row.account_count ?? 0) === 0"
+                :title="t('subsiteAdmin.selfOperated.groups.autoPriorityHint')"
+                :label="t('subsiteAdmin.selfOperated.groups.autoPriorityButton')"
+                :data-testid="`auto-priority-self-operated-group-${row.id}`"
+                @click="openAutoPriorityDialog(row)"
               />
               <AdminRowAction
                 :label="t('subsiteAdmin.selfOperated.groups.duplicate')"
@@ -403,9 +473,9 @@
       <form id="self-operated-group-form" class="space-y-4" @submit.prevent="handleSaveGroup">
         <UFormField :label="t('subsiteAdmin.selfOperated.groups.nameLabel')" required>
           <UInput
-            v-model.trim="groupForm.name"
+            v-model="groupForm.name"
             class="w-full"
-            maxlength="80"
+            maxlength="100"
             :placeholder="t('subsiteAdmin.selfOperated.groups.namePlaceholder')"
             data-testid="self-operated-group-name-input"
           />
@@ -422,32 +492,51 @@
           </UFormField>
           <UFormField :label="t('subsiteAdmin.selfOperated.groups.rateLabel')" required>
             <UInput
-              v-model.number="groupForm.rate_multiplier"
-              type="number"
-              min="0.01"
-              step="any"
+              v-model="groupForm.rate_multiplier_input"
+              type="text"
+              inputmode="decimal"
               class="w-full"
               :placeholder="t('subsiteAdmin.selfOperated.groups.ratePlaceholder')"
               data-testid="self-operated-group-rate-input"
             />
+            <p v-if="groupRateError" class="mt-1.5 text-xs text-error" data-testid="self-operated-group-rate-error">
+              {{ groupRateError }}
+            </p>
           </UFormField>
         </div>
 
-        <UFormField :label="t('subsiteAdmin.selfOperated.groups.fundingModeLabel')" required>
-          <Select
-            v-model="groupForm.self_operated_funding_mode"
-            :options="fundingModeSelectOptions"
-            :searchable="false"
-            data-testid="self-operated-group-mode-select"
-          />
-          <p class="mt-1.5 text-xs text-muted">
-            {{
-              groupForm.self_operated_funding_mode === 'bonus_only'
-                ? t('subsiteAdmin.selfOperated.groups.fundingModeHints.bonus_only')
-                : t('subsiteAdmin.selfOperated.groups.fundingModeHints.balance_only')
-            }}
-          </p>
-        </UFormField>
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <UFormField :label="t('subsiteAdmin.selfOperated.groups.fundingModeLabel')" required>
+            <Select
+              v-model="groupForm.self_operated_funding_mode"
+              :options="fundingModeSelectOptions"
+              :searchable="false"
+              data-testid="self-operated-group-mode-select"
+            />
+            <p class="mt-1.5 text-xs text-muted">
+              {{
+                groupForm.self_operated_funding_mode === 'bonus_only'
+                  ? t('subsiteAdmin.selfOperated.groups.fundingModeHints.bonus_only')
+                  : t('subsiteAdmin.selfOperated.groups.fundingModeHints.balance_only')
+              }}
+            </p>
+          </UFormField>
+          <UFormField
+            :label="t('subsiteAdmin.pricing.sortOrder.fieldLabel')"
+            :description="t('subsiteAdmin.pricing.sortOrder.fieldHint')"
+          >
+            <UInput
+              v-model="groupForm.sort_order_input"
+              type="number"
+              min="0"
+              max="1000000"
+              step="1"
+              class="w-full"
+              placeholder="0"
+              data-testid="self-operated-group-sort-order-input"
+            />
+          </UFormField>
+        </div>
 
         <UFormField :label="t('subsiteAdmin.selfOperated.groups.descriptionLabel')">
           <UTextarea
@@ -472,6 +561,24 @@
           </UFormField>
         </div>
 
+        <div class="rounded-xl border border-default bg-muted/20 px-3.5 py-2.5">
+          <UCheckbox
+            v-model="groupForm.long_context_pricing_enabled"
+            data-testid="self-operated-group-long-context-checkbox"
+          >
+            <template #label>
+              <span>
+                <span class="block text-sm font-medium text-default">
+                  {{ t('subsiteAdmin.selfOperated.groups.longContextPricingLabel') }}
+                </span>
+                <span class="block text-xs text-muted">
+                  {{ t('subsiteAdmin.selfOperated.groups.longContextPricingHint') }}
+                </span>
+              </span>
+            </template>
+          </UCheckbox>
+        </div>
+
         <SubsiteGroupMediaPricingSection
           v-model="groupForm.media_pricing"
           :platform="groupForm.platform"
@@ -480,10 +587,18 @@
         <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-default bg-muted/20 px-3.5 py-2.5">
           <div class="min-w-0 flex-1 space-y-0.5">
             <p class="text-xs font-medium text-highlighted">
-              {{ t('subsiteAdmin.selfOperated.groups.timePricingHintTitle') }}
+              {{
+                isDomesticChannelPlatform(groupForm.platform)
+                  ? t('subsiteAdmin.selfOperated.groups.domesticPricingHintTitle')
+                  : t('subsiteAdmin.selfOperated.groups.timePricingHintTitle')
+              }}
             </p>
             <p class="text-xs text-muted">
-              {{ t('subsiteAdmin.selfOperated.groups.timePricingHintDesc') }}
+              {{
+                isDomesticChannelPlatform(groupForm.platform)
+                  ? t('subsiteAdmin.selfOperated.groups.domesticPricingHintDesc')
+                  : t('subsiteAdmin.selfOperated.groups.timePricingHintDesc')
+              }}
             </p>
           </div>
           <UButton
@@ -505,6 +620,7 @@
             form="self-operated-group-form"
             color="primary"
             :loading="savingGroup"
+            :disabled="savingGroup || Boolean(groupRateError)"
             :label="t('common.save')"
             data-testid="self-operated-group-save-btn"
           />
@@ -661,6 +777,19 @@
       </template>
     </BaseDialog>
 
+    <!-- Auto-Priority Modal -->
+    <GroupAutoPriorityModal
+      v-if="Boolean(autoPriorityGroup)"
+      :show="Boolean(autoPriorityGroup)"
+      :group-id="autoPriorityGroup?.id ?? null"
+      :group-name="autoPriorityGroup?.name"
+      :preview-fn="subsiteAdminAPI.previewSelfOperatedGroupAutoPriority"
+      :apply-fn="subsiteAdminAPI.autoConfigureSelfOperatedGroupPriority"
+      :extract-error="(err, fallback) => extractSubsiteErrorMessage(err, fallback, t)"
+      @close="autoPriorityGroup = null"
+      @applied="handleAutoPriorityApplied"
+    />
+
     <!-- Confirmations -->
     <ConfirmDialog
       :show="Boolean(pendingModeSwitch)"
@@ -696,17 +825,25 @@
       @cancel="pendingBatchConfirm = null"
       @confirm="confirmBatchOperation"
     />
+    <SubsiteGroupSortModal
+      :show="sortModalOpen"
+      :initial-platform="groupsQuery.platform"
+      @close="sortModalOpen = false"
+      @saved="() => loadGroups()"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref } from 'vue'
+import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AdminRowAction from '@/components/admin/page/AdminRowAction.vue'
 import ChannelManagementPanel from '@/components/admin/channel/ChannelManagementPanel.vue'
 import type { ChannelsAdapter } from '@/components/admin/channel/channelAdapter'
+import { isDomesticChannelPlatform } from '@/components/admin/channel/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import GroupAutoPriorityModal from '@/components/common/GroupAutoPriorityModal.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
@@ -720,6 +857,7 @@ import SubsiteBatchBar from './SubsiteBatchBar.vue'
 import SubsiteGroupMediaPricingSection, {
   type SubsiteGroupMediaPricingForm,
 } from './SubsiteGroupMediaPricingSection.vue'
+import SubsiteGroupSortModal from './SubsiteGroupSortModal.vue'
 import SubsiteSelfOperatedAccountsTab from './SubsiteSelfOperatedAccountsTab.vue'
 import type { Column } from '@/components/common/types'
 import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
@@ -776,6 +914,7 @@ const subsiteChannelsAdapter: ChannelsAdapter = {
   getModelDefaultPricing: (model) => subsiteAdminAPI.getSelfOperatedChannelModelPricing(model),
   syncPricingModels: (platform) => subsiteAdminAPI.syncSelfOperatedChannelPricingModels(platform),
   syncUpstreamTimePricing: (req) => subsiteAdminAPI.syncSelfOperatedChannelUpstreamTimePricing(req),
+  getDomesticPricingBatch: (req) => subsiteAdminAPI.getSelfOperatedChannelDomesticPricingBatch(req),
   listGroups: async () => {
     const items = await fetchPaginatedItems(
       (page, pageSize) => subsiteAdminAPI.listSelfOperatedGroups({ page, page_size: pageSize }),
@@ -831,8 +970,12 @@ const groupsQuery = reactive({
 
 let groupsSearchTimer: ReturnType<typeof setTimeout> | null = null
 
-function createEmptyGroupMediaPricing(): SubsiteGroupMediaPricingForm {
+function createEmptyGroupMediaPricing(platform = 'anthropic'): SubsiteGroupMediaPricingForm {
   return {
+    allow_image_generation: platform === 'grok',
+    allow_batch_image_generation: false,
+    image_rate_independent: false,
+    image_rate_multiplier: '1',
     image_price_1k: '',
     image_price_2k: '',
     image_price_4k: '',
@@ -858,6 +1001,13 @@ function groupToMediaPricingForm(group: SubsiteSelfOperatedGroup): SubsiteGroupM
     }
   }
   return {
+    allow_image_generation: Boolean(group.allow_image_generation),
+    allow_batch_image_generation: Boolean(group.allow_batch_image_generation),
+    image_rate_independent: Boolean(group.image_rate_independent),
+    image_rate_multiplier:
+      group.image_rate_multiplier != null && Number.isFinite(Number(group.image_rate_multiplier))
+        ? String(group.image_rate_multiplier)
+        : '1',
     image_price_1k: group.image_price_1k != null ? String(group.image_price_1k) : '',
     image_price_2k: group.image_price_2k != null ? String(group.image_price_2k) : '',
     image_price_4k: group.image_price_4k != null ? String(group.image_price_4k) : '',
@@ -894,25 +1044,73 @@ function serializeGroupVideoModelPrices(
 }
 
 const groupDialogOpen = ref(false)
+const sortModalOpen = ref(false)
 const editingGroup = ref<SubsiteSelfOperatedGroup | null>(null)
 const groupForm = reactive({
   name: '',
   description: '',
   platform: 'anthropic',
-  rate_multiplier: 1,
+  rate_multiplier_input: '1',
+  sort_order_input: '0',
   is_exclusive: false,
   self_operated_funding_mode: 'bonus_only' as SubsiteSelfOperatedFundingMode,
   daily_limit_usd: '',
   weekly_limit_usd: '',
   monthly_limit_usd: '',
+  long_context_pricing_enabled: false,
   media_pricing: createEmptyGroupMediaPricing(),
 })
+
+const parsedGroupRateMultiplier = computed<number | null>(() => {
+  const raw = String(groupForm.rate_multiplier_input ?? '').trim()
+  if (raw === '') return null
+  const val = Number(raw)
+  return Number.isFinite(val) ? val : null
+})
+
+const groupRateError = computed<string>(() => {
+  const val = parsedGroupRateMultiplier.value
+  if (val === null || val < 0.0001 || val > 999999) {
+    return t('subsiteAdmin.selfOperated.groups.invalidInput')
+  }
+  return ''
+})
+
+watch(
+  () => groupForm.platform,
+  (nextPlatform) => {
+    if (!editingGroup.value && nextPlatform === 'grok') {
+      groupForm.media_pricing = {
+        ...groupForm.media_pricing,
+        allow_image_generation: true,
+        allow_batch_image_generation: false,
+      }
+      return
+    }
+    if (nextPlatform !== 'gemini' && groupForm.media_pricing.allow_batch_image_generation) {
+      groupForm.media_pricing = {
+        ...groupForm.media_pricing,
+        allow_batch_image_generation: false,
+      }
+    }
+  },
+)
 
 const pendingModeSwitch = ref<{
   group: SubsiteSelfOperatedGroup
   nextMode: SubsiteSelfOperatedFundingMode
 } | null>(null)
 const pendingDeleteGroup = ref<SubsiteSelfOperatedGroup | null>(null)
+const autoPriorityGroup = ref<SubsiteSelfOperatedGroup | null>(null)
+
+function openAutoPriorityDialog(group: SubsiteSelfOperatedGroup) {
+  if (props.readOnly) return
+  autoPriorityGroup.value = group
+}
+
+async function handleAutoPriorityApplied() {
+  await Promise.all([loadGroups(), accountsTabRef.value?.refresh?.() ?? Promise.resolve()])
+}
 
 const bindingGroup = ref<SubsiteSelfOperatedGroup | null>(null)
 const bindableAccounts = ref<SubsiteSelfOperatedAccount[]>([])
@@ -976,6 +1174,7 @@ const groupColumns = computed<Column[]>(() => [
   { key: 'funding_mode', label: t('subsiteAdmin.selfOperated.groups.columns.fundingMode') },
   { key: 'rate_multiplier', label: t('subsiteAdmin.selfOperated.groups.columns.rate') },
   { key: 'accounts', label: t('subsiteAdmin.selfOperated.groups.columns.accounts') },
+  { key: 'concurrency', label: t('subsiteAdmin.selfOperated.groups.columns.concurrency') },
   { key: 'status', label: t('subsiteAdmin.selfOperated.groups.columns.status') },
   { key: 'actions', label: t('subsiteAdmin.selfOperated.groups.columns.actions'), class: 'text-right' },
 ])
@@ -1180,18 +1379,25 @@ function goToChannelsFromGroupModal() {
   void switchSubtab('channels')
 }
 
+function openSortModal() {
+  if (props.readOnly) return
+  sortModalOpen.value = true
+}
+
 function openCreateGroupDialog() {
   editingGroup.value = null
   groupForm.name = ''
   groupForm.description = ''
   groupForm.platform = 'anthropic'
-  groupForm.rate_multiplier = 1
+  groupForm.rate_multiplier_input = '1'
+  groupForm.sort_order_input = '0'
   groupForm.is_exclusive = false
   groupForm.self_operated_funding_mode = 'bonus_only'
   groupForm.daily_limit_usd = ''
   groupForm.weekly_limit_usd = ''
   groupForm.monthly_limit_usd = ''
-  groupForm.media_pricing = createEmptyGroupMediaPricing()
+  groupForm.long_context_pricing_enabled = false
+  groupForm.media_pricing = createEmptyGroupMediaPricing('anthropic')
   groupDialogOpen.value = true
 }
 
@@ -1200,22 +1406,38 @@ function openEditGroupDialog(group: SubsiteSelfOperatedGroup) {
   groupForm.name = group.name
   groupForm.description = group.description || ''
   groupForm.platform = group.platform
-  groupForm.rate_multiplier = group.rate_multiplier
+  groupForm.rate_multiplier_input = String(group.rate_multiplier)
+  groupForm.sort_order_input = String(group.sort_order ?? 0)
   groupForm.is_exclusive = false
   groupForm.self_operated_funding_mode = group.self_operated_funding_mode || 'bonus_only'
   groupForm.daily_limit_usd = group.daily_limit_usd != null ? String(group.daily_limit_usd) : ''
   groupForm.weekly_limit_usd = group.weekly_limit_usd != null ? String(group.weekly_limit_usd) : ''
   groupForm.monthly_limit_usd = group.monthly_limit_usd != null ? String(group.monthly_limit_usd) : ''
+  groupForm.long_context_pricing_enabled = Boolean(group.long_context_pricing_enabled)
   groupForm.media_pricing = groupToMediaPricingForm(group)
   groupDialogOpen.value = true
 }
 
 async function handleSaveGroup() {
   if (props.readOnly) return
-  if (!groupForm.name.trim() || !groupForm.platform || !Number.isFinite(groupForm.rate_multiplier) || groupForm.rate_multiplier <= 0) {
+  const rateMultiplier = parsedGroupRateMultiplier.value
+  if (!groupForm.name.trim() || !groupForm.platform || rateMultiplier === null || rateMultiplier < 0.0001 || rateMultiplier > 999999) {
     appStore.showError(t('subsiteAdmin.selfOperated.groups.invalidInput'))
     return
   }
+
+  const imgRateRaw = String(groupForm.media_pricing.image_rate_multiplier ?? '').trim()
+  const imgRateVal = imgRateRaw === '' ? 1 : Number(imgRateRaw)
+  if (!Number.isFinite(imgRateVal) || imgRateVal < 0 || imgRateVal > 999999) {
+    appStore.showError(t('subsiteAdmin.selfOperated.groups.invalidInput'))
+    return
+  }
+  const allowImageGeneration = Boolean(groupForm.media_pricing.allow_image_generation)
+  const allowBatchImageGeneration =
+    allowImageGeneration &&
+    groupForm.platform === 'gemini' &&
+    Boolean(groupForm.media_pricing.allow_batch_image_generation)
+  const imageRateIndependent = Boolean(groupForm.media_pricing.image_rate_independent)
 
   const img1k = parseOptionalMediaPrice(groupForm.media_pricing.image_price_1k)
   const img2k = parseOptionalMediaPrice(groupForm.media_pricing.image_price_2k)
@@ -1230,6 +1452,10 @@ async function handleSaveGroup() {
   }
 
   const mediaPayload = {
+    allow_image_generation: allowImageGeneration,
+    allow_batch_image_generation: allowBatchImageGeneration,
+    image_rate_independent: imageRateIndependent,
+    image_rate_multiplier: imgRateVal,
     image_price_1k: img1k.value,
     image_price_2k: img2k.value,
     image_price_4k: img4k.value,
@@ -1239,18 +1465,27 @@ async function handleSaveGroup() {
     video_model_prices: vidModels.value,
   }
 
+  const rawSortStr = String(groupForm.sort_order_input ?? '').trim()
+  const parsedSortOrder = rawSortStr === '' ? 0 : Number(rawSortStr)
+  if (!Number.isInteger(parsedSortOrder) || parsedSortOrder < 0 || parsedSortOrder > 1000000) {
+    appStore.showError(t('subsiteAdmin.pricing.sortOrder.invalidInput'))
+    return
+  }
+
   savingGroup.value = true
   try {
     if (editingGroup.value) {
       await subsiteAdminAPI.updateSelfOperatedGroup(editingGroup.value.id, {
         name: groupForm.name.trim(),
         description: groupForm.description.trim(),
-        rate_multiplier: groupForm.rate_multiplier,
+        rate_multiplier: rateMultiplier,
+        sort_order: parsedSortOrder,
         is_exclusive: groupForm.is_exclusive,
         self_operated_funding_mode: groupForm.self_operated_funding_mode,
         daily_limit_usd: parseOptionalLimit(groupForm.daily_limit_usd),
         weekly_limit_usd: parseOptionalLimit(groupForm.weekly_limit_usd),
         monthly_limit_usd: parseOptionalLimit(groupForm.monthly_limit_usd),
+        long_context_pricing_enabled: Boolean(groupForm.long_context_pricing_enabled),
         ...mediaPayload,
       })
       appStore.showSuccess(t('subsiteAdmin.selfOperated.groups.saveSuccess'))
@@ -1259,12 +1494,14 @@ async function handleSaveGroup() {
         name: groupForm.name.trim(),
         description: groupForm.description.trim(),
         platform: groupForm.platform,
-        rate_multiplier: groupForm.rate_multiplier,
+        rate_multiplier: rateMultiplier,
+        sort_order: parsedSortOrder,
         is_exclusive: groupForm.is_exclusive,
         self_operated_funding_mode: groupForm.self_operated_funding_mode,
         daily_limit_usd: parseOptionalLimit(groupForm.daily_limit_usd),
         weekly_limit_usd: parseOptionalLimit(groupForm.weekly_limit_usd),
         monthly_limit_usd: parseOptionalLimit(groupForm.monthly_limit_usd),
+        long_context_pricing_enabled: Boolean(groupForm.long_context_pricing_enabled),
         ...mediaPayload,
       })
       appStore.showSuccess(t('subsiteAdmin.selfOperated.groups.createSuccess'))

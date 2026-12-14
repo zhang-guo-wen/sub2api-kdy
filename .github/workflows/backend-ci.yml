@@ -100,22 +100,6 @@ jobs:
           SUB2API_TEST_POSTGRES_IMAGE: postgres:15-alpine
         run: go test -race -p 1 -tags=integration ./internal/repository -run '^TestRequestCaptureSQLStore' -count=1
 
-  small-retention-integration:
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.backend == 'true'
-    timeout-minutes: 20
-    env:
-      GOMAXPROCS: '3'
-      GOFLAGS: '-p=1'
-      SUB2API_TEST_POSTGRES_IMAGE: postgres:15-alpine
-    steps:
-      - uses: actions/checkout@v6
-      - uses: ./.github/actions/go-cache
-      - name: Small retention migration, concurrent deduplication and expiry
-        working-directory: backend
-        run: go test -race -tags=integration ./internal/requestcapture -run '^TestSmallRetentionPostgresStore$' -count=1 -v
-
   deepseek-native-replay:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -195,7 +179,7 @@ jobs:
       - uses: ./.github/actions/go-cache
       - name: Verify Go version
         run: |
-          go version | grep -q 'go1.26.11'
+          go version | grep -q 'go1.27.5'
       - name: Unit tests
         working-directory: backend
         run: make test-unit
@@ -210,7 +194,7 @@ jobs:
       - uses: ./.github/actions/go-cache
       - name: Verify Go version
         run: |
-          go version | grep -q 'go1.26.11'
+          go version | grep -q 'go1.27.5'
       - name: Integration tests
         working-directory: backend
         run: make test-integration
@@ -228,14 +212,14 @@ jobs:
         run: python3 .github/ci/warm-go.py --workflow .github/workflows/backend-ci.yml --jobs test-race-a --timeout 1500
       - name: Verify Go version
         run: |
-          go version | grep -q 'go1.26.11'
+          go version | grep -q 'go1.27.5'
       - name: Wallet security concurrency regression
         working-directory: backend
         run: go test -race -p 1 ./internal/cryptopay/... ./internal/notify/... -count=1
       - name: Diagnostic and operator feature concurrency regression
         working-directory: backend
         run: |
-          go test -race -p 1 ./internal/requestcapture ./internal/pkg/requesttiming ./internal/util/transportdiag ./internal/accounttimer ./internal/handler/admin/accounttimerapi ./internal/iprisk ./internal/handler/trafficquery -count=1
+          go test -race -p 1 -tags=unit ./internal/requestcapture ./internal/pkg/requesttiming ./internal/util/transportdiag ./internal/accounttimer ./internal/handler/admin/accounttimerapi ./internal/iprisk ./internal/handler/trafficquery -count=1
           go test -race -p 1 -tags=unit ./internal/server/middleware ./internal/service ./internal/handler/admin -run 'Test(Capture|RequestCapture|ConnectionDiagnostics|Anonymous|.*IPRisk|.*ContentModerationCategor|.*Traffic|.*SchedulableTimer)' -count=1
 
   test-race-b:
@@ -251,17 +235,16 @@ jobs:
         run: python3 .github/ci/warm-go.py --workflow .github/workflows/backend-ci.yml --jobs test-race-b --timeout 1500
       - name: Verify Go version
         run: |
-          go version | grep -q 'go1.26.11'
+          go version | grep -q 'go1.27.5'
       - name: Explicit cache and operations safety regression
         working-directory: backend
         run: |
-          go test -race -p 1 ./internal/mihomo -count=1
           go test -race -p 1 -tags=unit ./internal/service ./internal/handler ./internal/handler/admin ./internal/repository ./cmd/server -run '^Test(GeminiCached|GeminiExplicit|GeminiCache|FixedCharge|AccountOps|ChannelOperations|CredentialGuard|ManagedProxy|ManagedAccount|APIKeyQueue|APIKeySlot|APIKeyAdmission|LiveLease|ProvideCleanup)' -count=1
       - name: Provider and automation regression
         working-directory: backend
         run: |
           go test -race -p 1 ./internal/localreasoning ./internal/serverless ./internal/service/basispoints -count=1
-          go test -race -p 1 -tags=unit ./internal/service ./internal/handler ./internal/handler/admin ./internal/repository -run '^Test(CopilotSDK|Excel|Seedance|MiniMaxH3|VideoProvider|Automation|OpsAutomation|LocalReasoning|APIKeyAuthSnapshot.*Concurrency)' -count=1
+          go test -race -p 1 -tags=unit ./internal/service ./internal/handler ./internal/handler/admin ./internal/repository -run '^Test(CopilotSDK|Excel|Seedance|MiniMaxH3|VideoProvider|Automation|OpsAutomation|APIKeyAuthSnapshot.*Concurrency)' -count=1
       - name: Layered security admission and privacy regression
         working-directory: backend
         run: go test -race -p 1 -tags=unit ./internal/service ./internal/handler ./internal/securityaudit -run '^Test(SecurityPenalty|SecurityAudit.*Constraint|SecurityAuditRejectsUnbound|Penalty|PromptPenalty|RegistrationEmailAlias)' -count=1
@@ -282,7 +265,7 @@ jobs:
         run: python3 .github/ci/warm-go.py --workflow .github/workflows/backend-ci.yml --jobs test-race-c --timeout 1500
       - name: Verify Go version
         run: |
-          go version | grep -q 'go1.26.11'
+          go version | grep -q 'go1.27.5'
       - name: Codex ticket concurrency regression
         working-directory: backend
         run: go test -race -tags=unit ./internal/service -run 'Test.*CodexTicket' -count=1
@@ -324,7 +307,7 @@ jobs:
   # parallel; this job fails unless every one of them passed, or all were
   # skipped because only frontend/docs/markdown files changed.
   test:
-    needs: [changes, test-unit, test-integration, small-retention-integration, test-race-a, test-race-b, test-race-c]
+    needs: [changes, test-unit, test-integration, test-race-a, test-race-b, test-race-c]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -335,7 +318,6 @@ jobs:
           BACKEND: ${{ needs.changes.outputs.backend }}
           R_UNIT: ${{ needs.test-unit.result }}
           R_INTEGRATION: ${{ needs.test-integration.result }}
-          R_SMALL_RETENTION: ${{ needs.small-retention-integration.result }}
           R_RACE_A: ${{ needs.test-race-a.result }}
           R_RACE_B: ${{ needs.test-race-b.result }}
           R_RACE_C: ${{ needs.test-race-c.result }}
@@ -348,7 +330,7 @@ jobs:
           want=success
           [ "$BACKEND" = true ] || want=skipped
           bad=0
-          for pair in unit:"$R_UNIT" integration:"$R_INTEGRATION" small-retention:"$R_SMALL_RETENTION" race-a:"$R_RACE_A" race-b:"$R_RACE_B" race-c:"$R_RACE_C"; do
+          for pair in unit:"$R_UNIT" integration:"$R_INTEGRATION" race-a:"$R_RACE_A" race-b:"$R_RACE_B" race-c:"$R_RACE_C"; do
             if [ "${pair#*:}" != "$want" ]; then
               echo "test-${pair%%:*}: ${pair#*:} (expected $want)"
               bad=1
@@ -528,11 +510,11 @@ jobs:
       - uses: ./.github/actions/go-cache
       - name: Verify Go version
         run: |
-          go version | grep -q 'go1.26.11'
+          go version | grep -q 'go1.27.5'
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
-          version: v2.13
+          version: v2.14.0
           args: --timeout=30m
           skip-save-cache: ${{ github.event_name == 'pull_request' }}
           working-directory: backend

@@ -14,9 +14,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	_ "modernc.org/sqlite"
 )
 
@@ -46,9 +43,10 @@ func newAPIKeyRepoSQLite(t *testing.T) (*apiKeyRepository, *dbent.Client) {
 	_, err = db.Exec("PRAGMA foreign_keys = ON")
 	require.NoError(t, err)
 
-	drv := entsql.OpenDB(dialect.SQLite, db)
+	drv := dbent.OpenDB(dbent.DialectSQLite, db)
 	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
 	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, service.EnsureCoreHubSQLiteTables(context.Background(), db))
 
 	// api_key_hashes 是 326 迁移新增的原生 DDL 表，enttest 只建 schema 里的表，
 	// 这里用 SQLite 兼容的列类型补一份，保证创建/轮换/删除的双写路径可测。
@@ -76,47 +74,80 @@ func newAPIKeyRepoSQLite(t *testing.T) (*apiKeyRepository, *dbent.Client) {
 	)`)
 	require.NoError(t, err)
 
+	// usage_logs 与 user_allowed_groups 已迁移出 Ent schema，SQLite 单测补等价表结构。
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS usage_logs (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id INTEGER NOT NULL,
+		api_key_id INTEGER NOT NULL,
+		account_id INTEGER NOT NULL,
+		request_id TEXT NOT NULL,
+		model TEXT NOT NULL,
+		ip_address TEXT NULL,
+		created_at TIMESTAMP NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS user_allowed_groups (
+		user_id INTEGER NOT NULL,
+		group_id INTEGER NOT NULL,
+		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY (user_id, group_id)
+	);
+	CREATE TABLE IF NOT EXISTS user_subscriptions (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id INTEGER NOT NULL,
+		group_id INTEGER NOT NULL,
+		starts_at DATETIME NOT NULL,
+		expires_at DATETIME NOT NULL,
+		status TEXT NOT NULL DEFAULT 'active',
+		daily_window_start DATETIME NULL,
+		weekly_window_start DATETIME NULL,
+		monthly_window_start DATETIME NULL,
+		daily_usage_usd REAL NOT NULL DEFAULT 0,
+		weekly_usage_usd REAL NOT NULL DEFAULT 0,
+		monthly_usage_usd REAL NOT NULL DEFAULT 0,
+		assigned_by INTEGER NULL,
+		assigned_at DATETIME NOT NULL,
+		notes TEXT NULL,
+		created_at DATETIME NOT NULL,
+		updated_at DATETIME NOT NULL,
+		deleted_at DATETIME NULL
+	)`)
+	require.NoError(t, err)
+
 	return &apiKeyRepository{client: client, sql: db}, client
 }
 
 func mustCreateAPIKeyRepoUser(t *testing.T, ctx context.Context, client *dbent.Client, email string) *service.User {
 	t.Helper()
-	u, err := client.User.Create().
-		SetEmail(email).
-		SetPasswordHash("test-password-hash").
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	u, err := service.CreateUserSQL(ctx, client, &service.User{Email: email, PasswordHash: "test-password-hash", Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
-	return userEntityToService(u)
+	return u
 }
 
 func mustCreateAPIKeyRepoAccount(t *testing.T, ctx context.Context, client *dbent.Client, name string) int64 {
 	t.Helper()
-	a, err := client.Account.Create().
-		SetName(name).
-		SetPlatform(service.PlatformOpenAI).
-		SetType(service.AccountTypeAPIKey).
-		SetStatus(service.StatusActive).
-		SetCredentials(map[string]any{"api_key": "sk-test"}).
-		Save(ctx)
-	require.NoError(t, err)
-	return a.ID
+	now := time.Now().UTC()
+	var id int64
+	require.NoError(t, scanSingleRow(
+		ctx,
+		client,
+		`INSERT INTO accounts (name, platform, type, status, credentials, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+		[]any{name, service.PlatformOpenAI, service.AccountTypeAPIKey, service.StatusActive, `{"api_key":"sk-test"}`, now, now},
+		&id,
+	))
+	return id
 }
 
 func mustCreateAPIKeyRepoUsageLog(t *testing.T, ctx context.Context, client *dbent.Client, userID, apiKeyID, accountID int64, requestID string, createdAt time.Time, ipAddress *string) {
 	t.Helper()
-	builder := client.UsageLog.Create().
-		SetUserID(userID).
-		SetAPIKeyID(apiKeyID).
-		SetAccountID(accountID).
-		SetRequestID(requestID).
-		SetModel("gpt-5").
-		SetCreatedAt(createdAt)
+	var ip any
 	if ipAddress != nil {
-		builder.SetIPAddress(*ipAddress)
+		ip = *ipAddress
 	}
-	_, err := builder.Save(ctx)
+	_, err := client.ExecContext(
+		ctx,
+		`INSERT INTO usage_logs (user_id, api_key_id, account_id, request_id, model, ip_address, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		userID, apiKeyID, accountID, requestID, "gpt-5", ip, createdAt,
+	)
 	require.NoError(t, err)
 }
 
@@ -171,7 +202,7 @@ func TestAPIKeyRepositoryListByUserIDAttachesLastUsedIP(t *testing.T) {
 }
 
 func TestLatestUsageLogIPsQueryPostgresUsesPerKeyLateralLookup(t *testing.T) {
-	query, args := latestUsageLogIPsQuery([]int64{11, 22}, dialect.Postgres)
+	query, args := latestUsageLogIPsQuery([]int64{11, 22}, dbent.DialectPostgres)
 	normalizedQuery := strings.Join(strings.Fields(query), " ")
 
 	require.Contains(t, normalizedQuery, "FROM unnest($1::bigint[]) AS requested(api_key_id)")

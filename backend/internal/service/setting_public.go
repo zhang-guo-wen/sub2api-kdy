@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -13,6 +14,8 @@ import (
 	"sync/atomic"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
+	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
+	"github.com/Wei-Shaw/sub2api/internal/service/invoice"
 )
 
 // SettingCacheVersionProvider is an optional extension implemented by SettingRepository
@@ -63,7 +66,7 @@ func (s *SettingService) PublicSettingsCacheToken(ctx context.Context) (repoVers
 	if !ok || vp == nil {
 		return 0, "", false
 	}
-	repoVersion = vp.CacheVersion()
+	repoVersion = vp.CacheVersion() + s.SettingsInjectionVersion()
 
 	if tenant, hasTenant := SubsiteTenantFromContext(ctx); hasTenant && tenant != nil && tenant.IsActive() {
 		if secSvc, ok := s.subsiteSecurityReader.(*SubsiteSecurityService); ok && secSvc != nil {
@@ -280,19 +283,45 @@ func cryptoConfigEnabled(raw string) bool {
 
 // GetFrontendURL 获取前端基础URL（数据库优先，fallback 到配置文件）
 func (s *SettingService) GetFrontendURL(ctx context.Context) string {
+	val, _ := s.GetFrontendURLWithError(ctx)
+	return val
+}
+
+// GetFrontendURLWithError resolves frontend_url (DB preferred, config fallback)
+// and returns any transient DB error (non-ErrSettingNotFound) alongside the
+// config fallback so callers such as SEO response caching can avoid serving
+// public max-age headers for degraded reads.
+func (s *SettingService) GetFrontendURLWithError(ctx context.Context) (string, error) {
 	if s == nil {
-		return ""
+		return "", nil
 	}
+	var readErr error
 	if s.settingRepo != nil {
 		val, err := s.settingRepo.GetValue(ctx, SettingKeyFrontendURL)
-		if err == nil && strings.TrimSpace(val) != "" {
-			return strings.TrimSpace(val)
+		if err == nil {
+			if trimmed := strings.TrimSpace(val); trimmed != "" {
+				return trimmed, nil
+			}
+		} else if !errors.Is(err, ErrSettingNotFound) {
+			readErr = err
 		}
 	}
 	if s.cfg != nil {
-		return s.cfg.Server.FrontendURL
+		return s.cfg.Server.FrontendURL, readErr
 	}
-	return ""
+	return "", readErr
+}
+
+// GetAPIBaseURL returns the configured platform API base URL (empty if unset or unreadable).
+func (s *SettingService) GetAPIBaseURL(ctx context.Context) string {
+	if s == nil || s.settingRepo == nil {
+		return ""
+	}
+	val, err := s.settingRepo.GetValue(ctx, SettingKeyAPIBaseURL)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(val)
 }
 
 // GetPublicSettings 获取公开设置（无需登录）
@@ -367,7 +396,7 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		SettingKeyWeChatConnectFrontendRedirectURL,
 		SettingKeyBackendModeEnabled,
 		SettingPaymentEnabled,
-		SettingKeyInvoiceEnabled,
+		invoice.SettingKeyInvoiceEnabled,
 		SettingKeyOIDCConnectEnabled,
 		SettingKeyOIDCConnectProviderName,
 		SettingKeyGitHubOAuthEnabled,
@@ -381,15 +410,11 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		SettingKeyBalanceLowNotifyRechargeURL,
 		SettingKeyAccountQuotaNotifyEnabled,
 		SettingKeyChannelMonitorEnabled,
-		SettingKeyChannelMonitorMode,
-		SettingKeyChannelMonitorDefaultIntervalSeconds,
 		SettingKeyChannelMonitorHideThroughput,
-		SettingKeyChannelMonitorShowQuota,
 		SettingKeyChannelMonitorHideUserRanking,
 		SettingKeyAvailableChannelsEnabled,
 		SettingKeyModelPlazaEnabled,
 		SettingKeyModelPlazaRequireAuth,
-		SettingKeyPluginManagementEnabled,
 		SettingKeyAffiliateEnabled,
 		SettingKeyRiskControlEnabled,
 		SettingKeyAllowUserViewErrorRequests,
@@ -400,6 +425,8 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		SettingKeyPersonalAPIKeyEnabled,
 		SettingKeyAPIKeyCreateVerificationEnabled,
 		SettingKeyBarkNotifyEnabled,
+		SettingKeyFeishuNotifyEnabled,
+		SettingKeyWeComNotifyEnabled,
 		SettingKeyCryptoConfig,
 		SettingKeySubsiteSelfApplyEnabled,
 	}
@@ -494,11 +521,11 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		TurnstileSiteKey:                    settings[SettingKeyTurnstileSiteKey],
 		TencentCaptchaEnabled:               settings[SettingKeyTencentCaptchaEnabled] == "true",
 		TencentCaptchaAppID:                 settings[SettingKeyTencentCaptchaAppID],
-		TencentCaptchaRegion:                normalizeTencentCaptchaRegion(settings[SettingKeyTencentCaptchaRegion]),
+		TencentCaptchaRegion:                captcha.NormalizeTencentCaptchaRegion(settings[SettingKeyTencentCaptchaRegion]),
 		AliyunCaptchaEnabled:                settings[SettingKeyAliyunCaptchaEnabled] == "true",
 		AliyunCaptchaSceneID:                settings[SettingKeyAliyunCaptchaSceneID],
 		AliyunCaptchaPrefix:                 settings[SettingKeyAliyunCaptchaPrefix],
-		AliyunCaptchaRegion:                 normalizeAliyunCaptchaRegion(settings[SettingKeyAliyunCaptchaRegion]),
+		AliyunCaptchaRegion:                 captcha.NormalizeAliyunCaptchaRegion(settings[SettingKeyAliyunCaptchaRegion]),
 		SiteName:                            s.getStringOrDefault(settings, SettingKeySiteName, defaultSiteName),
 		SiteLogo:                            settings[SettingKeySiteLogo],
 		SiteSubtitle:                        s.getStringOrDefault(settings, SettingKeySiteSubtitle, "Subscription to API Conversion Platform"),
@@ -523,7 +550,7 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		WeChatOAuthMobileEnabled: weChatMobileEnabled,
 		BackendModeEnabled:       settings[SettingKeyBackendModeEnabled] == "true",
 		PaymentEnabled:           settings[SettingPaymentEnabled] == "true" && (s.cfg == nil || !s.cfg.Server.DelegatePayments),
-		InvoiceEnabled:           settings[SettingKeyInvoiceEnabled] == "true" && (s.cfg == nil || !s.cfg.Server.DelegatePayments),
+		InvoiceEnabled:           settings[invoice.SettingKeyInvoiceEnabled] == "true" && (s.cfg == nil || !s.cfg.Server.DelegatePayments),
 		// The crypto channel ships disabled; the sidebar entry must follow the
 		// shared admin switch plus this process's ability to serve the API. The
 		// scan-delegation switch (CRYPTO_INSTANCE_ENABLED) deliberately stays
@@ -539,18 +566,14 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		BalanceLowNotifyThreshold:   balanceLowNotifyThreshold,
 		BalanceLowNotifyRechargeURL: settings[SettingKeyBalanceLowNotifyRechargeURL],
 
-		ChannelMonitorEnabled:                !isFalseSettingValue(settings[SettingKeyChannelMonitorEnabled]),
-		ChannelMonitorMode:                   normalizeChannelMonitorMode(settings[SettingKeyChannelMonitorMode]),
-		ChannelMonitorDefaultIntervalSeconds: parseChannelMonitorInterval(settings[SettingKeyChannelMonitorDefaultIntervalSeconds]),
-		ChannelMonitorHideThroughput:         !isFalseSettingValue(settings[SettingKeyChannelMonitorHideThroughput]),
-		ChannelMonitorShowQuota:              settings[SettingKeyChannelMonitorShowQuota] == "true",
-		ChannelMonitorHideUserRanking:        isTrueSettingValue(settings[SettingKeyChannelMonitorHideUserRanking]),
+		ChannelMonitorEnabled:         !isFalseSettingValue(settings[SettingKeyChannelMonitorEnabled]),
+		ChannelMonitorHideThroughput:  !isFalseSettingValue(settings[SettingKeyChannelMonitorHideThroughput]),
+		ChannelMonitorHideUserRanking: isTrueSettingValue(settings[SettingKeyChannelMonitorHideUserRanking]),
 
 		AvailableChannelsEnabled: settings[SettingKeyAvailableChannelsEnabled] == "true",
 
-		ModelPlazaEnabled:       settings[SettingKeyModelPlazaEnabled] == "true",
-		ModelPlazaRequireAuth:   settings[SettingKeyModelPlazaRequireAuth] == "true",
-		PluginManagementEnabled: settings[SettingKeyPluginManagementEnabled] == "true",
+		ModelPlazaEnabled:     settings[SettingKeyModelPlazaEnabled] == "true",
+		ModelPlazaRequireAuth: settings[SettingKeyModelPlazaRequireAuth] == "true",
 
 		AffiliateEnabled: settings[SettingKeyAffiliateEnabled] == "true",
 
@@ -564,6 +587,8 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		PersonalAPIKeyEnabled:           !isFalseSettingValue(settings[SettingKeyPersonalAPIKeyEnabled]),
 		APIKeyCreateVerificationEnabled: !isFalseSettingValue(settings[SettingKeyAPIKeyCreateVerificationEnabled]),
 		BarkNotifyEnabled:               !isFalseSettingValue(settings[SettingKeyBarkNotifyEnabled]),
+		FeishuNotifyEnabled:             !isFalseSettingValue(settings[SettingKeyFeishuNotifyEnabled]),
+		WeComNotifyEnabled:              !isFalseSettingValue(settings[SettingKeyWeComNotifyEnabled]),
 
 		SubsiteEnabled:          !isFalseSettingValue(settings[SettingKeySubsiteEnabled]),
 		SubsiteSelfApplyEnabled: !isFalseSettingValue(settings[SettingKeySubsiteSelfApplyEnabled]),
@@ -597,7 +622,6 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		pub.AffiliateEnabled = pub.AffiliateEnabled && tenant.InviteRebateEnabled
 		pub.SubsiteEnabled = false
 		pub.SubsiteSelfApplyEnabled = false
-		pub.InvoiceEnabled = false
 		pub.DocURL = ""
 		pub.HomeContent = ""
 		pub.CustomMenuItems = ""
@@ -642,11 +666,11 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		pub.TurnstileSiteKey = ""
 		pub.TencentCaptchaEnabled = false
 		pub.TencentCaptchaAppID = ""
-		pub.TencentCaptchaRegion = TencentCaptchaRegionCN
+		pub.TencentCaptchaRegion = captcha.TencentCaptchaRegionCN
 		pub.AliyunCaptchaEnabled = false
 		pub.AliyunCaptchaSceneID = ""
 		pub.AliyunCaptchaPrefix = ""
-		pub.AliyunCaptchaRegion = AliyunCaptchaRegionCN
+		pub.AliyunCaptchaRegion = captcha.AliyunCaptchaRegionCN
 
 		clearSubsiteOAuth := func() {
 			pub.GitHubOAuthEnabled = false
@@ -693,14 +717,14 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 						if strings.TrimSpace(sec.TencentAppID) != "" {
 							pub.TencentCaptchaEnabled = true
 							pub.TencentCaptchaAppID = strings.TrimSpace(sec.TencentAppID)
-							pub.TencentCaptchaRegion = normalizeTencentCaptchaRegion(sec.TencentRegion)
+							pub.TencentCaptchaRegion = captcha.NormalizeTencentCaptchaRegion(sec.TencentRegion)
 						}
 					case SubsiteCaptchaProviderAliyun:
 						if strings.TrimSpace(sec.AliyunSceneID) != "" && strings.TrimSpace(sec.AliyunPrefix) != "" {
 							pub.AliyunCaptchaEnabled = true
 							pub.AliyunCaptchaSceneID = strings.TrimSpace(sec.AliyunSceneID)
 							pub.AliyunCaptchaPrefix = strings.TrimSpace(sec.AliyunPrefix)
-							pub.AliyunCaptchaRegion = normalizeAliyunCaptchaRegion(sec.AliyunRegion)
+							pub.AliyunCaptchaRegion = captcha.NormalizeAliyunCaptchaRegion(sec.AliyunRegion)
 						}
 					}
 				}
@@ -811,111 +835,46 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 }
 
 // channelMonitorIntervalMin / channelMonitorIntervalMax bound the default interval
-// (mirrors the monitor-level constraint but lives here so setting_service stays decoupled).
-const (
-	channelMonitorIntervalMin      = 15
-	channelMonitorIntervalMax      = 3600
-	channelMonitorIntervalFallback = 60
-	defaultChannelMonitorMode      = ChannelMonitorModeV1
-)
-
-// normalizeChannelMonitorMode accepts only v1/v2; empty/invalid → v1 (safe default).
-func normalizeChannelMonitorMode(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case ChannelMonitorModeV1, "":
-		return ChannelMonitorModeV1
-	case ChannelMonitorModeV2:
-		return ChannelMonitorModeV2
-	default:
-		return defaultChannelMonitorMode
-	}
-}
-
-// parseChannelMonitorInterval parses the stored string and clamps to [15, 3600].
-// Empty / invalid input falls back to channelMonitorIntervalFallback.
-func parseChannelMonitorInterval(raw string) int {
-	v, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil {
-		return channelMonitorIntervalFallback
-	}
-	return clampChannelMonitorInterval(v)
-}
-
-// clampChannelMonitorInterval clamps v to the allowed range. 0 means "not provided".
-func clampChannelMonitorInterval(v int) int {
-	if v <= 0 {
-		return 0
-	}
-	if v < channelMonitorIntervalMin {
-		return channelMonitorIntervalMin
-	}
-	if v > channelMonitorIntervalMax {
-		return channelMonitorIntervalMax
-	}
-	return v
-}
-
 // ChannelMonitorRuntime is the lightweight view of the channel monitor feature
-// consumed by the runner, V2 aggregator, and user-facing handlers.
+// consumed by the V2 aggregator and user-facing handlers.
 type ChannelMonitorRuntime struct {
-	Enabled                bool
-	Mode                   string // ChannelMonitorModeV1 or ChannelMonitorModeV2
-	DefaultIntervalSeconds int
+	Enabled bool
 	// HideThroughput: when true, user-facing V2 APIs omit RPM/TPM scale signals.
 	HideThroughput bool
-	// ShowQuota: when true, user-facing monitor views keep the quota/balance
-	// snapshots; otherwise the user handler strips them server-side.
-	// Parsed fail-closed (only literal "true" enables). Admin always sees them.
-	ShowQuota bool
 	// HideUserRanking: when true, user-facing V2 views hide the user ranking tab
 	// and the /users payload. Parsed fail-open (only literal "true" hides it).
 	HideUserRanking bool
 }
 
-// ActiveProbesAllowed reports whether V1 active provider probes may run.
-func (r ChannelMonitorRuntime) ActiveProbesAllowed() bool {
-	return r.Enabled && r.Mode == ChannelMonitorModeV1
-}
-
 // PassiveAggregationAllowed reports whether V2 passive aggregation may run.
 func (r ChannelMonitorRuntime) PassiveAggregationAllowed() bool {
-	return r.Enabled && r.Mode == ChannelMonitorModeV2
+	return r.Enabled
 }
 
 // GetChannelMonitorRuntime reads the channel monitor feature flags directly from
-// the settings store. Fail-open: on error returns Enabled=true, Mode=v1, default interval.
+// the settings store. Fail-open: on error returns Enabled=true, HideThroughput=true.
 func (s *SettingService) GetChannelMonitorRuntime(ctx context.Context) ChannelMonitorRuntime {
 	if s == nil || s.settingRepo == nil {
 		return ChannelMonitorRuntime{
-			Enabled:                true,
-			Mode:                   defaultChannelMonitorMode,
-			DefaultIntervalSeconds: channelMonitorIntervalFallback,
-			HideThroughput:         true,
+			Enabled:        true,
+			HideThroughput: true,
 		}
 	}
 	vals, err := s.settingRepo.GetMultiple(ctx, []string{
 		SettingKeyChannelMonitorEnabled,
-		SettingKeyChannelMonitorMode,
-		SettingKeyChannelMonitorDefaultIntervalSeconds,
 		SettingKeyChannelMonitorHideThroughput,
-		SettingKeyChannelMonitorShowQuota,
 		SettingKeyChannelMonitorHideUserRanking,
 	})
 	if err != nil {
 		return ChannelMonitorRuntime{
-			Enabled:                true,
-			Mode:                   defaultChannelMonitorMode,
-			DefaultIntervalSeconds: channelMonitorIntervalFallback,
-			HideThroughput:         true,
+			Enabled:        true,
+			HideThroughput: true,
 		}
 	}
 	return ChannelMonitorRuntime{
-		Enabled:                !isFalseSettingValue(vals[SettingKeyChannelMonitorEnabled]),
-		Mode:                   normalizeChannelMonitorMode(vals[SettingKeyChannelMonitorMode]),
-		DefaultIntervalSeconds: parseChannelMonitorInterval(vals[SettingKeyChannelMonitorDefaultIntervalSeconds]),
-		HideThroughput:         !isFalseSettingValue(vals[SettingKeyChannelMonitorHideThroughput]),
-		ShowQuota:              vals[SettingKeyChannelMonitorShowQuota] == "true",
-		HideUserRanking:        isTrueSettingValue(vals[SettingKeyChannelMonitorHideUserRanking]),
+		Enabled:         !isFalseSettingValue(vals[SettingKeyChannelMonitorEnabled]),
+		HideThroughput:  !isFalseSettingValue(vals[SettingKeyChannelMonitorHideThroughput]),
+		HideUserRanking: isTrueSettingValue(vals[SettingKeyChannelMonitorHideUserRanking]),
 	}
 }
 
@@ -1058,6 +1017,7 @@ type PublicSettingsInjectionPayload struct {
 	InvoiceEnabled                      bool                     `json:"invoice_enabled"`
 	CryptoEnabled                       bool                     `json:"crypto_enabled"`
 	Version                             string                   `json:"version,omitempty"`
+	CodexClientVersion                  string                   `json:"codex_client_version"`
 	// 服务器全局时区（IANA 名称与当前 UTC 偏移），高峰时段等服务端本地时间窗口的展示标注用
 	ServerTimezone              string  `json:"server_timezone"`
 	ServerUTCOffset             string  `json:"server_utc_offset"`
@@ -1069,22 +1029,16 @@ type PublicSettingsInjectionPayload struct {
 	// Feature flags — MUST match the opt-in/opt-out registry in
 	// frontend/src/utils/featureFlags.ts. Missing a field here is the bug
 	// that hid the "可用渠道" menu on page refresh.
-	ChannelMonitorEnabled                bool   `json:"channel_monitor_enabled"`
-	ChannelMonitorMode                   string `json:"channel_monitor_mode"`
-	ChannelMonitorDefaultIntervalSeconds int    `json:"channel_monitor_default_interval_seconds"`
+	ChannelMonitorEnabled bool `json:"channel_monitor_enabled"`
 	// ChannelMonitorHideThroughput is public so the user UI can hide RPM/TPM
 	// without waiting for API redaction alone (defense in depth).
 	ChannelMonitorHideThroughput bool `json:"channel_monitor_hide_throughput"`
-	// ChannelMonitorShowQuota gates the user-facing quota/balance display on
-	// monitors; fail-closed (absent/false = hidden). Admin UI always shows it.
 	// ChannelMonitorHideUserRanking hides the user ranking tab and /users payload
 	// from non-admin channel-monitor v2 viewers; default false (visible).
 	ChannelMonitorHideUserRanking   bool `json:"channel_monitor_hide_user_ranking"`
-	ChannelMonitorShowQuota         bool `json:"channel_monitor_show_quota"`
 	AvailableChannelsEnabled        bool `json:"available_channels_enabled"`
 	ModelPlazaEnabled               bool `json:"model_plaza_enabled"`
 	ModelPlazaRequireAuth           bool `json:"model_plaza_require_auth"`
-	PluginManagementEnabled         bool `json:"plugin_management_enabled"`
 	AffiliateEnabled                bool `json:"affiliate_enabled"`
 	RiskControlEnabled              bool `json:"risk_control_enabled"`
 	AllowUserViewErrorRequests      bool `json:"allow_user_view_error_requests"`
@@ -1094,6 +1048,8 @@ type PublicSettingsInjectionPayload struct {
 	PersonalAPIKeyEnabled           bool `json:"personal_api_key_enabled"`
 	APIKeyCreateVerificationEnabled bool `json:"api_key_create_verification_enabled"`
 	BarkNotifyEnabled               bool `json:"bark_notify_enabled"`
+	FeishuNotifyEnabled             bool `json:"feishu_notify_enabled"`
+	WeComNotifyEnabled              bool `json:"wecom_notify_enabled"`
 
 	// Site theme: allowlisted names only; the frontend maps them to built-in palettes.
 	ThemePrimary     string  `json:"theme_primary"`
@@ -1192,6 +1148,7 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		InvoiceEnabled:                      settings.InvoiceEnabled,
 		CryptoEnabled:                       settings.CryptoEnabled,
 		Version:                             version,
+		CodexClientVersion:                  CodexCanonicalClientVersion(),
 		ServerTimezone:                      timezone.Name(),
 		ServerUTCOffset:                     timezone.UTCOffset(),
 		BalanceLowNotifyEnabled:             settings.BalanceLowNotifyEnabled,
@@ -1199,25 +1156,23 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		BalanceLowNotifyThreshold:           settings.BalanceLowNotifyThreshold,
 		BalanceLowNotifyRechargeURL:         settings.BalanceLowNotifyRechargeURL,
 
-		ChannelMonitorEnabled:                settings.ChannelMonitorEnabled,
-		ChannelMonitorMode:                   settings.ChannelMonitorMode,
-		ChannelMonitorDefaultIntervalSeconds: settings.ChannelMonitorDefaultIntervalSeconds,
-		ChannelMonitorHideThroughput:         settings.ChannelMonitorHideThroughput,
-		ChannelMonitorShowQuota:              settings.ChannelMonitorShowQuota,
-		ChannelMonitorHideUserRanking:        settings.ChannelMonitorHideUserRanking,
-		AvailableChannelsEnabled:             settings.AvailableChannelsEnabled,
-		ModelPlazaEnabled:                    settings.ModelPlazaEnabled,
-		ModelPlazaRequireAuth:                settings.ModelPlazaRequireAuth,
-		PluginManagementEnabled:              settings.PluginManagementEnabled,
-		AffiliateEnabled:                     settings.AffiliateEnabled,
-		RiskControlEnabled:                   settings.RiskControlEnabled,
-		AllowUserViewErrorRequests:           settings.AllowUserViewErrorRequests,
-		UsageUserRankingEnabled:              settings.UsageUserRankingEnabled,
-		TeamsEnabled:                         settings.TeamsEnabled,
-		AIToolsEnabled:                       settings.AIToolsEnabled,
-		PersonalAPIKeyEnabled:                settings.PersonalAPIKeyEnabled,
-		APIKeyCreateVerificationEnabled:      settings.APIKeyCreateVerificationEnabled,
-		BarkNotifyEnabled:                    settings.BarkNotifyEnabled,
+		ChannelMonitorEnabled:           settings.ChannelMonitorEnabled,
+		ChannelMonitorHideThroughput:    settings.ChannelMonitorHideThroughput,
+		ChannelMonitorHideUserRanking:   settings.ChannelMonitorHideUserRanking,
+		AvailableChannelsEnabled:        settings.AvailableChannelsEnabled,
+		ModelPlazaEnabled:               settings.ModelPlazaEnabled,
+		ModelPlazaRequireAuth:           settings.ModelPlazaRequireAuth,
+		AffiliateEnabled:                settings.AffiliateEnabled,
+		RiskControlEnabled:              settings.RiskControlEnabled,
+		AllowUserViewErrorRequests:      settings.AllowUserViewErrorRequests,
+		UsageUserRankingEnabled:         settings.UsageUserRankingEnabled,
+		TeamsEnabled:                    settings.TeamsEnabled,
+		AIToolsEnabled:                  settings.AIToolsEnabled,
+		PersonalAPIKeyEnabled:           settings.PersonalAPIKeyEnabled,
+		APIKeyCreateVerificationEnabled: settings.APIKeyCreateVerificationEnabled,
+		BarkNotifyEnabled:               settings.BarkNotifyEnabled,
+		FeishuNotifyEnabled:             settings.FeishuNotifyEnabled,
+		WeComNotifyEnabled:              settings.WeComNotifyEnabled,
 
 		ThemePrimary:     settings.SiteTheme.Primary,
 		ThemeNeutral:     settings.SiteTheme.Neutral,

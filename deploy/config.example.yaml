@@ -333,6 +333,11 @@ gateway:
   # Opt out of OpenAI gateway transport cooldowns (30 seconds for network reachability, 10 minutes for rejected proxy credentials).
   # Env: GATEWAY_DISABLE_OPENAI_TRANSPORT_ERROR_COOLDOWN=true; default false retains protection.
   disable_openai_transport_error_cooldown: false
+  # Non-pool OpenAI capacity-shed 503s (HTTP or pre-output SSE) with Retry-After over 8 seconds.
+  # switch (default) fails over immediately. retry uses the existing same-account retry budget with an 8-second cap per wait.
+  # 非池模式 OpenAI 容量降载 503（HTTP 或 SSE 首次输出前）且 Retry-After 超过 8 秒时的策略。
+  # switch（默认）立即换号。retry 沿用现有同账号重试次数预算，单次最多等待 8 秒。
+  openai_capacity_shed_long_retry_after_policy: switch
   # Grok text Responses first-byte timeout (seconds, 0=disabled; default 120)
   # Grok 文本 Responses 首字节超时时间（秒，0=禁用；默认 120）
   grok_response_header_timeout: 120
@@ -618,9 +623,9 @@ gateway:
     error_rate: 0.95
     min_requests: 20
     cooldown_seconds: 60
-    # 可选：同一账号在窗口内连续再次熔断时，冷却时间按 2 倍递增（上限 max_cooldown_seconds）。默认关闭。
-    backoff_enabled: false
-    max_cooldown_seconds: 300
+    # 同一账号在窗口内连续再次熔断时，冷却时间按 2 倍递增（最多 2^4 倍并封顶 max_cooldown_seconds）。默认开启（封顶 15 分钟）。
+    backoff_enabled: true
+    max_cooldown_seconds: 900
     # 安全阀：同一平台参与统计的账号（含本账号、含 1 分钟内已被熔断的）不少于 valve_min_accounts，
     # 并且没有任何一个健康账号（仍在接流量、样本数达标、自己不满足熔断条件、最近 2 个桶里至少有一次成功）时，
     # 视为本机/网络问题而不是上游问题，不再继续熔断（并打 ERROR 日志）。
@@ -690,6 +695,12 @@ gateway:
   # Stream data interval timeout (seconds), 0=disable
   # 流数据间隔超时（秒），0=禁用
   stream_data_interval_timeout: 180
+  # Non-streaming requests (Anthropic gateway): after the client disconnects, keep waiting
+  # for the upstream response up to this many seconds so usage is still billed; 0=cancel at once.
+  # The upstream response-header wait (response_header_timeout) still applies.
+  # 非流式请求（Anthropic 网关）客户端断开后继续等待上游并照常计费的上限（秒），0=断开即取消；
+  # 等待上游响应头仍受 response_header_timeout 约束。
+  non_stream_client_disconnect_timeout: 1800
   # Stream keepalive interval (seconds), 0=disable
   # 流式 keepalive 间隔（秒），0=禁用
   stream_keepalive_interval: 10

@@ -148,11 +148,11 @@ func TestSubsiteRepoClawback_DisableAndReclaim_BoundsBonusHeldLookupDeadline(t *
 		WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
 		WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"debt_balance"}).AddRow("0.00000000"))
-	mock.ExpectQuery(`SELECT id, balance::text, status, subsite_id, role\s+FROM users\s+WHERE id IN \(\$1, \$2\) AND deleted_at IS NULL\s+ORDER BY id ASC\s+FOR UPDATE`).
+	mock.ExpectQuery(`SELECT id, balance::text, status, subsite_id, role, COALESCE\(subsite_pre_migration_balance, 0\)::text\s+FROM users\s+WHERE id IN \(\$1, \$2\) AND deleted_at IS NULL\s+ORDER BY id ASC\s+FOR UPDATE`).
 		WithArgs(int64(10), int64(101)).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "balance", "status", "subsite_id", "role"}).
-			AddRow(int64(10), "50.00000000", "active", nil, "user").
-			AddRow(int64(101), "0.00000000", "active", int64(7), "user"))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "balance", "status", "subsite_id", "role", "pre_mig"}).
+			AddRow(int64(10), "50.00000000", "active", nil, "user", "0.00000000").
+			AddRow(int64(101), "0.00000000", "active", int64(7), "user", "0.00000000"))
 	mock.ExpectQuery(`(?s)FROM subsite_disable_reclaims`).
 		WithArgs(int64(7), "k-deadline-1").
 		WillReturnError(sql.ErrNoRows)
@@ -395,4 +395,87 @@ func TestFlushPendingBalanceSettlements_SplitCtxCancelDoesNotBackOffRemainingGro
 	require.Empty(t, results)
 	// Zero SQL queries (and zero backoff updates) when ctx is already canceled.
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSubsiteRepo_CreateSubsiteApplicationAtomic_RejectsBalanceDisabled(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("balance_fee application rejects with 403 ErrBalanceDisabled when user balance_disabled is true", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		repo := NewSubsiteRepository(db)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, status, subsite_id, balance::text, frozen_balance::text, total_recharged::text, balance_disabled`)).
+			WithArgs(int64(21)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subsite_id", "balance", "frozen_balance", "total_recharged", "balance_disabled"}).
+				AddRow(int64(21), service.StatusActive, nil, "500.00000000", "0.00000000", "0.00000000", true))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsites WHERE owner_user_id = $1 FOR UPDATE`)).
+			WithArgs(int64(21)).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsite_applications WHERE user_id = $1 AND status = 'pending' FOR UPDATE`)).
+			WithArgs(int64(21)).WillReturnError(sql.ErrNoRows)
+		mock.ExpectRollback()
+
+		_, err = repo.CreateSubsiteApplicationAtomic(ctx, service.SubmitSubsiteApplicationAtomicInput{
+			UserID:            21,
+			SiteName:          "FrozenApplicant",
+			ApplyReason:       "Balance frozen",
+			MinTotalRecharged: decimal.NewFromInt(1000),
+			BalanceFee:        decimal.NewFromInt(188),
+			FeeRefID:          "subsite-app-fee:21:frozen",
+		})
+		require.ErrorIs(t, err, service.ErrBalanceDisabled)
+		require.Equal(t, http.StatusForbidden, infraerrors.Code(err))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("cumulative_recharge free application does not debit balance even when balance_disabled is true", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		repo := NewSubsiteRepository(db)
+		now := time.Now().UTC()
+		appCols := []string{
+			"id", "user_id", "email", "username", "site_name", "apply_reason", "status", "qualification_type",
+			"threshold_snapshot", "total_recharged_snapshot", "fee_amount", "fee_paid_at", "fee_ref_id",
+			"fee_refunded_at", "refund_ref_id", "subsite_id", "reviewed_by", "reviewed_at", "review_note",
+			"created_at", "updated_at",
+		}
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, status, subsite_id, balance::text, frozen_balance::text, total_recharged::text, balance_disabled`)).
+			WithArgs(int64(22)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subsite_id", "balance", "frozen_balance", "total_recharged", "balance_disabled"}).
+				AddRow(int64(22), service.StatusActive, nil, "0.00000000", "0.00000000", "1500.00000000", true))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsites WHERE owner_user_id = $1 FOR UPDATE`)).
+			WithArgs(int64(22)).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsite_applications WHERE user_id = $1 AND status = 'pending' FOR UPDATE`)).
+			WithArgs(int64(22)).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_applications`)).
+			WithArgs(int64(22), "QualifiedSite", "Free tier", service.SubsiteApplicationStatusPending, service.SubsiteQualificationCumulativeRecharge,
+				"1000.00000000", "1500.00000000", "0.00000000", nil, nil).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(99)))
+		mock.ExpectQuery(regexp.QuoteMeta(`FROM subsite_applications a`)).
+			WithArgs(int64(99)).
+			WillReturnRows(sqlmock.NewRows(appCols).AddRow(
+				int64(99), int64(22), "qual@example.test", "qual", "QualifiedSite", "Free tier",
+				service.SubsiteApplicationStatusPending, service.SubsiteQualificationCumulativeRecharge,
+				1000.0, 1500.0, 0.0, nil, "", nil, "", nil, nil, nil, "", now, now,
+			))
+		mock.ExpectCommit()
+
+		app, err := repo.CreateSubsiteApplicationAtomic(ctx, service.SubmitSubsiteApplicationAtomicInput{
+			UserID:            22,
+			SiteName:          "QualifiedSite",
+			ApplyReason:       "Free tier",
+			MinTotalRecharged: decimal.NewFromInt(1000),
+			BalanceFee:        decimal.NewFromInt(188),
+			FeeRefID:          "subsite-app-fee:22:free",
+		})
+		require.NoError(t, err)
+		require.Equal(t, service.SubsiteQualificationCumulativeRecharge, app.QualificationType)
+		require.Zero(t, app.FeeAmount)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }

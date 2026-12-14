@@ -41,46 +41,38 @@ func (s *UserSubscriptionRepoSuite) mustCreateUser(email string, role string) *s
 		role = service.RoleUser
 	}
 
-	u, err := s.client.User.Create().
-		SetEmail(email).
-		SetPasswordHash("test-password-hash").
-		SetStatus(service.StatusActive).
-		SetRole(role).
-		Save(s.ctx)
+	u, err := service.CreateUserSQL(s.ctx, s.client, &service.User{Email: email, PasswordHash: "test-password-hash", Status: service.StatusActive, Role: role})
 	s.Require().NoError(err, "create user")
-	return userEntityToService(u)
+	return u
 }
 
 func (s *UserSubscriptionRepoSuite) mustCreateGroup(name string) *service.Group {
 	s.T().Helper()
-
-	g, err := s.client.Group.Create().
-		SetName(name).
-		SetStatus(service.StatusActive).
-		Save(s.ctx)
-	s.Require().NoError(err, "create group")
-	return groupEntityToService(g)
+	return mustCreateGroup(s.T(), s.client, &service.Group{
+		Name:   name,
+		Status: service.StatusActive,
+	})
 }
 
-func (s *UserSubscriptionRepoSuite) mustCreateSubscription(userID, groupID int64, mutate func(*dbent.UserSubscriptionCreate)) *dbent.UserSubscription {
+func (s *UserSubscriptionRepoSuite) mustCreateSubscription(userID, groupID int64, mutate func(*service.UserSubscription)) *service.UserSubscription {
 	s.T().Helper()
 
 	now := time.Now()
-	create := s.client.UserSubscription.Create().
-		SetUserID(userID).
-		SetGroupID(groupID).
-		SetStartsAt(now.Add(-1 * time.Hour)).
-		SetExpiresAt(now.Add(24 * time.Hour)).
-		SetStatus(service.SubscriptionStatusActive).
-		SetAssignedAt(now).
-		SetNotes("")
-
-	if mutate != nil {
-		mutate(create)
+	sub := &service.UserSubscription{
+		UserID:     userID,
+		GroupID:    groupID,
+		StartsAt:   now.Add(-1 * time.Hour),
+		ExpiresAt:  now.Add(24 * time.Hour),
+		Status:     service.SubscriptionStatusActive,
+		AssignedAt: now,
+		Notes:      "",
 	}
 
-	sub, err := create.Save(s.ctx)
-	s.Require().NoError(err, "create user subscription")
+	if mutate != nil {
+		mutate(sub)
+	}
+
+	s.Require().NoError(s.repo.Create(s.ctx, sub), "create user subscription")
 	return sub
 }
 
@@ -112,8 +104,8 @@ func (s *UserSubscriptionRepoSuite) TestGetByID_WithPreloads() {
 	group := s.mustCreateGroup("g-preload")
 	admin := s.mustCreateUser("admin@test.com", service.RoleAdmin)
 
-	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetAssignedBy(admin.ID)
+	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *service.UserSubscription) {
+		c.AssignedBy = &admin.ID
 	})
 
 	got, err := s.repo.GetByID(s.ctx, sub.ID)
@@ -162,8 +154,8 @@ func (s *UserSubscriptionRepoSuite) TestDelete() {
 func (s *UserSubscriptionRepoSuite) TestGetByIDIncludeDeleted_PreservesPersistedStatus() {
 	user := s.mustCreateUser("include-deleted@test.com", service.RoleUser)
 	group := s.mustCreateGroup("g-include-deleted")
-	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetStatus(service.SubscriptionStatusActive)
+	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *service.UserSubscription) {
+		c.Status = service.SubscriptionStatusActive
 	})
 
 	s.Require().NoError(s.repo.Delete(s.ctx, sub.ID), "Delete")
@@ -220,8 +212,8 @@ func (s *UserSubscriptionRepoSuite) TestGetActiveByUserIDAndGroupID() {
 	user := s.mustCreateUser("active@test.com", service.RoleUser)
 	group := s.mustCreateGroup("g-active")
 
-	active := s.mustCreateSubscription(user.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetExpiresAt(time.Now().Add(2 * time.Hour))
+	active := s.mustCreateSubscription(user.ID, group.ID, func(c *service.UserSubscription) {
+		c.ExpiresAt = time.Now().Add(2 * time.Hour)
 	})
 
 	got, err := s.repo.GetActiveByUserIDAndGroupID(s.ctx, user.ID, group.ID)
@@ -233,8 +225,8 @@ func (s *UserSubscriptionRepoSuite) TestGetActiveByUserIDAndGroupID_ExpiredIgnor
 	user := s.mustCreateUser("expired@test.com", service.RoleUser)
 	group := s.mustCreateGroup("g-expired")
 
-	s.mustCreateSubscription(user.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetExpiresAt(time.Now().Add(-2 * time.Hour))
+	s.mustCreateSubscription(user.ID, group.ID, func(c *service.UserSubscription) {
+		c.ExpiresAt = time.Now().Add(-2 * time.Hour)
 	})
 
 	_, err := s.repo.GetActiveByUserIDAndGroupID(s.ctx, user.ID, group.ID)
@@ -249,9 +241,9 @@ func (s *UserSubscriptionRepoSuite) TestListByUserID() {
 	g2 := s.mustCreateGroup("g-list2")
 
 	s.mustCreateSubscription(user.ID, g1.ID, nil)
-	s.mustCreateSubscription(user.ID, g2.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetStatus(service.SubscriptionStatusExpired)
-		c.SetExpiresAt(time.Now().Add(-24 * time.Hour))
+	s.mustCreateSubscription(user.ID, g2.ID, func(c *service.UserSubscription) {
+		c.Status = service.SubscriptionStatusExpired
+		c.ExpiresAt = time.Now().Add(-24 * time.Hour)
 	})
 
 	subs, err := s.repo.ListByUserID(s.ctx, user.ID)
@@ -267,12 +259,12 @@ func (s *UserSubscriptionRepoSuite) TestListActiveByUserID() {
 	g1 := s.mustCreateGroup("g-act1")
 	g2 := s.mustCreateGroup("g-act2")
 
-	s.mustCreateSubscription(user.ID, g1.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetExpiresAt(time.Now().Add(24 * time.Hour))
+	s.mustCreateSubscription(user.ID, g1.ID, func(c *service.UserSubscription) {
+		c.ExpiresAt = time.Now().Add(24 * time.Hour)
 	})
-	s.mustCreateSubscription(user.ID, g2.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetStatus(service.SubscriptionStatusExpired)
-		c.SetExpiresAt(time.Now().Add(-24 * time.Hour))
+	s.mustCreateSubscription(user.ID, g2.ID, func(c *service.UserSubscription) {
+		c.Status = service.SubscriptionStatusExpired
+		c.ExpiresAt = time.Now().Add(-24 * time.Hour)
 	})
 
 	subs, err := s.repo.ListActiveByUserID(s.ctx, user.ID)
@@ -348,13 +340,13 @@ func (s *UserSubscriptionRepoSuite) TestList_FilterByStatus() {
 	group1 := s.mustCreateGroup("g-stat-1")
 	group2 := s.mustCreateGroup("g-stat-2")
 
-	s.mustCreateSubscription(user1.ID, group1.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetStatus(service.SubscriptionStatusActive)
-		c.SetExpiresAt(time.Now().Add(24 * time.Hour))
+	s.mustCreateSubscription(user1.ID, group1.ID, func(c *service.UserSubscription) {
+		c.Status = service.SubscriptionStatusActive
+		c.ExpiresAt = time.Now().Add(24 * time.Hour)
 	})
-	s.mustCreateSubscription(user2.ID, group2.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetStatus(service.SubscriptionStatusExpired)
-		c.SetExpiresAt(time.Now().Add(-24 * time.Hour))
+	s.mustCreateSubscription(user2.ID, group2.ID, func(c *service.UserSubscription) {
+		c.Status = service.SubscriptionStatusExpired
+		c.ExpiresAt = time.Now().Add(-24 * time.Hour)
 	})
 
 	subs, _, err := s.repo.List(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, nil, nil, service.SubscriptionStatusExpired, "", "", "")
@@ -372,9 +364,9 @@ func (s *UserSubscriptionRepoSuite) TestList_IncludesRevokedWhenStatusEmpty() {
 	group3 := s.mustCreateGroup("g-allstatus-3")
 
 	s.mustCreateSubscription(user1.ID, group1.ID, nil)
-	s.mustCreateSubscription(user2.ID, group2.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetStatus(service.SubscriptionStatusExpired)
-		c.SetExpiresAt(time.Now().Add(-24 * time.Hour))
+	s.mustCreateSubscription(user2.ID, group2.ID, func(c *service.UserSubscription) {
+		c.Status = service.SubscriptionStatusExpired
+		c.ExpiresAt = time.Now().Add(-24 * time.Hour)
 	})
 	revoked := s.mustCreateSubscription(user3.ID, group3.ID, nil)
 	s.Require().NoError(s.repo.Delete(s.ctx, revoked.ID))
@@ -491,9 +483,9 @@ func (s *UserSubscriptionRepoSuite) TestActivateWindows_StaleActivationPreserves
 func (s *UserSubscriptionRepoSuite) TestResetDailyUsage() {
 	user := s.mustCreateUser("resetd@test.com", service.RoleUser)
 	group := s.mustCreateGroup("g-resetd")
-	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetDailyUsageUsd(10.0)
-		c.SetWeeklyUsageUsd(20.0)
+	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *service.UserSubscription) {
+		c.DailyUsageUSD = 10.0
+		c.WeeklyUsageUSD = 20.0
 	})
 
 	resetAt := time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC)
@@ -512,9 +504,9 @@ func (s *UserSubscriptionRepoSuite) TestResetDailyUsage_StaleResetDoesNotClearNe
 	user := s.mustCreateUser("resetd-cas@test.com", service.RoleUser)
 	group := s.mustCreateGroup("g-resetd-cas")
 	oldWindowStart := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
-	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetDailyWindowStart(oldWindowStart)
-		c.SetDailyUsageUsd(10)
+	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *service.UserSubscription) {
+		c.DailyWindowStart = &oldWindowStart
+		c.DailyUsageUSD = 10
 	})
 
 	newWindowStart := oldWindowStart.Add(24 * time.Hour)
@@ -533,9 +525,9 @@ func (s *UserSubscriptionRepoSuite) TestResetUsageWindows_ClearsUsageAfterAutoma
 	user := s.mustCreateUser("admin-reset-current@test.com", service.RoleUser)
 	group := s.mustCreateGroup("g-admin-reset-current")
 	oldWindowStart := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
-	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetDailyWindowStart(oldWindowStart)
-		c.SetDailyUsageUsd(10)
+	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *service.UserSubscription) {
+		c.DailyWindowStart = &oldWindowStart
+		c.DailyUsageUSD = 10
 	})
 
 	newWindowStart := oldWindowStart.Add(24 * time.Hour)
@@ -552,9 +544,9 @@ func (s *UserSubscriptionRepoSuite) TestResetUsageWindows_ClearsUsageAfterAutoma
 func (s *UserSubscriptionRepoSuite) TestResetWeeklyUsage() {
 	user := s.mustCreateUser("resetw@test.com", service.RoleUser)
 	group := s.mustCreateGroup("g-resetw")
-	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetWeeklyUsageUsd(15.0)
-		c.SetMonthlyUsageUsd(30.0)
+	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *service.UserSubscription) {
+		c.WeeklyUsageUSD = 15.0
+		c.MonthlyUsageUSD = 30.0
 	})
 
 	resetAt := time.Date(2025, 1, 6, 0, 0, 0, 0, time.UTC)
@@ -572,8 +564,8 @@ func (s *UserSubscriptionRepoSuite) TestResetWeeklyUsage() {
 func (s *UserSubscriptionRepoSuite) TestResetMonthlyUsage() {
 	user := s.mustCreateUser("resetm@test.com", service.RoleUser)
 	group := s.mustCreateGroup("g-resetm")
-	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetMonthlyUsageUsd(25.0)
+	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *service.UserSubscription) {
+		c.MonthlyUsageUSD = 25.0
 	})
 
 	resetAt := time.Date(2025, 2, 1, 0, 0, 0, 0, time.UTC)
@@ -636,11 +628,11 @@ func (s *UserSubscriptionRepoSuite) TestListExpired() {
 	groupActive := s.mustCreateGroup("g-listexp-active")
 	groupExpired := s.mustCreateGroup("g-listexp-expired")
 
-	s.mustCreateSubscription(user.ID, groupActive.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetExpiresAt(time.Now().Add(24 * time.Hour))
+	s.mustCreateSubscription(user.ID, groupActive.ID, func(c *service.UserSubscription) {
+		c.ExpiresAt = time.Now().Add(24 * time.Hour)
 	})
-	s.mustCreateSubscription(user.ID, groupExpired.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetExpiresAt(time.Now().Add(-24 * time.Hour))
+	s.mustCreateSubscription(user.ID, groupExpired.ID, func(c *service.UserSubscription) {
+		c.ExpiresAt = time.Now().Add(-24 * time.Hour)
 	})
 
 	expired, err := s.repo.ListExpired(s.ctx)
@@ -653,11 +645,11 @@ func (s *UserSubscriptionRepoSuite) TestBatchUpdateExpiredStatus() {
 	groupFuture := s.mustCreateGroup("g-batch-future")
 	groupPast := s.mustCreateGroup("g-batch-past")
 
-	active := s.mustCreateSubscription(user.ID, groupFuture.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetExpiresAt(time.Now().Add(24 * time.Hour))
+	active := s.mustCreateSubscription(user.ID, groupFuture.ID, func(c *service.UserSubscription) {
+		c.ExpiresAt = time.Now().Add(24 * time.Hour)
 	})
-	expiredActive := s.mustCreateSubscription(user.ID, groupPast.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetExpiresAt(time.Now().Add(-24 * time.Hour))
+	expiredActive := s.mustCreateSubscription(user.ID, groupPast.ID, func(c *service.UserSubscription) {
+		c.ExpiresAt = time.Now().Add(-24 * time.Hour)
 	})
 
 	affected, err := s.repo.BatchUpdateExpiredStatus(s.ctx)
@@ -712,9 +704,9 @@ func (s *UserSubscriptionRepoSuite) TestCountByGroupID() {
 	group := s.mustCreateGroup("g-count")
 
 	s.mustCreateSubscription(user1.ID, group.ID, nil)
-	s.mustCreateSubscription(user2.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetStatus(service.SubscriptionStatusExpired)
-		c.SetExpiresAt(time.Now().Add(-24 * time.Hour))
+	s.mustCreateSubscription(user2.ID, group.ID, func(c *service.UserSubscription) {
+		c.Status = service.SubscriptionStatusExpired
+		c.ExpiresAt = time.Now().Add(-24 * time.Hour)
 	})
 
 	count, err := s.repo.CountByGroupID(s.ctx, group.ID)
@@ -727,11 +719,11 @@ func (s *UserSubscriptionRepoSuite) TestCountActiveByGroupID() {
 	user2 := s.mustCreateUser("cntact2@test.com", service.RoleUser)
 	group := s.mustCreateGroup("g-cntact")
 
-	s.mustCreateSubscription(user1.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetExpiresAt(time.Now().Add(24 * time.Hour))
+	s.mustCreateSubscription(user1.ID, group.ID, func(c *service.UserSubscription) {
+		c.ExpiresAt = time.Now().Add(24 * time.Hour)
 	})
-	s.mustCreateSubscription(user2.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetExpiresAt(time.Now().Add(-24 * time.Hour)) // expired by time
+	s.mustCreateSubscription(user2.ID, group.ID, func(c *service.UserSubscription) {
+		c.ExpiresAt = time.Now().Add(-24 * time.Hour) // expired by time
 	})
 
 	count, err := s.repo.CountActiveByGroupID(s.ctx, group.ID)
@@ -764,11 +756,11 @@ func (s *UserSubscriptionRepoSuite) TestActiveExpiredBoundaries_UsageAndReset_Ba
 	groupActive := s.mustCreateGroup("g-subr-active")
 	groupExpired := s.mustCreateGroup("g-subr-expired")
 
-	active := s.mustCreateSubscription(user.ID, groupActive.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetExpiresAt(time.Now().Add(2 * time.Hour))
+	active := s.mustCreateSubscription(user.ID, groupActive.ID, func(c *service.UserSubscription) {
+		c.ExpiresAt = time.Now().Add(2 * time.Hour)
 	})
-	expiredActive := s.mustCreateSubscription(user.ID, groupExpired.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetExpiresAt(time.Now().Add(-2 * time.Hour))
+	expiredActive := s.mustCreateSubscription(user.ID, groupExpired.ID, func(c *service.UserSubscription) {
+		c.ExpiresAt = time.Now().Add(-2 * time.Hour)
 	})
 
 	got, err := s.repo.GetActiveByUserIDAndGroupID(s.ctx, user.ID, groupActive.ID)
@@ -813,7 +805,7 @@ func (s *UserSubscriptionRepoSuite) TestIncrementUsage_SoftDeletedGroup() {
 	sub := s.mustCreateSubscription(user.ID, group.ID, nil)
 
 	// 软删除分组
-	_, err := s.client.Group.UpdateOneID(group.ID).SetDeletedAt(time.Now()).Save(s.ctx)
+	_, err := softDeleteGroups(s.ctx, s.client, "id = $1", group.ID)
 	s.Require().NoError(err, "soft delete group")
 
 	// IncrementUsage 应该失败，因为分组已软删除
@@ -888,16 +880,12 @@ func (s *UserSubscriptionRepoSuite) TestTxContext_RollbackIsolation() {
 	txCtx := dbent.NewTxContext(context.Background(), tx)
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 
-	userEnt, err := tx.Client().User.Create().
-		SetEmail("tx-user-" + suffix + "@example.com").
-		SetPasswordHash("test").
-		Save(txCtx)
+	userEnt, err := service.CreateUserSQL(txCtx, tx.Client(), &service.User{Email: "tx-user-" + suffix + "@example.com", PasswordHash: "test"})
 	s.Require().NoError(err, "create user in tx")
 
-	groupEnt, err := tx.Client().Group.Create().
-		SetName("tx-group-" + suffix).
-		Save(txCtx)
-	s.Require().NoError(err, "create group in tx")
+	groupEnt := mustCreateGroup(s.T(), tx.Client(), &service.Group{
+		Name: "tx-group-" + suffix,
+	})
 
 	repo := NewUserSubscriptionRepository(baseClient)
 	sub := &service.UserSubscription{

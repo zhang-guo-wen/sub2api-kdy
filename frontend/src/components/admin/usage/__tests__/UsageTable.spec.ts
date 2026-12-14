@@ -60,6 +60,7 @@ const messages: Record<string, string> = {
   'usage.stream': 'Stream',
   'usage.sync': 'Sync',
   'usage.claudeRefusal': 'Claude policy refusal',
+  'usage.upstreamZeroOutput': 'Upstream zero output',
   'usage.nativeCompactionV2': 'Compaction',
   'admin.usage.billingModeToken': 'Token',
   'admin.usage.billingModePerRequest': 'Per request',
@@ -81,6 +82,8 @@ const messages: Record<string, string> = {
   'usage.latencyDuration': 'Total',
   'usage.outputRate': 'Output rate',
   'usage.outputRateHint': 'Average output tokens per second',
+  'usage.cacheHitRate': 'Cache hit rate',
+  'usage.cacheHitRateBadge': 'Cache {rate}%',
 }
 
 vi.mock('vue-i18n', async () => {
@@ -88,7 +91,11 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => messages[key] ?? key,
+      t: (key: string, params?: Record<string, unknown>) => {
+        const template = messages[key] ?? key
+        if (!params) return template
+        return template.replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? `{${name}}`))
+      },
     }),
   }
 })
@@ -306,6 +313,8 @@ describe('admin UsageTable tooltip', () => {
           { ...baseImageRow, request_id: 'req-refusal-stream', request_type: 'claude_refusal', stream: true, actual_cost: 0, total_cost: 0 },
           { ...baseImageRow, request_id: 'req-refusal-sync', request_type: 'claude_refusal', stream: false, actual_cost: 0, total_cost: 0 },
           { ...baseImageRow, request_id: 'req-cyber', request_type: 'cyber', stream: false },
+          { ...baseImageRow, request_id: 'req-zero-output-sync', request_type: 'upstream_zero_output', stream: false, output_tokens: 0, actual_cost: 0.06, total_cost: 0.06 },
+          { ...baseImageRow, request_id: 'req-zero-output-stream', request_type: 'upstream_zero_output', stream: true, output_tokens: 0, actual_cost: 0.06, total_cost: 0.06 },
         ],
         loading: false,
         columns: [],
@@ -321,7 +330,7 @@ describe('admin UsageTable tooltip', () => {
     })
 
     const badges = wrapper.findAll('[data-testid="request-type-badge"]')
-    expect(badges).toHaveLength(3)
+    expect(badges).toHaveLength(5)
     expect(badges[0].text()).toBe('Claude policy refusal')
     expect(badges[1].text()).toBe('Claude policy refusal')
     expect(badges[0].classes()).toContain('bg-orange-100')
@@ -329,6 +338,13 @@ describe('admin UsageTable tooltip', () => {
     // 与 cyber（红）、unknown/其它类型的颜色区分开
     expect(badges[2].classes()).toContain('bg-red-100')
     expect(badges[2].classes()).not.toContain('bg-orange-100')
+    // upstream_zero_output 无论 stream=false/true 都显示独立标签与琥珀警告徽章，与拒答和 cyber 区分
+    expect(badges[3].text()).toBe('Upstream zero output')
+    expect(badges[4].text()).toBe('Upstream zero output')
+    expect(badges[3].classes()).toContain('bg-amber-100')
+    expect(badges[3].classes()).toContain('ring-1')
+    expect(badges[3].classes()).not.toContain('bg-orange-100')
+    expect(badges[3].classes()).not.toContain('bg-red-100')
   })
 
   it('shows service tier and billing breakdown in cost tooltip', async () => {
@@ -1516,5 +1532,220 @@ describe('admin UsageTable request ID column', () => {
     const text = wrapper.text()
     expect(text).toContain('gpt-5.5')
     expect(text.includes('↳gpt-5.5-2026-01-01') || text.includes('↳ gpt-5.5-2026-01-01')).toBe(visible)
+  })
+})
+
+describe('UsageTable cache hit rate badge', () => {
+  const mountRows = (rows: Record<string, unknown>[]) =>
+    mount(UsageTable, {
+      props: {
+        data: rows as never,
+        loading: false,
+        columns: [{ key: 'tokens', label: 'Tokens' }],
+      },
+      global: {
+        stubs: {
+          DataTable: DataTableStub,
+          EmptyState: true,
+          Icon: true,
+          Teleport: true,
+        },
+      },
+    })
+
+  it('shows the cache hit rate badge beside cache_read_tokens and in the token tooltip', async () => {
+    const wrapper = mountRows([
+      {
+        ...baseImageRow,
+        billing_mode: 'token',
+        request_id: 'req-cache-openai',
+        input_tokens: 6140,
+        output_tokens: 106,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 133000,
+      },
+      {
+        ...baseImageRow,
+        billing_mode: 'token',
+        request_id: 'req-cache-anthropic',
+        input_tokens: 200,
+        output_tokens: 50,
+        cache_creation_tokens: 300,
+        cache_read_tokens: 500,
+      },
+    ])
+
+    const badges = wrapper.findAll('[data-testid="usage-cache-hit-rate-badge"]')
+    expect(badges).toHaveLength(2)
+    expect(badges[0].text()).toBe('Cache 95.59%')
+    expect(badges[0].attributes('title')).toBe('Cache hit rate')
+    expect(badges[1].text()).toBe('Cache 50.00%')
+
+    const tokenTriggers = wrapper.findAll('.group.relative')
+    await tokenTriggers[0].trigger('click')
+    await nextTick()
+    const tooltipHitRate = wrapper.find('[data-testid="usage-tooltip-cache-hit-rate"]')
+    expect(tooltipHitRate.exists()).toBe(true)
+    expect(tooltipHitRate.text()).toContain('Cache hit rate')
+    expect(tooltipHitRate.text()).toContain('95.59%')
+  })
+
+  it('hides the cache hit rate badge when cache_read_tokens is 0 even if cache_creation_tokens > 0', async () => {
+    const wrapper = mountRows([
+      {
+        ...baseImageRow,
+        billing_mode: 'token',
+        request_id: 'req-cache-write-only',
+        input_tokens: 1000,
+        output_tokens: 100,
+        cache_creation_tokens: 2500,
+        cache_read_tokens: 0,
+      },
+      {
+        ...baseImageRow,
+        billing_mode: 'token',
+        request_id: 'req-no-cache',
+        input_tokens: 1000,
+        output_tokens: 100,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 0,
+      },
+    ])
+
+    expect(wrapper.findAll('[data-testid="usage-cache-hit-rate-badge"]')).toHaveLength(0)
+
+    const tokenTriggers = wrapper.findAll('.group.relative')
+    await tokenTriggers[0].trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="usage-tooltip-cache-hit-rate"]').exists()).toBe(false)
+  })
+})
+
+describe('UsageTable ghost image_input_cost and zero-output diagnostic gates', () => {
+  it('hides ghost image_input_token_price and keeps full input_tokens when image_input_cost is 0', async () => {
+    const row = {
+      ...baseImageRow,
+      id: 901,
+      model: 'grok-4.7',
+      billing_mode: 'token',
+      image_count: 0,
+      input_tokens: 1000,
+      image_input_tokens: 2500,
+      image_input_cost: 0,
+      input_cost: 0.002,
+      output_tokens: 500,
+      output_cost: 0.005,
+      total_cost: 0.007,
+      actual_cost: 0.007,
+    }
+    const wrapper = mount(UsageTable, {
+      props: { data: [row], loading: false, columns: [] },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    const triggers = wrapper.findAll('.group.relative')
+    await triggers[triggers.length - 1].trigger('mouseenter')
+    await nextTick()
+    const costText = wrapper.get('.fixed').text()
+    expect(costText).toContain('$2.0000 / 1M tokens')
+    expect(costText).not.toContain('usage.imageInputTokenPrice')
+    expect(costText).not.toContain('usage.imageInputCost')
+    wrapper.unmount()
+  })
+
+  it('shows zero-output inspect button ONLY for super-admin billed LLM zero-output rows and emits row on click', async () => {
+    const eligible = {
+      ...baseImageRow,
+      id: 613074372,
+      model: 'gpt-6.2-sol',
+      billing_mode: 'token',
+      image_count: 0,
+      input_tokens: 1000,
+      output_tokens: 0,
+      actual_cost: 0.015,
+      total_cost: 0.015,
+    }
+    const normalRow = { ...eligible, id: 613074373, output_tokens: 10 }
+    const toolRow = { ...eligible, id: 613074374, model: 'deepseek-tools-search' }
+    const embedRow = { ...eligible, id: 613074375, model: 'text-embedding-3-large' }
+
+    // Default (user/subsite views): strictly hidden
+    const defaultTable = mount(UsageTable, {
+      props: { data: [eligible], loading: false, columns: [] },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    expect(defaultTable.findAll('[data-testid="usage-zero-output-inspect"]')).toHaveLength(0)
+    defaultTable.unmount()
+
+    // Observer: strictly hidden even when allowZeroOutputDiagnostic is true
+    const observerTable = mount(UsageTable, {
+      props: { data: [eligible], loading: false, columns: [], observer: true, allowZeroOutputDiagnostic: true },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    expect(observerTable.findAll('[data-testid="usage-zero-output-inspect"]')).toHaveLength(0)
+    observerTable.unmount()
+
+    // Super-admin: shown ONLY on eligible LLM zero-output row
+    const adminTable = mount(UsageTable, {
+      props: {
+        data: [eligible, normalRow, toolRow, embedRow],
+        loading: false,
+        columns: [],
+        allowZeroOutputDiagnostic: true,
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    const buttons = adminTable.findAll('[data-testid="usage-zero-output-inspect"]')
+    expect(buttons).toHaveLength(1)
+    await buttons[0].trigger('click')
+    expect(adminTable.emitted('inspectZeroOutput')).toEqual([[eligible]])
+    adminTable.unmount()
+  })
+
+  it('renders compact diag_flags pills, upstream status, failover attempts, stop reason, and allows inspecting waived zero-output rows', async () => {
+    const waivedRow = {
+      ...baseImageRow,
+      id: 613074390,
+      model: 'gpt-6.2-sol',
+      billing_mode: 'token',
+      image_count: 0,
+      input_tokens: 1200,
+      output_tokens: 0,
+      actual_cost: 0,
+      total_cost: 0.012,
+      // client_disconnect | zero_output_waived | had_failover | cancel_guard_triggered
+      diag_flags: (1 << 0) | (1 << 1) | (1 << 3) | (1 << 8),
+      upstream_status_code: 502,
+      failover_attempts: 2,
+      stop_reason: 'client_disconnect',
+    }
+    const StreamDataTableStub = {
+      props: ['data'],
+      template: `
+        <div>
+          <div v-for="row in data" :key="row.id">
+            <slot name="cell-stream" :row="row" />
+            <slot name="cell-tokens" :row="row" />
+          </div>
+        </div>
+      `,
+    }
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [waivedRow],
+        loading: false,
+        columns: [],
+        allowZeroOutputDiagnostic: true,
+      },
+      global: { stubs: { DataTable: StreamDataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+
+    expect(wrapper.findAll('[data-testid="usage-diag-flag-pill"]')).toHaveLength(3)
+    expect(wrapper.get('[data-testid="usage-diag-flag-overflow"]').text()).toBe('admin.usage.diagFlags.moreFlags')
+    expect(wrapper.get('[data-testid="usage-upstream-status-pill"]').text()).toContain('HTTP 502')
+    expect(wrapper.get('[data-testid="usage-failover-attempts-pill"]').attributes('title')).toContain('2')
+    expect(wrapper.get('[data-testid="usage-stop-reason-pill"]').text()).toContain('client_disconnect')
+    expect(wrapper.findAll('[data-testid="usage-zero-output-inspect"]')).toHaveLength(1)
+
+    wrapper.unmount()
   })
 })

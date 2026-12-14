@@ -6,6 +6,7 @@
 
 import { apiClient, buildApiUrl } from './client'
 import { SILENT_STEP_UP } from './silentStepUp'
+import '@/utils/subsiteSecurityErrors'
 import type {
   AccountUpstreamBillingRatesWithEtagResult,
   DetectUpstreamRequestIdHeaderPreviewParams,
@@ -16,12 +17,18 @@ import type {
 import type {
   Channel,
   CreateChannelRequest,
+  DomesticPricingBatchRequest,
+  DomesticPricingBatchResult,
   ModelDefaultPricing,
   SyncPricingModelsResult,
   SyncUpstreamTimePricingRequest,
   SyncUpstreamTimePricingResult,
   UpdateChannelRequest
 } from './admin/channels'
+import type {
+  GroupAccountPriorityPlanItem,
+  GroupAutoPriorityResult
+} from './admin/groups'
 import type { AdminUsageStatsResponse, SimpleApiKey } from './admin/usage'
 import { newClientID, type TicketAttachment } from './tickets'
 import type {
@@ -87,6 +94,7 @@ export interface SubsiteWallet {
 export interface SubsiteOverviewStats {
   total_users: number
   active_users: number
+  today_new_users: number
   today_requests: number
   today_tokens: number
   today_billed: number
@@ -188,6 +196,8 @@ export interface SubsiteGroupConfig {
   group_description?: string
   platform: string
   floor_rate_multiplier: number
+  base_floor_rate_multiplier?: number
+  owner_discount_rate_multiplier?: number | null
   max_rate_multiplier: number
   rate_multiplier: number
   enabled: boolean
@@ -196,6 +206,19 @@ export interface SubsiteGroupConfig {
   description: string
   hide_description?: boolean
   sort_order: number
+  group_allow_image_generation?: boolean
+  group_allow_batch_image_generation?: boolean
+  group_image_rate_independent?: boolean
+  group_image_rate_multiplier?: number
+  image_floor_rate_multiplier?: number
+  group_image_price_1k?: number | null
+  group_image_price_2k?: number | null
+  group_image_price_4k?: number | null
+  allow_image_generation?: boolean | null
+  effective_allow_image_generation?: boolean
+  image_rate_multiplier?: number | null
+  effective_image_rate_multiplier?: number
+  disabled_models?: string[]
   updated_at?: string
 }
 
@@ -224,9 +247,12 @@ export interface SubsiteAssignableGroup {
   display_name: string
   platform: string
   floor_rate_multiplier: number
+  base_floor_rate_multiplier?: number
+  owner_discount_rate_multiplier?: number | null
   rate_multiplier: number
   enabled: boolean
   is_self_operated: boolean
+  sort_order?: number
 }
 
 export interface UpdateSubsiteGroupRequest {
@@ -235,6 +261,9 @@ export interface UpdateSubsiteGroupRequest {
   description: string
   hide_description?: boolean
   rate_multiplier: number
+  allow_image_generation?: boolean | null
+  image_rate_multiplier?: number | null
+  disabled_models?: string[]
   sort_order?: number
 }
 
@@ -254,6 +283,15 @@ export interface BatchUpdateSubsiteGroupsResponse {
   items: SubsiteGroupConfig[]
   updated_count: number
   max_markup_ratio?: number
+}
+
+export interface SubsiteGroupSortOrderUpdateItem {
+  group_id: number
+  sort_order: number
+}
+
+export interface UpdateSubsiteGroupSortOrdersResponse {
+  updated_count: number
 }
 
 export interface SubsiteAnnouncement {
@@ -278,6 +316,15 @@ export interface SaveSubsiteAnnouncementRequest {
   ends_at?: string | null
 }
 
+export interface SubsiteUserFundingBreakdown {
+  owner_transfer_in: number
+  owner_redeem_in: number
+  owner_clawback_out: number
+  owner_net_funded: number
+  user_recharged: number
+  total_funded: number
+}
+
 export interface SubsiteDownstreamUser {
   id: number
   email: string
@@ -291,6 +338,7 @@ export interface SubsiteDownstreamUser {
   max_balance_clawback?: number
   total_spent: number
   total_recharged: number
+  funding_breakdown?: SubsiteUserFundingBreakdown
   total_requests?: number
   allowed_groups: number[] | null
   group_rates?: Record<number, number>
@@ -517,6 +565,26 @@ export interface SubsiteRedeemCode {
   created_at: string
 }
 
+export interface SubsiteRedeemCodeLookupItem {
+  id: number
+  code: string
+  type: 'balance' | 'subsite_bonus' | 'concurrency' | 'subscription' | 'invitation' | string
+  value: number
+  status: 'unused' | 'used' | 'revoked' | 'expired' | string
+  used_by?: number | null
+  used_by_username?: string | null
+  used_by_email?: string | null
+  used_at?: string | null
+  expires_at?: string | null
+  notes?: string
+  created_at: string
+}
+
+export interface SubsiteRedeemCodeLookupResponse {
+  found: boolean
+  redeem_code: SubsiteRedeemCodeLookupItem | null
+}
+
 export interface CreateSubsiteRedeemCodesRequest {
   value: number
   count: number
@@ -708,6 +776,18 @@ export async function listAssignableGroups(): Promise<{ items: SubsiteAssignable
   }
 }
 
+export async function listGroupModels(groupId: number): Promise<{ models: string[] }> {
+  const { data } = await apiClient.get<{ models?: string[] } | string[]>(
+    `/subsite-admin/groups/${groupId}/models`,
+  )
+  if (Array.isArray(data)) {
+    return { models: data }
+  }
+  return {
+    models: Array.isArray(data?.models) ? data.models : [],
+  }
+}
+
 export async function updateGroup(
   groupId: number,
   payload: UpdateSubsiteGroupPayload,
@@ -726,6 +806,18 @@ export async function batchUpdateGroups(
     items: Array.isArray(data?.items) ? data.items : [],
     updated_count: Number(data?.updated_count ?? items.length),
     max_markup_ratio: data?.max_markup_ratio,
+  }
+}
+
+export async function updateGroupSortOrders(
+  updates: SubsiteGroupSortOrderUpdateItem[],
+): Promise<UpdateSubsiteGroupSortOrdersResponse> {
+  const { data } = await apiClient.put<UpdateSubsiteGroupSortOrdersResponse>(
+    '/subsite-admin/groups/sort-order',
+    { updates },
+  )
+  return {
+    updated_count: Number(data?.updated_count ?? updates.length),
   }
 }
 
@@ -952,6 +1044,14 @@ export async function listRedeemCodes(
   const { data } = await apiClient.get<PaginatedResponse<SubsiteRedeemCode>>('/subsite-admin/redeem-codes', {
     params,
   })
+  return data
+}
+
+export async function lookupRedeemCode(code: string): Promise<SubsiteRedeemCodeLookupResponse> {
+  const { data } = await apiClient.post<SubsiteRedeemCodeLookupResponse>(
+    '/subsite-admin/redeem-codes/lookup',
+    { code: code.trim() },
+  )
   return data
 }
 
@@ -1393,6 +1493,7 @@ export interface SubsiteSelfOperatedAccountQuery extends SubsiteListQuery {
   status?: string
   group_id?: number | string
   upstream_host?: string
+  has_upstream_balance?: boolean
   sort_by?: string
   sort_order?: 'asc' | 'desc'
 }
@@ -1453,12 +1554,18 @@ export interface SubsiteSelfOperatedGroup {
   description?: string | null
   platform: string
   rate_multiplier: number
+  sort_order?: number
   is_exclusive: boolean
   status: 'active' | 'disabled' | string
   subscription_type?: string
   daily_limit_usd?: number | null
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
+  long_context_pricing_enabled?: boolean
+  allow_image_generation?: boolean
+  allow_batch_image_generation?: boolean
+  image_rate_independent?: boolean
+  image_rate_multiplier?: number
   image_price_1k?: number | null
   image_price_2k?: number | null
   image_price_4k?: number | null
@@ -1472,6 +1579,8 @@ export interface SubsiteSelfOperatedGroup {
   self_operated_funding_mode: SubsiteSelfOperatedFundingMode
   account_count: number
   active_account_count: number
+  current_concurrency?: number
+  max_concurrency?: number
   bound_accounts?: SubsiteSelfOperatedGroupBoundAccount[]
   account_groups?: SubsiteSelfOperatedGroupBoundAccount[]
   created_at: string
@@ -1493,6 +1602,11 @@ export interface CreateSubsiteSelfOperatedGroupRequest {
   daily_limit_usd?: number | null
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
+  long_context_pricing_enabled?: boolean
+  allow_image_generation?: boolean
+  allow_batch_image_generation?: boolean
+  image_rate_independent?: boolean
+  image_rate_multiplier?: number
   image_price_1k?: number | null
   image_price_2k?: number | null
   image_price_4k?: number | null
@@ -1501,6 +1615,7 @@ export interface CreateSubsiteSelfOperatedGroupRequest {
   video_price_1080p?: number | null
   video_model_prices?: Record<string, Record<string, number>> | null
   supported_model_scopes?: string[] | null
+  sort_order?: number
   account_ids?: number[]
 }
 
@@ -1515,6 +1630,11 @@ export interface UpdateSubsiteSelfOperatedGroupRequest {
   daily_limit_usd?: number | null
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
+  long_context_pricing_enabled?: boolean
+  allow_image_generation?: boolean
+  allow_batch_image_generation?: boolean
+  image_rate_independent?: boolean
+  image_rate_multiplier?: number
   image_price_1k?: number | null
   image_price_2k?: number | null
   image_price_4k?: number | null
@@ -1523,6 +1643,7 @@ export interface UpdateSubsiteSelfOperatedGroupRequest {
   video_price_1080p?: number | null
   video_model_prices?: Record<string, Record<string, number>> | null
   supported_model_scopes?: string[] | null
+  sort_order?: number
 }
 
 export async function listSelfOperatedAccounts(
@@ -1653,6 +1774,29 @@ export async function bindSelfOperatedGroupAccounts(
   return data
 }
 
+export type SubsiteGroupAccountPriorityPlanItem = GroupAccountPriorityPlanItem
+export type SubsiteGroupAutoPriorityResult = GroupAutoPriorityResult
+
+export async function previewSelfOperatedGroupAutoPriority(
+  id: number,
+): Promise<SubsiteGroupAutoPriorityResult> {
+  const { data } = await apiClient.get<SubsiteGroupAutoPriorityResult>(
+    `/subsite-admin/self-operated/groups/${id}/auto-priority/preview`,
+    SILENT_STEP_UP,
+  )
+  return data
+}
+
+export async function autoConfigureSelfOperatedGroupPriority(
+  id: number,
+): Promise<SubsiteGroupAutoPriorityResult> {
+  const { data } = await apiClient.post<SubsiteGroupAutoPriorityResult>(
+    `/subsite-admin/self-operated/groups/${id}/auto-priority`,
+    {},
+  )
+  return data
+}
+
 export async function deleteSelfOperatedGroup(id: number): Promise<{ message: string }> {
   const { data } = await apiClient.delete<{ message: string }>(
     `/subsite-admin/self-operated/groups/${id}`,
@@ -1768,6 +1912,7 @@ export async function getSelfOperatedUpstreamBillingRatesWithEtag(
     search?: string
     group_id?: number | string
     upstream_host?: string
+    has_upstream_balance?: boolean
     sort_by?: string
     sort_order?: 'asc' | 'desc'
   },
@@ -1889,6 +2034,16 @@ export async function syncSelfOperatedChannelUpstreamTimePricing(
 ): Promise<SyncUpstreamTimePricingResult> {
   const { data } = await apiClient.post<SyncUpstreamTimePricingResult>(
     '/subsite-admin/self-operated/channels/pricing/sync-upstream-time-pricing',
+    payload,
+  )
+  return data
+}
+
+export async function getSelfOperatedChannelDomesticPricingBatch(
+  payload: DomesticPricingBatchRequest,
+): Promise<DomesticPricingBatchResult> {
+  const { data } = await apiClient.post<DomesticPricingBatchResult>(
+    '/subsite-admin/self-operated/channels/domestic-pricing-batch',
     payload,
   )
   return data
@@ -2574,8 +2729,10 @@ export const subsiteAdminAPI = {
   getGroupAutoSyncRule,
   updateGroupAutoSyncRule,
   listAssignableGroups,
+  listGroupModels,
   updateGroup,
   batchUpdateGroups,
+  updateGroupSortOrders,
   listAnnouncements,
   createAnnouncement,
   updateAnnouncement,
@@ -2602,6 +2759,7 @@ export const subsiteAdminAPI = {
   listCommissionLedger,
   transferCommissionToBalance,
   listRedeemCodes,
+  lookupRedeemCode,
   createRedeemCodes,
   revokeRedeemCode,
   batchRevokeRedeemCodes,
@@ -2633,6 +2791,8 @@ export const subsiteAdminAPI = {
   batchSelfOperatedGroups,
   switchSelfOperatedGroupFundingMode,
   bindSelfOperatedGroupAccounts,
+  previewSelfOperatedGroupAutoPriority,
+  autoConfigureSelfOperatedGroupPriority,
   deleteSelfOperatedGroup,
   getSelfOperatedAccountTestUrl,
   getSelfOperatedAccountModels,
@@ -2654,6 +2814,7 @@ export const subsiteAdminAPI = {
   getSelfOperatedChannelModelPricing,
   syncSelfOperatedChannelPricingModels,
   syncSelfOperatedChannelUpstreamTimePricing,
+  getSelfOperatedChannelDomesticPricingBatch,
   listTickets,
   createTicket,
   getTicket,

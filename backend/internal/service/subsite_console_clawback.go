@@ -52,20 +52,21 @@ func NormalizeSubsiteDisableReclaimMode(raw string) (string, error) {
 // across Channel A (subsite bonus wallet) and Channel B (two-tier main balance:
 // refundable owner net-funded tier + non-refundable forfeited accounting tier).
 type SubsiteUserClawbackPreview struct {
-	UserID                int64   `json:"user_id"`
-	UserEmail             string  `json:"user_email"`
-	Username              string  `json:"username"`
-	Status                string  `json:"status"`
-	BalanceDisabled       bool    `json:"balance_disabled"`
-	BonusBalance          float64 `json:"bonus_balance"`
-	UserBalance           float64 `json:"user_balance"`
-	UnsettledBalance      float64 `json:"unsettled_balance"`
-	AvailableBalance      float64 `json:"available_balance"`
-	OwnerNetFunded        float64 `json:"owner_net_funded"`
-	MaxRefundableClawback float64 `json:"max_refundable_clawback"`
-	ForfeitableBalance    float64 `json:"forfeitable_balance"`
-	MaxBalanceClawback    float64 `json:"max_balance_clawback"`
-	OwnerDebtBalance      float64 `json:"owner_debt_balance"`
+	UserID                       int64   `json:"user_id"`
+	UserEmail                    string  `json:"user_email"`
+	Username                     string  `json:"username"`
+	Status                       string  `json:"status"`
+	BalanceDisabled              bool    `json:"balance_disabled"`
+	BonusBalance                 float64 `json:"bonus_balance"`
+	UserBalance                  float64 `json:"user_balance"`
+	UnsettledBalance             float64 `json:"unsettled_balance"`
+	AvailableBalance             float64 `json:"available_balance"`
+	OwnerNetFunded               float64 `json:"owner_net_funded"`
+	ProtectedPreMigrationBalance float64 `json:"protected_pre_migration_balance,omitempty"`
+	MaxRefundableClawback        float64 `json:"max_refundable_clawback"`
+	ForfeitableBalance           float64 `json:"forfeitable_balance"`
+	MaxBalanceClawback           float64 `json:"max_balance_clawback"`
+	OwnerDebtBalance             float64 `json:"owner_debt_balance"`
 }
 
 // SubsiteBonusClawbackInput defines Channel A bonus clawback request parameters.
@@ -78,14 +79,19 @@ type SubsiteBonusClawbackInput struct {
 
 // SubsiteBonusClawbackAtomicInput is the normalized repository input for Channel A.
 type SubsiteBonusClawbackAtomicInput struct {
-	SubsiteID      int64
-	OwnerUserID    int64
-	ActorUserID    int64
-	TargetUserID   int64
-	Amount         decimal.Decimal
-	ZeroOut        bool
-	Reason         string
-	IdempotencyKey string
+	SubsiteID       int64
+	OwnerUserID     int64
+	ActorUserID     int64
+	TargetUserID    int64
+	Amount          decimal.Decimal
+	ZeroOut         bool
+	Reason          string
+	IdempotencyKey  string
+	BonusHeldAmount decimal.Decimal
+	// BonusHeldLookup, when non-nil, is invoked inside the DB transaction AFTER
+	// locking the target's subsite_bonus_wallets row FOR UPDATE so the active
+	// inflight bonus hold is read against the same locked wallet state.
+	BonusHeldLookup func(ctx context.Context) (decimal.Decimal, error)
 }
 
 // SubsiteBonusClawbackResult is returned by POST /api/v1/subsite-admin/users/:id/bonus-clawback.
@@ -228,6 +234,24 @@ func (s *SubsiteConsoleService) GetOwnerUserClawbackPreview(
 	return repo.GetSubsiteUserClawbackPreview(ctx, subsite.ID, subsite.OwnerUserID, targetUserID)
 }
 
+func (s *SubsiteConsoleService) newSubsiteBonusHeldLookup(subsiteID, targetUserID int64) func(context.Context) (decimal.Decimal, error) {
+	if s == nil || s.billingCache == nil {
+		return nil
+	}
+	return func(lookupCtx context.Context) (decimal.Decimal, error) {
+		redisCtx, cancel := context.WithTimeout(lookupCtx, subsiteBonusHeldLookupTimeout)
+		defer cancel()
+		held, hErr := s.billingCache.SubsiteBonusHeldTotal(redisCtx, subsiteID, targetUserID)
+		if hErr != nil {
+			return decimal.Zero, ErrServiceUnavailable.WithCause(hErr)
+		}
+		if held <= 0 {
+			return decimal.Zero, nil
+		}
+		return decimal.NewFromFloat(held).Truncate(8), nil
+	}
+}
+
 // ClawbackUserBonus executes Channel A atomic deduction from a customer's
 // subsite_bonus_wallets without altering total_consumed.
 func (s *SubsiteConsoleService) ClawbackUserBonus(
@@ -278,18 +302,20 @@ func (s *SubsiteConsoleService) ClawbackUserBonus(
 	}
 
 	res, err := repo.ClawbackUserBonusAtomic(ctx, SubsiteBonusClawbackAtomicInput{
-		SubsiteID:      subsite.ID,
-		OwnerUserID:    subsite.OwnerUserID,
-		ActorUserID:    actorUserID,
-		TargetUserID:   targetUserID,
-		Amount:         amtDec,
-		ZeroOut:        input.ZeroOut,
-		Reason:         reason,
-		IdempotencyKey: idempKey,
+		SubsiteID:       subsite.ID,
+		OwnerUserID:     subsite.OwnerUserID,
+		ActorUserID:     actorUserID,
+		TargetUserID:    targetUserID,
+		Amount:          amtDec,
+		ZeroOut:         input.ZeroOut,
+		Reason:          reason,
+		IdempotencyKey:  idempKey,
+		BonusHeldLookup: s.newSubsiteBonusHeldLookup(subsite.ID, targetUserID),
 	})
 	if err != nil {
 		return nil, err
 	}
+	s.invalidateSubsiteBonusBalanceCache(ctx, subsite.ID, targetUserID)
 
 	if !res.IdempotentReplay {
 		s.RecordAuditLog(ctx, subsite.ID, actorUserID, "user_bonus_clawback", "user", strconv.FormatInt(targetUserID, 10), map[string]any{
@@ -492,20 +518,8 @@ func (s *SubsiteConsoleService) DisableOwnerUserAndReclaim(
 	}
 
 	var bonusHeldLookup func(context.Context) (decimal.Decimal, error)
-	if mode == SubsiteDisableReclaimModeAllAvailable && s.billingCache != nil {
-		subsiteID := subsite.ID
-		bonusHeldLookup = func(lookupCtx context.Context) (decimal.Decimal, error) {
-			redisCtx, cancel := context.WithTimeout(lookupCtx, subsiteBonusHeldLookupTimeout)
-			defer cancel()
-			held, hErr := s.billingCache.SubsiteBonusHeldTotal(redisCtx, subsiteID, targetUserID)
-			if hErr != nil {
-				return decimal.Zero, ErrServiceUnavailable.WithCause(hErr)
-			}
-			if held <= 0 {
-				return decimal.Zero, nil
-			}
-			return decimal.NewFromFloat(held).Truncate(8), nil
-		}
+	if mode == SubsiteDisableReclaimModeAllAvailable {
+		bonusHeldLookup = s.newSubsiteBonusHeldLookup(subsite.ID, targetUserID)
 	}
 
 	res, err := bcRepo.DisableSubsiteUserAndReclaimAtomic(ctx, SubsiteDisableAndReclaimAtomicInput{
@@ -520,6 +534,9 @@ func (s *SubsiteConsoleService) DisableOwnerUserAndReclaim(
 	})
 	if err != nil {
 		return nil, err
+	}
+	if res.BonusDeducted > 0 || mode == SubsiteDisableReclaimModeAllAvailable {
+		s.invalidateSubsiteBonusBalanceCache(ctx, subsite.ID, targetUserID)
 	}
 
 	if res.BalanceDeducted > 0 || res.OwnerRefunded > 0 {
@@ -565,6 +582,19 @@ func subsiteClawbackLiveEventID(eventNamespace string, subsiteID int64, role, id
 		ns = subsiteClawbackBalanceSyncNamespace
 	}
 	return fmt.Sprintf("%s:%d:%s:%s", ns, subsiteID, role, idempKey)
+}
+
+func (s *SubsiteConsoleService) invalidateSubsiteBonusBalanceCache(ctx context.Context, subsiteID, targetUserID int64) {
+	if s == nil || subsiteID <= 0 || targetUserID <= 0 {
+		return
+	}
+	if s.billingCache != nil {
+		_ = s.billingCache.InvalidateSubsiteBonusBalance(ctx, subsiteID, targetUserID)
+		return
+	}
+	if s.subsiteService != nil {
+		s.subsiteService.InvalidateBonusBalanceCache(ctx, subsiteID, targetUserID)
+	}
 }
 
 func (s *SubsiteConsoleService) syncClawbackBalanceCaches(

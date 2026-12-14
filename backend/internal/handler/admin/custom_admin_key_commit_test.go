@@ -6,13 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http/httptest"
-	"strings"
-	"testing"
-	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
@@ -20,6 +13,10 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
 )
 
 type scopedCommitInvalidator struct {
@@ -57,8 +54,8 @@ func TestScopedAdminCredentialWritesInvalidateAfterCommit(t *testing.T) {
 			t.Run(endpoint+"/"+mode, func(t *testing.T) {
 				db, mock, err := sqlmock.New()
 				require.NoError(t, err)
-				defer db.Close()
-				client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+				defer func() { _ = db.Close() }()
+				client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 				mock.ExpectBegin()
 				tx, err := client.Tx(context.Background())
 				require.NoError(t, err)
@@ -89,13 +86,14 @@ func TestScopedAdminCredentialWritesInvalidateAfterCommit(t *testing.T) {
 				}
 				require.Equal(t, want, w.Code, w.Body.String())
 				require.Empty(t, cache.ids, "事务提交前不得使令牌缓存失效")
-				if mode == "rollback" || mode == "write_failure" {
+				switch mode {
+				case "rollback", "write_failure":
 					mock.ExpectRollback()
 					require.NoError(t, tx.Rollback())
-				} else if mode == "commit_failure" {
+				case "commit_failure":
 					mock.ExpectCommit().WillReturnError(errors.New("提交失败"))
 					require.Error(t, tx.Commit())
-				} else {
+				default:
 					mock.ExpectCommit()
 					require.NoError(t, tx.Commit())
 				}
@@ -127,8 +125,8 @@ func (s *scopedRefreshPrivacyService) EnsureAntigravityPrivacy(context.Context, 
 func TestScopedAdminRefreshFailureDoesNotTriggerPrivacyBeforeRollback(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
-	defer db.Close()
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	defer func() { _ = db.Close() }()
+	client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	mock.ExpectBegin()
 	tx, err := client.Tx(context.Background())
 	require.NoError(t, err)
@@ -152,8 +150,8 @@ func TestScopedAdminCodexUpdatesInvalidateOnlyAfterCommit(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
-			defer db.Close()
-			client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+			defer func() { _ = db.Close() }()
+			client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 			mock.ExpectBegin()
 			tx, err := client.Tx(context.Background())
 			require.NoError(t, err)
@@ -171,13 +169,14 @@ func TestScopedAdminCodexUpdatesInvalidateOnlyAfterCommit(t *testing.T) {
 			result, err := h.importScopedCodexSessions(dbent.NewTxContext(context.Background(), tx), memory, req, entries)
 			require.NoError(t, err)
 			require.Empty(t, cache.ids)
-			if mode == "rollback" || mode == "identity_changed" {
+			switch mode {
+			case "rollback", "identity_changed":
 				mock.ExpectRollback()
 				require.NoError(t, tx.Rollback())
-			} else if mode == "commit_failure" {
+			case "commit_failure":
 				mock.ExpectCommit().WillReturnError(errors.New("提交失败"))
 				require.Error(t, tx.Commit())
-			} else {
+			default:
 				mock.ExpectCommit()
 				require.NoError(t, tx.Commit())
 			}

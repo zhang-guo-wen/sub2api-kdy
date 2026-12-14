@@ -11,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/zerooutputdiag"
 	"github.com/Wei-Shaw/sub2api/internal/requestcapture"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -32,7 +33,9 @@ func RequestTiming(recorders ...ConnectionTraceRecorder) gin.HandlerFunc {
 			return
 		}
 		collector := requesttiming.New(time.Now(), c.Request.ContentLength)
-		c.Request = c.Request.WithContext(requesttiming.With(c.Request.Context(), collector))
+		reqCtx := requesttiming.With(c.Request.Context(), collector)
+		reqCtx = zerooutputdiag.WithCapture(reqCtx, zerooutputdiag.NewCapture())
+		c.Request = c.Request.WithContext(reqCtx)
 		c.Request.Body = collector.WrapBody(c.Request.Body)
 		writer := &timingWriter{
 			ResponseWriter: c.Writer,
@@ -87,6 +90,13 @@ func RequestTiming(recorders ...ConnectionTraceRecorder) gin.HandlerFunc {
 						if proto := c.GetHeader("X-Forwarded-Proto"); proto == "https" || proto == "http" {
 							record.Scheme = proto
 						}
+						if record.TLSVersion == "" {
+							if v := strings.TrimSpace(c.GetHeader("X-Forwarded-TLS-Version")); v != "" {
+								record.TLSVersion = connectionMetadata(v, 32)
+							} else if v := strings.TrimSpace(c.GetHeader("X-SSL-Protocol")); v != "" {
+								record.TLSVersion = connectionMetadata(v, 32)
+							}
+						}
 					}
 				}
 				// Diagnostic attribution is independent of authentication. The
@@ -131,6 +141,7 @@ func RequestTiming(recorders ...ConnectionTraceRecorder) gin.HandlerFunc {
 					detail.IdentitySource = identitySource
 					detail.AuthRejection = rejection
 					record.Detail = detail
+					service.PopulateConnectionTraceFromDetail(&record)
 					recorders[0].RecordConnectionTrace(record)
 				})
 			}

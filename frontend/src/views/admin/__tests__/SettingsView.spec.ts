@@ -247,6 +247,8 @@ vi.mock("vue-i18n", async () => {
     "admin.settings.openaiExperimentalScheduler.description": "默认关闭。开启后仅影响本网关在 OpenAI 账号间的实验性调度选择逻辑，不代表上游 OpenAI 官方能力。",
     "admin.settings.openaiExperimentalScheduler.lowRatePriorityTitle": "低倍率优先",
     "admin.settings.openaiExperimentalScheduler.lowRatePriorityDescription": "开启后优先选择计费倍率较低的账号；倍率相同时，再比较账号优先级和当前负载等。启用实验调度策略后，此开关不生效。",
+    "admin.settings.openaiExperimentalScheduler.capabilityAutoDetectTitle": "上游能力自动探测与分流",
+    "admin.settings.openaiExperimentalScheduler.capabilityAutoDetectDescription": "默认开启。当上游返回 Codex/订阅共享能力不支持错误时自动缓存受限能力，后续匹配请求自动跳过该上游并切换用户会话粘性。",
     "admin.settings.openaiExperimentalScheduler.oauthRateTitle": "OAuth 调度参考倍率",
     "admin.settings.openaiExperimentalScheduler.oauthRatePriorityDescription": "同一分组同时包含 API Key 和 OAuth 账号时，OAuth 账号按此倍率与已探测的 API Key 计费倍率一起排序。",
     "admin.settings.openaiExperimentalScheduler.oauthRateWeightedDescription": "同一分组同时包含 API Key 和 OAuth 账号时，计算“计费倍率”得分时，OAuth 账号按此倍率参与计算。",
@@ -563,6 +565,7 @@ const baseSettingsResponse = {
   openai_advanced_scheduler_enabled: false,
   openai_advanced_scheduler_sticky_weighted_enabled: false,
   openai_advanced_scheduler_subscription_priority_enabled: false,
+  openai_capability_auto_detect_enabled: true,
   openai_advanced_scheduler_lb_top_k: "",
   openai_advanced_scheduler_weight_priority: "",
   openai_advanced_scheduler_weight_load: "",
@@ -597,6 +600,8 @@ const baseSettingsResponse = {
   personal_api_key_enabled: true,
   api_key_create_verification_enabled: true,
   bark_notify_enabled: true,
+  feishu_notify_enabled: true,
+  wecom_notify_enabled: true,
   // 平台限额嵌套字段（新后端契约）
   default_platform_quotas: {
     anthropic:   { daily: null, weekly: null, monthly: null },
@@ -2407,6 +2412,8 @@ describe("admin SettingsView command-palette deep links", () => {
 
     expect((wrapper.vm as unknown as { activeTab: string }).activeTab).toBe("security");
     const section = wrapper.get("#settings-linuxdo");
+    expect(wrapper.get('[data-testid="security-advanced-engineering-toggle"]').attributes("aria-expanded")).toBe("true");
+    expect(wrapper.get('[data-testid="security-advanced-engineering-content"]').isVisible()).toBe(true);
     expect(section.classes()).toContain("settings-section-highlight");
     expect(section.text()).toContain("admin.settings.linuxdo.title");
     wrapper.unmount();
@@ -3249,16 +3256,22 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
     expect(wrapper.find('[data-testid="personal-api-key-enabled-toggle"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="api-key-create-verification-enabled-toggle"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="bark-notify-enabled-toggle"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="feishu-notify-enabled-toggle"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="wecom-notify-enabled-toggle"]').exists()).toBe(true);
 
     expect(formOf(wrapper).ai_tools_enabled).toBe(true);
     expect(formOf(wrapper).personal_api_key_enabled).toBe(true);
     expect(formOf(wrapper).api_key_create_verification_enabled).toBe(true);
     expect(formOf(wrapper).bark_notify_enabled).toBe(true);
+    expect(formOf(wrapper).feishu_notify_enabled).toBe(true);
+    expect(formOf(wrapper).wecom_notify_enabled).toBe(true);
 
     formOf(wrapper).ai_tools_enabled = false;
     formOf(wrapper).personal_api_key_enabled = false;
     formOf(wrapper).api_key_create_verification_enabled = false;
     formOf(wrapper).bark_notify_enabled = false;
+    formOf(wrapper).feishu_notify_enabled = false;
+    formOf(wrapper).wecom_notify_enabled = false;
     await flushPromises();
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
@@ -3269,8 +3282,101 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
         personal_api_key_enabled: false,
         api_key_create_verification_enabled: false,
         bark_notify_enabled: false,
+        feishu_notify_enabled: false,
+        wecom_notify_enabled: false,
       }),
     );
+    wrapper.unmount();
+  });
+
+  it("collapses unused 4 OAuth providers on security tab and high-risk engineering knobs on gateway tab by default without affecting save payload", async () => {
+    const initialSettings = {
+      ...baseSettingsResponse,
+      site_name: "Sub2API",
+      billing_balance_preauthorization_enabled: true,
+      enable_fingerprint_unification: true,
+      enable_cch_signing: true,
+      wechat_connect_enabled: true,
+      oidc_connect_enabled: true,
+      openai_advanced_scheduler_enabled: true,
+    };
+    getSettings.mockResolvedValueOnce(initialSettings);
+    updateSettings.mockImplementationOnce(async (payload) => ({
+      ...initialSettings,
+      ...payload,
+    }));
+
+    const wrapper = mountView({ attachTo: document.body });
+    await flushPromises();
+
+    // 1. Security tab: GitHub/Google OAuth visible at top; 4 unused OAuth folded by default
+    await openSecurityTab(wrapper);
+    expect(wrapper.get("#settings-email-oauth").isVisible()).toBe(true);
+    const secToggle = wrapper.get('[data-testid="security-advanced-engineering-toggle"]');
+    const secContent = wrapper.get('[data-testid="security-advanced-engineering-content"]');
+    expect(secToggle.attributes("aria-expanded")).toBe("false");
+    expect(secContent.isVisible()).toBe(false);
+    // All 4 unused OAuth sections stay mounted in DOM for bindings & deep links
+    expect(wrapper.find("#settings-linuxdo").exists()).toBe(true);
+    expect(wrapper.find("#settings-wechat").exists()).toBe(true);
+    expect(wrapper.find("#settings-dingtalk").exists()).toBe(true);
+    expect(wrapper.find("#settings-oidc").exists()).toBe(true);
+
+    // Expanding reveals them and shows warning
+    await secToggle.trigger("click");
+    await flushPromises();
+    expect(secToggle.attributes("aria-expanded")).toBe("true");
+    expect(secContent.isVisible()).toBe(true);
+    expect(secContent.text()).toContain("admin.settings.advancedEngineering.warning");
+    // Collapse back before save check
+    await secToggle.trigger("click");
+    await flushPromises();
+    expect(secContent.isVisible()).toBe(false);
+
+    // 2. Gateway tab: daily controls visible; high-risk engineering panel collapsed by default
+    await openGatewayTab(wrapper);
+    expect(wrapper.get("#settings-gateway-forwarding").isVisible()).toBe(true);
+    const gwToggle = wrapper.get('[data-testid="gateway-advanced-engineering-toggle"]');
+    const gwContent = wrapper.get('[data-testid="gateway-advanced-engineering-content"]');
+    expect(gwToggle.attributes("aria-expanded")).toBe("false");
+    expect(gwContent.isVisible()).toBe(false);
+    // High-risk sections remain mounted inside v-show
+    expect(wrapper.find("#settings-gateway-redline-billing").exists()).toBe(true);
+    expect(wrapper.find("#settings-gateway-experimental-scheduler").exists()).toBe(true);
+    expect(wrapper.find("#settings-gateway-protocol-fingerprint").exists()).toBe(true);
+    expect(wrapper.find("#settings-gateway-rectifier").exists()).toBe(true);
+    expect(wrapper.find("#settings-gateway-beta-policy").exists()).toBe(true);
+
+    // Expanding reveals them
+    await gwToggle.trigger("click");
+    await flushPromises();
+    expect(gwToggle.attributes("aria-expanded")).toBe("true");
+    expect(gwContent.isVisible()).toBe(true);
+    await gwToggle.trigger("click");
+    await flushPromises();
+    expect(gwContent.isVisible()).toBe(false);
+
+    // 3. Editing an unrelated field while both panels are collapsed preserves all folded values
+    formOf(wrapper).site_name = "Sub2API Updated";
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    const payload = settingsPayload();
+    expect(payload).toMatchObject({ site_name: "Sub2API Updated" });
+    expect(payload).not.toHaveProperty("billing_balance_preauthorization_enabled");
+    expect(payload).not.toHaveProperty("enable_fingerprint_unification");
+    expect(payload).not.toHaveProperty("enable_cch_signing");
+    expect(payload).not.toHaveProperty("wechat_connect_enabled");
+    expect(payload).not.toHaveProperty("oidc_connect_enabled");
+    expect(payload).not.toHaveProperty("openai_advanced_scheduler_enabled");
+    expect(formOf(wrapper).billing_balance_preauthorization_enabled).toBe(true);
+    expect(formOf(wrapper).enable_fingerprint_unification).toBe(true);
+    expect(formOf(wrapper).enable_cch_signing).toBe(true);
+    expect(formOf(wrapper).wechat_connect_enabled).toBe(true);
+    expect(formOf(wrapper).oidc_connect_enabled).toBe(true);
+    expect(formOf(wrapper).openai_advanced_scheduler_enabled).toBe(true);
     wrapper.unmount();
   });
 });

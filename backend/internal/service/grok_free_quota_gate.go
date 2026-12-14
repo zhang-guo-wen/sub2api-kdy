@@ -26,14 +26,6 @@ import (
 // Admin paths (QueryQuota / import probe) never call this filter.
 // Defaults live on config.Gateway.Grok (see config load defaults / tests).
 
-type GrokFreeQuotaPolicy struct {
-	Enabled         bool  `json:"enabled"`
-	TokenLimit      int64 `json:"token_limit"`
-	SoftGatePercent int   `json:"soft_gate_percent"`
-	SoftGateTokens  int64 `json:"soft_gate_tokens"`
-	WindowHours     int   `json:"window_hours"`
-}
-
 type grokFreeQuotaGateSettings struct {
 	limitTokens int64
 	gateTokens  int64
@@ -112,6 +104,13 @@ func (s *defaultOpenAIAccountScheduler) filterGrokFreeQuotaAccounts(ctx context.
 	return filterGrokFreeQuotaAccountsCore(ctx, s.service.cfg, s.service.usageLogRepo, &s.grokFreeQuotaGateCache, accounts)
 }
 
+func (s *defaultOpenAIAccountScheduler) filterGrokFreeQuotaAccountPtrs(ctx context.Context, accounts []*Account) []*Account {
+	if s == nil || s.service == nil {
+		return accounts
+	}
+	return filterGrokFreeQuotaAccountPtrsCore(ctx, s.service.cfg, s.service.usageLogRepo, &s.grokFreeQuotaGateCache, accounts)
+}
+
 // filterGrokFreeQuotaAccountsForGateway applies the same soft gate on Gateway
 // scheduling (e.g. /v1/web_search) so free accounts near local 95%/1M are not
 // still selected for native search while Responses soft-gates them out.
@@ -120,6 +119,74 @@ func (s *GatewayService) filterGrokFreeQuotaAccountsForGateway(ctx context.Conte
 		return accounts
 	}
 	return filterGrokFreeQuotaAccountsCore(ctx, s.cfg, s.usageLogRepo, &gatewayGrokFreeQuotaGateCache, accounts)
+}
+
+func (s *GatewayService) filterGrokFreeQuotaAccountPtrsForGateway(ctx context.Context, accounts []*Account) []*Account {
+	if s == nil {
+		return accounts
+	}
+	return filterGrokFreeQuotaAccountPtrsCore(ctx, s.cfg, s.usageLogRepo, &gatewayGrokFreeQuotaGateCache, accounts)
+}
+
+func filterGrokFreeQuotaAccountPtrsCore(
+	ctx context.Context,
+	cfg *config.Config,
+	usageLogRepo UsageLogRepository,
+	cache *sync.Map,
+	accounts []*Account,
+) []*Account {
+	if cache == nil {
+		return accounts
+	}
+	settings, enabled := resolveGrokFreeQuotaGateSettings(cfg)
+	if !enabled || len(accounts) == 0 || usageLogRepo == nil {
+		return accounts
+	}
+	now := time.Now().UTC()
+	tokensByID := make(map[int64]int64)
+	missingIDs := make([]int64, 0, len(accounts))
+	seenMissing := make(map[int64]struct{})
+	for _, account := range accounts {
+		if account == nil || !isExplicitGrokFreeOAuthAccount(account) || account.ID <= 0 {
+			continue
+		}
+		if cached, ok := cache.Load(account.ID); ok {
+			entry, valid := cached.(grokFreeQuotaGateCacheEntry)
+			if valid {
+				age := now.Sub(entry.checkedAt)
+				fresh := settings.cacheTTL <= 0 || (age >= 0 && age < settings.cacheTTL)
+				if fresh {
+					if entry.known {
+						tokensByID[account.ID] = entry.tokens
+					}
+					continue
+				}
+			}
+		}
+		if _, exists := seenMissing[account.ID]; !exists {
+			seenMissing[account.ID] = struct{}{}
+			missingIDs = append(missingIDs, account.ID)
+		}
+	}
+
+	if len(missingIDs) > 0 {
+		scheduleGrokFreeQuotaStatsRefresh(usageLogRepo, cache, settings, missingIDs)
+	}
+
+	filtered := accounts[:0]
+	for _, account := range accounts {
+		if account == nil {
+			continue
+		}
+		if isExplicitGrokFreeOAuthAccount(account) {
+			if tokens, known := tokensByID[account.ID]; known && tokens >= settings.gateTokens {
+				continue
+			}
+		}
+		filtered = append(filtered, account)
+	}
+	clear(accounts[len(filtered):])
+	return filtered
 }
 
 // Shared caches for non-advanced-scheduler selection paths.

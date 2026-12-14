@@ -14,6 +14,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/repository" //nolint:depguard // 破玻璃重置要验证真实的 Redis 授权撤销
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9" //nolint:depguard // 同上：需要真实 TotpCache 才能断言授权被撤销
 	"github.com/stretchr/testify/require"
@@ -129,8 +130,8 @@ func (s *admin2FAResetSMTP) handle(conn net.Conn) {
 				writer.write("250 OK\r\n")
 				continue
 			}
-			data.WriteString(line)
-			data.WriteString("\n")
+			_, _ = data.WriteString(line)
+			_, _ = data.WriteString("\n")
 			continue
 		}
 		upper := strings.ToUpper(line)
@@ -296,7 +297,7 @@ func newAdmin2FAResetFixture(t *testing.T, opts admin2FAResetFixtureOptions) *ad
 	require.NoError(t, refreshCache.AddToUserTokenSet(ctx, user.ID, "hash-a", time.Hour))
 
 	repo := &admin2FAResetRepo{user: user}
-	var cache service.TotpCache = totpCache
+	cache := totpCache
 	if opts.plainCache {
 		cache = plainTotpCache{totpCache}
 	}
@@ -315,8 +316,8 @@ func newAdmin2FAResetFixture(t *testing.T, opts admin2FAResetFixtureOptions) *ad
 		// 生产默认拒绝回环目标；放行是为了让测试能连本机的假 SMTP。
 		// 必须在本用例结束时复位：其它用例（notification_email_service_test）
 		// 会在自己的 Cleanup 里把它关掉，谁先跑谁后跑都不能互相污染。
-		service.SetSMTPAllowPrivateTargetsForTest(true)
-		t.Cleanup(func() { service.SetSMTPAllowPrivateTargetsForTest(false) })
+		email.SetSMTPAllowPrivateTargetsForTest(true)
+		t.Cleanup(func() { email.SetSMTPAllowPrivateTargetsForTest(false) })
 		host, port, err := net.SplitHostPort(smtp.listener.Addr().String())
 		require.NoError(t, err)
 		require.NoError(t, settings.SetMultiple(ctx, map[string]string{
@@ -378,14 +379,14 @@ func dumpAuditEntry(entry *service.AuditLog) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString(entry.Action)
-	b.WriteString(" ")
-	b.WriteString(entry.RequestBody)
+	_, _ = b.WriteString(entry.Action)
+	_, _ = b.WriteString(" ")
+	_, _ = b.WriteString(entry.RequestBody)
 	for key, value := range entry.Extra {
-		b.WriteString(" ")
-		b.WriteString(key)
-		b.WriteString("=")
-		b.WriteString(fmt.Sprint(value))
+		_, _ = b.WriteString(" ")
+		_, _ = b.WriteString(key)
+		_, _ = b.WriteString("=")
+		_, _ = fmt.Fprint(&b, value)
 	}
 	return b.String()
 }

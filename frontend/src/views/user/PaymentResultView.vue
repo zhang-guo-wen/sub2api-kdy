@@ -111,6 +111,7 @@ import { paymentAPI } from '@/api/payment'
 import type { PublicOrderResult, PublicOrderVerifyResult } from '@/api/payment'
 import type { OrderStatus, PaymentOrder } from '@/types/payment'
 import { formatPaymentAmount, normalizePaymentCurrency } from '@/components/payment/currency'
+import { invalidateViewCache } from '@/utils/viewCache'
 import { normalizePaymentMethodForDisplay, paymentMethodI18nKey } from './paymentUx'
 
 const i18n = useI18n()
@@ -135,6 +136,7 @@ interface ReturnInfo {
 const returnInfo = ref<ReturnInfo | null>(null)
 
 const SUCCESS_STATUSES = new Set(['COMPLETED', 'PAID', 'RECHARGING'])
+const SETTLED_REFRESH_STATUSES = new Set(['PAID', 'COMPLETED'])
 const PENDING_STATUSES = new Set(['PENDING', 'CREATED', 'WAITING', 'PROCESSING'])
 const STATUS_REFRESH_INTERVAL_MS = 2000
 const STATUS_REFRESH_MAX_ATTEMPTS = 15
@@ -142,6 +144,7 @@ const PAYMENT_RESULT_RESUME_STORAGE_PREFIX = 'payment.result.resume_token:'
 
 let statusRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let userBalanceRefreshStarted = false
+let disposed = false
 const refreshAttempts = ref(0)
 
 /** 充值金额 = pay_amount / (1 + fee_rate/100)，fee_rate=0 时等于 pay_amount */
@@ -204,14 +207,20 @@ function setResolvedOrder(nextOrder: ResolvedOrder | null): void {
 }
 
 function refreshUserBalanceForSuccessfulOrder(nextOrder: ResolvedOrder | null): void {
-  if (!authStore.isAuthenticated || !nextOrder || userBalanceRefreshStarted || normalizeOrderStatus(nextOrder.status) !== 'COMPLETED') {
-    return
-  }
-  if ('order_type' in nextOrder && nextOrder.order_type !== 'balance') {
+  if (
+    !nextOrder ||
+    userBalanceRefreshStarted ||
+    !SETTLED_REFRESH_STATUSES.has(normalizeOrderStatus(nextOrder.status))
+  ) {
     return
   }
 
   userBalanceRefreshStarted = true
+  invalidateViewCache('user:dashboard')
+  invalidateViewCache('user:billing')
+  if (!authStore.isAuthenticated) {
+    return
+  }
   void authStore.refreshUser({ force: true }).catch(() => {
     // The order result remains authoritative even if refreshing profile data fails.
   })
@@ -433,19 +442,21 @@ function clearRecoverySnapshotForTerminalStatus(status: string | null | undefine
 
 function scheduleStatusRefresh(refreshOrder: (() => Promise<ResolvedOrder | null>) | null): void {
   clearStatusRefreshTimer()
-  if (!refreshOrder || !isPending.value || refreshAttempts.value >= STATUS_REFRESH_MAX_ATTEMPTS) {
+  if (disposed || !refreshOrder || !isPending.value || refreshAttempts.value >= STATUS_REFRESH_MAX_ATTEMPTS) {
     return
   }
 
   statusRefreshTimer = setTimeout(async () => {
+    if (disposed) return
     refreshAttempts.value += 1
     const refreshedOrder = await refreshOrder()
+    if (disposed) return
     if (refreshedOrder) {
       setResolvedOrder(refreshedOrder)
       clearRecoverySnapshotForTerminalStatus(refreshedOrder.status)
     }
 
-    if (isPendingStatus(order.value?.status)) {
+    if (!disposed && isPendingStatus(order.value?.status)) {
       scheduleStatusRefresh(refreshOrder)
     }
   }, STATUS_REFRESH_INTERVAL_MS)
@@ -572,6 +583,11 @@ onMounted(async () => {
     return null
   }
 
+  if (disposed) {
+    loading.value = false
+    return
+  }
+
   if (isPendingStatus(order.value?.status)) {
     scheduleStatusRefresh(refreshOrder)
   } else if (order.value) {
@@ -583,6 +599,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   clearStatusRefreshTimer()
 })
 </script>
@@ -593,14 +610,14 @@ onBeforeUnmount(() => {
 .dark .signal-payment-result { background: transparent; }
 .signal-payment-result__main { display: grid; width: min(100%, 480px); gap: 16px; }
 .signal-payment-result__status { display: grid; justify-items: center; padding-bottom: 4px; text-align: center; }
-.signal-payment-result__status-icon { display: grid; width: 56px; height: 56px; place-items: center; margin-bottom: 14px; border-radius: 8px; background: var(--ui-bg); box-shadow: 0 0 0 1px var(--ui-border), var(--app-shadow-card, 0 1px 2px rgba(10, 10, 10, 0.05)); }
+.signal-payment-result__status-icon { display: grid; width: 56px; height: 56px; place-items: center; margin-bottom: 14px; border-radius: 14px; background: var(--ui-bg); box-shadow: 0 0 0 1px var(--ui-border), var(--app-shadow-card, 0 1px 2px rgba(10, 10, 10, 0.05)); }
 .signal-payment-result__status-icon--success { color: var(--ui-success); }
 .signal-payment-result__status-icon--pending { color: var(--ui-warning, #b45309); }
 .dark .signal-payment-result__status-icon--pending { color: var(--ui-warning); }
 .signal-payment-result__status-icon--failed { color: var(--ui-error); }
 .signal-payment-result__status h1 { margin: 0; color: var(--ui-text-highlighted); font-size: 22px; font-weight: 600; line-height: 1.3; }
 .signal-payment-result__hint { margin: 6px 0 0; color: var(--ui-text-muted); font-size: 13px; line-height: 1.55; }
-.signal-payment-result__details { padding: 4px 18px; border-radius: 8px; background: var(--ui-bg); box-shadow: 0 0 0 1px var(--ui-border), var(--app-shadow-card, 0 1px 2px rgba(10, 10, 10, 0.05)); }
+.signal-payment-result__details { padding: 4px 18px; border-radius: 16px; background: var(--ui-bg); box-shadow: 0 0 0 1px var(--ui-border), var(--app-shadow-card, 0 1px 2px rgba(10, 10, 10, 0.05)); }
 .dark .signal-payment-result__details, .dark .signal-payment-result__status-icon { box-shadow: 0 0 0 1px var(--ui-border), var(--app-shadow-card); }
 .signal-payment-result__details > div { display: grid; gap: 0; }
 .signal-payment-result__details > div > div { display: flex; min-width: 0; align-items: flex-start; justify-content: space-between; gap: 20px; padding: 11px 0; border-bottom: 1px solid var(--ui-border); font-size: 13px; }

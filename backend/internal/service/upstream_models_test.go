@@ -487,7 +487,7 @@ func TestSyncUpstreamModelCatalogEnrichesOpenCodeIDOnlyListAndPersistsSnapshot(t
 							"description": "Stealth reasoning model for coding, agentic tasks, and tool use",
 							"reasoning": true,
 							"reasoning_options": [{"type":"effort","values":["low","high","max"]}],
-							"modalities": {"input":["text","image","video"],"output":["text"]},
+							"modalities": {"input":["text","image","video","pdf"],"output":["text"]},
 							"limit": {"context":1000000,"output":131072}
 						}
 					}
@@ -531,7 +531,7 @@ func TestSyncUpstreamModelCatalogEnrichesOpenCodeIDOnlyListAndPersistsSnapshot(t
 	require.NotNil(t, metadata.Reasoning)
 	require.True(t, *metadata.Reasoning)
 	require.Equal(t, []string{"low", "high", "max"}, metadata.SupportedReasoningLevels)
-	require.Equal(t, []string{"text", "image"}, metadata.InputModalities)
+	require.Equal(t, []string{"text", "image", "video"}, metadata.InputModalities)
 	require.Equal(t, int64(1_000_000), metadata.ContextWindow)
 	require.Equal(t, int64(131_072), metadata.MaxOutputTokens)
 	require.Equal(t, int64(91), repo.accountID)
@@ -1673,4 +1673,41 @@ func TestSyncUpstreamModelCatalogGrokFlexiblePayloadsAndModelsDevMatching(t *tes
 		require.Error(t, err)
 		require.Empty(t, upstream.requests)
 	})
+}
+
+func TestBuiltinDeepSeekV41Flash1214Metadata(t *testing.T) {
+	t.Parallel()
+
+	m1214, ok := builtinModelCatalogMetadata("deepseek-v4.1-flash-1214")
+	require.True(t, ok)
+	require.Equal(t, "DeepSeek V4.1 Flash 1214", m1214.DisplayName)
+	require.Equal(t, int64(1_048_576), m1214.ContextWindow)
+	require.Equal(t, int64(393_216), m1214.MaxOutputTokens)
+	require.Equal(t, "2026-12-14", m1214.ReleaseDate)
+	require.True(t, m1214.Authoritative)
+	require.NotNil(t, m1214.ReferencePricing)
+	require.InDelta(t, 0.15, *m1214.ReferencePricing.Input, 1e-9)
+	require.InDelta(t, 0.60, *m1214.ReferencePricing.Output, 1e-9)
+	require.InDelta(t, 0.003, *m1214.ReferencePricing.CacheRead, 1e-9)
+
+	alias, ok := builtinModelCatalogMetadata("deepseek-flash")
+	require.True(t, ok)
+	require.Equal(t, "2026-12-14", alias.ReleaseDate)
+	require.Equal(t, int64(393_216), alias.MaxOutputTokens)
+	require.NotNil(t, alias.ReferencePricing)
+	require.InDelta(t, 0.15, *alias.ReferencePricing.Input, 1e-9)
+
+	m1017, ok := builtinModelCatalogMetadata("deepseek-v4.1-flash-1017")
+	require.True(t, ok)
+	require.Equal(t, "2026-10-17", m1017.ReleaseDate)
+	require.Equal(t, int64(393_216), m1017.MaxOutputTokens)
+
+	pro, ok := builtinModelCatalogMetadata("deepseek-v4-pro-0813")
+	require.True(t, ok)
+	require.Equal(t, "2026-08-13", pro.ReleaseDate)
+	require.Equal(t, int64(393_216), pro.MaxOutputTokens)
+	require.NotNil(t, pro.ReferencePricing)
+	require.InDelta(t, 0.66, *pro.ReferencePricing.Input, 1e-9)
+	require.InDelta(t, 1.98, *pro.ReferencePricing.Output, 1e-9)
+	require.InDelta(t, 0.022, *pro.ReferencePricing.CacheRead, 1e-9)
 }

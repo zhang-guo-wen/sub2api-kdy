@@ -8,7 +8,6 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -33,23 +32,7 @@ func mustCreateUser(t *testing.T, client *dbent.Client, u *service.User) *servic
 		u.Concurrency = 5
 	}
 
-	create := client.User.Create().
-		SetEmail(u.Email).
-		SetPasswordHash(u.PasswordHash).
-		SetRole(u.Role).
-		SetStatus(u.Status).
-		SetBalance(u.Balance).
-		SetConcurrency(u.Concurrency).
-		SetUsername(u.Username).
-		SetNotes(u.Notes)
-	if !u.CreatedAt.IsZero() {
-		create.SetCreatedAt(u.CreatedAt)
-	}
-	if !u.UpdatedAt.IsZero() {
-		create.SetUpdatedAt(u.UpdatedAt)
-	}
-
-	created, err := create.Save(ctx)
+	created, err := service.CreateUserSQL(ctx, client, u)
 	require.NoError(t, err, "create user")
 
 	u.ID = created.ID
@@ -57,11 +40,9 @@ func mustCreateUser(t *testing.T, client *dbent.Client, u *service.User) *servic
 	u.UpdatedAt = created.UpdatedAt
 
 	if len(u.AllowedGroups) > 0 {
+		q := clientFromContext(ctx, client)
 		for _, groupID := range u.AllowedGroups {
-			_, err := client.UserAllowedGroup.Create().
-				SetUserID(u.ID).
-				SetGroupID(groupID).
-				Save(ctx)
+			_, err := q.ExecContext(ctx, "INSERT INTO user_allowed_groups (user_id, group_id) VALUES ($1, $2)", u.ID, groupID)
 			require.NoError(t, err, "create user_allowed_groups row")
 		}
 	}
@@ -83,50 +64,64 @@ func mustCreateGroup(t *testing.T, client *dbent.Client, g *service.Group) *serv
 		g.SubscriptionType = service.SubscriptionTypeStandard
 	}
 
-	create := client.Group.Create().
-		SetName(g.Name).
-		SetPlatform(g.Platform).
-		SetStatus(g.Status).
-		SetSubscriptionType(g.SubscriptionType).
-		SetRateMultiplier(g.RateMultiplier).
-		SetIsExclusive(g.IsExclusive).
-		SetForceOpenaiFast(g.ForceOpenAIFast).
-		SetReturnRequestedModel(g.ReturnRequestedModel).
-		SetRedactUpstreamErrors(g.RedactUpstreamErrors).
-		SetFreeOpenaiFast(g.FreeOpenAIFast).
-		SetModelAllowlist(service.DomainGroupModelAllowlist(g.ModelAllowlist)).
-		SetCodexModelsManifestConfig(g.CodexModelsManifestConfig).
-		SetProfitControlEnabled(g.ProfitControlEnabled).
-		SetProfitMinMargin(g.ProfitMinMargin).
-		SetProfitSafetyBuffer(g.ProfitSafetyBuffer)
+	now := time.Now().UTC()
+	createdAt := g.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	updatedAt := g.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = now
+	}
+	modelAllowlistJSON, err := marshalJSONString(service.DomainGroupModelAllowlist(g.ModelAllowlist), "groups.model_allowlist")
+	require.NoError(t, err, "marshal model_allowlist")
+	codexManifestJSON, err := marshalJSONString(g.CodexModelsManifestConfig, "groups.codex_models_manifest_config")
+	require.NoError(t, err, "marshal codex_models_manifest_config")
+
+	pairs := []sqlColVal{
+		{"name", g.Name},
+		{"platform", g.Platform},
+		{"status", g.Status},
+		{"subscription_type", g.SubscriptionType},
+		{"rate_multiplier", g.RateMultiplier},
+		{"is_exclusive", g.IsExclusive},
+		{"force_openai_fast", g.ForceOpenAIFast},
+		{"return_requested_model", g.ReturnRequestedModel},
+		{"redact_upstream_errors", g.RedactUpstreamErrors},
+		{"free_openai_fast", g.FreeOpenAIFast},
+		{"model_allowlist", modelAllowlistJSON},
+		{"codex_models_manifest_config", codexManifestJSON},
+		{"profit_control_enabled", g.ProfitControlEnabled},
+		{"profit_min_margin", g.ProfitMinMargin},
+		{"profit_safety_buffer", g.ProfitSafetyBuffer},
+		{"created_at", createdAt},
+		{"updated_at", updatedAt},
+	}
 	if g.Description != "" {
-		create.SetDescription(g.Description)
+		pairs = append(pairs, sqlColVal{"description", g.Description})
 	}
 	if g.DailyLimitUSD != nil {
-		create.SetDailyLimitUsd(*g.DailyLimitUSD)
+		pairs = append(pairs, sqlColVal{"daily_limit_usd", *g.DailyLimitUSD})
 	}
 	if g.WeeklyLimitUSD != nil {
-		create.SetWeeklyLimitUsd(*g.WeeklyLimitUSD)
+		pairs = append(pairs, sqlColVal{"weekly_limit_usd", *g.WeeklyLimitUSD})
 	}
 	if g.MonthlyLimitUSD != nil {
-		create.SetMonthlyLimitUsd(*g.MonthlyLimitUSD)
+		pairs = append(pairs, sqlColVal{"monthly_limit_usd", *g.MonthlyLimitUSD})
 	}
 	if g.GrokModerationRefusalPrice != nil {
-		create.SetGrokModerationRefusalPrice(*g.GrokModerationRefusalPrice)
-	}
-	if !g.CreatedAt.IsZero() {
-		create.SetCreatedAt(g.CreatedAt)
-	}
-	if !g.UpdatedAt.IsZero() {
-		create.SetUpdatedAt(g.UpdatedAt)
+		pairs = append(pairs, sqlColVal{"grok_moderation_refusal_price", *g.GrokModerationRefusalPrice})
 	}
 
-	created, err := create.Save(ctx)
+	query, args := buildInsertSQL("groups", pairs, "id, created_at, updated_at")
+	err = scanSingleRow(
+		ctx,
+		clientFromContext(ctx, client),
+		query,
+		args,
+		&g.ID, &g.CreatedAt, &g.UpdatedAt,
+	)
 	require.NoError(t, err, "create group")
-
-	g.ID = created.ID
-	g.CreatedAt = created.CreatedAt
-	g.UpdatedAt = created.UpdatedAt
 	return g
 }
 
@@ -147,31 +142,33 @@ func mustCreateProxy(t *testing.T, client *dbent.Client, p *service.Proxy) *serv
 		p.Status = service.StatusActive
 	}
 
-	create := client.Proxy.Create().
-		SetName(p.Name).
-		SetProtocol(p.Protocol).
-		SetHost(p.Host).
-		SetPort(p.Port).
-		SetStatus(p.Status)
+	now := time.Now().UTC()
+	createdAt := p.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	updatedAt := p.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = now
+	}
+	var username, password any
 	if p.Username != "" {
-		create.SetUsername(p.Username)
+		username = p.Username
 	}
 	if p.Password != "" {
-		create.SetPassword(p.Password)
-	}
-	if !p.CreatedAt.IsZero() {
-		create.SetCreatedAt(p.CreatedAt)
-	}
-	if !p.UpdatedAt.IsZero() {
-		create.SetUpdatedAt(p.UpdatedAt)
+		password = p.Password
 	}
 
-	created, err := create.Save(ctx)
+	err := scanSingleRow(
+		ctx,
+		clientFromContext(ctx, client),
+		`INSERT INTO proxies (name, protocol, host, port, username, password, status, created_at, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		 RETURNING id, created_at, updated_at`,
+		[]any{p.Name, p.Protocol, p.Host, p.Port, username, password, p.Status, createdAt, updatedAt},
+		&p.ID, &p.CreatedAt, &p.UpdatedAt,
+	)
 	require.NoError(t, err, "create proxy")
-
-	p.ID = created.ID
-	p.CreatedAt = created.CreatedAt
-	p.UpdatedAt = created.UpdatedAt
 	return p
 }
 
@@ -204,61 +201,74 @@ func mustCreateAccount(t *testing.T, client *dbent.Client, a *service.Account) *
 		a.Extra = map[string]any{}
 	}
 
-	create := client.Account.Create().
-		SetName(a.Name).
-		SetPlatform(a.Platform).
-		SetType(a.Type).
-		SetCredentials(a.Credentials).
-		SetExtra(a.Extra).
-		SetConcurrency(a.Concurrency).
-		SetPriority(a.Priority).
-		SetStatus(a.Status).
-		SetSchedulable(a.Schedulable).
-		SetErrorMessage(a.ErrorMessage)
+	now := time.Now().UTC()
+	createdAt := a.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	updatedAt := a.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = now
+	}
+	credentialsJSON, err := marshalJSONString(a.Credentials, "accounts.credentials")
+	require.NoError(t, err, "marshal credentials")
+	extraJSON, err := marshalJSONString(a.Extra, "accounts.extra")
+	require.NoError(t, err, "marshal extra")
 
+	pairs := []sqlColVal{
+		{"name", a.Name},
+		{"platform", a.Platform},
+		{"type", a.Type},
+		{"credentials", credentialsJSON},
+		{"extra", extraJSON},
+		{"concurrency", a.Concurrency},
+		{"priority", a.Priority},
+		{"status", a.Status},
+		{"schedulable", a.Schedulable},
+		{"error_message", a.ErrorMessage},
+		{"created_at", createdAt},
+		{"updated_at", updatedAt},
+	}
 	if a.ProxyID != nil {
-		create.SetProxyID(*a.ProxyID)
+		pairs = append(pairs, sqlColVal{"proxy_id", *a.ProxyID})
 	}
 	if a.LastUsedAt != nil {
-		create.SetLastUsedAt(*a.LastUsedAt)
+		pairs = append(pairs, sqlColVal{"last_used_at", *a.LastUsedAt})
 	}
 	if a.RateLimitedAt != nil {
-		create.SetRateLimitedAt(*a.RateLimitedAt)
+		pairs = append(pairs, sqlColVal{"rate_limited_at", *a.RateLimitedAt})
 	}
 	if a.RateLimitResetAt != nil {
-		create.SetRateLimitResetAt(*a.RateLimitResetAt)
+		pairs = append(pairs, sqlColVal{"rate_limit_reset_at", *a.RateLimitResetAt})
 	}
 	if a.OverloadUntil != nil {
-		create.SetOverloadUntil(*a.OverloadUntil)
+		pairs = append(pairs, sqlColVal{"overload_until", *a.OverloadUntil})
 	}
 	if a.SessionWindowStart != nil {
-		create.SetSessionWindowStart(*a.SessionWindowStart)
+		pairs = append(pairs, sqlColVal{"session_window_start", *a.SessionWindowStart})
 	}
 	if a.SessionWindowEnd != nil {
-		create.SetSessionWindowEnd(*a.SessionWindowEnd)
+		pairs = append(pairs, sqlColVal{"session_window_end", *a.SessionWindowEnd})
 	}
 	if a.SessionWindowStatus != "" {
-		create.SetSessionWindowStatus(a.SessionWindowStatus)
-	}
-	if !a.CreatedAt.IsZero() {
-		create.SetCreatedAt(a.CreatedAt)
-	}
-	if !a.UpdatedAt.IsZero() {
-		create.SetUpdatedAt(a.UpdatedAt)
+		pairs = append(pairs, sqlColVal{"session_window_status", a.SessionWindowStatus})
 	}
 	if a.ParentAccountID != nil {
-		create.SetParentAccountID(*a.ParentAccountID)
+		pairs = append(pairs, sqlColVal{"parent_account_id", *a.ParentAccountID})
 	}
 	if a.QuotaDimension != "" {
-		create.SetQuotaDimension(dbaccount.QuotaDimension(a.QuotaDimension))
+		pairs = append(pairs, sqlColVal{"quota_dimension", a.QuotaDimension})
 	}
 
-	created, err := create.Save(ctx)
+	query, args := buildInsertSQL("accounts", pairs, "id, created_at, updated_at")
+	err = scanSingleRow(
+		ctx,
+		clientFromContext(ctx, client),
+		query,
+		args,
+		&a.ID, &a.CreatedAt, &a.UpdatedAt,
+	)
 	require.NoError(t, err, "create account")
-
-	a.ID = created.ID
-	a.CreatedAt = created.CreatedAt
-	a.UpdatedAt = created.UpdatedAt
 	return a
 }
 
@@ -276,63 +286,72 @@ func mustCreateApiKey(t *testing.T, client *dbent.Client, k *service.APIKey) *se
 		k.Name = "default"
 	}
 
-	create := client.APIKey.Create().
-		SetUserID(k.UserID).
-		SetKey(k.Key).
-		SetName(k.Name).
-		SetStatus(k.Status)
+	now := time.Now().UTC()
+	createdAt := k.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	updatedAt := k.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = now
+	}
+	pairs := []sqlColVal{
+		{"user_id", k.UserID},
+		{"key", k.Key},
+		{"name", k.Name},
+		{"status", k.Status},
+		{"created_at", createdAt},
+		{"updated_at", updatedAt},
+	}
 	if k.Quota != 0 {
-		create.SetQuota(k.Quota)
+		pairs = append(pairs, sqlColVal{"quota", k.Quota})
 	}
 	if k.QuotaUsed != 0 {
-		create.SetQuotaUsed(k.QuotaUsed)
+		pairs = append(pairs, sqlColVal{"quota_used", k.QuotaUsed})
 	}
 	if k.RateLimit5h != 0 {
-		create.SetRateLimit5h(k.RateLimit5h)
+		pairs = append(pairs, sqlColVal{"rate_limit_5h", k.RateLimit5h})
 	}
 	if k.RateLimit1d != 0 {
-		create.SetRateLimit1d(k.RateLimit1d)
+		pairs = append(pairs, sqlColVal{"rate_limit_1d", k.RateLimit1d})
 	}
 	if k.RateLimit7d != 0 {
-		create.SetRateLimit7d(k.RateLimit7d)
+		pairs = append(pairs, sqlColVal{"rate_limit_7d", k.RateLimit7d})
 	}
 	if k.Usage5h != 0 {
-		create.SetUsage5h(k.Usage5h)
+		pairs = append(pairs, sqlColVal{"usage_5h", k.Usage5h})
 	}
 	if k.Usage1d != 0 {
-		create.SetUsage1d(k.Usage1d)
+		pairs = append(pairs, sqlColVal{"usage_1d", k.Usage1d})
 	}
 	if k.Usage7d != 0 {
-		create.SetUsage7d(k.Usage7d)
+		pairs = append(pairs, sqlColVal{"usage_7d", k.Usage7d})
 	}
 	if k.Window5hStart != nil {
-		create.SetWindow5hStart(*k.Window5hStart)
+		pairs = append(pairs, sqlColVal{"window_5h_start", *k.Window5hStart})
 	}
 	if k.Window1dStart != nil {
-		create.SetWindow1dStart(*k.Window1dStart)
+		pairs = append(pairs, sqlColVal{"window_1d_start", *k.Window1dStart})
 	}
 	if k.Window7dStart != nil {
-		create.SetWindow7dStart(*k.Window7dStart)
+		pairs = append(pairs, sqlColVal{"window_7d_start", *k.Window7dStart})
 	}
 	if k.ExpiresAt != nil {
-		create.SetExpiresAt(*k.ExpiresAt)
+		pairs = append(pairs, sqlColVal{"expires_at", *k.ExpiresAt})
 	}
 	if k.GroupID != nil {
-		create.SetGroupID(*k.GroupID)
-	}
-	if !k.CreatedAt.IsZero() {
-		create.SetCreatedAt(k.CreatedAt)
-	}
-	if !k.UpdatedAt.IsZero() {
-		create.SetUpdatedAt(k.UpdatedAt)
+		pairs = append(pairs, sqlColVal{"group_id", *k.GroupID})
 	}
 
-	created, err := create.Save(ctx)
+	query, args := buildInsertSQL("api_keys", pairs, "id, created_at, updated_at")
+	err := scanSingleRow(
+		ctx,
+		clientFromContext(ctx, client),
+		query,
+		args,
+		&k.ID, &k.CreatedAt, &k.UpdatedAt,
+	)
 	require.NoError(t, err, "create api key")
-
-	k.ID = created.ID
-	k.CreatedAt = created.CreatedAt
-	k.UpdatedAt = created.UpdatedAt
 	return k
 }
 
@@ -350,31 +369,31 @@ func mustCreateRedeemCode(t *testing.T, client *dbent.Client, c *service.RedeemC
 		c.Code = "rc-" + time.Now().Format("150405.000000")
 	}
 
-	create := client.RedeemCode.Create().
-		SetCode(c.Code).
-		SetType(c.Type).
-		SetValue(c.Value).
-		SetStatus(c.Status).
-		SetNotes(c.Notes).
-		SetValidityDays(c.ValidityDays)
+	createdAt := c.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	var usedBy, usedAt, groupID any
 	if c.UsedBy != nil {
-		create.SetUsedBy(*c.UsedBy)
+		usedBy = *c.UsedBy
 	}
 	if c.UsedAt != nil {
-		create.SetUsedAt(*c.UsedAt)
+		usedAt = *c.UsedAt
 	}
 	if c.GroupID != nil {
-		create.SetGroupID(*c.GroupID)
-	}
-	if !c.CreatedAt.IsZero() {
-		create.SetCreatedAt(c.CreatedAt)
+		groupID = *c.GroupID
 	}
 
-	created, err := create.Save(ctx)
+	err := scanSingleRow(
+		ctx,
+		clientFromContext(ctx, client),
+		`INSERT INTO redeem_codes (code, type, value, status, used_by, used_at, notes, group_id, validity_days, created_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		 RETURNING id, created_at`,
+		[]any{c.Code, c.Type, c.Value, c.Status, usedBy, usedAt, c.Notes, groupID, c.ValidityDays, createdAt},
+		&c.ID, &c.CreatedAt,
+	)
 	require.NoError(t, err, "create redeem code")
-
-	c.ID = created.ID
-	c.CreatedAt = created.CreatedAt
 	return c
 }
 
@@ -402,34 +421,28 @@ func mustCreateSubscription(t *testing.T, client *dbent.Client, s *service.UserS
 		s.UpdatedAt = now
 	}
 
-	create := client.UserSubscription.Create().
-		SetUserID(s.UserID).
-		SetGroupID(s.GroupID).
-		SetStartsAt(s.StartsAt).
-		SetExpiresAt(s.ExpiresAt).
-		SetStatus(s.Status).
-		SetAssignedAt(s.AssignedAt).
-		SetNotes(s.Notes).
-		SetDailyUsageUsd(s.DailyUsageUSD).
-		SetWeeklyUsageUsd(s.WeeklyUsageUSD).
-		SetMonthlyUsageUsd(s.MonthlyUsageUSD)
-
+	var assignedBy any
 	if s.AssignedBy != nil {
-		create.SetAssignedBy(*s.AssignedBy)
-	}
-	if !s.CreatedAt.IsZero() {
-		create.SetCreatedAt(s.CreatedAt)
-	}
-	if !s.UpdatedAt.IsZero() {
-		create.SetUpdatedAt(s.UpdatedAt)
+		assignedBy = *s.AssignedBy
 	}
 
-	created, err := create.Save(ctx)
+	err := scanSingleRow(
+		ctx,
+		clientFromContext(ctx, client),
+		`INSERT INTO user_subscriptions (
+			user_id, group_id, starts_at, expires_at, status,
+			daily_usage_usd, weekly_usage_usd, monthly_usage_usd,
+			assigned_by, assigned_at, notes, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		RETURNING id, created_at, updated_at`,
+		[]any{
+			s.UserID, s.GroupID, s.StartsAt, s.ExpiresAt, s.Status,
+			s.DailyUsageUSD, s.WeeklyUsageUSD, s.MonthlyUsageUSD,
+			assignedBy, s.AssignedAt, s.Notes, s.CreatedAt, s.UpdatedAt,
+		},
+		&s.ID, &s.CreatedAt, &s.UpdatedAt,
+	)
 	require.NoError(t, err, "create user subscription")
-
-	s.ID = created.ID
-	s.CreatedAt = created.CreatedAt
-	s.UpdatedAt = created.UpdatedAt
 	return s
 }
 
@@ -437,10 +450,10 @@ func mustBindAccountToGroup(t *testing.T, client *dbent.Client, accountID, group
 	t.Helper()
 	ctx := context.Background()
 
-	_, err := client.AccountGroup.Create().
-		SetAccountID(accountID).
-		SetGroupID(groupID).
-		SetPriority(priority).
-		Save(ctx)
+	err := insertAccountGroups(ctx, clientFromContext(ctx, client), []service.AccountGroup{{
+		AccountID: accountID,
+		GroupID:   groupID,
+		Priority:  priority,
+	}})
 	require.NoError(t, err, "create account_group")
 }

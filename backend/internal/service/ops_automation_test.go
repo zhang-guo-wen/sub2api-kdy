@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"math"
 	"testing"
 	"time"
@@ -75,4 +76,35 @@ func TestOpsAutomationNeedsObservation(t *testing.T) {
 
 	s.blocked.Store(true)
 	require.False(t, s.NeedsObservation())
+}
+
+type idleGateOpsAutomationRepo struct {
+	OpsAutomationRepository
+	pruneCalls int
+}
+
+func (r *idleGateOpsAutomationRepo) PruneAutomationHistory(context.Context) error {
+	r.pruneCalls++
+	return nil
+}
+
+func TestOpsAutomationIdleGatesSkipEmptyTablePolling(t *testing.T) {
+	repo := &idleGateOpsAutomationRepo{}
+	s := NewOpsAutomationService(nil, nil, repo, nil)
+	ctx := context.Background()
+
+	// Idle prune runs once then skips while all automation features are off.
+	now := time.Now()
+	require.True(t, s.maybePruneAutomationHistory(ctx, now))
+	require.False(t, s.maybePruneAutomationHistory(ctx, now.Add(30*time.Second)))
+	require.False(t, s.maybePruneAutomationHistory(ctx, now.Add(10*time.Minute)))
+	require.Equal(t, 1, repo.pruneCalls)
+
+	// When active, prune throttles to opsAutomationActivePruneInterval instead of every 30s.
+	c := DefaultOpsAutomationConfig()
+	c.Ramp.Enabled = true
+	s.config.Store(c)
+	require.False(t, s.maybePruneAutomationHistory(ctx, now.Add(time.Minute)))
+	require.True(t, s.maybePruneAutomationHistory(ctx, now.Add(opsAutomationActivePruneInterval+time.Second)))
+	require.Equal(t, 2, repo.pruneCalls)
 }

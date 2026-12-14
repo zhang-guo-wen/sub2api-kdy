@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 
-	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -75,8 +74,19 @@ func (h *AuthHandler) SetSubsiteServices(subsiteSvc *service.SubsiteService, bro
 	if h == nil {
 		return
 	}
+	if subsiteSvc != nil && h.subsiteService != subsiteSvc {
+		subsiteSvc.OnInvalidate(h.InvalidateCurrentUserCache)
+	}
 	h.subsiteService = subsiteSvc
 	h.subsiteOAuthBroker = broker
+}
+
+// InvalidateCurrentUserCache clears the short-lived /api/v1/auth/me cache on this node.
+func (h *AuthHandler) InvalidateCurrentUserCache() {
+	if h == nil {
+		return
+	}
+	h.currentUserCache.clear()
 }
 
 func buildSubsiteOriginCookieValue(subsiteID int64, domain, secret string) string {
@@ -147,25 +157,9 @@ func clearSubsiteOriginCookie(c *gin.Context, cookieName, cookiePath string, sec
 	if c == nil || c.Writer == nil {
 		return
 	}
-	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     cookieName,
-		Value:    "",
-		Path:     cookiePath,
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
-	})
+	clearOAuthScopedCookie(c, cookiePath, cookieName, secure)
 	if legacy := legacyOriginCookieAlias(cookieName); legacy != "" && requestHasCookie(c, legacy) {
-		http.SetCookie(c.Writer, &http.Cookie{
-			Name:     legacy,
-			Value:    "",
-			Path:     cookiePath,
-			MaxAge:   -1,
-			HttpOnly: true,
-			Secure:   secure,
-			SameSite: http.SameSiteLaxMode,
-		})
+		clearOAuthScopedCookie(c, cookiePath, legacy, secure)
 	}
 }
 
@@ -236,15 +230,7 @@ func (h *AuthHandler) captureSubsiteOriginCookieTenantForProvider(c *gin.Context
 		response.ErrorFrom(c, service.ErrSubsiteOAuthUnavailable)
 		return nil, false
 	}
-	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     cookieName,
-		Value:    encodeCookieValue(value),
-		Path:     cookiePath,
-		MaxAge:   maxAge,
-		HttpOnly: true,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
-	})
+	setOAuthScopedCookie(c, cookiePath, cookieName, encodeCookieValue(value), maxAge, secure)
 	return tenant, true
 }
 
@@ -499,7 +485,7 @@ func (h *AuthHandler) applyCookieOAuthSubsiteContext(c *gin.Context) context.Con
 // inside PendingAuthSession.LocalFlowState (stored with 64-bit safe decimal string ID).
 // Returns (tenant, hasStoredTarget, err) so callers can reject domain reassignment or
 // cross-tenant mismatches instead of silently falling back to the request context.
-func (h *AuthHandler) pendingOAuthSubsiteTenantStrict(ctx context.Context, session *dbent.PendingAuthSession) (*service.SubsiteTenant, bool, error) {
+func (h *AuthHandler) pendingOAuthSubsiteTenantStrict(ctx context.Context, session *service.PendingAuthSession) (*service.SubsiteTenant, bool, error) {
 	if session == nil || len(session.LocalFlowState) == 0 {
 		return nil, false, nil
 	}
@@ -528,7 +514,7 @@ func (h *AuthHandler) pendingOAuthSubsiteTenantStrict(ctx context.Context, sessi
 
 // pendingOAuthSubsiteTenant resolves and re-validates the subsite tenant recorded
 // inside PendingAuthSession.LocalFlowState (stored with 64-bit safe decimal string ID).
-func (h *AuthHandler) pendingOAuthSubsiteTenant(ctx context.Context, session *dbent.PendingAuthSession) *service.SubsiteTenant {
+func (h *AuthHandler) pendingOAuthSubsiteTenant(ctx context.Context, session *service.PendingAuthSession) *service.SubsiteTenant {
 	tenant, hasTarget, err := h.pendingOAuthSubsiteTenantStrict(ctx, session)
 	if err != nil || !hasTarget {
 		return nil
@@ -539,7 +525,7 @@ func (h *AuthHandler) pendingOAuthSubsiteTenant(ctx context.Context, session *db
 // applyPendingOAuthSubsiteContext attaches the validated subsite tenant recorded
 // on a PendingAuthSession to ctx for account creation / finalization, rejecting any
 // active request tenant mismatch or domain reassignment since session creation.
-func (h *AuthHandler) applyPendingOAuthSubsiteContext(ctx context.Context, session *dbent.PendingAuthSession) (context.Context, error) {
+func (h *AuthHandler) applyPendingOAuthSubsiteContext(ctx context.Context, session *service.PendingAuthSession) (context.Context, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -554,10 +540,7 @@ func (h *AuthHandler) applyPendingOAuthSubsiteContext(ctx context.Context, sessi
 }
 
 func buildSubsiteOAuthCallbackURL(domain, ticket, redirectTo string) string {
-	safeRedirect := sanitizeFrontendRedirectPath(redirectTo)
-	if safeRedirect == "" {
-		safeRedirect = "/dashboard"
-	}
+	safeRedirect := sanitizeOAuthRedirectOrDefault(redirectTo, "/dashboard")
 	fragment := url.Values{}
 	fragment.Set("ticket", ticket)
 	fragment.Set("redirect", safeRedirect)
@@ -600,10 +583,7 @@ func (h *AuthHandler) tryRedirectSubsiteOAuthDirectHandoff(
 		redirectOAuthError(c, frontendCallback, "oauth_handoff_failed", "failed to issue login ticket", "")
 		return true
 	}
-	safeRedirect := sanitizeFrontendRedirectPath(redirectTo)
-	if safeRedirect == "" {
-		safeRedirect = "/dashboard"
-	}
+	safeRedirect := sanitizeOAuthRedirectOrDefault(redirectTo, "/dashboard")
 	ticket, err := h.subsiteOAuthBroker.IssueTicket(
 		c.Request.Context(),
 		user.ID,
@@ -636,7 +616,7 @@ func (h *AuthHandler) tryRedirectSubsiteOAuthDirectHandoff(
 // "cross-origin ticket issued" (true, nil), and "cross-origin handoff failed" (false, err).
 func (h *AuthHandler) attachSubsiteHandoffToPayload(
 	ctx context.Context,
-	session *dbent.PendingAuthSession,
+	session *service.PendingAuthSession,
 	userID int64,
 	redirectTo string,
 	provider string,
@@ -662,10 +642,7 @@ func (h *AuthHandler) attachSubsiteHandoffToPayload(
 	if h.subsiteOAuthBroker == nil || !h.subsiteOAuthBroker.Available() {
 		return false, service.ErrSubsiteOAuthUnavailable
 	}
-	safeRedirect := sanitizeFrontendRedirectPath(redirectTo)
-	if safeRedirect == "" {
-		safeRedirect = "/dashboard"
-	}
+	safeRedirect := sanitizeOAuthRedirectOrDefault(redirectTo, "/dashboard")
 	ticket, err := h.subsiteOAuthBroker.IssueTicket(ctx, userID, tenant.ID, tenant.Domain, safeRedirect, provider)
 	if err != nil {
 		slog.Warn("subsite oauth ticket attach failed", "subsite_id", tenant.ID, "error", err)
@@ -692,10 +669,7 @@ func (h *AuthHandler) attachTotpLoginSubsiteHandoff(
 	if h == nil || h.totpService == nil || tempToken == "" || tenant == nil || !tenant.IsActive() {
 		return
 	}
-	safeRedirect := sanitizeFrontendRedirectPath(redirectTo)
-	if safeRedirect == "" {
-		safeRedirect = "/dashboard"
-	}
+	safeRedirect := sanitizeOAuthRedirectOrDefault(redirectTo, "/dashboard")
 	if err := h.totpService.SetLoginSessionSubsiteHandoff(ctx, tempToken, &service.SubsiteOAuthHandoffSession{
 		SubsiteID:  tenant.ID,
 		Domain:     tenant.Domain,
@@ -740,10 +714,7 @@ func (h *AuthHandler) populateAuthResponseSubsiteHandoff(
 	if h.subsiteOAuthBroker == nil || !h.subsiteOAuthBroker.Available() {
 		return service.ErrSubsiteOAuthUnavailable
 	}
-	safeRedirect := sanitizeFrontendRedirectPath(handoff.RedirectTo)
-	if safeRedirect == "" {
-		safeRedirect = "/dashboard"
-	}
+	safeRedirect := sanitizeOAuthRedirectOrDefault(handoff.RedirectTo, "/dashboard")
 	ticket, err := h.subsiteOAuthBroker.IssueTicket(ctx, user.ID, tenant.ID, tenant.Domain, safeRedirect, handoff.Provider)
 	if err != nil {
 		slog.Warn("subsite oauth 2fa handoff ticket issue failed", "subsite_id", tenant.ID, "error", err)
@@ -765,7 +736,7 @@ func (h *AuthHandler) populateAuthResponseSubsiteHandoff(
 
 func (h *AuthHandler) writeOAuthTokenPairWithSubsiteHandoff(
 	c *gin.Context,
-	session *dbent.PendingAuthSession,
+	session *service.PendingAuthSession,
 	user *service.User,
 	provider string,
 	tokenPair *service.TokenPair,
@@ -859,10 +830,7 @@ func (h *AuthHandler) IssueSubsiteOAuthTicket(c *gin.Context) {
 		return
 	}
 
-	safeRedirect := sanitizeFrontendRedirectPath(req.Redirect)
-	if safeRedirect == "" {
-		safeRedirect = "/dashboard"
-	}
+	safeRedirect := sanitizeOAuthRedirectOrDefault(req.Redirect, "/dashboard")
 	ticket, err := h.subsiteOAuthBroker.IssueTicket(ctx, user.ID, tenant.ID, tenant.Domain, safeRedirect, "broker")
 	if err != nil {
 		response.ErrorFrom(c, err)

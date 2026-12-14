@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/zerooutputdiag"
 	"github.com/Wei-Shaw/sub2api/internal/util/clientprivacy"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
@@ -40,6 +41,13 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 ) (*OpenAIForwardResult, error) {
 	if s == nil || account == nil {
 		return nil, wrapOpenAIWSFallback("invalid_state", errors.New("service or account is nil"))
+	}
+	// Reset any stale HTTP upstream capture from a prior failover attempt before
+	// forwarding over WebSocket V2 so HTTP >= 400 status/body cannot leak into WS billing.
+	if zerooutputdiag.CaptureFrom(ctx) != nil {
+		zerooutputdiag.ResetNonHTTPAttempt(ctx, account.ID)
+	} else if c != nil && c.Request != nil {
+		zerooutputdiag.ResetNonHTTPAttempt(c.Request.Context(), account.ID)
 	}
 	responseModelObserver := &upstreamResponseModelObserver{}
 
@@ -388,12 +396,12 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	wsReleaseCtx, releaseWSBody := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 		if len(payload) > 0 {
 			if requestedMaxOutputTokens == 0 {
-				requestedMaxOutputTokens = extractRequestedMaxOutputTokens(payload)
+				requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(payload, incompleteProtocolOpenAIResponses)
 			}
 			if !hasEstimatedInputTokens &&
 				usage.InputTokens == 0 && usage.CacheReadInputTokens == 0 &&
 				usage.CacheCreationInputTokens == 0 && usage.ImageInputTokens == 0 {
-				estimatedInputTokens, _ = estimateIncompleteResponsesInput(payload)
+				estimatedInputTokens, _ = estimateIncompleteResponsesInput(payload, mappedModel, originalModel)
 				hasEstimatedInputTokens = true
 			}
 		}
@@ -474,10 +482,12 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			OpenAIWSMode:                  true,
 			UpstreamTerminalEvent:         upstreamTerminalEvent,
 			NonBillableUpstreamError:      nonBillableUpstreamError,
+			UpstreamHeaders:               buildWSUpstreamHeaders(lease.HandshakeHeaders(), responseID),
 			ResponseHeaders:               lease.HandshakeHeaders(),
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
 			ClientDisconnect:              clientDisconnected,
+			IncompleteStream:              terminalEventCount == 0 && !nonBillableUpstreamError,
 			SearchCount:                   searchCounter,
 		}
 	}
@@ -533,7 +543,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 				if stripped, changed := stripOpenAISafetyReviewMisalignmentDetails(message); changed {
 					message = stripped
 				}
-				if ContextShouldRedactUpstreamErrors(c) {
+				if ContextShouldRedactUpstreamErrors(c) || clientprivacy.HasVendorPromoBytes(message) {
 					message = clientprivacy.JSON(message)
 				}
 			}
@@ -679,7 +689,7 @@ readLoop:
 			responseID = eventResponseID
 		}
 
-		isTokenEvent := isOpenAIWSTokenEvent(eventType)
+		isTokenEvent := isOpenAIWSTokenEventWithPayload(eventType, message)
 		if isTokenEvent {
 			tokenEventCount++
 		}
@@ -803,12 +813,7 @@ readLoop:
 						clientErrType = "upstream_error"
 					}
 				}
-				outErrType := clientErrType
-				outErrMsg := errMsg
-				if ContextShouldRedactUpstreamErrors(c) {
-					outErrType = clientprivacy.ErrorType(statusCode, clientprivacy.Text(clientErrType))
-					outErrMsg = ClientUpstreamErrorMessage(clientprivacy.Text(errMsg))
-				}
+				outErrType, outErrMsg := sanitizeClientUpstreamErrorTypeAndMessageForContext(c, statusCode, clientErrType, errMsg)
 				c.JSON(statusCode, gin.H{
 					"error": gin.H{
 						"type":    outErrType,
@@ -868,7 +873,7 @@ readLoop:
 					}
 					reqMaxOut := requestedMaxOutputTokens
 					if reqMaxOut <= 0 && len(payload) > 0 {
-						reqMaxOut = extractRequestedMaxOutputTokens(payload)
+						reqMaxOut = extractRequestedMaxOutputTokensForProtocol(payload, incompleteProtocolOpenAIResponses)
 					}
 					wsOutputCap := resolveIncompleteOutputTokenCap(reqMaxOut, resolveModelMaxOutputTokens(s.billingService, account, mappedModel, originalModel))
 					applyIncompleteOpenAIWSTurnUsageWithEstimate(account, &result.Usage, turnOutput.Tokens(), payload, estimatedInputTokens, hasEstimatedInputTokens, incompleteOpenAIWSTurn{
@@ -903,7 +908,7 @@ readLoop:
 		result.NonBillableUpstreamError = false
 		reqMaxOut := requestedMaxOutputTokens
 		if reqMaxOut <= 0 && len(payload) > 0 {
-			reqMaxOut = extractRequestedMaxOutputTokens(payload)
+			reqMaxOut = extractRequestedMaxOutputTokensForProtocol(payload, incompleteProtocolOpenAIResponses)
 		}
 		wsOutputCap := resolveIncompleteOutputTokenCap(reqMaxOut, resolveModelMaxOutputTokens(s.billingService, account, mappedModel, originalModel))
 		applyIncompleteOpenAIWSTurnUsageWithEstimate(account, &result.Usage, turnOutput.Tokens(), payload, estimatedInputTokens, hasEstimatedInputTokens, incompleteOpenAIWSTurn{
@@ -957,7 +962,7 @@ readLoop:
 				if stripped, changed := stripOpenAISafetyReviewMisalignmentDetails(clientResponse); changed {
 					clientResponse = stripped
 				}
-				if ContextShouldRedactUpstreamErrors(c) {
+				if ContextShouldRedactUpstreamErrors(c) || clientprivacy.HasVendorPromoBytes(clientResponse) {
 					clientResponse = clientprivacy.JSON(clientResponse)
 				}
 			}

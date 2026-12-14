@@ -10,13 +10,14 @@ import (
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
+	"github.com/Wei-Shaw/sub2api/internal/service/invoice"
 	"github.com/gin-gonic/gin"
 )
 
 // RedeemHandler handles redeem code-related requests
 type RedeemHandler struct {
 	redeemService  *service.RedeemService
-	invoiceService *service.InvoiceService
+	invoiceService *invoice.InvoiceService
 }
 
 // NewRedeemHandler creates a new RedeemHandler
@@ -27,7 +28,7 @@ func NewRedeemHandler(redeemService *service.RedeemService) *RedeemHandler {
 }
 
 // SetInvoiceService attaches the optional InvoiceService used to enrich main-site redeem history.
-func (h *RedeemHandler) SetInvoiceService(invoiceService *service.InvoiceService) {
+func (h *RedeemHandler) SetInvoiceService(invoiceService *invoice.InvoiceService) {
 	if h != nil {
 		h.invoiceService = invoiceService
 	}
@@ -48,6 +49,19 @@ var allowedRedeemHistoryTypes = map[string]struct{}{
 	service.RedeemTypeInvoiceFeeRefund:     {},
 }
 
+func isSubsiteRedeemScope(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	if tenant, ok := service.SubsiteTenantFromContext(c.Request.Context()); ok && tenant != nil && tenant.IsActive() {
+		return true
+	}
+	if subject, ok := middleware2.GetAuthSubjectFromContext(c); ok && subject.SubsiteID != nil && *subject.SubsiteID > 0 {
+		return true
+	}
+	return false
+}
+
 func parseRedeemHistoryTypeQuery(c *gin.Context) (string, bool) {
 	raw, exists := c.GetQuery("type")
 	if !exists {
@@ -61,7 +75,7 @@ func parseRedeemHistoryTypeQuery(c *gin.Context) (string, bool) {
 		return service.RedeemTypeSubsiteBonus, true
 	}
 	if codeType == service.RedeemTypeSubsiteBonus {
-		if tenant, ok := service.SubsiteTenantFromContext(c.Request.Context()); ok && tenant != nil && tenant.IsActive() {
+		if isSubsiteRedeemScope(c) {
 			return "", false
 		}
 	}
@@ -72,14 +86,25 @@ func parseRedeemHistoryTypeQuery(c *gin.Context) (string, bool) {
 }
 
 func (h *RedeemHandler) buildSanitizedRedeemHistoryDTOs(c *gin.Context, userID int64, codes []service.RedeemCode) []dto.RedeemCode {
-	var enrichMap map[int64]service.RedeemInvoiceEnrichment
+	var enrichMap map[int64]invoice.RedeemInvoiceEnrichment
 	ctx := c.Request.Context()
 	if h != nil && h.invoiceService != nil && len(codes) > 0 {
-		if tenant, ok := service.SubsiteTenantFromContext(ctx); !ok || tenant == nil || !tenant.IsActive() {
-			if h.invoiceService.IsEnabled(ctx) {
-				if m, err := h.invoiceService.EnrichRedeemHistoryForUser(ctx, userID, codes); err == nil && len(m) > 0 {
-					enrichMap = m
+		if h.invoiceService.IsEnabled(ctx) {
+			snaps := make([]invoice.RedeemCodeSnapshot, len(codes))
+			for i := range codes {
+				snaps[i] = invoice.RedeemCodeSnapshot{
+					ID:         codes[i].ID,
+					SubsiteID:  codes[i].SubsiteID,
+					Status:     codes[i].Status,
+					Type:       codes[i].Type,
+					Code:       codes[i].Code,
+					CodePrefix: codes[i].CodePrefix,
+					SourceRef:  codes[i].SourceRef,
+					Value:      codes[i].Value,
 				}
+			}
+			if m, err := h.invoiceService.EnrichRedeemHistoryForUser(ctx, userID, snaps); err == nil && len(m) > 0 {
+				enrichMap = m
 			}
 		}
 	}
@@ -103,15 +128,6 @@ func (h *RedeemHandler) buildSanitizedRedeemHistoryDTOs(c *gin.Context, userID i
 // RedeemRequest represents the redeem code request payload
 type RedeemRequest struct {
 	Code string `json:"code" binding:"required"`
-}
-
-// RedeemResponse represents the redeem response
-type RedeemResponse struct {
-	Message        string   `json:"message"`
-	Type           string   `json:"type"`
-	Value          float64  `json:"value"`
-	NewBalance     *float64 `json:"new_balance,omitempty"`
-	NewConcurrency *int     `json:"new_concurrency,omitempty"`
 }
 
 func sanitizeUserRedeemCodeDTO(item *dto.RedeemCode) *dto.RedeemCode {

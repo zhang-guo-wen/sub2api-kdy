@@ -197,13 +197,14 @@ type BulkUpdateAccountsRequest struct {
 }
 
 type BulkUpdateAccountFilters struct {
-	Platform     string `json:"platform"`
-	Type         string `json:"type"`
-	Status       string `json:"status"`
-	Group        string `json:"group"`
-	Search       string `json:"search"`
-	PrivacyMode  string `json:"privacy_mode"`
-	UpstreamHost string `json:"upstream_host"`
+	Platform           string `json:"platform"`
+	Type               string `json:"type"`
+	Status             string `json:"status"`
+	Group              string `json:"group"`
+	Search             string `json:"search"`
+	PrivacyMode        string `json:"privacy_mode"`
+	UpstreamHost       string `json:"upstream_host"`
+	HasUpstreamBalance bool   `json:"has_upstream_balance"`
 }
 
 // CheckMixedChannelRequest represents check mixed channel risk request
@@ -792,6 +793,10 @@ func (h *AccountHandler) List(c *gin.Context) {
 	if upstreamHost := service.NormalizeAccountUpstreamHostFilter(c.Query("upstream_host")); upstreamHost != "" {
 		listCtx = service.WithAccountListUpstreamHost(listCtx, upstreamHost)
 	}
+	hasUpstreamBalance := parseBoolQueryWithDefault(c.Query("has_upstream_balance"), false)
+	if hasUpstreamBalance {
+		listCtx = service.WithAccountListHasUpstreamBalance(listCtx, true)
+	}
 
 	accounts, total, err := h.adminService.ListAccounts(listCtx, page, pageSize, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder)
 	if err != nil {
@@ -1015,7 +1020,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 				CurrentRPM:         item.CurrentRPM,
 			}
 		}
-		etag := buildAccountsListETag(compact, total, page, pageSize, platform, accountType, status, search, true)
+		etag := buildAccountsListETag(compact, total, page, pageSize, platform, accountType, status, search, true, hasUpstreamBalance)
 		if etag != "" {
 			c.Header("ETag", etag)
 			c.Header("Vary", "If-None-Match")
@@ -1028,7 +1033,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 		return
 	}
 
-	etag := buildAccountsListETag(result, total, page, pageSize, platform, accountType, status, search, false)
+	etag := buildAccountsListETag(result, total, page, pageSize, platform, accountType, status, search, false, hasUpstreamBalance)
 	if etag != "" {
 		c.Header("ETag", etag)
 		c.Header("Vary", "If-None-Match")
@@ -1047,27 +1052,31 @@ func buildAccountsListETag[T any](
 	page, pageSize int,
 	platform, accountType, status, search string,
 	lite bool,
+	hasUpstreamBalance ...bool,
 ) string {
+	onlyWithBalance := len(hasUpstreamBalance) > 0 && hasUpstreamBalance[0]
 	payload := struct {
-		Total       int64  `json:"total"`
-		Page        int    `json:"page"`
-		PageSize    int    `json:"page_size"`
-		Platform    string `json:"platform"`
-		AccountType string `json:"type"`
-		Status      string `json:"status"`
-		Search      string `json:"search"`
-		Lite        bool   `json:"lite"`
-		Items       []T    `json:"items"`
+		Total              int64  `json:"total"`
+		Page               int    `json:"page"`
+		PageSize           int    `json:"page_size"`
+		Platform           string `json:"platform"`
+		AccountType        string `json:"type"`
+		Status             string `json:"status"`
+		Search             string `json:"search"`
+		Lite               bool   `json:"lite"`
+		HasUpstreamBalance bool   `json:"has_upstream_balance,omitempty"`
+		Items              []T    `json:"items"`
 	}{
-		Total:       total,
-		Page:        page,
-		PageSize:    pageSize,
-		Platform:    platform,
-		AccountType: accountType,
-		Status:      status,
-		Search:      search,
-		Lite:        lite,
-		Items:       items,
+		Total:              total,
+		Page:               page,
+		PageSize:           pageSize,
+		Platform:           platform,
+		AccountType:        accountType,
+		Status:             status,
+		Search:             search,
+		Lite:               lite,
+		HasUpstreamBalance: onlyWithBalance,
+		Items:              items,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -1185,6 +1194,10 @@ func (h *AccountHandler) Create(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(req.Platform, req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	if req.RateMultiplier != nil && *req.RateMultiplier < 0 {
 		response.BadRequest(c, "rate_multiplier must be >= 0")
 		return
@@ -1192,6 +1205,10 @@ func (h *AccountHandler) Create(c *gin.Context) {
 	// base_rpm 输入校验：负值归零，超过 10000 截断
 	sanitizeExtraBaseRPM(req.Extra)
 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := service.ValidateZeroOutputBillingProfileExtra(req.Extra); err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
@@ -1340,6 +1357,10 @@ func (h *AccountHandler) Update(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if err := service.ValidateZeroOutputBillingProfileExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 
 	// 确定是否跳过混合渠道检查
 	skipCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
@@ -1406,6 +1427,9 @@ func (h *AccountHandler) Update(c *gin.Context) {
 	if len(req.Credentials) > 0 {
 		h.scheduleOpenAIResponsesProbe(account)
 	}
+	if h.upstreamBillingProbe != nil {
+		h.upstreamBillingProbe.InvalidateAccountCache(accountID)
+	}
 	invalidateDashboardStatsCaches(c.Request.Context())
 
 	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
@@ -1449,6 +1473,9 @@ func (h *AccountHandler) Delete(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if h.upstreamBillingProbe != nil {
+		h.upstreamBillingProbe.InvalidateAccountCache(accountID)
 	}
 	invalidateDashboardStatsCaches(c.Request.Context())
 
@@ -1831,7 +1858,15 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeAccountExtra(existing.Platform, existing.Type, req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := service.ValidateZeroOutputBillingProfileExtra(req.Extra); err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
@@ -2119,6 +2154,11 @@ func (h *AccountHandler) BatchDelete(c *gin.Context) {
 		return errorsByAccount[i].AccountID < errorsByAccount[j].AccountID
 	})
 	if len(successIDs) > 0 {
+		if h.upstreamBillingProbe != nil {
+			for _, id := range successIDs {
+				h.upstreamBillingProbe.InvalidateAccountCache(id)
+			}
+		}
 		invalidateDashboardStatsCaches(c.Request.Context())
 	}
 
@@ -2316,6 +2356,10 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 			response.ErrorFrom(c, err)
 			return
 		}
+		if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(item.Platform, item.Extra); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
 	}
 	groupIDs := make([]int64, 0)
 	for _, item := range req.Accounts {
@@ -2348,6 +2392,15 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 			// base_rpm 输入校验：负值归零，超过 10000 截断
 			sanitizeExtraBaseRPM(item.Extra)
 			if err := service.ValidateUpstreamRequestIDHeaderExtra(item.Extra); err != nil {
+				failed++
+				results = append(results, gin.H{
+					"name":    item.Name,
+					"success": false,
+					"error":   err.Error(),
+				})
+				continue
+			}
+			if err := service.ValidateZeroOutputBillingProfileExtra(item.Extra); err != nil {
 				failed++
 				results = append(results, gin.H{
 					"name":    item.Name,
@@ -2561,6 +2614,10 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if err := service.ValidateZeroOutputBillingProfileExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 
 	// 批量改 credentials 同样能改写 base_url / api_base_urls：要求 step-up，
 	// 否则单条更新上的门控可以绕过。
@@ -2633,6 +2690,11 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 	}
 
 	if result != nil && result.Success > 0 {
+		if h.upstreamBillingProbe != nil {
+			for _, id := range req.AccountIDs {
+				h.upstreamBillingProbe.InvalidateAccountCache(id)
+			}
+		}
 		invalidateDashboardStatsCaches(c.Request.Context())
 	}
 	response.Success(c, result)
@@ -2643,13 +2705,14 @@ func toServiceBulkUpdateAccountFilters(filters *BulkUpdateAccountFilters) *servi
 		return nil
 	}
 	return &service.BulkUpdateAccountFilters{
-		Platform:     filters.Platform,
-		Type:         filters.Type,
-		Status:       filters.Status,
-		Group:        filters.Group,
-		Search:       filters.Search,
-		PrivacyMode:  filters.PrivacyMode,
-		UpstreamHost: filters.UpstreamHost,
+		Platform:           filters.Platform,
+		Type:               filters.Type,
+		Status:             filters.Status,
+		Group:              filters.Group,
+		Search:             filters.Search,
+		PrivacyMode:        filters.PrivacyMode,
+		UpstreamHost:       filters.UpstreamHost,
+		HasUpstreamBalance: filters.HasUpstreamBalance,
 	}
 }
 
@@ -3366,6 +3429,12 @@ func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
 		Extra:       extra,
 	}
 	if req.ProxyID != nil && *req.ProxyID > 0 {
+		// Using a saved proxy routes an unsaved preview URL through stored
+		// proxy credentials and egress; require step-up 2FA before touching
+		// the proxy record or making outbound requests.
+		if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
+			return
+		}
 		if h.adminService == nil {
 			response.InternalError(c, "Proxy service is not configured")
 			return
@@ -3455,7 +3524,6 @@ func (h *AccountHandler) DetectUpstreamRequestIDHeader(c *gin.Context) {
 // unsaved connection settings from the account create/edit modal.
 // POST /api/v1/admin/accounts/upstream-request-id-header/detect-preview
 func (h *AccountHandler) DetectUpstreamRequestIDHeaderPreview(c *gin.Context) {
-	middleware.SkipAudit(c)
 	var req struct {
 		Platform                  string            `json:"platform" binding:"required"`
 		Type                      string            `json:"type" binding:"required"`
@@ -3469,8 +3537,12 @@ func (h *AccountHandler) DetectUpstreamRequestIDHeaderPreview(c *gin.Context) {
 		ProxyID                   *int64            `json:"proxy_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
+		middleware.SkipAudit(c)
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
+	}
+	if req.ProxyID == nil || *req.ProxyID <= 0 {
+		middleware.SkipAudit(c)
 	}
 
 	credentials := make(map[string]any, 6)
@@ -3509,6 +3581,12 @@ func (h *AccountHandler) DetectUpstreamRequestIDHeaderPreview(c *gin.Context) {
 		Extra:       extra,
 	}
 	if req.ProxyID != nil && *req.ProxyID > 0 {
+		// Using a saved proxy routes an unsaved preview URL through stored
+		// proxy credentials and egress; require step-up 2FA before touching
+		// the proxy record or making outbound requests.
+		if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
+			return
+		}
 		if h.adminService == nil {
 			response.InternalError(c, "Proxy service is not configured")
 			return

@@ -21,17 +21,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-type anthropicCacheControlPayload struct {
-	Type string `json:"type"`
-	TTL  string `json:"ttl,omitempty"`
-}
-
-type anthropicSystemTextBlockPayload struct {
-	Type         string                        `json:"type"`
-	Text         string                        `json:"text"`
-	CacheControl *anthropicCacheControlPayload `json:"cache_control,omitempty"`
-}
-
 type anthropicMetadataPayload struct {
 	UserID string `json:"user_id"`
 }
@@ -63,20 +52,6 @@ func sanitizeSystemText(text string) string {
 		strings.TrimSpace(claudeCodeSystemPrompt),
 	)
 	return text
-}
-
-func marshalAnthropicSystemTextBlock(text string, includeCacheControl bool) ([]byte, error) {
-	block := anthropicSystemTextBlockPayload{
-		Type: "text",
-		Text: text,
-	}
-	if includeCacheControl {
-		block.CacheControl = &anthropicCacheControlPayload{
-			Type: "ephemeral",
-			TTL:  claude.DefaultCacheControlTTL,
-		}
-	}
-	return json.Marshal(block)
 }
 
 func marshalAnthropicSystemTextBlockWithCacheControl(text string, cacheControl any) ([]byte, error) {
@@ -575,110 +550,6 @@ func hasClaudeCodePrefix(text string) bool {
 		}
 	}
 	return false
-}
-
-// injectClaudeCodePrompt 在 system 开头注入 Claude Code 提示词
-// 处理 null、字符串、数组三种格式
-func injectClaudeCodePrompt(body []byte, system any) []byte {
-	system = normalizeSystemParam(system)
-	claudeCodeBlock, err := marshalAnthropicSystemTextBlock(claudeCodeSystemPrompt, true)
-	if err != nil {
-		logger.LegacyPrintf("service.gateway", "Warning: failed to build Claude Code prompt block: %v", err)
-		return body
-	}
-	// Opencode plugin applies an extra safeguard: it not only prepends the Claude Code
-	// banner, it also prefixes the next system instruction with the same banner plus
-	// a blank line. This helps when upstream concatenates system instructions.
-	claudeCodePrefix := strings.TrimSpace(claudeCodeSystemPrompt)
-
-	var items [][]byte
-
-	switch v := system.(type) {
-	case nil:
-		items = [][]byte{claudeCodeBlock}
-	case string:
-		// Be tolerant of older/newer clients that may differ only by trailing whitespace/newlines.
-		if strings.TrimSpace(v) == "" || strings.TrimSpace(v) == strings.TrimSpace(claudeCodeSystemPrompt) {
-			items = [][]byte{claudeCodeBlock}
-		} else {
-			// Mirror opencode behavior: keep the banner as a separate system entry,
-			// but also prefix the next system text with the banner.
-			merged := v
-			if !strings.HasPrefix(v, claudeCodePrefix) {
-				merged = claudeCodePrefix + "\n\n" + v
-			}
-			nextBlock, buildErr := marshalAnthropicSystemTextBlock(merged, false)
-			if buildErr != nil {
-				logger.LegacyPrintf("service.gateway", "Warning: failed to build prefixed Claude Code system block: %v", buildErr)
-				return body
-			}
-			items = [][]byte{claudeCodeBlock, nextBlock}
-		}
-	case []any:
-		items = make([][]byte, 0, len(v)+1)
-		items = append(items, claudeCodeBlock)
-		prefixedNext := false
-		systemResult := gjson.Get(jsonView(body), "system")
-		if systemResult.IsArray() {
-			systemResult.ForEach(func(_, item gjson.Result) bool {
-				textResult := item.Get("text")
-				if textResult.Exists() && textResult.Type == gjson.String &&
-					strings.TrimSpace(textResult.String()) == strings.TrimSpace(claudeCodeSystemPrompt) {
-					return true
-				}
-
-				raw := []byte(item.Raw)
-				// Prefix the first subsequent text system block once.
-				if !prefixedNext && item.Get("type").String() == "text" && textResult.Exists() && textResult.Type == gjson.String {
-					text := textResult.String()
-					if strings.TrimSpace(text) != "" && !strings.HasPrefix(text, claudeCodePrefix) {
-						next, setErr := sjson.SetBytes(raw, "text", claudeCodePrefix+"\n\n"+text)
-						if setErr == nil {
-							raw = next
-							prefixedNext = true
-						}
-					}
-				}
-				items = append(items, raw)
-				return true
-			})
-		} else {
-			for _, item := range v {
-				m, ok := item.(map[string]any)
-				if !ok {
-					raw, marshalErr := json.Marshal(item)
-					if marshalErr == nil {
-						items = append(items, raw)
-					}
-					continue
-				}
-				if text, ok := m["text"].(string); ok && strings.TrimSpace(text) == strings.TrimSpace(claudeCodeSystemPrompt) {
-					continue
-				}
-				if !prefixedNext {
-					if blockType, _ := m["type"].(string); blockType == "text" {
-						if text, ok := m["text"].(string); ok && strings.TrimSpace(text) != "" && !strings.HasPrefix(text, claudeCodePrefix) {
-							m["text"] = claudeCodePrefix + "\n\n" + text
-							prefixedNext = true
-						}
-					}
-				}
-				raw, marshalErr := json.Marshal(m)
-				if marshalErr == nil {
-					items = append(items, raw)
-				}
-			}
-		}
-	default:
-		items = [][]byte{claudeCodeBlock}
-	}
-
-	result, ok := setJSONRawBytes(body, "system", buildJSONArrayRaw(items))
-	if !ok {
-		logger.LegacyPrintf("service.gateway", "Warning: failed to inject Claude Code prompt")
-		return body
-	}
-	return result
 }
 
 // rewriteSystemForNonClaudeCode 将非 Claude Code 客户端的 system prompt 迁移至 messages，
@@ -1479,6 +1350,313 @@ func normalizeCacheControlTTLOrder(body []byte) []byte {
 	if len(body) == 0 || !bytes.Contains(body, []byte(`"`+cacheTTLTarget1h+`"`)) {
 		return body
 	}
+	if !bytes.Contains(body, []byte("cache_control")) && !bytes.Contains(body, []byte(`\u`)) {
+		return body
+	}
+	if out, ok := normalizeCacheControlTTLOrderFast(body); ok {
+		return out
+	}
+	return normalizeCacheControlTTLOrderGJSON(body)
+}
+
+type cacheControlTTLOrderKind uint8
+
+const (
+	ccOrderTool cacheControlTTLOrderKind = iota
+	ccOrderSystem
+	ccOrderMessageContent
+	ccOrderTop
+)
+
+type cacheControlTTLOrderEntry struct {
+	kind      cacheControlTTLOrderKind
+	idx1      int
+	idx2      int
+	ephemeral bool
+	ttl       string
+}
+
+func (e cacheControlTTLOrderEntry) ttlPath() string {
+	switch e.kind {
+	case ccOrderTool:
+		return fmt.Sprintf("tools.%d.cache_control.ttl", e.idx1)
+	case ccOrderSystem:
+		return fmt.Sprintf("system.%d.cache_control.ttl", e.idx1)
+	case ccOrderMessageContent:
+		return fmt.Sprintf("messages.%d.content.%d.cache_control.ttl", e.idx1, e.idx2)
+	default:
+		return "cache_control.ttl"
+	}
+}
+
+// inspectCacheControlTypeTTLFast extracts type=="ephemeral" and ttl from a
+// cache_control JSON object without gjson or heap allocation. Returns ok=false
+// on escaped keys/values, duplicate keys, or malformed JSON so the caller can
+// fall back to gjson.
+func inspectCacheControlTypeTTLFast(raw string) (ephemeral bool, ttl string, ok bool) {
+	if len(raw) == 0 || raw[0] != '{' {
+		return false, "", false
+	}
+	var seenType, seenTTL, invalid bool
+	complete := jsonForEachMember(raw, func(key, val string) bool {
+		switch key {
+		case "type":
+			if seenType {
+				invalid = true
+				return false
+			}
+			seenType = true
+			if len(val) > 0 && val[0] == '"' {
+				s, plain := jsonPlainString(val)
+				if !plain {
+					invalid = true
+					return false
+				}
+				ephemeral = s == "ephemeral"
+			}
+		case "ttl":
+			if seenTTL {
+				invalid = true
+				return false
+			}
+			seenTTL = true
+			if len(val) > 0 && val[0] == '"' {
+				s, plain := jsonPlainString(val)
+				if !plain {
+					invalid = true
+					return false
+				}
+				ttl = s
+			}
+		}
+		return true
+	})
+	if !complete || invalid {
+		return false, "", false
+	}
+	return ephemeral, ttl, true
+}
+
+func extractObjectCacheControlFast(obj string) (hasCC bool, ephemeral bool, ttl string, ok bool) {
+	var seenCC, invalid bool
+	var ccRaw string
+	complete := jsonForEachMember(obj, func(key, val string) bool {
+		if key == "cache_control" {
+			if seenCC {
+				invalid = true
+				return false
+			}
+			seenCC = true
+			ccRaw = val
+		}
+		return true
+	})
+	if !complete || invalid {
+		return false, false, "", false
+	}
+	if !seenCC || len(ccRaw) == 0 || ccRaw[0] != '{' {
+		return false, false, "", true
+	}
+	eph, ttlVal, ccOK := inspectCacheControlTypeTTLFast(ccRaw)
+	if !ccOK {
+		return false, false, "", false
+	}
+	return true, eph, ttlVal, true
+}
+
+func normalizeCacheControlTTLOrderFast(body []byte) ([]byte, bool) {
+	var topCC, tools, system, messages string
+	var haveTopCC, haveTools, haveSystem, haveMessages bool
+	dupTopKey := false
+
+	complete := jsonForEachMember(jsonView(body), func(key, val string) bool {
+		switch key {
+		case "cache_control":
+			if haveTopCC {
+				dupTopKey = true
+				return false
+			}
+			haveTopCC, topCC = true, val
+		case "tools":
+			if haveTools {
+				dupTopKey = true
+				return false
+			}
+			haveTools, tools = true, val
+		case "system":
+			if haveSystem {
+				dupTopKey = true
+				return false
+			}
+			haveSystem, system = true, val
+		case "messages":
+			if haveMessages {
+				dupTopKey = true
+				return false
+			}
+			haveMessages, messages = true, val
+		}
+		return true
+	})
+	if !complete || dupTopKey {
+		return nil, false
+	}
+
+	var topHasObj, topEphemeral bool
+	var topTTL string
+	if haveTopCC && len(topCC) > 0 && topCC[0] == '{' {
+		eph, ttlVal, ok := inspectCacheControlTypeTTLFast(topCC)
+		if !ok {
+			return nil, false
+		}
+		topHasObj = true
+		topEphemeral = eph
+		topTTL = ttlVal
+		if topEphemeral && topTTL != cacheTTLTarget1h {
+			last := lastAnthropicCacheableBlockFromParts(messages, system, tools).Get("cache_control")
+			if last.Get("type").String() == "ephemeral" && last.Get("ttl").String() == cacheTTLTarget1h {
+				if next, err := sjson.SetBytes(body, "cache_control.ttl", cacheTTLTarget1h); err == nil {
+					body = next
+					topTTL = cacheTTLTarget1h
+				}
+			}
+		}
+	}
+
+	var entryBuf [8]cacheControlTTLOrderEntry
+	entries := entryBuf[:0]
+	failed := false
+
+	scanArrayFast := func(arr string, kind cacheControlTTLOrderKind) bool {
+		if len(arr) == 0 || arr[0] != '[' || !stringMayContainCacheControl(arr) {
+			return true
+		}
+		idx := 0
+		walkOK := jsonForEachElement(arr, func(item string) bool {
+			if len(item) > 0 && item[0] == '{' && stringMayContainCacheControl(item) {
+				hasCC, eph, ttlVal, ok := extractObjectCacheControlFast(item)
+				if !ok {
+					failed = true
+					return false
+				}
+				if hasCC {
+					entries = append(entries, cacheControlTTLOrderEntry{
+						kind:      kind,
+						idx1:      idx,
+						ephemeral: eph,
+						ttl:       ttlVal,
+					})
+				}
+			}
+			idx++
+			return true
+		})
+		return walkOK && !failed
+	}
+
+	if haveTools && !scanArrayFast(tools, ccOrderTool) {
+		return nil, false
+	}
+	if haveSystem && !scanArrayFast(system, ccOrderSystem) {
+		return nil, false
+	}
+	if haveMessages && len(messages) > 0 && messages[0] == '[' && stringMayContainCacheControl(messages) {
+		msgIdx := 0
+		walkOK := jsonForEachElement(messages, func(msg string) bool {
+			if len(msg) > 0 && msg[0] == '{' && stringMayContainCacheControl(msg) {
+				var content string
+				var haveContent, dupContent bool
+				msgOK := jsonForEachMember(msg, func(key, val string) bool {
+					if key == "content" {
+						if haveContent {
+							dupContent = true
+							return false
+						}
+						haveContent, content = true, val
+					}
+					return true
+				})
+				if !msgOK || dupContent {
+					failed = true
+					return false
+				}
+				if haveContent && len(content) > 0 && content[0] == '[' && stringMayContainCacheControl(content) {
+					contentIdx := 0
+					contentOK := jsonForEachElement(content, func(block string) bool {
+						if len(block) > 0 && block[0] == '{' && stringMayContainCacheControl(block) {
+							hasCC, eph, ttlVal, ok := extractObjectCacheControlFast(block)
+							if !ok {
+								failed = true
+								return false
+							}
+							if hasCC {
+								entries = append(entries, cacheControlTTLOrderEntry{
+									kind:      ccOrderMessageContent,
+									idx1:      msgIdx,
+									idx2:      contentIdx,
+									ephemeral: eph,
+									ttl:       ttlVal,
+								})
+							}
+						}
+						contentIdx++
+						return true
+					})
+					if !contentOK || failed {
+						failed = true
+						return false
+					}
+				}
+			}
+			msgIdx++
+			return true
+		})
+		if !walkOK || failed {
+			return nil, false
+		}
+	}
+	if topHasObj {
+		entries = append(entries, cacheControlTTLOrderEntry{
+			kind:      ccOrderTop,
+			ephemeral: topEphemeral,
+			ttl:       topTTL,
+		})
+	}
+
+	last1h := -1
+	for i := range entries {
+		if entries[i].ttl == cacheTTLTarget1h {
+			last1h = i
+		}
+	}
+	if last1h <= 0 {
+		return body, true
+	}
+
+	needsPromotion := false
+	for i := 0; i < last1h; i++ {
+		if entries[i].ephemeral && entries[i].ttl != cacheTTLTarget1h {
+			needsPromotion = true
+			break
+		}
+	}
+	if !needsPromotion {
+		return body, true
+	}
+
+	out := body
+	for i := 0; i < last1h; i++ {
+		if !entries[i].ephemeral || entries[i].ttl == cacheTTLTarget1h {
+			continue
+		}
+		if next, err := sjson.SetBytes(out, entries[i].ttlPath(), cacheTTLTarget1h); err == nil {
+			out = next
+		}
+	}
+	return out, true
+}
+
+func normalizeCacheControlTTLOrderGJSON(body []byte) []byte {
 	// Automatic caching targets the final eligible block. A final explicit 1h
 	// marker and a top-level default/5m marker conflict even though their order
 	// is valid. Preserve the requested 1h duration instead of sending a 400.
@@ -1498,12 +1676,12 @@ func normalizeCacheControlTTLOrder(body []byte) []byte {
 	}
 
 	entries := make([]cacheControlEntry, 0, 8)
-	addCacheControl := func(path string, cc gjson.Result) {
+	addCacheControl := func(pathf func() string, cc gjson.Result) {
 		if !cc.IsObject() {
 			return
 		}
 		entries = append(entries, cacheControlEntry{
-			path:      path,
+			path:      pathf(),
 			ephemeral: cc.Get("type").String() == "ephemeral",
 			ttl:       cc.Get("ttl").String(),
 		})
@@ -1515,7 +1693,14 @@ func normalizeCacheControlTTLOrder(body []byte) []byte {
 		idx := -1
 		array.ForEach(func(_, item gjson.Result) bool {
 			idx++
-			addCacheControl(pathf(idx), item.Get("cache_control"))
+			cc := item.Get("cache_control")
+			if cc.IsObject() {
+				entries = append(entries, cacheControlEntry{
+					path:      pathf(idx),
+					ephemeral: cc.Get("type").String() == "ephemeral",
+					ttl:       cc.Get("ttl").String(),
+				})
+			}
 			return true
 		})
 	}
@@ -1536,10 +1721,14 @@ func normalizeCacheControlTTLOrder(body []byte) []byte {
 				contentIdx := -1
 				content.ForEach(func(_, block gjson.Result) bool {
 					contentIdx++
-					addCacheControl(
-						fmt.Sprintf("messages.%d.content.%d.cache_control", msgIdx, contentIdx),
-						block.Get("cache_control"),
-					)
+					cc := block.Get("cache_control")
+					if cc.IsObject() {
+						entries = append(entries, cacheControlEntry{
+							path:      fmt.Sprintf("messages.%d.content.%d.cache_control", msgIdx, contentIdx),
+							ephemeral: cc.Get("type").String() == "ephemeral",
+							ttl:       cc.Get("ttl").String(),
+						})
+					}
 					return true
 				})
 			}
@@ -1547,7 +1736,7 @@ func normalizeCacheControlTTLOrder(body []byte) []byte {
 		})
 	}
 	// 顶层 cache_control 排在最后（见 godoc 说明）。
-	addCacheControl("cache_control", gjson.Get(view, "cache_control"))
+	addCacheControl(func() string { return "cache_control" }, gjson.Get(view, "cache_control"))
 
 	last1h := -1
 	for i := range entries {
@@ -1581,6 +1770,44 @@ func normalizeCacheControlTTLOrder(body []byte) []byte {
 		}
 	}
 	return out
+}
+
+func lastAnthropicCacheableBlockFromParts(messagesRaw, systemRaw, toolsRaw string) gjson.Result {
+	find := func(content gjson.Result) (gjson.Result, bool) {
+		if content.Type == gjson.String {
+			return content, strings.TrimSpace(content.String()) != ""
+		}
+		blocks := content.Array()
+		for i := len(blocks) - 1; i >= 0; i-- {
+			switch blocks[i].Get("type").String() {
+			case "text", "image", "document", "tool_use", "tool_result", "server_tool_use", "web_search_tool_result":
+				if blocks[i].Get("type").String() != "text" || strings.TrimSpace(blocks[i].Get("text").String()) != "" {
+					return blocks[i], true
+				}
+			}
+		}
+		return gjson.Result{}, false
+	}
+	if messagesRaw != "" {
+		messages := gjson.Parse(messagesRaw).Array()
+		for i := len(messages) - 1; i >= 0; i-- {
+			if block, ok := find(messages[i].Get("content")); ok {
+				return block
+			}
+		}
+	}
+	if systemRaw != "" {
+		if block, ok := find(gjson.Parse(systemRaw)); ok {
+			return block
+		}
+	}
+	if toolsRaw != "" {
+		tools := gjson.Parse(toolsRaw).Array()
+		if len(tools) > 0 {
+			return tools[len(tools)-1]
+		}
+	}
+	return gjson.Result{}
 }
 
 // lastAnthropicCacheableBlock resolves the target of top-level automatic

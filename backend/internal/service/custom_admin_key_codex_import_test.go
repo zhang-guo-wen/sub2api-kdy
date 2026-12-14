@@ -5,14 +5,11 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"testing"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/stretchr/testify/require"
+	"testing"
 )
 
 type scopedCodexTestRepo struct{ *scopedAdminWriteTestRepo }
@@ -43,7 +40,7 @@ func (r *scopedCodexTestRepo) GetByID(ctx context.Context, id int64) (*Account, 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var extra []byte
 	var rate float64
 	if rows.Next() {
@@ -68,7 +65,7 @@ func TestScopedCodexWriteAuthorizationAndTransactions(t *testing.T) {
  INSERT INTO account_groups VALUES(101,1),(101,2),(102,2),(103,1),(104,1);`)
 	require.NoError(t, err)
 	repo := &scopedCodexTestRepo{&scopedAdminWriteTestRepo{login: login}}
-	admin := &adminServiceImpl{accountRepo: repo, groupRepo: &scopedAdminWriteTestGroups{}, entClient: dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))}
+	admin := &adminServiceImpl{accountRepo: repo, groupRepo: &scopedAdminWriteTestGroups{}, entClient: dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))}
 	ctxFor := func(permissions ...string) context.Context {
 		return adminaccess.WithPrincipal(context.Background(), &adminaccess.Principal{Policy: adminaccess.Policy{Rules: []adminaccess.Rule{{Permissions: permissions, GroupIDs: []int64{1}, AccountTypes: []string{"oauth"}, Platforms: []string{"openai"}}}}})
 	}

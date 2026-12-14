@@ -22,7 +22,7 @@
             <span class="shrink-0 text-sm font-medium text-muted">{{ t('admin.dashboard.timeRange') }}</span>
             <DateRangePicker
               ref="dateRangeRef"
-              trigger-class="max-sm:h-10 max-sm:justify-start max-sm:text-sm max-sm:ring-accented max-sm:[&>span]:flex-1 max-sm:[&>span]:text-left"
+              trigger-class="h-10 rounded-xl max-sm:justify-start max-sm:text-sm max-sm:ring-accented max-sm:[&>span]:flex-1 max-sm:[&>span]:text-left"
               v-model:start-date="startDate"
               v-model:end-date="endDate"
               @change="onDateRangeChange"
@@ -103,7 +103,7 @@
       <UCard class="shadow-xs dark:shadow-none" :ui="{ root: 'overflow-visible', body: 'p-4 sm:p-5' }">
         <div v-if="activeTab === 'errors'" class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2 xl:grid-cols-5">
           <UFormField :label="t('admin.usage.requestId')">
-            <UInput v-model="errorFilter.request_id" type="text" name="usage-error-request-id" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" size="lg" class="w-full" :ui="{ base: 'py-[11px]' }" :placeholder="t('usage.requestIdPlaceholder')" @change="applyErrorFilters" @keyup.enter="applyErrorFilters" />
+            <UInput v-model="errorFilter.request_id" type="text" name="usage-error-request-id" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" class="w-full" :ui="{ base: 'h-10 rounded-xl' }" :placeholder="t('usage.requestIdPlaceholder')" @change="applyErrorFilters" @keyup.enter="applyErrorFilters" />
           </UFormField>
           <UFormField :label="t('usage.errors.keyName')">
             <Select v-model="errorFilter.api_key_id" :options="errorKeyOptions" @change="applyErrorFilters" />
@@ -128,7 +128,7 @@
         </div>
         <div v-else class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           <UFormField :label="t('admin.usage.requestId')">
-            <UInput v-model="filters.request_id" type="text" name="usage-request-id" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" size="lg" class="w-full" :ui="{ base: 'py-[11px]' }" :placeholder="t('usage.requestIdPlaceholder')" @change="applyRequestIdFilter" @keyup.enter="applyRequestIdFilter" />
+            <UInput v-model="filters.request_id" type="text" name="usage-request-id" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" class="w-full" :ui="{ base: 'h-10 rounded-xl' }" :placeholder="t('usage.requestIdPlaceholder')" @change="applyRequestIdFilter" @keyup.enter="applyRequestIdFilter" />
           </UFormField>
           <UFormField v-if="selectedTeamId === null || teamApiKeys.length > 0" :label="t('usage.apiKeyFilter')">
             <Select v-model="filters.api_key_id" :options="apiKeyOptions" @change="applyFilters" />
@@ -224,7 +224,37 @@
               </div>
             </Teleport>
           </div>
-          <UButton v-if="activeTab === 'usage'" icon="i-lucide-download" class="min-h-11 sm:min-h-0" :disabled="exporting" @click="exportToCSV">{{ t(exportWaiting ? 'usage.exportWaiting' : exporting ? 'usage.exporting' : 'usage.exportCsv') }}</UButton>
+          <UButton
+            v-if="activeTab === 'usage'"
+            color="neutral"
+            variant="outline"
+            icon="i-lucide-folder-down"
+            class="min-h-11 sm:min-h-0"
+            data-testid="usage-export-tasks-trigger"
+            v-on="usageExportTasksModal.prefetchHandlers"
+            @click="asyncExport.openModal"
+          >
+            {{ t('usage.exportTasks.menuLabel') }}
+            <UBadge
+              v-if="asyncExport.activeCount.value > 0"
+              color="primary"
+              variant="soft"
+              size="sm"
+              :label="String(asyncExport.activeCount.value)"
+            />
+          </UButton>
+          <UDropdownMenu v-if="activeTab === 'usage'" :items="exportMenuItems" :content="{ align: 'end' }">
+            <UButton
+              icon="i-lucide-download"
+              trailing-icon="i-lucide-chevron-down"
+              class="min-h-11 sm:min-h-0"
+              :loading="exporting"
+              :disabled="exporting"
+              data-testid="usage-export-trigger"
+            >
+              {{ t(exporting ? 'usage.exporting' : 'common.export') }}
+            </UButton>
+          </UDropdownMenu>
         </div>
       </div>
 
@@ -308,15 +338,28 @@
       </UCard>
     </div>
   </AppLayout>
-
+  <UsageExportTasksModal
+    v-if="asyncExport.modalOpen.value"
+    :show="asyncExport.modalOpen.value"
+    :jobs="asyncExport.jobs.value"
+    :loading="asyncExport.loadingJobs.value"
+    :downloading-ids="asyncExport.downloadingIds.value"
+    :canceling-id="asyncExport.cancelingId.value"
+    @close="asyncExport.closeModal"
+    @refresh="() => asyncExport.refreshJobs()"
+    @download="asyncExport.triggerDownload"
+    @cancel="asyncExport.cancelJob"
+  />
 </template>
 
 <script setup lang="ts">
 import '@/styles/console-workspace.css'
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import type { DropdownMenuItem } from '@nuxt/ui'
 import { getActivePinia } from 'pinia'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 import { useTeamsStore } from '@/stores/teams'
 import { keysAPI, usageAPI, userGroupsAPI } from '@/api'
 import { teamsAPI } from '@/api/teams'
@@ -331,23 +374,34 @@ import ModelDistributionChart from '@/components/charts/ModelDistributionChart.v
 import GroupDistributionChart from '@/components/charts/GroupDistributionChart.vue'
 import EndpointDistributionChart from '@/components/charts/EndpointDistributionChart.vue'
 import TokenUsageTrend from '@/components/charts/TokenUsageTrend.vue'
-import UserErrorRequestsTable from '@/components/user/UserErrorRequestsTable.vue'
-import UserTokenRanking from '@/components/admin/usage/UserTokenRanking.vue'
+import type UserTokenRankingComponent from '@/components/admin/usage/UserTokenRanking.vue'
+import { defineAsyncModal } from '@/composables/useAsyncModal'
+
+const UserErrorRequestsTable = defineAsyncComponent(
+  () => import('@/components/user/UserErrorRequestsTable.vue'),
+)
+const UserTokenRanking = defineAsyncComponent(
+  () => import('@/components/admin/usage/UserTokenRanking.vue'),
+)
+const usageExportTasksModal = defineAsyncModal(
+  () => import('@/components/usage/UsageExportTasksModal.vue'),
+  { name: 'UsageExportTasksModal', titleKey: 'usage.exportTasks.title', width: 'wide' },
+)
+const UsageExportTasksModal = usageExportTasksModal.component
 import type { UserBreakdownParams } from '@/api/admin/dashboard'
+import type { CreateUsageExportRequest } from '@/api/usage'
 import UserPageHeader from '@/components/user/UserPageHeader.vue'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
+import { useAsyncUsageExport } from '@/composables/useAsyncUsageExport'
 import {
   getViewCache,
   getViewCacheGeneration,
   isViewCacheGenerationCurrent,
   setViewCache,
 } from '@/utils/viewCache'
-import { formatReasoningEffort } from '@/utils/format'
-import { collectUsageForExport, isUsageExportRateLimited, UsageExportChangedError } from '@/utils/usageExport'
 import { isUsageStatsBusyError, usageStatsBusyRetryDelayMs } from '@/utils/usageStatsBusy'
-import { getBillingModeLabel, getDisplayBillingMode as resolveDisplayBillingMode } from '@/utils/billingMode'
-import { resolveUsageRequestType, requestTypeToLegacyStream } from '@/utils/usageRequestType'
+import { requestTypeToLegacyStream } from '@/utils/usageRequestType'
 import type {
   ApiKey,
   EndpointStat,
@@ -364,8 +418,15 @@ import type { Column } from '@/components/common/types'
 import type { TeamAPIKey } from '@/types/teams'
 import { COMMON_ERROR_STATUS_CODES, formatErrorStatusLabel } from '@/utils/errorBadges'
 
-const { t } = useI18n()
+const i18n = useI18n()
+const { t } = i18n
 const appStore = useAppStore()
+let authStore: ReturnType<typeof useAuthStore> | null = null
+try {
+  authStore = useAuthStore()
+} catch {
+  authStore = null
+}
 const teamsStore = getActivePinia() ? useTeamsStore() : null
 const teamsEnabled = computed(() => appStore.cachedPublicSettings?.teams_enabled !== false)
 const selectedTeamId = ref<number | null>(null)
@@ -397,9 +458,22 @@ const chartsLoading = ref(false)
 const modelStatsLoading = ref(false)
 const statsLoading = ref(false)
 const endpointStatsLoading = ref(false)
-const exporting = ref(false)
-const exportWaiting = ref(false)
-let exportController: AbortController | undefined
+const asyncExport = useAsyncUsageExport<CreateUsageExportRequest>({
+  scopeKey: 'user',
+  createJob: (payload) => usageAPI.createExportJob(payload),
+  listJobs: (limit) =>
+    typeof usageAPI.listExportJobs === 'function' ? usageAPI.listExportJobs(limit) : Promise.resolve([]),
+  cancelJob: (jobId) => usageAPI.cancelExportJob(jobId),
+  downloadJob: (jobId) => usageAPI.downloadExportJob(jobId),
+  onNotify: {
+    info: (msg) => appStore.showInfo(msg),
+    success: (msg) => appStore.showSuccess(msg),
+    warning: (msg) => appStore.showWarning(msg),
+    error: (msg) => appStore.showError(msg),
+  },
+  t,
+})
+const exporting = computed(() => asyncExport.creating.value)
 const errorRows = ref<UserErrorRequest[]>([])
 const errorLoading = ref(false)
 const errorPage = ref(1)
@@ -600,9 +674,22 @@ const endpointDistributionMetric = ref<DistributionMetric>('tokens')
 const endpointDistributionSource = ref<EndpointSource>('inbound')
 const activeTab = ref<'usage' | 'errors' | 'ranking'>('usage')
 const errorViewEnabled = computed(() => appStore.cachedPublicSettings?.allow_user_view_error_requests ?? false)
-const usageRankingEnabled = computed(() => appStore.cachedPublicSettings?.usage_user_ranking_enabled ?? false)
+const usageRankingEnabled = computed(() => {
+  if (!appStore.isSubsite && authStore?.isSubsiteUser) {
+    return authStore.user?.tenant_profile?.usage_user_ranking_enabled === true
+  }
+  if (typeof appStore.effectiveUsageUserRankingEnabled === 'boolean') {
+    return appStore.effectiveUsageUserRankingEnabled
+  }
+  return appStore.cachedPublicSettings?.usage_user_ranking_enabled ?? false
+})
+watch(usageRankingEnabled, (enabled) => {
+  if (!enabled && activeTab.value === 'ranking') {
+    activeTab.value = 'usage'
+  }
+})
 const rankingMounted = ref(false)
-const rankingRef = ref<InstanceType<typeof UserTokenRanking> | null>(null)
+const rankingRef = ref<InstanceType<typeof UserTokenRankingComponent> | null>(null)
 
 const filters = ref<UsageQueryParams>({
   start_date: startDate.value,
@@ -635,6 +722,7 @@ const requestTypeOptions = computed<SelectOption[]>(() => [
   { value: 'sync', label: t('usage.sync'), icon: 'i-lucide-arrow-left-right' },
   { value: 'cyber', label: t('usage.cyber'), icon: 'i-lucide-shield-ban', iconClass: 'text-error' },
   { value: 'claude_refusal', label: t('usage.claudeRefusal'), icon: 'i-lucide-shield-alert', iconClass: 'text-amber-500' },
+  { value: 'upstream_zero_output', label: t('usage.upstreamZeroOutput'), icon: 'i-lucide-alert-triangle', iconClass: 'text-orange-500' },
 ])
 const compactionOptions = computed<SelectOption[]>(() => [
   { value: null, label: t('usage.allCompactionTypes'), icon: 'i-lucide-layers' },
@@ -762,9 +850,20 @@ const toggleInflight = () => {
 }
 const loadLogs = async (silent = false) => {
   if (silent && loading.value) return
-  const generation = silent ? logsGeneration : ++logsGeneration
+  const generation = ++logsGeneration
   const cacheGen = getViewCacheGeneration()
+  const requestedPage = pagination.page
+  const requestedPageSize = pagination.page_size
+  const requestedStart = startDate.value
+  const requestedEnd = endDate.value
+  const cacheable =
+    requestedPage === 1 &&
+    isDefaultUsageQuery() &&
+    sortState.sort_by === 'created_at' &&
+    sortState.sort_order === 'desc'
   if (!silent) {
+    silentLogsAbortController?.abort()
+    silentLogsAbortController = null
     abortController?.abort()
     abortController = new AbortController()
     loading.value = true
@@ -774,7 +873,7 @@ const loadLogs = async (silent = false) => {
   }
   const controller = silent ? silentLogsAbortController! : abortController!
   try {
-    const res = await usageAPI.query(buildUsageListParams(pagination.page, pagination.page_size), {
+    const res = await usageAPI.query(buildUsageListParams(requestedPage, requestedPageSize), {
       signal: controller.signal,
     })
     if (generation !== logsGeneration || !isViewCacheGenerationCurrent(cacheGen)) return
@@ -782,13 +881,13 @@ const loadLogs = async (silent = false) => {
       usageLogs.value = res.items
       pagination.total = res.total
       hasLoadedLogsOnce.value = true
-      if (pagination.page === 1 && isDefaultUsageQuery() && sortState.sort_by === 'created_at' && sortState.sort_order === 'desc') {
+      if (cacheable) {
         setViewCache(
           USAGE_LOGS_CACHE_KEY,
           {
-            start_date: startDate.value,
-            end_date: endDate.value,
-            page_size: pagination.page_size,
+            start_date: requestedStart,
+            end_date: requestedEnd,
+            page_size: requestedPageSize,
             items: res.items,
             total: res.total,
           },
@@ -1147,143 +1246,59 @@ const handleIpGeoBatchFailed = () => {
   appStore.showError(t('usage.ipGeo.batchFailed'))
 }
 
-const getRequestTypeExportText = (log: UsageLog): string => {
-  const requestType = resolveUsageRequestType(log)
-  if (requestType === 'cyber') return 'Cyber'
-  if (requestType === 'claude_refusal') return 'Claude policy refusal'
-  if (requestType === 'live') return 'Live'
-  if (requestType === 'ws_v2') return 'WS'
-  if (requestType === 'stream') return 'Stream'
-  if (requestType === 'sync') return 'Sync'
-  return 'Unknown'
-}
-
-const getDisplayBillingMode = (
-  row: Pick<UsageLog, 'billing_mode' | 'image_count'> | null | undefined
-): string | null | undefined => resolveDisplayBillingMode(row)
-
-const escapeCSVValue = (value: unknown): string => {
-  if (value == null) return ''
-  const str = String(value)
-  const escaped = str.replace(/"/g, '""')
-  if (/^[=+\-@\t\r]/.test(str)) return `"\'${escaped}"`
-  if (/[,"\n\r]/.test(str)) return `"${escaped}"`
-  return str
-}
-
-const exportToCSV = async () => {
+const exportUsage = async (format: 'csv' | 'xlsx') => {
   if (exporting.value) return
-  if (pagination.total === 0) {
+  if (pagination.total === 0 && !loading.value) {
     appStore.showWarning(t('usage.noDataToExport'))
     return
   }
-  const controller = new AbortController()
-  exportController = controller
-  exporting.value = true
-  appStore.showInfo(t('usage.preparingExport'))
+  const listParams = buildUsageListParams(1, 20)
+  let clientTZ = ''
   try {
-    const { signal } = controller
-    const exportParams = buildUsageListParams(1, 100)
-    // Only request cursor_mode on page 1 (or when advancing an explicit cursor). If any node in a
-    // mixed-version rollout answers without has_more, drop cursor_mode for subsequent offset pages
-    // so new nodes never reject page>1 + cursor_mode=true with 400 Bad Request.
-    let preferCursorMode = true
-    const allLogs = await collectUsageForExport(
-      async (page, pageSize, cursor) => {
-        const useCursor = cursor !== undefined || (preferCursorMode && page === 1)
-        const res = await usageAPI.query(
-          cursor !== undefined
-            ? { ...exportParams, page: undefined, page_size: pageSize, cursor_mode: true, cursor }
-            : useCursor
-              ? { ...exportParams, page, page_size: pageSize, cursor_mode: true }
-              : { ...exportParams, page, page_size: pageSize },
-          { signal },
-        )
-        if (useCursor && typeof res?.has_more !== 'boolean') {
-          preferCursorMode = false
-        }
-        return res
-      },
-      signal,
-      (waiting) => { exportWaiting.value = waiting },
-    )
-    signal.throwIfAborted()
-    if (allLogs.length === 0) {
-      appStore.showWarning(t('usage.noDataToExport'))
-      return
-    }
-    const headers = [
-      'Time',
-      'API Key Name',
-      'Model',
-      'Reasoning Effort',
-      'Inbound Endpoint',
-      'IP Address',
-      'Type',
-      'Billing Mode',
-      'Input Tokens',
-      'Output Tokens',
-      'Cache Read Tokens',
-      'Cache Creation Tokens',
-      'Rate Multiplier',
-      'Billed Cost',
-      'Original Cost',
-      'First Token (ms)',
-      'Duration (ms)',
-      'X-Request-Id',
-      'X-Client-Request-Id',
-      'Message ID',
-    ]
-    const rows = allLogs.map((log) => [
-      log.created_at,
-      log.api_key?.name || '',
-      log.model,
-      formatReasoningEffort(log.reasoning_effort),
-      log.inbound_endpoint || '',
-      log.ip_address || '',
-      getRequestTypeExportText(log),
-      getBillingModeLabel(getDisplayBillingMode(log), t),
-      log.input_tokens,
-      log.output_tokens,
-      log.cache_read_tokens,
-      log.cache_creation_tokens,
-      log.rate_multiplier,
-      log.actual_cost.toFixed(8),
-      log.total_cost.toFixed(8),
-      log.first_token_ms ?? '',
-      log.duration_ms ?? '',
-      log.response_request_id || '',
-      log.client_request_id || '',
-      log.response_msg_id || '',
-    ].map(escapeCSVValue))
-    const csvContent = [
-      headers.map(escapeCSVValue).join(','),
-      ...rows.map((row) => row.join(',')),
-    ].join('\n')
-    const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' })
-    const url = window.URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `usage_${exportParams.start_date}_to_${exportParams.end_date}.csv`
-    link.click()
-    window.URL.revokeObjectURL(url)
-    appStore.showSuccess(t('usage.exportSuccess'))
-  } catch (error) {
-    if (controller.signal.aborted) return
-    if (isUsageExportRateLimited(error)) {
-      appStore.showError(t('usage.exportRateLimited'))
-    } else if (error instanceof UsageExportChangedError) {
-      appStore.showError(t('usage.exportRecordsChanged'))
-    } else {
-      console.error('CSV Export failed:', error)
-      appStore.showError(t('usage.exportFailed'))
-    }
-  } finally {
-    exportController = undefined
-    exportWaiting.value = false
-    exporting.value = false
+    clientTZ = Intl.DateTimeFormat().resolvedOptions().timeZone || ''
+  } catch {
+    clientTZ = ''
   }
+  const localeRef = (i18n as { locale?: { value?: string } }).locale
+  const payload: CreateUsageExportRequest = {
+    format,
+    locale: String(localeRef?.value ?? 'zh'),
+    team_id: listParams.team_id ?? undefined,
+    api_key_id: listParams.api_key_id,
+    group_id: listParams.group_id,
+    model: listParams.model,
+    request_type: listParams.request_type,
+    stream: listParams.stream,
+    native_compaction_v2: listParams.native_compaction_v2 ?? undefined,
+    billing_type: listParams.billing_type ?? undefined,
+    billing_mode: listParams.billing_mode ?? undefined,
+    request_id: listParams.request_id,
+    start_date: listParams.start_date,
+    end_date: listParams.end_date,
+    timezone: clientTZ || undefined,
+    sort_by: listParams.sort_by,
+    sort_order: listParams.sort_order,
+  }
+  await asyncExport.startExport(format, payload)
 }
+
+const exportToCSV = () => exportUsage('csv')
+const exportToExcel = () => exportUsage('xlsx')
+
+const exportMenuItems = computed<DropdownMenuItem[][]>(() => [[
+  {
+    label: t('usage.exportCsv'),
+    icon: 'i-lucide-file-down',
+    disabled: exporting.value,
+    onSelect: () => { void exportToCSV() },
+  },
+  {
+    label: t('usage.exportExcel'),
+    icon: 'i-lucide-file-spreadsheet',
+    disabled: exporting.value,
+    onSelect: () => { void exportToExcel() },
+  },
+]])
 
 const ALWAYS_VISIBLE = ['created_at']
 const DEFAULT_HIDDEN_COLUMNS = ['user_agent']
@@ -1584,11 +1599,11 @@ onMounted(() => {
   loadStats(Boolean(summaryMatched), Boolean(endpointsMatched))
   void loadModelStats(Boolean(modelsMatched))
   void loadChartData(Boolean(chartsMatched))
+  void asyncExport.refreshJobs(true)
 })
 
 onUnmounted(() => {
   clearStatsBusy()
-  exportController?.abort()
   abortController?.abort()
   silentLogsAbortController?.abort()
   document.removeEventListener('click', handleColumnClickOutside)
@@ -1607,8 +1622,8 @@ watch(endpointDistributionSource, () => {
 .usage-stats-strip :deep(.signal-usage-metrics) { border: 0; }
 .usage-stats-strip :deep(.signal-usage-metrics > .card) { border-radius: 0; box-shadow: none; background: transparent; }
 /* Usage / error records switch: neutral track with a raised pill. */
-.usage-tabs { display: inline-flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--ui-bg-elevated); }
-.usage-tab { min-height: 32px; padding: 4px 14px; border-radius: 6px; font-size: 13px; font-weight: 500; color: var(--ui-text-muted); transition: background-color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); }
+.usage-tabs { display: inline-flex; gap: 2px; padding: 3px; border-radius: 12px; background: var(--ui-bg-elevated); }
+.usage-tab { min-height: 32px; padding: 4px 14px; border-radius: 9px; font-size: 13px; font-weight: 500; color: var(--ui-text-muted); transition: background-color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); }
 @media (max-width: 639px) { .usage-tab { min-height: 44px; } }
 @media (hover: hover) and (pointer: fine) {
   .usage-tab:hover { color: var(--ui-text-highlighted); }

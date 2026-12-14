@@ -11,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/stretchr/testify/require"
 )
 
@@ -307,13 +308,13 @@ func TestSubsiteWaveA_ModelMappingRejectsTrimmedDuplicates(t *testing.T) {
 
 func TestSubsiteWaveA_TestSMTPConfigSanitizesRawDialErrors(t *testing.T) {
 	ctx := context.Background()
-	SetSMTPAllowPrivateTargetsForTest(true)
-	t.Cleanup(func() { SetSMTPAllowPrivateTargetsForTest(false) })
+	email.SetSMTPAllowPrivateTargetsForTest(true)
+	t.Cleanup(func() { email.SetSMTPAllowPrivateTargetsForTest(false) })
 
 	// Bind an ephemeral loopback port and close it immediately so dial fails with raw TCP error.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	closedPort := ln.Addr().(*net.TCPAddr).Port
+	closedPort := mustType[*net.TCPAddr](t, ln.Addr()).Port
 	require.NoError(t, ln.Close())
 
 	subID := int64(52)
@@ -341,7 +342,7 @@ func TestSubsiteWaveA_TestSMTPConfigSanitizesRawDialErrors(t *testing.T) {
 	require.NotContains(t, appErr.Message, "connection refused")
 
 	// Security errors (SSRF block when private targets disallowed) MUST still preserve SMTP_TARGET_BLOCKED.
-	SetSMTPAllowPrivateTargetsForTest(false)
+	email.SetSMTPAllowPrivateTargetsForTest(false)
 	err = secSvc.TestSMTPConfig(ctx, subID, SubsiteSMTPTestInput{
 		SMTPHost:      "127.0.0.1",
 		SMTPPort:      closedPort,
@@ -351,7 +352,7 @@ func TestSubsiteWaveA_TestSMTPConfigSanitizesRawDialErrors(t *testing.T) {
 		SMTPUseTLS:    false,
 	})
 	require.Error(t, err)
-	require.ErrorIs(t, err, ErrSMTPTargetBlocked)
+	require.ErrorIs(t, err, email.ErrSMTPTargetBlocked)
 }
 
 func TestSubsiteWaveA_AssignableGroupsSelfOperatedWhitelistAndL2Rates(t *testing.T) {
@@ -481,7 +482,9 @@ func TestSubsiteWaveA_AssignableGroupsSelfOperatedWhitelistAndL2Rates(t *testing
 	distGrp := &Group{ID: distGroupID, Name: "Platform Claude", Platform: PlatformAnthropic, RateMultiplier: 1.0, Status: StatusActive}
 	tenantCtx := WithSubsiteTenant(ctx, subsite.ToTenant("sub60.example", SubsiteDomainStatusActive))
 
-	require.False(t, subSvc.IsGroupAllowedForSubsiteUser(ctx, memberUser, selfGrp), "self-operated group requires matching active subsite tenant context")
+	otherTenantCtx := WithSubsiteTenant(ctx, &SubsiteTenant{ID: subID + 1, Status: SubsiteStatusActive, Domain: "other.example", DomainStatus: SubsiteDomainStatusActive})
+	require.True(t, subSvc.IsGroupAllowedForSubsiteUser(ctx, memberUser, selfGrp), "active subsite user on main host may use own self-operated group")
+	require.False(t, subSvc.IsGroupAllowedForSubsiteUser(otherTenantCtx, memberUser, selfGrp), "cross-subsite host must reject self-operated group")
 	require.True(t, subSvc.IsGroupAllowedForSubsiteUser(tenantCtx, memberUser, selfGrp))
 	effRate, _, gotSubID, eligible := subSvc.ResolveWithSubsiteSpread(tenantCtx, memberUser, selfGrp)
 	require.NotNil(t, gotSubID)
@@ -845,6 +848,45 @@ func TestSubsiteWaveA_BatchForSubsitePreservesConcurrentEdits(t *testing.T) {
 	require.Zero(t, repo.updateCalls, "BatchForSubsite disable must not invoke full-snapshot Update")
 	require.Equal(t, StatusDisabled, baseRepo.channels[ch.ID].Status)
 	require.Equal(t, "Edited Again During Disable", baseRepo.channels[ch.ID].Name)
+}
+
+func TestSubsiteWaveA_BatchForSubsiteEnableValidatesRestrictionConfig(t *testing.T) {
+	ctx := context.Background()
+	subID := int64(83)
+	repo := newM2ScopedChannelRepo()
+
+	// Disabled restricted channel with zero pricing and domestic default disabled must fail batch enable.
+	invalidCh := &Channel{
+		SubsiteID:                     &subID,
+		Name:                          "Restricted Empty",
+		Status:                        StatusDisabled,
+		RestrictModels:                true,
+		DomesticDefaultPricingEnabled: false,
+		GroupIDs:                      []int64{830},
+	}
+	require.NoError(t, repo.Create(ctx, invalidCh))
+
+	// Disabled restricted channel with domestic default pricing enabled may be enabled.
+	validCh := &Channel{
+		SubsiteID:                     &subID,
+		Name:                          "Restricted Domestic Default",
+		Status:                        StatusDisabled,
+		RestrictModels:                true,
+		DomesticDefaultPricingEnabled: true,
+		GroupIDs:                      []int64{831},
+	}
+	require.NoError(t, repo.Create(ctx, validCh))
+
+	chSvc := NewChannelService(repo, nil, nil, nil, nil)
+	res, err := chSvc.BatchForSubsite(ctx, subID, []int64{invalidCh.ID, validCh.ID}, "enable")
+	require.NoError(t, err)
+	require.Equal(t, 1, res.SuccessCount)
+	require.Equal(t, 1, res.FailedCount)
+	require.Equal(t, []int64{validCh.ID}, res.SuccessIDs)
+	require.Equal(t, []int64{invalidCh.ID}, res.FailedIDs)
+	require.Equal(t, StatusDisabled, repo.channels[invalidCh.ID].Status)
+	require.Equal(t, StatusActive, repo.channels[validCh.ID].Status)
+	require.Contains(t, res.Results[0].Error, "restrict_models")
 }
 
 func TestSubsiteWaveA_PricingSnapshotSelfOperatedErrorPreservesPlatformPolicy(t *testing.T) {

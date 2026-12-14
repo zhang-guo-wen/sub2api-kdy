@@ -25,66 +25,34 @@ type AutomationRankSignal struct {
 	P90MS          float64
 	Quality        *float64
 }
-type LocalReasoningPlan struct {
-	ID              int64     `json:"id"`
-	AccountID       int64     `json:"account_id"`
-	Model           string    `json:"model"`
-	Enabled         bool      `json:"enabled"`
-	IntervalMinutes int       `json:"interval_minutes"`
-	Action          string    `json:"action"`
-	AutoRestore     bool      `json:"auto_restore"`
-	Revision        int64     `json:"revision"`
-	LastOutcome     string    `json:"last_outcome"`
-	NextRunAt       time.Time `json:"next_run_at"`
-	Lease           string    `json:"-"`
-	JudgeKind       string    `json:"judge_kind"`
-	JudgeGroupID    int64     `json:"judge_group_id"`
-	JudgeModel      string    `json:"judge_model"`
-	PauseScope      string    `json:"pause_scope"`
-	TargetGroupID   int64     `json:"target_group_id"`
-}
-type LocalReasoningResult struct {
-	QuestionID string `json:"question_id"`
-	Family     string `json:"family"`
-	Outcome    string `json:"outcome"`
-	DurationMS int64  `json:"duration_ms"`
-}
-type LocalReasoningOwnership struct {
-	PlanID     int64  `json:"plan_id"`
-	AccountID  int64  `json:"account_id"`
-	Owned      bool   `json:"owned"`
-	Fence      string `json:"fence"`
-	CanRestore bool   `json:"can_restore"`
-}
 type OpsAutomationRepository interface {
 	SaveConfig(context.Context, OpsAutomationConfig, string) error
 	RecordOutcome(context.Context, AutomationOutcome, OpsAutomationConfig) error
 	RankingSignals(context.Context, AutomationRankQuery) (map[int64]AutomationRankSignal, error)
-	ListLocalPlans(context.Context) ([]LocalReasoningPlan, error)
-	SaveLocalPlan(context.Context, LocalReasoningPlan) (*LocalReasoningPlan, error)
-	ClaimLocalPlan(context.Context, int64) (*LocalReasoningPlan, error)
-	CompleteLocalPlan(context.Context, *LocalReasoningPlan, LocalReasoningResult) error
-	LocalOwnership(context.Context, int64, string, bool, bool) (*LocalReasoningOwnership, error)
 }
 type automationRankEntry struct {
 	signals map[int64]AutomationRankSignal
 	expires time.Time
 }
+
+const opsAutomationActivePruneInterval = 5 * time.Minute
+
 type OpsAutomationService struct {
-	settings     SettingRepository
-	groups       GroupRepository
-	repo         OpsAutomationRepository
-	tester       *AccountTestService
-	judge        *LocalQualityJudge
-	config       atomic.Value
-	blocked      atomic.Bool
-	outcomes     chan AutomationOutcome
-	rankRequests chan AutomationRankQuery
-	mu           sync.Mutex
-	ranks        map[string]automationRankEntry
-	rankPending  map[string]bool
-	cancel       context.CancelFunc
-	wg           sync.WaitGroup
+	settings       SettingRepository
+	groups         GroupRepository
+	repo           OpsAutomationRepository
+	tester         *AccountTestService
+	config         atomic.Value
+	blocked        atomic.Bool
+	lastPruneAt    atomic.Int64
+	idlePrunedOnce atomic.Bool
+	outcomes       chan AutomationOutcome
+	rankRequests   chan AutomationRankQuery
+	mu             sync.Mutex
+	ranks          map[string]automationRankEntry
+	rankPending    map[string]bool
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
 }
 
 func NewOpsAutomationService(settings SettingRepository, groups GroupRepository, repo OpsAutomationRepository, tester *AccountTestService) *OpsAutomationService {
@@ -230,17 +198,49 @@ func (s *OpsAutomationService) start(shared bool) {
 				case <-ctx.Done():
 					return
 				case <-tick.C:
-					if cleaner, ok := s.repo.(interface{ PruneAutomationHistory(context.Context) error }); ok {
-						q, stop := context.WithTimeout(ctx, 3*time.Second)
-						_ = cleaner.PruneAutomationHistory(q)
-						stop()
-					}
-					s.runDueLocal(ctx)
+					s.maybePruneAutomationHistory(ctx, time.Now())
 					s.runOAuthAdmission(ctx)
 				}
 			}
 		}()
 	}
+}
+
+func (s *OpsAutomationService) maybePruneAutomationHistory(ctx context.Context, now time.Time) bool {
+	if s == nil || s.repo == nil {
+		return false
+	}
+	cleaner, ok := s.repo.(interface{ PruneAutomationHistory(context.Context) error })
+	if !ok {
+		return false
+	}
+	c, _ := s.config.Load().(OpsAutomationConfig)
+	active := c.Ramp.Enabled || c.Ranking.Enabled || c.OAuthFallback.Enabled
+	if !active {
+		if s.idlePrunedOnce.Load() {
+			return false
+		}
+		q, stop := context.WithTimeout(ctx, 3*time.Second)
+		err := cleaner.PruneAutomationHistory(q)
+		stop()
+		if err == nil {
+			s.idlePrunedOnce.Store(true)
+			s.lastPruneAt.Store(now.UnixNano())
+		}
+		return true
+	}
+	s.idlePrunedOnce.Store(false)
+	last := s.lastPruneAt.Load()
+	if last > 0 && now.Sub(time.Unix(0, last)) < opsAutomationActivePruneInterval {
+		return false
+	}
+	q, stop := context.WithTimeout(ctx, 3*time.Second)
+	err := cleaner.PruneAutomationHistory(q)
+	stop()
+	if err == nil {
+		s.lastPruneAt.Store(now.UnixNano())
+	}
+	return true
 }
 func (s *OpsAutomationService) Stop() {
 	s.mu.Lock()

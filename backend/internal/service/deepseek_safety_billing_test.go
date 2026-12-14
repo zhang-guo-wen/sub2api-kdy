@@ -544,9 +544,10 @@ func TestDeepSeekSafetyContentExistsRisk400_FullBillingLedgerAndFallback(t *test
 		groupID := int64(99)
 
 		result := &OpenAIForwardResult{
-			RequestID:    "req_ds_risk_ledger_offpeak",
-			Model:        "deepseek-v4.1-flash",
-			BillingModel: "deepseek-v4.1-flash",
+			RequestID:           "req_ds_risk_ledger_offpeak",
+			Model:               "deepseek-v4.1-flash",
+			BillingModel:        "deepseek-v4.1-flash",
+			PolicyRefusalBilled: true,
 			Usage: OpenAIUsage{
 				InputTokens:          1000,
 				CacheReadInputTokens: 1000,
@@ -645,9 +646,10 @@ func TestDeepSeekSafetyContentExistsRisk400_FullBillingLedgerAndFallback(t *test
 
 		err = svc.RecordUsage(ctx, &OpenAIRecordUsageInput{
 			Result: &OpenAIForwardResult{
-				RequestID:    "req_ds_risk_preauth",
-				Model:        "deepseek-v4.1-flash",
-				BillingModel: "deepseek-v4.1-flash",
+				RequestID:           "req_ds_risk_preauth",
+				Model:               "deepseek-v4.1-flash",
+				BillingModel:        "deepseek-v4.1-flash",
+				PolicyRefusalBilled: true,
 				Usage: OpenAIUsage{
 					InputTokens:          2000,
 					CacheReadInputTokens: 2000,
@@ -682,13 +684,13 @@ func TestDeepSeekSafetyContentExistsRisk400_FullBillingLedgerAndFallback(t *test
 func TestDeepSeekSafety400InputTokenExtraction_AnthropicExclusiveAndEstimatedFallback(t *testing.T) {
 	// Anthropic-style exclusive usage: input_tokens excludes cache_read & cache_creation.
 	anth400 := []byte(`{"error":{"type":"invalid_request_error","message":"Content Exists Risk"},"usage":{"input_tokens":100,"cache_read_input_tokens":250,"cache_creation_input_tokens":50,"output_tokens":0}}`)
-	n, reported := extractDeepSeekSafety400InputTokens(anth400, nil, nil, nil, 0)
+	n, reported := extractDeepSeekSafety400InputTokensForProtocol(anth400, nil, nil, nil, 0, incompleteProtocolAuto)
 	require.True(t, reported)
 	require.Equal(t, 400, n, "Anthropic exclusive usage must sum input_tokens + cache_read + cache_creation")
 
 	// OpenAI-style inclusive usage: input_tokens already includes cached_tokens.
 	openai400 := []byte(`{"error":{"type":"invalid_request_error","message":"Content Exists Risk"},"usage":{"input_tokens":350,"input_tokens_details":{"cached_tokens":250},"output_tokens":0}}`)
-	n2, reported2 := extractDeepSeekSafety400InputTokens(openai400, nil, nil, nil, 0)
+	n2, reported2 := extractDeepSeekSafety400InputTokensForProtocol(openai400, nil, nil, nil, 0, incompleteProtocolAuto)
 	require.True(t, reported2)
 	require.Equal(t, 350, n2, "OpenAI inclusive usage must not double-count cached_tokens")
 
@@ -704,6 +706,7 @@ func TestDeepSeekSafety400InputTokenExtraction_AnthropicExclusiveAndEstimatedFal
 	})
 	require.Equal(t, 432, res.Usage.InputTokens)
 	require.Equal(t, 432, res.Usage.CacheReadInputTokens)
+	require.True(t, res.PolicyRefusalBilled)
 	require.False(t, res.Stream)
 }
 
@@ -830,8 +833,8 @@ func TestDeepSeekSafety400_RawCCUsesNormalizedBodyAfterStrippingOrphanToolReply(
 	require.NotNil(t, result)
 	require.NotContains(t, string(upstream.lastBody), "orphan tool payload", "sendCCUpstreamRequest must strip orphan tool reply")
 
-	unstrippedEst := estimateRequestInputTokens(reqBody)
-	sentEst := estimateRequestInputTokens(upstream.lastBody)
+	unstrippedEst := estimateRequestInputTokensForProtocol(reqBody, incompleteProtocolOpenAIChat)
+	sentEst := estimateRequestInputTokensForProtocol(upstream.lastBody, incompleteProtocolOpenAIChat)
 	require.Greater(t, unstrippedEst, sentEst*5, "fixture must make stripped vs unstripped estimates clearly distinct")
 	require.Equal(t, sentEst, result.Usage.InputTokens, "400 safety billing must estimate from actual normalized upstream body")
 	require.Equal(t, sentEst, result.Usage.CacheReadInputTokens)

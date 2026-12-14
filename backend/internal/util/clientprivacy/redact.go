@@ -69,16 +69,33 @@ func redactText(input string, keepPublicURLs bool) string {
 		hasDash, hasUnderscore, hasColon, hasSlash  bool
 		hasAt, hasSpace, hasDigit, hasA, hasB, hasP bool
 		hasDoubleColon, hasAlphaBeforeDelim         bool
+		hasContactDelim                             bool
+		hasNonASCII, hasASCIIContactPair            bool
 		colonCount, dotCount                        int
 	)
 	var prev byte
 	for i := 0; i < len(decoded); i++ {
 		c := decoded[i]
+		if c >= 0x80 {
+			hasNonASCII = true
+			prev = c
+			continue
+		}
+		if i > 0 && isASCIIContactPair(prev, c) {
+			hasASCIIContactPair = true
+		}
 		switch {
 		case c >= '0' && c <= '9':
 			hasDigit = true
 		case c == '-':
 			hasDash = true
+			if isASCIIAlpha(prev) || prev == '.' || prev == '"' || prev == '\'' || prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' || prev == '\f' {
+				hasContactDelim = true
+			}
+		case c == '#':
+			if isASCIIAlpha(prev) || prev == '.' || prev == '"' || prev == '\'' || prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' || prev == '\f' {
+				hasContactDelim = true
+			}
 		case c == '_':
 			hasUnderscore = true
 		case c == ':':
@@ -89,10 +106,14 @@ func redactText(input string, keepPublicURLs bool) string {
 			}
 			if isASCIIAlpha(prev) || prev == '"' || prev == '\'' || prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' || prev == '\f' {
 				hasAlphaBeforeDelim = true
+			} else if prev == '.' {
+				hasContactDelim = true
 			}
 		case c == '=':
 			if isASCIIAlpha(prev) || prev == '"' || prev == '\'' || prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' || prev == '\f' {
 				hasAlphaBeforeDelim = true
+			} else if prev == '.' {
+				hasContactDelim = true
 			}
 		case c == '/':
 			hasSlash = true
@@ -123,6 +144,9 @@ func redactText(input string, keepPublicURLs bool) string {
 		// it gets the strict path.
 		keeper.enabled = keepPublicURLs && !hasURLPlaceholder(decoded)
 		out = urlPattern.ReplaceAllStringFunc(out, keeper.replace)
+	}
+	if hasNonASCII || hasASCIIContactPair || (hasDot && hasSlash) {
+		out = redactVendorPromo(out, hasNonASCII, hasASCIIContactPair, hasSpace, hasAlphaBeforeDelim || hasContactDelim, hasAt, hasDot, hasSlash)
 	}
 	if hasSpace && hasB && credentialPattern.MatchString(out) {
 		out = credentialPattern.ReplaceAllString(out, redacted)
@@ -407,6 +431,8 @@ func safeProtocolPath(value string) bool {
 		// 完全看不懂报错（曾把 thinking.type.enabled 打码成 [redacted]）。
 		"thinking.type.enabled", "thinking.type.adaptive", "thinking.type.disabled", "thinking.type",
 		"thinking.budget_tokens", "output_config.effort", "output_config.format",
+		// OpenAI Responses 官方参数路径（structured outputs），避免将 text.format 误判为域名。
+		"text.format", "text.format.type", "text.format.name", "text.format.schema", "text.verbosity",
 		"temperature", "max_tokens", "top_p", "top_k", "stop_sequences",
 		"tool_choice.type", "tool_choice.name", "content.type",
 		"messages.content", "messages.role", "system.content", "metadata.user_id",

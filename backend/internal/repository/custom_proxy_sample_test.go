@@ -5,27 +5,24 @@ package repository
 import (
 	"context"
 	"fmt"
-	"strings"
-	"testing"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/stretchr/testify/require"
+	"strings"
+	"testing"
 )
 
 func TestProxySampleSQLRandomizesWholePoolBeforeLimit(t *testing.T) {
 	matcher := sqlmock.QueryMatcherFunc(func(expected, actual string) error {
-		if !strings.Contains(actual, `"status"`) || !strings.Contains(actual, `"expires_at"`) {
+		if !strings.Contains(actual, "status") || !strings.Contains(actual, "expires_at") {
 			return fmt.Errorf("缺少可用池过滤: %s", actual)
 		}
-		if strings.Contains(actual, `"username"`) || strings.Contains(actual, `"password"`) {
+		if strings.Contains(actual, "username") || strings.Contains(actual, "password") {
 			return fmt.Errorf("抽样不应查询认证字段: %s", actual)
 		}
 		if expected == "sample" {
-			if !strings.Contains(actual, "ORDER BY RANDOM() LIMIT 50") || strings.Contains(actual, "OFFSET") || strings.Contains(actual, "ORDER BY \"proxies\".\"id\"") {
+			if !strings.Contains(actual, "ORDER BY RANDOM() LIMIT 50") || strings.Contains(actual, "OFFSET") || strings.Contains(actual, "ORDER BY id") || strings.Contains(actual, `ORDER BY "proxies"."id"`) {
 				return fmt.Errorf("未在全池随机后限制50: %s", actual)
 			}
 			if strings.Count(actual, "SELECT") != 1 {
@@ -36,10 +33,10 @@ func TestProxySampleSQLRandomizesWholePoolBeforeLimit(t *testing.T) {
 	})
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(matcher))
 	require.NoError(t, err)
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	t.Cleanup(func() { _ = client.Close() })
 	mock.ExpectQuery("count").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(20000))
-	mock.ExpectQuery("sample").WillReturnRows(sqlmock.NewRows([]string{"id", "name", "host", "port", "status"}).AddRow(1234, "候选", "192.0.2.1", 8080, "active"))
+	mock.ExpectQuery("sample").WillReturnRows(sqlmock.NewRows([]string{"id", "name", "protocol", "host", "port", "status", "expires_at"}).AddRow(1234, "候选", "http", "192.0.2.1", 8080, "active", nil))
 	items, total, err := newProxyRepositoryWithSQL(client, db).SampleOptions(context.Background(), "region")
 	require.NoError(t, err)
 	require.EqualValues(t, 20000, total)
@@ -61,7 +58,7 @@ func TestProxySamplePostgresLargePoolAndEligibility(t *testing.T) {
  UPDATE proxies SET expires_at=NOW()-INTERVAL '1 day' WHERE id=3;
  UPDATE proxies SET deleted_at=NOW() WHERE id=4;`)
 	require.NoError(t, err)
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	repo := newProxyRepositoryWithSQL(client, db)
 	for i := 0; i < 2; i++ {
 		items, total, err := repo.SampleOptions(context.Background(), "")

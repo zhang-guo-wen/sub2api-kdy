@@ -14,13 +14,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/streamengine"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -926,6 +926,7 @@ func partialStreamUsageResult(c *gin.Context, resp *http.Response, streamResult 
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  streamResult.firstTokenMs,
 		ClientDisconnect:              streamResult.clientDisconnect,
+		IncompleteStream:              streamResult.incompleteStream && !nonBillable,
 		SearchCount:                   streamResult.usage.WebSearchRequests,
 	}
 }
@@ -960,6 +961,8 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
+	directOutcome := newDirectStreamOutcome(ctx, c, resp)
+	defer directOutcome.Finish()
 
 	clientOutputCommitted := false
 	if isPreOutputFailoverDisabled(ctx) {
@@ -968,93 +971,46 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	}
 
 	usage := &ClaudeUsage{}
-	var firstTokenMs *int
+	ttft := streamengine.NewTTFTTracker(startTime)
 	// 流式预扣补扣：仅当请求持有带 tracker 的活动预扣 guard 时非空；逐帧仅整数
 	// 累加，跨输出窗口时才原子补扣一次，补扣失败中止上游流。
 	streamBalanceGuardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(ctx, c)
 	scanner := bufio.NewScanner(newUpstreamErrorFrameReader(resp.Body, resolveUpstreamResponseReadLimit(s.cfg)))
 	// 设置更大的buffer以处理长行
 	maxLineSize := defaultMaxLineSize
-	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-		maxLineSize = s.cfg.Gateway.MaxLineSize
+	if s.cfg != nil {
+		maxLineSize = streamengine.ResolveMaxLineSize(s.cfg.Gateway.MaxLineSize, defaultMaxLineSize)
 	}
-	scanBuf := getSSEScannerBuf64K()
-	attachSSEScannerBuffer(scanner, scanBuf[:], maxLineSize)
+	scanBuf := streamengine.GetScannerBuf64K()
+	streamengine.AttachScannerBuffer(scanner, scanBuf[:], maxLineSize)
 
-	type scanEvent struct {
-		line       []byte
-		err        error
-		ringEndPos uint64
-	}
 	// 独立 goroutine 读取上游，避免读取阻塞导致超时/keepalive无法处理
-	events := make(chan scanEvent, 16)
-	done := make(chan struct{})
-	scanDone := make(chan struct{})
-	lineRing := getOpenAISSELineRing()
-	var ringConsumed atomic.Uint64
-	sendEvent := func(ev scanEvent) bool {
-		select {
-		case events <- ev:
-			return true
-		case <-done:
-			return false
-		}
-	}
-	var lastReadAt int64
-	atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
-	go func(scanBuf *sseScannerBuf64K, ring *openAISSELineRing) {
-		defer close(scanDone)
-		defer putSSEScannerBuf64K(scanBuf)
-		defer close(events)
-		var ringWrite uint64
-		for scanner.Scan() {
-			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
-			line, endPos := ring.copyLine(scanner.Bytes(), false, &ringWrite, &ringConsumed, canonicalAnthropicSSEEventLineBytes)
-			if !sendEvent(scanEvent{line: line, ringEndPos: endPos}) {
-				return
-			}
-		}
-		if err := scanner.Err(); err != nil {
-			_ = sendEvent(scanEvent{err: err})
-		}
-	}(scanBuf, lineRing)
-	defer func() {
-		close(done)
-		_ = resp.Body.Close()
-		select {
-		case <-scanDone:
-			putOpenAISSELineRing(lineRing)
-		case <-time.After(openAIStreamScannerShutdownTimeout):
-		}
-	}()
+	pump := streamengine.StartLinePump(streamengine.LinePumpConfig{
+		Source:        scanner,
+		Closer:        resp.Body,
+		ScannerBuf:    scanBuf,
+		CanonicalLine: streamengine.CanonicalAnthropicEventLineBytes,
+		PanicError:    errGatewaySSEPanic,
+		OnPanic: func(recovered any) {
+			logSSEReaderPanic("service.gateway", "Gateway", recovered)
+		},
+	})
+	defer pump.Stop()
 
-	streamInterval := time.Duration(0)
-	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
+	var cfgIntervalSec, cfgKeepaliveSec int
+	if s.cfg != nil {
+		cfgIntervalSec = s.cfg.Gateway.StreamDataIntervalTimeout
+		cfgKeepaliveSec = s.cfg.Gateway.StreamKeepaliveInterval
 	}
 	// 仅监控上游数据间隔超时，避免下游写入阻塞导致误判
-	var intervalTicker *time.Ticker
-	if streamInterval > 0 {
-		intervalTicker = time.NewTicker(streamInterval)
-		defer intervalTicker.Stop()
-	}
-	var intervalCh <-chan time.Time
-	if intervalTicker != nil {
-		intervalCh = intervalTicker.C
-	}
+	streamInterval := streamengine.ResolveDataIntervalTimeout(cfgIntervalSec, false)
+	watchdog := streamengine.NewIntervalTicker(streamInterval)
+	defer watchdog.Stop()
 
 	// 下游 keepalive：防止代理/Cloudflare Tunnel 因连接空闲而断开
-	keepaliveInterval := time.Duration(0)
-	if s.cfg != nil && s.cfg.Gateway.StreamKeepaliveInterval > 0 {
-		keepaliveInterval = time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second
-	}
-	var keepaliveTimer *time.Timer
-	var keepaliveCh <-chan time.Time
-	if keepaliveInterval > 0 {
-		keepaliveTimer = time.NewTimer(keepaliveInterval)
-		defer keepaliveTimer.Stop()
-		keepaliveCh = keepaliveTimer.C
-	}
+	keepaliveInterval := streamengine.ResolveKeepaliveInterval(cfgKeepaliveSec)
+	keepalive := streamengine.NewKeepaliveTimer(keepaliveInterval)
+	defer keepalive.Stop()
 	lastDataAt := time.Now()
 	toolRewrite := toolNameRewriteFromContext(c)
 	firstEventFlushed := false
@@ -1071,23 +1027,12 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			return false
 		}
 		errorEventSent = true
-		if message == "" {
-			message = reason
-		}
-		body, err := json.Marshal(map[string]any{
-			"type": "error",
-			"error": map[string]string{
-				"type":    reason,
-				"message": message,
-			},
-		})
-		if err != nil {
-			// json.Marshal 不可能在已知 string-only 输入上失败，保守 fallback
-			body = []byte(fmt.Sprintf(`{"type":"error","error":{"type":%q,"message":%q}}`, reason, message))
-		}
-		if _, werr := fmt.Fprintf(w, "event: error\ndata: %s\n\n", body); werr != nil {
+		directOutcome.Enable()
+		directOutcome.MarkFailed()
+		if _, werr := w.Write(streamengine.FormatAnthropicErrorSSE(reason, message)); werr != nil {
 			return false
 		}
+		directOutcome.MarkOutputCommitted()
 		flusher.Flush()
 		MarkResponseCommitted(c)
 		if !clientOutputCommitted {
@@ -1198,6 +1143,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 		if dataLine == "[DONE]" {
 			sawTerminalEvent = true
+			directOutcome.MarkCompleted()
 			return formatSSEBlock(eventName, dataLine), true, true, nil, nil
 		}
 
@@ -1205,11 +1151,8 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 		// Fast path for 98%+ high-frequency SSE frames (content_block_delta, ping,
 		// content_block_stop, message_stop, content_block_start) without map[string]any
-		// unmarshaling or redundant gjson rescans.
+		// unmarshaling or redundant gjson/validJSON rescans (RFC 8259 validated in-pass).
 		if fast, handled := scanAnthropicFastSSEFrame(dataLine, dataBytes); handled {
-			if !validJSON(dataBytes) {
-				return formatSSEBlock(eventName, dataLine), true, false, nil, nil
-			}
 			eventType := fast.eventType
 			if eventName == "" {
 				eventName = eventType
@@ -1219,6 +1162,10 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				lastObservedOutputBytes, sseUnescapeBuf = observeAnthropicFastDeltaProgress(progress, fast.deltaType, fast.deltaPayloadRaw, sseUnescapeBuf)
 				if cap(sseUnescapeBuf) > sseLoopScratchRetainCap {
 					sseUnescapeBuf = nil
+				}
+				if lastObservedOutputBytes > 0 && fast.deltaType == "text_delta" {
+					directOutcome.Enable()
+					directOutcome.MarkTextDelta()
 				}
 				if useNoopDeltaKeepalive && fast.hasIndex && claudeCodeKeepaliveFieldForDeltaType(fast.deltaType) != "" {
 					noopDeltaKeepaliveBlockIndex = fast.index
@@ -1244,6 +1191,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				}
 			case "message_stop":
 				sawTerminalEvent = true
+				directOutcome.MarkCompleted()
 				if useNoopDeltaKeepalive {
 					noopDeltaKeepaliveBlockIndex = -1
 					noopDeltaKeepaliveDeltaType = ""
@@ -1251,6 +1199,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 			if !sawTerminalEvent && strings.EqualFold(eventName, "message_stop") {
 				sawTerminalEvent = true
+				directOutcome.MarkCompleted()
 			}
 			return formatSSEBlock(eventName, dataLine), true, false, nil, nil
 		}
@@ -1275,9 +1224,11 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					if eventName == "" {
 						eventName = eventType
 					}
+					directOutcome.MarkExpectsTerminal()
 					usagePatch := lifecycle.extractUsagePatch()
 					if strings.EqualFold(eventName, "message_stop") {
 						sawTerminalEvent = true
+						directOutcome.MarkCompleted()
 					}
 					return formatSSEBlock(eventName, dataLine), true, false, usagePatch, nil
 				}
@@ -1379,8 +1330,18 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		usagePatch := s.extractSSEUsagePatch(event)
+		directOutcome.ObserveEvent(eventType)
+		if eventType == "content_block_delta" && lastObservedOutputBytes > 0 {
+			if delta, ok := event["delta"].(map[string]any); ok {
+				if text, ok := delta["text"].(string); ok && text != "" {
+					directOutcome.Enable()
+					directOutcome.MarkTextDelta()
+				}
+			}
+		}
 		if anthropicStreamEventIsTerminal(eventName, dataLine) {
 			sawTerminalEvent = true
+			directOutcome.MarkCompleted()
 		}
 		if !eventChanged {
 			return formatSSEBlock(eventName, dataLine), true, false, usagePatch, nil
@@ -1396,7 +1357,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	}
 
 	goneResult := func(cause error) (*streamingResult, error) {
-		return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, newAnthropicClientGoneError(anthropicGoneStream, cause)
+		return &streamingResult{usage: usage, firstTokenMs: ttft.MillisecondsPtr(), clientDisconnect: true}, newAnthropicClientGoneError(anthropicGoneStream, cause)
 	}
 
 	for {
@@ -1404,7 +1365,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			markClientGone("request context ended")
 		}
 		select {
-		case ev, ok := <-events:
+		case ev, ok := <-pump.Events():
 			if !ok {
 				if unflushedOutput && !clientDisconnected {
 					flusher.Flush()
@@ -1415,42 +1376,46 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 						markClientGone("request context ended")
 						return goneResult(errors.New("missing terminal event"))
 					}
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, fmt.Errorf("stream usage incomplete: missing terminal event")
+					return &streamingResult{usage: usage, firstTokenMs: ttft.MillisecondsPtr(), clientDisconnect: clientDisconnected}, fmt.Errorf("stream usage incomplete: missing terminal event")
 				}
-				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
+				return &streamingResult{usage: usage, firstTokenMs: ttft.MillisecondsPtr(), clientDisconnect: clientDisconnected}, nil
 			}
-			if ev.err != nil {
+			if ev.Err != nil {
 				if unflushedOutput && !clientDisconnected {
 					flusher.Flush()
 				}
 				if sawTerminalEvent {
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
+					return &streamingResult{usage: usage, firstTokenMs: ttft.MillisecondsPtr(), clientDisconnect: clientDisconnected}, nil
+				}
+				if errors.Is(ev.Err, errGatewaySSEPanic) {
+					return &streamingResult{usage: usage, firstTokenMs: ttft.MillisecondsPtr()}, errGatewaySSEPanic
 				}
 				// 客户端已走（写失败或请求 context 结束）：上游是被我们自己关掉的，
 				// 读错误只是关闭的结果，不是上游故障。
 				if isClientStreamDisconnect(ctx, c, clientDisconnected, clientWatch.isGone()) {
 					markClientGone("request context ended")
-					return goneResult(ev.err)
+					return goneResult(ev.Err)
 				}
 				// 客户端未断开却收到 context.Canceled / context.DeadlineExceeded：属于上游/传输中断
 				// 而非客户端断开；剥离 context.Canceled 链并交由下方上游读错误路径处理
 				// （尚未写任何输出时走 failover 不计费，已写输出按真实产出结算）。
-				readErr := normalizeNonClientCancelError(ev.err)
+				readErr := normalizeNonClientCancelError(ev.Err)
 				// 客户端未断开，正常的错误处理
 				if errors.Is(readErr, bufio.ErrTooLong) {
 					logger.LegacyPrintf("service.gateway", "SSE line too long: account=%d max_size=%d error=%v", account.ID, maxLineSize, readErr)
 					sendErrorEvent("response_too_large", fmt.Sprintf("upstream SSE line exceeded %d bytes", maxLineSize))
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, readErr
+					return &streamingResult{usage: usage, firstTokenMs: ttft.MillisecondsPtr()}, readErr
 				}
 				// 上游中途读错误（unexpected EOF / connection reset 等，常见于 HTTP/2 GOAWAY）：
 				// 若尚未向客户端写过任何字节，包成 UpstreamFailoverError 让 handler 层走 failover/重试。
 				// 已经开始写流时 SSE 协议无 resume，只能透传错误事件给客户端。
 				// 注意:面向客户端的 disconnectMsg 必须用 sanitizeStreamError 剥离地址,
-				// 默认 *net.OpError 的 Error() 会泄露内部 IP/端口和上游地址。完整 ev.err
+				// 默认 *net.OpError 的 Error() 会泄露内部 IP/端口和上游地址。完整 ev.Err
 				// 仅在下方 LegacyPrintf 内部日志中保留供运维诊断。
 				disconnectMsg := "upstream stream disconnected: " + sanitizeStreamError(readErr)
 				if !c.Writer.Written() {
-					logger.LegacyPrintf("service.gateway", "Upstream stream read error before any client output (account=%d), failing over: %v", account.ID, ev.err)
+					directOutcome.Disable()
+					logger.LegacyPrintf("service.gateway", "Upstream stream read error before any client output (account=%d), failing over: %v", account.ID, ev.Err)
 					body, _ := json.Marshal(map[string]any{
 						"type": "error",
 						"error": map[string]string{
@@ -1465,26 +1430,24 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					}
 				}
 				sendErrorEvent("stream_read_error", disconnectMsg)
-				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream read error: %w", readErr)
+				return &streamingResult{usage: usage, firstTokenMs: ttft.MillisecondsPtr()}, fmt.Errorf("stream read error: %w", readErr)
 			}
-			line := jsonView(ev.line)
+			line := jsonView(ev.Line)
 			trimmed := strings.TrimSpace(line)
 
 			if trimmed == "" {
 				if len(pendingEventLines) == 0 {
-					if ev.ringEndPos != 0 {
-						ringConsumed.Store(ev.ringEndPos)
-					}
+					pump.ReleaseRingPos(ev.RingEndPos)
 					continue
 				}
 
 				outputBlock, hasData, isDone, usagePatch, err := processSSEEvent(pendingEventLines)
 				pendingEventLines = pendingEventLines[:0]
-				if ev.ringEndPos != 0 {
-					ringConsumed.Store(ev.ringEndPos)
+				if ev.RingEndPos != 0 {
+					pump.ReleaseRingPos(ev.RingEndPos)
 					pendingRingEndPos = 0
 				} else if pendingRingEndPos != 0 {
-					ringConsumed.Store(pendingRingEndPos)
+					pump.ReleaseRingPos(pendingRingEndPos)
 					pendingRingEndPos = 0
 				}
 				if err != nil {
@@ -1492,7 +1455,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 						flusher.Flush()
 					}
 					if clientDisconnected {
-						return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true, nonBillableUpstreamError: true}, nil
+						return &streamingResult{usage: usage, firstTokenMs: ttft.MillisecondsPtr(), clientDisconnect: true, nonBillableUpstreamError: true}, nil
 					}
 					return nil, err
 				}
@@ -1513,7 +1476,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					}
 					res := &streamingResult{
 						usage:                    usage,
-						firstTokenMs:             firstTokenMs,
+						firstTokenMs:             ttft.MillisecondsPtr(),
 						clientDisconnect:         clientDisconnected,
 						nonBillableUpstreamError: true,
 					}
@@ -1529,15 +1492,17 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				if len(outputBlock) > 0 {
 					wroteBlock := false
 					if !clientDisconnected {
+						directOutcome.Enable()
 						restored := restoreToolNamesInBytes(outputBlock, toolRewrite)
 						if _, werr := w.Write(restored); werr != nil {
 							// 立即关闭上游，不再排空。不 break：本事件携带的 usage 仍要合并，
 							// 已读入队列的帧也继续处理；后续写入由 clientDisconnected 守卫跳过。
 							markClientGone("client write failed")
 						} else {
+							directOutcome.MarkOutputCommitted()
 							wroteBlock = true
 							lastDataAt = time.Now()
-							if len(events) == 0 || !firstEventFlushed || sawTerminalEvent || isDone {
+							if pump.QueueDrained() || !firstEventFlushed || sawTerminalEvent || isDone {
 								flusher.Flush()
 								firstEventFlushed = true
 								unflushedOutput = false
@@ -1555,9 +1520,8 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 										flusher.Flush()
 									}
 									if hasData {
-										if firstTokenMs == nil && !isDone {
-											ms := int(time.Since(startTime).Milliseconds())
-											firstTokenMs = &ms
+										if !isDone {
+											ttft.Mark()
 										}
 										if usagePatch != nil {
 											mergeSSEUsagePatch(usage, usagePatch)
@@ -1567,7 +1531,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 									logger.LegacyPrintf("service.gateway", "Stream output hold top-up failed, aborting upstream: account=%d error=%v", account.ID, topUpErr)
 									return &streamingResult{
 										usage:            usage,
-										firstTokenMs:     firstTokenMs,
+										firstTokenMs:     ttft.MillisecondsPtr(),
 										clientDisconnect: clientDisconnected,
 										incompleteStream: !sawTerminalEvent,
 										progress:         progress,
@@ -1580,9 +1544,8 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 						sseWriteBuf = nil
 					}
 					if hasData {
-						if firstTokenMs == nil && !isDone {
-							ms := int(time.Since(startTime).Milliseconds())
-							firstTokenMs = &ms
+						if !isDone {
+							ttft.Mark()
 						}
 						if usagePatch != nil {
 							mergeSSEUsagePatch(usage, usagePatch)
@@ -1597,27 +1560,26 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					}
 				}
 				if sawTerminalEvent {
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
+					return &streamingResult{usage: usage, firstTokenMs: ttft.MillisecondsPtr(), clientDisconnect: clientDisconnected}, nil
 				}
 				continue
 			}
 
 			pendingEventLines = append(pendingEventLines, line)
-			if ev.ringEndPos != 0 {
-				pendingRingEndPos = ev.ringEndPos
+			if ev.RingEndPos != 0 {
+				pendingRingEndPos = ev.RingEndPos
 			}
-			if unflushedOutput && !clientDisconnected && len(events) == 0 {
+			if unflushedOutput && !clientDisconnected && pump.QueueDrained() {
 				flusher.Flush()
 				unflushedOutput = false
 			}
 
-		case <-intervalCh:
-			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
-			if time.Since(lastRead) < streamInterval {
+		case <-watchdog.C():
+			if !watchdog.Expired(pump.SinceLastRead()) {
 				continue
 			}
 			if clientDisconnected {
-				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after timeout")
+				return &streamingResult{usage: usage, firstTokenMs: ttft.MillisecondsPtr(), clientDisconnect: true}, fmt.Errorf("stream usage incomplete after timeout")
 			}
 			logger.LegacyPrintf("service.gateway", "Stream data interval timeout: account=%d model=%s interval=%s", account.ID, originalModel, streamInterval)
 			// 处理流超时，可能标记账户为临时不可调度或错误状态
@@ -1625,18 +1587,17 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
 			}
 			sendErrorEvent("stream_timeout", fmt.Sprintf("upstream stream idle for %s", streamInterval))
-			return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream data interval timeout")
+			return &streamingResult{usage: usage, firstTokenMs: ttft.MillisecondsPtr()}, fmt.Errorf("stream data interval timeout")
 
-		case <-keepaliveCh:
+		case <-keepalive.C():
 			if clientDisconnected {
-				keepaliveCh = nil
+				keepalive.Disable()
 				continue
 			}
-			if elapsed := time.Since(lastDataAt); elapsed < keepaliveInterval {
-				keepaliveTimer.Reset(keepaliveInterval - elapsed)
+			if !keepalive.Ready(lastDataAt) {
 				continue
 			}
-			keepaliveBlock := "event: ping\ndata: {\"type\": \"ping\"}\n\n"
+			keepaliveBlock := streamengine.AnthropicPingFrame
 			if useNoopDeltaKeepalive && noopDeltaKeepaliveBlockIndex >= 0 {
 				if block, ok := buildClaudeCodeNoopDeltaKeepalive(noopDeltaKeepaliveBlockIndex, noopDeltaKeepaliveDeltaType); ok {
 					keepaliveBlock = block
@@ -1644,7 +1605,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 			if _, werr := fmt.Fprint(w, keepaliveBlock); werr != nil {
 				markClientGone("keepalive write failed")
-				keepaliveCh = nil
+				keepalive.Disable()
 				continue
 			}
 			flusher.Flush()
@@ -1654,7 +1615,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				TriggerRequestBodyRelease(ctx, c, account)
 			}
 			lastDataAt = time.Now()
-			keepaliveTimer.Reset(keepaliveInterval)
+			keepalive.ResetInterval()
 		}
 	}
 
@@ -1691,7 +1652,8 @@ type sseUsagePatch struct {
 	webSearchRequests        int
 	hasWebSearchRequests     bool
 	// refusal：message_delta.delta.stop_reason == "refusal"。该事件可以不带 usage。
-	refusal bool
+	refusal                              bool
+	cacheCreationRecoveredFromIterations bool
 }
 
 func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePatch {
@@ -1739,6 +1701,7 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			patch.webSearchRequests = v
 			patch.hasWebSearchRequests = true
 		}
+		mergeAnthropicUsageIterationsFromMap(usageObj, patch)
 		return patch
 
 	case "message_delta":
@@ -1801,6 +1764,7 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			patch.webSearchRequests = v
 			patch.hasWebSearchRequests = true
 		}
+		mergeAnthropicUsageIterationsFromMap(usageObj, patch)
 		return patch
 	}
 
@@ -1869,6 +1833,9 @@ func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
 			usage.CacheCreation5mTokens = 0
 			usage.CacheCreation1hTokens = 0
 		}
+	}
+	if patch.cacheCreationRecoveredFromIterations {
+		usage.CacheCreationRecoveredFromIterations = true
 	}
 	if patch.hasCacheReadInput {
 		usage.CacheReadInputTokens = patch.cacheReadInputTokens
@@ -2092,7 +2059,18 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 			usage.CacheCreation1hTokens = clampNonNegativeInt(*cc.Ephemeral1hInputTokens)
 		}
 	}
+	mergeAnthropicUsageIterations(gjson.GetBytes(body, "usage"), &usage)
 	clampNonNegativeClaudeUsage(&usage)
+	nonBillable := anthropicNonStreamingUpstreamError(body) || resp.StatusCode >= http.StatusBadRequest
+	if !nonBillable && usage.OutputTokens == 0 && usage.ImageOutputTokens == 0 {
+		if deliveredOut := estimateAnthropicNonStreamOutputTokens(body); deliveredOut > 0 {
+			modelMax := resolveModelMaxOutputTokens(s.billingService, account, mappedModel, originalModel)
+			clamped, _ := clampIncompleteOutputTokens(deliveredOut, resolveIncompleteOutputTokenCap(0, modelMax))
+			if clamped > 0 {
+				usage.OutputTokens = clamped
+			}
+		}
+	}
 
 	// 兼容 Kimi cached_tokens → cache_read_input_tokens
 	if usage.CacheReadInputTokens == 0 && response.Usage.CachedTokens > 0 {
@@ -2138,7 +2116,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
 	s.rateLimitService.observeModelTransientSuccess(ctx, c, account, mappedModel, body)
 
-	return &anthropicNonStreamingResult{ClaudeUsage: &usage, nonBillableUpstreamError: anthropicNonStreamingUpstreamError(body)}, nil
+	return &anthropicNonStreamingResult{ClaudeUsage: &usage, nonBillableUpstreamError: nonBillable}, nil
 }
 
 // replaceModelInResponseBody 替换响应体中的model字段
@@ -2186,60 +2164,153 @@ type anthropicFastSSEFrame struct {
 // (content_block_delta, content_block_start, content_block_stop, ping,
 // message_stop) in a single zero-allocation pass without map[string]any.
 // Any frame carrying error/message/model/usage/status/response fields, escaped
-// keys, duplicate keys, or unknown event types returns handled=false so the
-// caller defers to the lifecycle/map path.
+// scanAnthropicFastSSEFrame extracts fields from hot Anthropic SSE frames
+// (content_block_delta, content_block_start, content_block_stop, ping,
+// message_stop) while validating RFC 8259 JSON in the same single pass so the
+// caller does not run a second validJSON scan. Any invalid JSON, escaped keys,
+// duplicate keys, special keys, or unknown event types returns handled=false so
+// the caller defers to the lifecycle/map path.
 func scanAnthropicFastSSEFrame(dataLine string, dataBytes []byte) (anthropicFastSSEFrame, bool) {
 	var out anthropicFastSSEFrame
-	if len(dataBytes) < 2 {
+	i := skipJSONWhitespace(dataBytes, 0)
+	if i >= len(dataBytes) || dataBytes[i] != '{' {
 		return out, false
 	}
+	i = skipJSONWhitespace(dataBytes, i+1)
+	if i >= len(dataBytes) || dataBytes[i] == '}' {
+		return out, false
+	}
+
 	var (
 		seenType, seenIndex, seenDelta, seenBlock bool
-		hasSpecial                                bool
+		deltaIsObj, blockIsObj                    bool
 		deltaRaw, blockRaw, indexRaw              string
+		deltaTextRaw, deltaThinkingRaw            string
+		deltaPartialRaw, deltaContentRaw          string
+		blockTextRaw, blockThinkingRaw            string
+		blockNameRaw, blockContentRaw             string
+		blockDataRaw                              string
 	)
-	ok := jsonForEachMember(dataLine, func(key, val string) bool {
+	for {
+		if i >= len(dataBytes) || dataBytes[i] != '"' {
+			return out, false
+		}
+		keyEnd, ok := validJSONString(dataBytes, i+1)
+		if !ok || bytes.IndexByte(dataBytes[i+1:keyEnd-1], '\\') >= 0 {
+			return out, false
+		}
+		key := dataLine[i+1 : keyEnd-1]
+		i = skipJSONWhitespace(dataBytes, keyEnd)
+		if i >= len(dataBytes) || dataBytes[i] != ':' {
+			return out, false
+		}
+		i = skipJSONWhitespace(dataBytes, i+1)
+		if i >= len(dataBytes) {
+			return out, false
+		}
+		valStart := i
 		switch key {
 		case "type":
 			if seenType {
-				hasSpecial = true
-				return false
+				return out, false
 			}
 			seenType = true
-			evType, plain := jsonPlainString(val)
+			valEnd, ok := validJSONValue(dataBytes, valStart)
+			if !ok {
+				return out, false
+			}
+			evType, plain := jsonPlainString(dataLine[valStart:valEnd])
 			if !plain || evType == "" {
-				hasSpecial = true
-				return false
+				return out, false
 			}
 			out.eventType = evType
+			i = valEnd
 		case "index":
 			if seenIndex {
-				hasSpecial = true
-				return false
+				return out, false
 			}
 			seenIndex = true
-			indexRaw = val
+			valEnd, ok := validJSONValue(dataBytes, valStart)
+			if !ok {
+				return out, false
+			}
+			indexRaw = dataLine[valStart:valEnd]
+			i = valEnd
 		case "delta":
 			if seenDelta {
-				hasSpecial = true
-				return false
+				return out, false
 			}
 			seenDelta = true
-			deltaRaw = val
+			if dataBytes[valStart] == '{' {
+				deltaIsObj = true
+				valEnd, dt, textR, thinkR, partR, contR, ok := scanAnthropicFastDeltaObject(dataLine, dataBytes, valStart)
+				if !ok {
+					return out, false
+				}
+				out.deltaType = dt
+				deltaTextRaw = textR
+				deltaThinkingRaw = thinkR
+				deltaPartialRaw = partR
+				deltaContentRaw = contR
+				i = valEnd
+			} else {
+				valEnd, ok := validJSONValue(dataBytes, valStart)
+				if !ok {
+					return out, false
+				}
+				deltaRaw = dataLine[valStart:valEnd]
+				i = valEnd
+			}
 		case "content_block":
 			if seenBlock {
-				hasSpecial = true
-				return false
+				return out, false
 			}
 			seenBlock = true
-			blockRaw = val
+			if dataBytes[valStart] == '{' {
+				blockIsObj = true
+				valEnd, bt, textR, thinkR, nameR, contR, dataR, ok := scanAnthropicFastBlockObject(dataLine, dataBytes, valStart)
+				if !ok {
+					return out, false
+				}
+				out.blockType = bt
+				blockTextRaw = textR
+				blockThinkingRaw = thinkR
+				blockNameRaw = nameR
+				blockContentRaw = contR
+				blockDataRaw = dataR
+				i = valEnd
+			} else {
+				valEnd, ok := validJSONValue(dataBytes, valStart)
+				if !ok {
+					return out, false
+				}
+				blockRaw = dataLine[valStart:valEnd]
+				i = valEnd
+			}
 		case "error", "errors", "response", "status", "message", "model", "usage":
-			hasSpecial = true
-			return false
+			return out, false
+		default:
+			valEnd, ok := validJSONValue(dataBytes, valStart)
+			if !ok {
+				return out, false
+			}
+			i = valEnd
 		}
-		return true
-	})
-	if !ok || hasSpecial || !seenType {
+		i = skipJSONWhitespace(dataBytes, i)
+		if i >= len(dataBytes) {
+			return out, false
+		}
+		if dataBytes[i] == ',' {
+			i = skipJSONWhitespace(dataBytes, i+1)
+			continue
+		}
+		if dataBytes[i] == '}' {
+			i = skipJSONWhitespace(dataBytes, i+1)
+			break
+		}
+		return out, false
+	}
+	if i != len(dataBytes) || !seenType {
 		return out, false
 	}
 	switch out.eventType {
@@ -2264,71 +2335,21 @@ func scanAnthropicFastSSEFrame(dataLine string, dataBytes []byte) (anthropicFast
 				return out, false
 			}
 		}
-		if seenDelta && len(deltaRaw) > 0 && deltaRaw[0] == '{' {
-			var (
-				seenDeltaType    bool
-				deltaScanInvalid bool
-				textRaw          string
-				thinkingRaw      string
-				partialRaw       string
-				contentRaw       string
-			)
-			deltaOK := jsonForEachMember(deltaRaw, func(key, val string) bool {
-				switch key {
-				case "type":
-					if seenDeltaType {
-						deltaScanInvalid = true
-						return false
-					}
-					seenDeltaType = true
-					dt, plain := jsonPlainString(val)
-					if !plain {
-						deltaScanInvalid = true
-						return false
-					}
-					out.deltaType = dt
-				case "text":
-					if textRaw != "" {
-						deltaScanInvalid = true
-						return false
-					}
-					textRaw = val
-				case "thinking":
-					if thinkingRaw != "" {
-						deltaScanInvalid = true
-						return false
-					}
-					thinkingRaw = val
-				case "partial_json":
-					if partialRaw != "" {
-						deltaScanInvalid = true
-						return false
-					}
-					partialRaw = val
-				case "content":
-					if contentRaw != "" {
-						deltaScanInvalid = true
-						return false
-					}
-					contentRaw = val
+		if seenDelta {
+			if deltaIsObj {
+				switch out.deltaType {
+				case "text_delta":
+					out.deltaPayloadRaw = deltaTextRaw
+				case "thinking_delta":
+					out.deltaPayloadRaw = deltaThinkingRaw
+				case "input_json_delta":
+					out.deltaPayloadRaw = deltaPartialRaw
+				case "compaction_delta":
+					out.deltaPayloadRaw = deltaContentRaw
 				}
-				return true
-			})
-			if !deltaOK || deltaScanInvalid {
+			} else if deltaRaw != "null" {
 				return out, false
 			}
-			switch out.deltaType {
-			case "text_delta":
-				out.deltaPayloadRaw = textRaw
-			case "thinking_delta":
-				out.deltaPayloadRaw = thinkingRaw
-			case "input_json_delta":
-				out.deltaPayloadRaw = partialRaw
-			case "compaction_delta":
-				out.deltaPayloadRaw = contentRaw
-			}
-		} else if seenDelta && deltaRaw != "null" {
-			return out, false
 		}
 		return out, true
 	case "content_block_start":
@@ -2340,84 +2361,190 @@ func scanAnthropicFastSSEFrame(dataLine string, dataBytes []byte) (anthropicFast
 				return out, false
 			}
 		}
-		if seenBlock && len(blockRaw) > 0 && blockRaw[0] == '{' {
-			var (
-				seenBlockType    bool
-				blockScanInvalid bool
-				textRaw          string
-				thinkingRaw      string
-				nameRaw          string
-				contentRaw       string
-				dataRaw          string
-			)
-			blockOK := jsonForEachMember(blockRaw, func(key, val string) bool {
-				switch key {
-				case "type":
-					if seenBlockType {
-						blockScanInvalid = true
-						return false
-					}
-					seenBlockType = true
-					bt, plain := jsonPlainString(val)
-					if !plain {
-						blockScanInvalid = true
-						return false
-					}
-					out.blockType = bt
+		if seenBlock {
+			if blockIsObj {
+				switch out.blockType {
 				case "text":
-					if textRaw != "" {
-						blockScanInvalid = true
-						return false
-					}
-					textRaw = val
+					out.blockPayloadRaw = blockTextRaw
 				case "thinking":
-					if thinkingRaw != "" {
-						blockScanInvalid = true
-						return false
-					}
-					thinkingRaw = val
-				case "name":
-					if nameRaw != "" {
-						blockScanInvalid = true
-						return false
-					}
-					nameRaw = val
-				case "content":
-					if contentRaw != "" {
-						blockScanInvalid = true
-						return false
-					}
-					contentRaw = val
-				case "data":
-					if dataRaw != "" {
-						blockScanInvalid = true
-						return false
-					}
-					dataRaw = val
+					out.blockPayloadRaw = blockThinkingRaw
+				case "tool_use", "server_tool_use", "mcp_tool_use":
+					out.blockPayloadRaw = blockNameRaw
+				case "compaction":
+					out.blockPayloadRaw = blockContentRaw
+				case "redacted_thinking":
+					out.blockPayloadRaw = blockDataRaw
 				}
-				return true
-			})
-			if !blockOK || blockScanInvalid {
+			} else if blockRaw != "null" {
 				return out, false
 			}
-			switch out.blockType {
-			case "text":
-				out.blockPayloadRaw = textRaw
-			case "thinking":
-				out.blockPayloadRaw = thinkingRaw
-			case "tool_use", "server_tool_use", "mcp_tool_use":
-				out.blockPayloadRaw = nameRaw
-			case "compaction":
-				out.blockPayloadRaw = contentRaw
-			case "redacted_thinking":
-				out.blockPayloadRaw = dataRaw
-			}
-		} else if seenBlock && blockRaw != "null" {
-			return out, false
 		}
 		return out, true
 	default:
 		return out, false
+	}
+}
+
+func scanAnthropicFastDeltaObject(dataLine string, dataBytes []byte, start int) (end int, deltaType, textRaw, thinkingRaw, partialRaw, contentRaw string, ok bool) {
+	i := skipJSONWhitespace(dataBytes, start+1)
+	if i >= len(dataBytes) {
+		return 0, "", "", "", "", "", false
+	}
+	if dataBytes[i] == '}' {
+		return i + 1, "", "", "", "", "", true
+	}
+	seenType := false
+	for {
+		if i >= len(dataBytes) || dataBytes[i] != '"' {
+			return 0, "", "", "", "", "", false
+		}
+		keyEnd, keyOK := validJSONString(dataBytes, i+1)
+		if !keyOK || bytes.IndexByte(dataBytes[i+1:keyEnd-1], '\\') >= 0 {
+			return 0, "", "", "", "", "", false
+		}
+		key := dataLine[i+1 : keyEnd-1]
+		i = skipJSONWhitespace(dataBytes, keyEnd)
+		if i >= len(dataBytes) || dataBytes[i] != ':' {
+			return 0, "", "", "", "", "", false
+		}
+		i = skipJSONWhitespace(dataBytes, i+1)
+		if i >= len(dataBytes) {
+			return 0, "", "", "", "", "", false
+		}
+		valStart := i
+		valEnd, valOK := validJSONValue(dataBytes, valStart)
+		if !valOK {
+			return 0, "", "", "", "", "", false
+		}
+		val := dataLine[valStart:valEnd]
+		switch key {
+		case "type":
+			if seenType {
+				return 0, "", "", "", "", "", false
+			}
+			seenType = true
+			dt, plain := jsonPlainString(val)
+			if !plain {
+				return 0, "", "", "", "", "", false
+			}
+			deltaType = dt
+		case "text":
+			if textRaw != "" {
+				return 0, "", "", "", "", "", false
+			}
+			textRaw = val
+		case "thinking":
+			if thinkingRaw != "" {
+				return 0, "", "", "", "", "", false
+			}
+			thinkingRaw = val
+		case "partial_json":
+			if partialRaw != "" {
+				return 0, "", "", "", "", "", false
+			}
+			partialRaw = val
+		case "content":
+			if contentRaw != "" {
+				return 0, "", "", "", "", "", false
+			}
+			contentRaw = val
+		}
+		i = skipJSONWhitespace(dataBytes, valEnd)
+		if i >= len(dataBytes) {
+			return 0, "", "", "", "", "", false
+		}
+		if dataBytes[i] == ',' {
+			i = skipJSONWhitespace(dataBytes, i+1)
+			continue
+		}
+		if dataBytes[i] == '}' {
+			return i + 1, deltaType, textRaw, thinkingRaw, partialRaw, contentRaw, true
+		}
+		return 0, "", "", "", "", "", false
+	}
+}
+
+func scanAnthropicFastBlockObject(dataLine string, dataBytes []byte, start int) (end int, blockType, textRaw, thinkingRaw, nameRaw, contentRaw, dataRaw string, ok bool) {
+	i := skipJSONWhitespace(dataBytes, start+1)
+	if i >= len(dataBytes) {
+		return 0, "", "", "", "", "", "", false
+	}
+	if dataBytes[i] == '}' {
+		return i + 1, "", "", "", "", "", "", true
+	}
+	seenType := false
+	for {
+		if i >= len(dataBytes) || dataBytes[i] != '"' {
+			return 0, "", "", "", "", "", "", false
+		}
+		keyEnd, keyOK := validJSONString(dataBytes, i+1)
+		if !keyOK || bytes.IndexByte(dataBytes[i+1:keyEnd-1], '\\') >= 0 {
+			return 0, "", "", "", "", "", "", false
+		}
+		key := dataLine[i+1 : keyEnd-1]
+		i = skipJSONWhitespace(dataBytes, keyEnd)
+		if i >= len(dataBytes) || dataBytes[i] != ':' {
+			return 0, "", "", "", "", "", "", false
+		}
+		i = skipJSONWhitespace(dataBytes, i+1)
+		if i >= len(dataBytes) {
+			return 0, "", "", "", "", "", "", false
+		}
+		valStart := i
+		valEnd, valOK := validJSONValue(dataBytes, valStart)
+		if !valOK {
+			return 0, "", "", "", "", "", "", false
+		}
+		val := dataLine[valStart:valEnd]
+		switch key {
+		case "type":
+			if seenType {
+				return 0, "", "", "", "", "", "", false
+			}
+			seenType = true
+			bt, plain := jsonPlainString(val)
+			if !plain {
+				return 0, "", "", "", "", "", "", false
+			}
+			blockType = bt
+		case "text":
+			if textRaw != "" {
+				return 0, "", "", "", "", "", "", false
+			}
+			textRaw = val
+		case "thinking":
+			if thinkingRaw != "" {
+				return 0, "", "", "", "", "", "", false
+			}
+			thinkingRaw = val
+		case "name":
+			if nameRaw != "" {
+				return 0, "", "", "", "", "", "", false
+			}
+			nameRaw = val
+		case "content":
+			if contentRaw != "" {
+				return 0, "", "", "", "", "", "", false
+			}
+			contentRaw = val
+		case "data":
+			if dataRaw != "" {
+				return 0, "", "", "", "", "", "", false
+			}
+			dataRaw = val
+		}
+		i = skipJSONWhitespace(dataBytes, valEnd)
+		if i >= len(dataBytes) {
+			return 0, "", "", "", "", "", "", false
+		}
+		if dataBytes[i] == ',' {
+			i = skipJSONWhitespace(dataBytes, i+1)
+			continue
+		}
+		if dataBytes[i] == '}' {
+			return i + 1, blockType, textRaw, thinkingRaw, nameRaw, contentRaw, dataRaw, true
+		}
+		return 0, "", "", "", "", "", "", false
 	}
 }
 
@@ -2656,6 +2783,9 @@ func parseAnthropicSSEUsageFast(raw string) (*anthropicSSEUsage, bool) {
 				return false
 			}
 			u.ServerToolUse = stu
+		case "iterations":
+			nestedOK = false
+			return false
 		}
 		return true
 	})

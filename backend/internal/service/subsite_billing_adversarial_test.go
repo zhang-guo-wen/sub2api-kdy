@@ -10,9 +10,10 @@ import (
 	"testing"
 	"time"
 
-	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/service/announcement"
+	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
@@ -500,8 +501,8 @@ type advTurnstileVerifier struct {
 	success  bool
 }
 
-func (v *advTurnstileVerifier) VerifyToken(_ context.Context, _, _, _ string) (*TurnstileVerifyResponse, error) {
-	return &TurnstileVerifyResponse{Success: v.success, Hostname: v.hostname}, nil
+func (v *advTurnstileVerifier) VerifyToken(_ context.Context, _, _, _ string) (*captcha.TurnstileVerifyResponse, error) {
+	return &captcha.TurnstileVerifyResponse{Success: v.success, Hostname: v.hostname}, nil
 }
 
 // 1. Pricing Floor/Ceiling, Main-Site Bypass Prevention, Lifecycle Pricing & Zero-PG Snapshot
@@ -679,28 +680,41 @@ func TestAdversarialBilling_AntiArbitrageAndSpreadPrecision(t *testing.T) {
 	subSpreadOnly := int64(40)
 	subHybrid := int64(41)
 	subClosed := int64(42)
-	inviterID := int64(1)
+	subHybridDisabled := int64(43)
+	falseVal := false
+	ownerID := int64(1)
+	inviterID := int64(2)
 	subRepo := &advSubsiteRepo{
 		subsites: map[int64]*Subsite{
-			subSpreadOnly: {ID: subSpreadOnly, OwnerUserID: inviterID, Status: SubsiteStatusActive, RebateMode: SubsiteRebateModeSpreadOnly},
-			subHybrid:     {ID: subHybrid, OwnerUserID: inviterID, Status: SubsiteStatusActive, RebateMode: SubsiteRebateModeHybrid},
-			subClosed:     {ID: subClosed, OwnerUserID: inviterID, Status: SubsiteStatusClosed, RebateMode: SubsiteRebateModeSpreadOnly},
+			subSpreadOnly:     {ID: subSpreadOnly, OwnerUserID: ownerID, Status: SubsiteStatusActive, RebateMode: SubsiteRebateModeSpreadOnly},
+			subHybrid:         {ID: subHybrid, OwnerUserID: ownerID, Status: SubsiteStatusActive, RebateMode: SubsiteRebateModeHybrid},
+			subClosed:         {ID: subClosed, OwnerUserID: ownerID, Status: SubsiteStatusClosed, RebateMode: SubsiteRebateModeSpreadOnly},
+			subHybridDisabled: {ID: subHybridDisabled, OwnerUserID: ownerID, Status: SubsiteStatusActive, RebateMode: SubsiteRebateModeHybrid, InviteRebateEnabled: &falseVal},
 		},
 		userSubsite: map[int64]*int64{
 			700: &subSpreadOnly,
 			701: &subHybrid,
 			702: &subClosed,
 			703: nil,
+			704: &subHybrid,
+			705: &subSpreadOnly,
+			706: &subHybridDisabled,
+			707: &subHybridDisabled,
 		},
 	}
 	subSvc := NewSubsiteService(subRepo, nil, nil, nil, nil, nil)
 	affRepo := &advAffiliateRepo{
 		summaries: map[int64]*AffiliateSummary{
+			ownerID:   {UserID: ownerID},
 			inviterID: {UserID: inviterID},
 			700:       {UserID: 700, InviterID: &inviterID},
 			701:       {UserID: 701, InviterID: &inviterID},
 			702:       {UserID: 702, InviterID: &inviterID},
 			703:       {UserID: 703, InviterID: &inviterID},
+			704:       {UserID: 704, InviterID: &ownerID},   // direct owner invitee on hybrid -> allowed (platform-funded rebate)
+			705:       {UserID: 705, InviterID: &ownerID},   // direct owner invitee on admin-locked spread_only -> suppressed
+			706:       {UserID: 706, InviterID: &inviterID}, // downstream inviter on owner-disabled hybrid -> suppressed
+			707:       {UserID: 707, InviterID: &ownerID},   // direct owner invitee on owner-disabled hybrid -> allowed (platform baseline)
 		},
 	}
 	settingSvc := NewSettingService(&advSettingRepo{
@@ -714,17 +728,36 @@ func TestAdversarialBilling_AntiArbitrageAndSpreadPrecision(t *testing.T) {
 	affSvc.SetSubsiteService(subSvc)
 	ctx := context.Background()
 
-	// spread_only -> rebate suppressed (0)
+	// spread_only (admin-locked) -> rebate suppressed for both downstream and owner
 	rebate, err := affSvc.AccrueInviteRebateForOrder(ctx, 700, 100.0, nil)
+	require.NoError(t, err)
+	require.Zero(t, rebate)
+	rebate, err = affSvc.AccrueInviteRebateForOrder(ctx, 705, 100.0, nil)
 	require.NoError(t, err)
 	require.Zero(t, rebate)
 	require.Empty(t, affRepo.accruedList, "spread_only subsite user MUST NOT accrue recharge affiliate rebate")
 
-	// hybrid -> rebate allowed (10% of 100 = 10)
+	// hybrid with non-owner inviter -> rebate allowed (10% of 100 = 10)
 	rebate, err = affSvc.AccrueInviteRebateForOrder(ctx, 701, 100.0, nil)
 	require.NoError(t, err)
 	require.InDelta(t, 10.0, rebate, 1e-9)
 	require.Len(t, affRepo.accruedList, 1)
+
+	// hybrid with subsite owner as inviter -> allowed to earn platform-funded recharge rebate alongside spread
+	rebate, err = affSvc.AccrueInviteRebateForOrder(ctx, 704, 100.0, nil)
+	require.NoError(t, err)
+	require.InDelta(t, 10.0, rebate, 1e-9)
+	require.Len(t, affRepo.accruedList, 2, "hybrid subsite owner should accrue platform invite rebate on direct invitees")
+
+	// hybrid with invite_rebate_enabled=false -> downstream suppressed, owner still earns platform baseline
+	rebate, err = affSvc.AccrueInviteRebateForOrder(ctx, 706, 100.0, nil)
+	require.NoError(t, err)
+	require.Zero(t, rebate)
+	require.Len(t, affRepo.accruedList, 2)
+	rebate, err = affSvc.AccrueInviteRebateForOrder(ctx, 707, 100.0, nil)
+	require.NoError(t, err)
+	require.InDelta(t, 10.0, rebate, 1e-9)
+	require.Len(t, affRepo.accruedList, 3)
 
 	// closed subsite -> falls back to main affiliate rules (allowed)
 	rebate, err = affSvc.AccrueInviteRebateForOrder(ctx, 702, 100.0, nil)
@@ -927,7 +960,7 @@ func TestAdversarialBilling_AttributionHijackingAndTurnstileHostname(t *testing.
 	require.NoError(t, turnstileSvc.VerifyTokenWithSecret(ctx, "secret-key", "valid-tok", "198.51.100.1"))
 	for _, subHostOnMain := range []string{"sub-a.example.test", "SUB-A.EXAMPLE.TEST."} {
 		verifier.hostname = subHostOnMain
-		require.ErrorIs(t, turnstileSvc.VerifyTokenWithSecret(ctx, "secret-key", "valid-tok", "198.51.100.1"), ErrTurnstileVerificationFailed,
+		require.ErrorIs(t, turnstileSvc.VerifyTokenWithSecret(ctx, "secret-key", "valid-tok", "198.51.100.1"), captcha.ErrTurnstileVerificationFailed,
 			"main-site Turnstile check MUST reject token solved on active subsite %q", subHostOnMain)
 	}
 
@@ -949,7 +982,7 @@ func TestAdversarialBilling_AttributionHijackingAndTurnstileHostname(t *testing.
 	} {
 		verifier.hostname = badHost
 		err := turnstileSvc.VerifyTokenWithSecret(ctx, "secret-key", "valid-tok", "198.51.100.1")
-		require.ErrorIs(t, err, ErrTurnstileVerificationFailed,
+		require.ErrorIs(t, err, captcha.ErrTurnstileVerificationFailed,
 			"hostile/inactive Turnstile hostname %q MUST be rejected", badHost)
 	}
 }
@@ -1060,15 +1093,23 @@ func TestAdversarialBilling_P0_1_TripleSpreadVulnerabilityRegressions(t *testing
 		require.NoError(t, err)
 		require.Empty(t, subRepo.creditCalls, "ImageRateIndependent batch image MUST mint ZERO spread")
 
-		// A3: Transient subsite lookup failure / main-site user / non-active subsite MUST freeze
-		// explicit SubsiteSpreadEligible=false (non-nil!) so settlement never treats it as legacy NULL
-		// and retroactively mints phantom spread once subsite recovers!
+		// A3a: Transient GetUserSubsiteID failure MUST fail closed on image submission so a
+		// subsite user can never bypass subsite allow_image_generation=false during a DB outage.
 		subRepo.creditCalls = nil
 		subRepo.getUserSubsiteErr = context.DeadlineExceeded
 		subSvc.InvalidateCaches(ctx)
 		svcTransient, repoTransient, _, _, _ := newTestBatchImagePublicService(true)
 		svcTransient.SubsiteService = subSvc
 		svcTransient.GroupRepo = svc.GroupRepo
+		_, err = svcTransient.Submit(ctx, BatchImageOwner{UserID: userID, APIKeyID: 22, GroupID: &groupID}, validBatchImageSubmitRequest(), "")
+		require.ErrorIs(t, err, ErrBatchImageGroupDisabled, "transient GetUserSubsiteID error MUST fail closed on batch image submit")
+
+		// A3b: Non-active/closed subsite at submit time MUST freeze explicit SubsiteSpreadEligible=false
+		// (non-nil!) so settlement never treats it as legacy NULL and retroactively mints phantom spread
+		// if the subsite is later active!
+		subRepo.getUserSubsiteErr = nil
+		subRepo.subsites[subID].Status = SubsiteStatusClosed
+		subSvc.InvalidateCaches(ctx)
 		got3, err := svcTransient.Submit(ctx, BatchImageOwner{UserID: userID, APIKeyID: 22, GroupID: &groupID}, validBatchImageSubmitRequest(), "")
 		require.NoError(t, err)
 		job3 := repoTransient.jobs[got3.ID]
@@ -1076,8 +1117,8 @@ func TestAdversarialBilling_P0_1_TripleSpreadVulnerabilityRegressions(t *testing
 		require.NotNil(t, job3.SubsiteSpreadEligible, "new job without subsite spread MUST persist explicit non-nil false")
 		require.False(t, *job3.SubsiteSpreadEligible)
 
-		// Now subsite lookup recovers with 3.0x live markup before settlement: MUST still mint ZERO spread!
-		subRepo.getUserSubsiteErr = nil
+		// Now subsite becomes active with 3.0x live markup before settlement: MUST still mint ZERO spread!
+		subRepo.subsites[subID].Status = SubsiteStatusActive
 		subSvc.InvalidateCaches(ctx)
 		job3.Status = BatchImageJobStatusSettling
 		job3.SuccessCount = 2
@@ -1089,7 +1130,7 @@ func TestAdversarialBilling_P0_1_TripleSpreadVulnerabilityRegressions(t *testing
 		}
 		_, err = settlementSvc3.Settle(ctx, job3.BatchID)
 		require.NoError(t, err)
-		require.Empty(t, subRepo.creditCalls, "transient-failure batch image job MUST NOT retroactively mint phantom spread")
+		require.Empty(t, subRepo.creditCalls, "closed-subsite batch image job MUST NOT retroactively mint phantom spread")
 	})
 
 	t.Run("B_async_group_nil_uses_distributable_group_rate_as_floor_never_hardcoded_1", func(t *testing.T) {
@@ -1226,8 +1267,8 @@ func TestAdversarialBilling_P0_P1_P2_HardeningRegressions(t *testing.T) {
 	})
 
 	t.Run("P0_5_equal_amount_partial_refunds_produce_unique_refIDs", func(t *testing.T) {
-		p1 := &RefundPlan{OrderID: 777, Order: &dbent.PaymentOrder{ID: 777, Amount: 100}, RefundAmount: 50, PriorRefundedAmount: 0}
-		p2 := &RefundPlan{OrderID: 777, Order: &dbent.PaymentOrder{ID: 777, Amount: 100}, RefundAmount: 50, PriorRefundedAmount: 50}
+		p1 := &RefundPlan{OrderID: 777, Order: &PaymentOrder{ID: 777, Amount: 100}, RefundAmount: 50, PriorRefundedAmount: 0}
+		p2 := &RefundPlan{OrderID: 777, Order: &PaymentOrder{ID: 777, Amount: 100}, RefundAmount: 50, PriorRefundedAmount: 50}
 		id1 := buildSubsiteRefundReversalRefID(p1)
 		id2 := buildSubsiteRefundReversalRefID(p2)
 		require.NotEqual(t, id1, id2, "two equal-amount partial refunds MUST NOT collide on refID")
@@ -1272,8 +1313,8 @@ func TestAdversarialBilling_P0_P1_P2_HardeningRegressions(t *testing.T) {
 		})
 
 		// show_main_announcements = false hides main announcements even when ShowOnSubsites=true
-		mainBroadcast := Announcement{ID: 1, SubsiteID: nil, ShowOnSubsites: true}
-		subOwn := Announcement{ID: 2, SubsiteID: &subID, ShowOnSubsites: false}
+		mainBroadcast := announcement.Announcement{ID: 1, SubsiteID: nil, ShowOnSubsites: true}
+		subOwn := announcement.Announcement{ID: 2, SubsiteID: &subID, ShowOnSubsites: false}
 		subUser := &User{ID: 935, SubsiteID: &subID}
 
 		tenantHide := &SubsiteTenant{ID: subID, Status: SubsiteStatusActive, Domain: "manual.example.test", DomainStatus: SubsiteDomainStatusActive, ShowMainAnnouncements: &hideMain}
@@ -1281,10 +1322,10 @@ func TestAdversarialBilling_P0_P1_P2_HardeningRegressions(t *testing.T) {
 		require.True(t, announcementVisibleForUserSubsite(WithSubsiteTenant(ctx, tenantHide), subUser, subOwn))
 
 		annSvc := NewAnnouncementService(nil, nil, nil, nil)
-		annSvc.SetSubsiteService(subSvc)
+		annSvc.SetSubsiteVisibilityChecker(subSvc)
 		// Subsite user visiting main site (no tenant in ctx) STILL honors subsite's show_main_announcements=false
-		require.False(t, annSvc.announcementVisibleForUser(ctx, subUser, mainBroadcast))
-		require.True(t, annSvc.announcementVisibleForUser(ctx, subUser, subOwn))
+		require.False(t, annSvc.IsVisibleForUser(ctx, toAnnouncementUserAccount(subUser), mainBroadcast))
+		require.True(t, annSvc.IsVisibleForUser(ctx, toAnnouncementUserAccount(subUser), subOwn))
 
 		// Active subsite auto-activates domain on TXT verification even if legacy auto_approve_domains = false
 		dom, method, err := subSvc.VerifyDomainDNS(ctx, subID, 931)
@@ -1347,7 +1388,7 @@ func TestAdversarialBilling_P0_P1_P2_HardeningRegressions(t *testing.T) {
 		require.NoError(t, ts.VerifyTokenWithSecret(subACtx, "secret", "tok", "198.51.100.1"))
 		for _, crossHost := range []string{"sub-b.example.test", "main.example.test", "api.example.test"} {
 			verifier.hostname = crossHost
-			require.ErrorIs(t, ts.VerifyTokenWithSecret(subACtx, "secret", "tok", "198.51.100.1"), ErrTurnstileVerificationFailed,
+			require.ErrorIs(t, ts.VerifyTokenWithSecret(subACtx, "secret", "tok", "198.51.100.1"), captcha.ErrTurnstileVerificationFailed,
 				"subsite A context MUST reject cross-tenant/main Turnstile token from %q", crossHost)
 		}
 
@@ -1356,7 +1397,7 @@ func TestAdversarialBilling_P0_P1_P2_HardeningRegressions(t *testing.T) {
 		require.NoError(t, ts.VerifyTokenWithSecret(ctx, "secret", "tok", "198.51.100.1"))
 		for _, ignored := range []string{"localhost", "foo.wildcard.test"} {
 			verifier.hostname = ignored
-			require.ErrorIs(t, ts.VerifyTokenWithSecret(ctx, "secret", "tok", "198.51.100.1"), ErrTurnstileVerificationFailed)
+			require.ErrorIs(t, ts.VerifyTokenWithSecret(ctx, "secret", "tok", "198.51.100.1"), captcha.ErrTurnstileVerificationFailed)
 		}
 	})
 

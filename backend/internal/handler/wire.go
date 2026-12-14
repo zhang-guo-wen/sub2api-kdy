@@ -7,6 +7,10 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
+	"github.com/Wei-Shaw/sub2api/internal/service/announcement"
+	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
+	"github.com/Wei-Shaw/sub2api/internal/service/invoice"
 	"github.com/google/wire"
 )
 
@@ -17,7 +21,6 @@ func ProvideAdminHandlers(
 	groupHandler *admin.GroupHandler,
 	accountHandler *admin.AccountHandler,
 	announcementHandler *admin.AnnouncementHandler,
-	dataManagementHandler *admin.DataManagementHandler,
 	backupHandler *admin.BackupHandler,
 	oauthHandler *admin.OAuthHandler,
 	openaiOAuthHandler *admin.OpenAIOAuthHandler,
@@ -36,12 +39,9 @@ func ProvideAdminHandlers(
 	userAttributeHandler *admin.UserAttributeHandler,
 	errorPassthroughHandler *admin.ErrorPassthroughHandler,
 	tlsFingerprintProfileHandler *admin.TLSFingerprintProfileHandler,
-	pluginHandler *admin.PluginHandler,
 	apiKeyHandler *admin.AdminAPIKeyHandler,
 	scheduledTestHandler *admin.ScheduledTestHandler,
 	channelHandler *admin.ChannelHandler,
-	channelMonitorHandler *admin.ChannelMonitorHandler,
-	channelMonitorTemplateHandler *admin.ChannelMonitorRequestTemplateHandler,
 	contentModerationHandler *admin.ContentModerationHandler,
 	promptAuditHandler *securityaudit.PromptAdminHandler,
 	paymentHandler *admin.PaymentHandler,
@@ -56,13 +56,13 @@ func ProvideAdminHandlers(
 	settingService *service.SettingService,
 	claudeResetCredits *service.ClaudeResetCreditService,
 	accountOps *admin.AccountOpsHandler,
-	mihomo *admin.MihomoHandler,
 	credentialGuard *admin.CredentialGuardHandler,
 	opsAutomation *admin.OpsAutomationHandler,
 	excelGrant *admin.ExcelGrantHandler,
 	totpService *service.TotpService,
 	userService *service.UserService,
 	admin2FAReset *service.Admin2FAResetService,
+	usageExportService *service.UsageExportService,
 ) *AdminHandlers {
 	accountHandler.SetUpstreamBillingProbeService(upstreamBillingProbe)
 	channelHandler.SetUpstreamBillingProbeService(upstreamBillingProbe)
@@ -72,52 +72,48 @@ func ProvideAdminHandlers(
 	accountHandler.SetStepUpDependencies(totpService, userService, settingService)
 	// 破玻璃重置 2FA：装配在用户 handler 上，路由 POST /users/:id/reset-2fa。
 	userHandler.SetAdmin2FAResetService(admin2FAReset)
+	usageHandler.SetExportService(usageExportService)
 	return &AdminHandlers{
-		DebugDump:              admin.NewDebugDumpHandler(),
-		ExcelGrant:             excelGrant,
-		OpsAutomation:          opsAutomation,
-		CredentialGuard:        credentialGuard,
-		AccountOps:             accountOps,
-		Mihomo:                 mihomo,
-		Dashboard:              dashboardHandler,
-		User:                   userHandler,
-		Group:                  groupHandler,
-		Account:                accountHandler,
-		Announcement:           announcementHandler,
-		DataManagement:         dataManagementHandler,
-		Backup:                 backupHandler,
-		OAuth:                  oauthHandler,
-		OpenAIOAuth:            openaiOAuthHandler,
-		GeminiOAuth:            geminiOAuthHandler,
-		AntigravityOAuth:       antigravityOAuthHandler,
-		GrokOAuth:              grokOAuthHandler,
-		CNProvider:             cnProviderHandler,
-		Proxy:                  proxyHandler,
-		Redeem:                 redeemHandler,
-		Promo:                  promoHandler,
-		Setting:                settingHandler,
-		Ops:                    opsHandler,
-		System:                 systemHandler,
-		Subscription:           subscriptionHandler,
-		Usage:                  usageHandler,
-		UserAttribute:          userAttributeHandler,
-		ErrorPassthrough:       errorPassthroughHandler,
-		TLSFingerprintProfile:  tlsFingerprintProfileHandler,
-		Plugin:                 pluginHandler,
-		APIKey:                 apiKeyHandler,
-		ScheduledTest:          scheduledTestHandler,
-		Channel:                channelHandler,
-		ChannelMonitor:         channelMonitorHandler,
-		ChannelMonitorTemplate: channelMonitorTemplateHandler,
-		ContentModeration:      contentModerationHandler,
-		PromptAudit:            promptAuditHandler,
-		Payment:                paymentHandler,
-		Affiliate:              affiliateHandler,
-		Compliance:             complianceHandler,
-		AuditLog:               auditLogHandler,
-		GroupQualityCheck:      groupQualityCheckHandler,
-		Subsite:                subsiteHandler,
-		Team:                   teamHandler,
+		DebugDump:             admin.NewDebugDumpHandler(),
+		ExcelGrant:            excelGrant,
+		OpsAutomation:         opsAutomation,
+		CredentialGuard:       credentialGuard,
+		AccountOps:            accountOps,
+		Dashboard:             dashboardHandler,
+		User:                  userHandler,
+		Group:                 groupHandler,
+		Account:               accountHandler,
+		Announcement:          announcementHandler,
+		Backup:                backupHandler,
+		OAuth:                 oauthHandler,
+		OpenAIOAuth:           openaiOAuthHandler,
+		GeminiOAuth:           geminiOAuthHandler,
+		AntigravityOAuth:      antigravityOAuthHandler,
+		GrokOAuth:             grokOAuthHandler,
+		CNProvider:            cnProviderHandler,
+		Proxy:                 proxyHandler,
+		Redeem:                redeemHandler,
+		Promo:                 promoHandler,
+		Setting:               settingHandler,
+		Ops:                   opsHandler,
+		System:                systemHandler,
+		Subscription:          subscriptionHandler,
+		Usage:                 usageHandler,
+		UserAttribute:         userAttributeHandler,
+		ErrorPassthrough:      errorPassthroughHandler,
+		TLSFingerprintProfile: tlsFingerprintProfileHandler,
+		APIKey:                apiKeyHandler,
+		ScheduledTest:         scheduledTestHandler,
+		Channel:               channelHandler,
+		ContentModeration:     contentModerationHandler,
+		PromptAudit:           promptAuditHandler,
+		Payment:               paymentHandler,
+		Affiliate:             affiliateHandler,
+		Compliance:            complianceHandler,
+		AuditLog:              auditLogHandler,
+		GroupQualityCheck:     groupQualityCheckHandler,
+		Subsite:               subsiteHandler,
+		Team:                  teamHandler,
 	}
 }
 
@@ -156,7 +152,6 @@ func ProvideGatewayHandler(
 
 func ProvideOpenAIGatewayHandler(
 	gatewayService *service.OpenAIGatewayService,
-	pluginManager *service.PluginManager,
 	concurrencyService *service.ConcurrencyService,
 	billingCacheService *service.BillingCacheService,
 	apiKeyService *service.APIKeyService,
@@ -169,7 +164,6 @@ func ProvideOpenAIGatewayHandler(
 	cfg *config.Config,
 	coordinator *securityaudit.Coordinator,
 ) *OpenAIGatewayHandler {
-	gatewayService.SetPluginManager(pluginManager)
 	if gatewayService != nil {
 		gatewayService.SetAuthCacheInvalidator(apiKeyService)
 	}
@@ -215,7 +209,7 @@ func ProvideSettingHandler(settingService *service.SettingService, buildInfo Bui
 }
 
 // ProvideAdminSettingHandler creates admin.SettingHandler with notification template APIs.
-func ProvideAdminSettingHandler(settingService *service.SettingService, emailService *service.EmailService, turnstileService *service.TurnstileService, aliyunCaptchaService *service.AliyunCaptchaService, opsService *service.OpsService, paymentConfigService *service.PaymentConfigService, paymentService *service.PaymentService, invoiceService *service.InvoiceService, userAttributeService *service.UserAttributeService, notificationEmailService *service.NotificationEmailService, totpService *service.TotpService, userService *service.UserService) *admin.SettingHandler {
+func ProvideAdminSettingHandler(settingService *service.SettingService, emailService *email.EmailService, turnstileService *captcha.TurnstileService, aliyunCaptchaService *captcha.AliyunCaptchaService, opsService *service.OpsService, paymentConfigService *service.PaymentConfigService, paymentService *service.PaymentService, invoiceService *invoice.InvoiceService, userAttributeService *service.UserAttributeService, notificationEmailService *service.NotificationEmailService, totpService *service.TotpService, userService *service.UserService) *admin.SettingHandler {
 	h := admin.NewSettingHandler(settingService, emailService, turnstileService, opsService, paymentConfigService, paymentService, userAttributeService)
 	h.SetNotificationEmailService(notificationEmailService)
 	h.SetAliyunCaptchaService(aliyunCaptchaService)
@@ -225,15 +219,18 @@ func ProvideAdminSettingHandler(settingService *service.SettingService, emailSer
 }
 
 // ProvideAdminAnnouncementHandler creates the admin announcement handler and
-// injects step-up dependencies (publishing an announcement requires 2FA).
+// injects step-up dependencies (publishing an announcement requires 2FA) and
+// subsite metadata lookup for super-admin announcement separation.
 func ProvideAdminAnnouncementHandler(
-	announcementService *service.AnnouncementService,
+	announcementService *announcement.AnnouncementService,
 	totpService *service.TotpService,
 	userService *service.UserService,
 	settingService *service.SettingService,
+	subsiteConsoleService *service.SubsiteConsoleService,
 ) *admin.AnnouncementHandler {
 	h := admin.NewAnnouncementHandler(announcementService)
 	h.SetStepUpDependencies(totpService, userService, settingService)
+	h.SetSubsiteMetaResolver(subsiteConsoleService)
 	return h
 }
 
@@ -292,7 +289,6 @@ func ProvideHandlers(
 	subscriptionHandler *SubscriptionHandler,
 	announcementHandler *AnnouncementHandler,
 	ticketHandler *TicketHandler,
-	channelMonitorUserHandler *ChannelMonitorUserHandler,
 	channelMonitorV2Handler *ChannelMonitorV2Handler,
 	vendorStatusHandler *VendorStatusHandler,
 	groupWatchHandler *GroupWatchHandler,
@@ -311,6 +307,7 @@ func ProvideHandlers(
 	cryptoHandler *CryptoHandler,
 	cryptoDepositHandler *CryptoDepositHandler,
 	barkHandler *UserBarkHandler,
+	webhookNotifyHandler *UserWebhookNotifyHandler,
 	keyRotationHandler *KeyRotationHandler,
 	ipWhitelistAssistHandler *IPWhitelistAssistHandler,
 	subsiteHandler *SubsiteHandler,
@@ -330,7 +327,6 @@ func ProvideHandlers(
 		Subscription:      subscriptionHandler,
 		Announcement:      announcementHandler,
 		Ticket:            ticketHandler,
-		ChannelMonitor:    channelMonitorUserHandler,
 		ChannelMonitorV2:  channelMonitorV2Handler,
 		VendorStatus:      vendorStatusHandler,
 		GroupWatch:        groupWatchHandler,
@@ -349,6 +345,7 @@ func ProvideHandlers(
 		Crypto:            cryptoHandler,
 		CryptoDeposit:     cryptoDepositHandler,
 		Bark:              barkHandler,
+		WebhookNotify:     webhookNotifyHandler,
 		KeyRotation:       keyRotationHandler,
 		IPWhitelistAssist: ipWhitelistAssistHandler,
 		Subsite:           subsiteHandler,
@@ -365,8 +362,8 @@ func ProvideHandlers(
 func ProvideUserHandler(
 	userService *service.UserService,
 	authService *service.AuthService,
-	emailService *service.EmailService,
-	emailCache service.EmailCache,
+	emailService *email.EmailService,
+	emailCache email.EmailCache,
 	affiliateService *service.AffiliateService,
 	userPlatformQuotaRepo service.UserPlatformQuotaRepository,
 	totpService *service.TotpService,
@@ -438,7 +435,7 @@ func ProvideAPIKeyHandler(
 // preserving NewRedeemHandler's 1-argument signature for unit tests.
 func ProvideRedeemHandler(
 	redeemService *service.RedeemService,
-	invoiceService *service.InvoiceService,
+	invoiceService *invoice.InvoiceService,
 ) *RedeemHandler {
 	h := NewRedeemHandler(redeemService)
 	h.SetInvoiceService(invoiceService)
@@ -450,7 +447,7 @@ func ProvideRedeemHandler(
 func ProvidePaymentHandler(
 	paymentService *service.PaymentService,
 	configService *service.PaymentConfigService,
-	invoiceService *service.InvoiceService,
+	invoiceService *invoice.InvoiceService,
 	cfg *config.Config,
 ) *PaymentHandler {
 	h := NewPaymentHandler(paymentService, configService)
@@ -463,7 +460,7 @@ func ProvidePaymentHandler(
 func ProvidePaymentWebhookHandler(
 	paymentService *service.PaymentService,
 	registry *payment.Registry,
-	invoiceService *service.InvoiceService,
+	invoiceService *invoice.InvoiceService,
 ) *PaymentWebhookHandler {
 	h := NewPaymentWebhookHandler(paymentService, registry)
 	h.SetInvoiceService(invoiceService)
@@ -474,7 +471,7 @@ func ProvidePaymentWebhookHandler(
 func ProvideAdminPaymentHandler(
 	paymentService *service.PaymentService,
 	configService *service.PaymentConfigService,
-	invoiceService *service.InvoiceService,
+	invoiceService *invoice.InvoiceService,
 ) *admin.PaymentHandler {
 	h := admin.NewPaymentHandler(paymentService, configService)
 	h.SetInvoiceService(invoiceService)
@@ -506,7 +503,7 @@ func ProvideSubsiteHandler(
 	return h
 }
 
-// ProvideUsageHandler attaches TeamService and ChannelService to UsageHandler.
+// ProvideUsageHandler attaches TeamService, ChannelService, and UsageExportService to UsageHandler.
 func ProvideUsageHandler(
 	usageService *service.UsageService,
 	apiKeyService *service.APIKeyService,
@@ -514,10 +511,12 @@ func ProvideUsageHandler(
 	settingService *service.SettingService,
 	teamService *service.TeamService,
 	channelService *service.ChannelService,
+	usageExportService *service.UsageExportService,
 ) *UsageHandler {
 	h := NewUsageHandler(usageService, apiKeyService, opsService, settingService)
 	h.SetTeamService(teamService)
 	h.SetChannelService(channelService)
+	h.SetExportService(usageExportService)
 	return h
 }
 
@@ -560,7 +559,6 @@ var ProviderSet = wire.NewSet(
 	NewSubscriptionHandler,
 	NewAnnouncementHandler,
 	NewTicketHandler,
-	NewChannelMonitorUserHandler,
 	NewChannelMonitorV2Handler,
 	NewVendorStatusHandler,
 	NewGroupWatchHandler,
@@ -572,6 +570,7 @@ var ProviderSet = wire.NewSet(
 	ProvidePaymentHandler,
 	ProvidePaymentWebhookHandler,
 	NewUserBarkHandler,
+	NewUserWebhookNotifyHandler,
 	NewKeyRotationHandler,
 	NewIPWhitelistAssistHandler,
 	NewAvailableChannelHandler,
@@ -589,7 +588,6 @@ var ProviderSet = wire.NewSet(
 	ProvideAdminGroupHandler,
 	admin.ProvideAccountHandler,
 	ProvideAdminAnnouncementHandler,
-	admin.NewDataManagementHandler,
 	admin.NewBackupHandler,
 	admin.NewOAuthHandler,
 	admin.NewOpenAIOAuthHandler,
@@ -608,17 +606,13 @@ var ProviderSet = wire.NewSet(
 	admin.NewUserAttributeHandler,
 	admin.NewErrorPassthroughHandler,
 	admin.NewTLSFingerprintProfileHandler,
-	admin.NewPluginHandler,
 	admin.NewAdminAPIKeyHandler,
 	admin.NewScheduledTestHandler,
 	admin.NewChannelHandler,
 	ProvideAccountOpsHandler,
-	ProvideMihomoHandler,
 	ProvideCredentialGuardHandler,
 	admin.NewOpsAutomationHandler,
 	ProvideExcelGrantHandler,
-	admin.NewChannelMonitorHandler,
-	admin.NewChannelMonitorRequestTemplateHandler,
 	admin.NewContentModerationHandler,
 	ProvideAdminPaymentHandler,
 	admin.NewAffiliateHandler,

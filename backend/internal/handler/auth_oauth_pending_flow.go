@@ -16,12 +16,6 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/authidentity"
-	"github.com/Wei-Shaw/sub2api/ent/authidentitychannel"
-	"github.com/Wei-Shaw/sub2api/ent/identityadoptiondecision"
-	"github.com/Wei-Shaw/sub2api/ent/pendingauthsession"
-	"github.com/Wei-Shaw/sub2api/ent/predicate"
-	dbuser "github.com/Wei-Shaw/sub2api/ent/user"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/oauth"
@@ -29,7 +23,6 @@ import (
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
-	entsql "entgo.io/ent/dialect/sql"
 	"github.com/gin-gonic/gin"
 )
 
@@ -43,33 +36,35 @@ const (
 	oauthPendingCookieMaxAgeSec   = 10 * 60
 	oauthPendingChoiceStep        = "choose_account_action_required"
 
-	oauthCompletionResponseKey       = "completion_response"
-	oauthPromoCodeStateKey           = "promo_code"
-	oauthAffiliateCodeStateKey       = "aff_code"
-	oauthBindTokenIssuedAtStateKey   = "bind_token_iat"
-	oauthBindTokenVersionStateKey    = "bind_token_version"
-	oauthPendingBindAfter2FAStateKey = "pending_bind_after_2fa"
-	oauthSubsiteSameOriginStateKey   = "subsite_same_origin"
+	oauthCompletionResponseKey                = "completion_response"
+	oauthPromoCodeStateKey                    = "promo_code"
+	oauthAffiliateCodeStateKey                = "aff_code"
+	oauthBindTokenIssuedAtStateKey            = "bind_token_iat"
+	oauthBindTokenVersionStateKey             = "bind_token_version"
+	oauthPendingBindAfter2FAStateKey          = "pending_bind_after_2fa"
+	oauthPendingPostLoginSyncAfter2FAStateKey = "pending_post_login_sync_after_2fa"
+	oauthSubsiteSameOriginStateKey            = "subsite_same_origin"
 
 	oauthSubsiteHandoffReadyUserIDStateKey   = "subsite_handoff_ready_user_id"
 	oauthSubsiteHandoffReadyProviderStateKey = "subsite_handoff_ready_provider"
 )
 
-var pendingOAuthCreateAccountPreCommitHook func(context.Context, *dbent.PendingAuthSession) error
+var pendingOAuthCreateAccountPreCommitHook func(context.Context, *service.PendingAuthSession) error
 
 type oauthPendingSessionPayload struct {
-	Intent                 string
-	Identity               service.PendingAuthIdentityKey
-	TargetUserID           *int64
-	BindTokenIssuedAt      int64
-	BindTokenVersion       int64
-	HasBindTokenVersion    bool
-	PendingBindAfter2FA    bool
-	ResolvedEmail          string
-	RedirectTo             string
-	BrowserSessionKey      string
-	UpstreamIdentityClaims map[string]any
-	CompletionResponse     map[string]any
+	Intent                     string
+	Identity                   service.PendingAuthIdentityKey
+	TargetUserID               *int64
+	BindTokenIssuedAt          int64
+	BindTokenVersion           int64
+	HasBindTokenVersion        bool
+	PendingBindAfter2FA        bool
+	DeferPostLoginSyncAfter2FA bool
+	ResolvedEmail              string
+	RedirectTo                 string
+	BrowserSessionKey          string
+	UpstreamIdentityClaims     map[string]any
+	CompletionResponse         map[string]any
 }
 
 type oauthAdoptionDecisionRequest struct {
@@ -90,7 +85,7 @@ type bindPendingOAuthLoginRequest struct {
 type createPendingOAuthAccountRequest struct {
 	Email                 string `json:"email" binding:"required,email"`
 	VerifyCode            string `json:"verify_code,omitempty"`
-	Password              string `json:"password" binding:"required,min=6"`
+	Password              string `json:"password" binding:"required,min=8"`
 	TurnstileToken        string `json:"turnstile_token,omitempty"`
 	TencentCaptchaTicket  string `json:"tencent_captcha_ticket,omitempty"`
 	TencentCaptchaRandstr string `json:"tencent_captcha_randstr,omitempty"`
@@ -230,7 +225,7 @@ func readOAuthPromoCode(c *gin.Context) string {
 	return strings.TrimSpace(promoCode)
 }
 
-func pendingOAuthPromoCode(session *dbent.PendingAuthSession) string {
+func pendingOAuthPromoCode(session *service.PendingAuthSession) string {
 	if session == nil {
 		return ""
 	}
@@ -281,7 +276,7 @@ func readOAuthAffiliateCode(c *gin.Context) string {
 	return ""
 }
 
-func pendingOAuthAffiliateCode(session *dbent.PendingAuthSession) string {
+func pendingOAuthAffiliateCode(session *service.PendingAuthSession) string {
 	if session == nil {
 		return ""
 	}
@@ -353,6 +348,9 @@ func (h *AuthHandler) createOAuthPendingSession(c *gin.Context, payload oauthPen
 	if payload.PendingBindAfter2FA {
 		localFlowState[oauthPendingBindAfter2FAStateKey] = true
 	}
+	if payload.DeferPostLoginSyncAfter2FA {
+		localFlowState[oauthPendingPostLoginSyncAfter2FAStateKey] = true
+	}
 
 	session, err := svc.CreatePendingSession(c.Request.Context(), service.CreatePendingAuthSessionInput{
 		Intent:                 strings.TrimSpace(payload.Intent),
@@ -406,7 +404,7 @@ func clonePendingMap(values map[string]any) map[string]any {
 	return cloned
 }
 
-func mergePendingCompletionResponse(session *dbent.PendingAuthSession, overrides map[string]any) map[string]any {
+func mergePendingCompletionResponse(session *service.PendingAuthSession, overrides map[string]any) map[string]any {
 	payload, _ := readCompletionResponse(session.LocalFlowState)
 	merged := clonePendingMap(payload)
 	if strings.TrimSpace(session.RedirectTo) != "" {
@@ -460,7 +458,7 @@ func pendingSessionRequiresBindLogin(payload map[string]any) bool {
 	return strings.EqualFold(strings.TrimSpace(pendingSessionStringValue(payload, "step")), "bind_login_required")
 }
 
-func pendingOAuthCompletionCanIssueTokenPair(session *dbent.PendingAuthSession, payload map[string]any) bool {
+func pendingOAuthCompletionCanIssueTokenPair(session *service.PendingAuthSession, payload map[string]any) bool {
 	if session == nil {
 		return false
 	}
@@ -476,7 +474,7 @@ func pendingOAuthCompletionCanIssueTokenPair(session *dbent.PendingAuthSession, 
 	return strings.TrimSpace(pendingSessionStringValue(payload, "step")) == ""
 }
 
-func ensurePendingOAuthCompleteRegistrationSession(session *dbent.PendingAuthSession) error {
+func ensurePendingOAuthCompleteRegistrationSession(session *service.PendingAuthSession) error {
 	if session == nil {
 		return infraerrors.BadRequest("PENDING_AUTH_SESSION_INVALID", "pending auth registration context is invalid")
 	}
@@ -494,7 +492,7 @@ func ensurePendingOAuthCompleteRegistrationSession(session *dbent.PendingAuthSes
 }
 
 func buildLegacyCompleteRegistrationPendingResponse(
-	session *dbent.PendingAuthSession,
+	session *service.PendingAuthSession,
 	forceEmailOnSignup bool,
 	emailVerificationRequired bool,
 ) map[string]any {
@@ -527,9 +525,9 @@ func buildLegacyCompleteRegistrationPendingResponse(
 }
 
 func (h *AuthHandler) legacyCompleteRegistrationSessionStatus(
-	c *gin.Context,
-	session *dbent.PendingAuthSession,
-) (*dbent.PendingAuthSession, bool, error) {
+	ctx context.Context,
+	session *service.PendingAuthSession,
+) (*service.PendingAuthSession, bool, error) {
 	if session == nil {
 		return nil, false, infraerrors.BadRequest("PENDING_AUTH_SESSION_INVALID", "pending auth registration context is invalid")
 	}
@@ -542,8 +540,8 @@ func (h *AuthHandler) legacyCompleteRegistrationSessionStatus(
 		return session, true, nil
 	}
 
-	emailVerificationRequired := h != nil && h.authService != nil && h.authService.IsEmailVerifyEnabled(c.Request.Context())
-	forceEmailOnSignup := h.isForceEmailOnThirdPartySignup(c.Request.Context())
+	emailVerificationRequired := h != nil && h.authService != nil && h.authService.IsEmailVerifyEnabled(ctx)
+	forceEmailOnSignup := h.isForceEmailOnThirdPartySignup(ctx)
 	if !emailVerificationRequired && !forceEmailOnSignup {
 		return session, false, nil
 	}
@@ -554,7 +552,7 @@ func (h *AuthHandler) legacyCompleteRegistrationSessionStatus(
 	}
 
 	updatedSession, err := updatePendingOAuthSessionProgress(
-		c.Request.Context(),
+		ctx,
 		client,
 		session,
 		strings.TrimSpace(session.Intent),
@@ -626,21 +624,21 @@ func (h *AuthHandler) isForceEmailOnThirdPartySignup(ctx context.Context) bool {
 	return defaults.ForceEmailOnThirdPartySignup
 }
 
-func (h *AuthHandler) findOAuthIdentityUser(ctx context.Context, identity service.PendingAuthIdentityKey) (*dbent.User, error) {
+func (h *AuthHandler) findOAuthIdentityUser(ctx context.Context, identity service.PendingAuthIdentityKey) (*service.User, error) {
 	client := h.entClient()
 	if client == nil {
 		return nil, infraerrors.ServiceUnavailable("PENDING_AUTH_NOT_READY", "pending auth service is not ready")
 	}
 
-	record, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.ProviderTypeEQ(strings.TrimSpace(identity.ProviderType)),
-			authidentity.ProviderKeyEQ(strings.TrimSpace(identity.ProviderKey)),
-			service.AuthIdentitySubjectLookupPredicate(identity.ProviderType, identity.ProviderSubject),
-		).
-		Only(ctx)
+	record, err := service.GetAuthIdentityByProviderSubject(
+		ctx,
+		client,
+		strings.TrimSpace(identity.ProviderType),
+		strings.TrimSpace(identity.ProviderKey),
+		service.NewAuthIdentitySubjectMatch(identity.ProviderType, identity.ProviderSubject),
+	)
 	if err != nil {
-		if dbent.IsNotFound(err) {
+		if service.IsAuthIdentitySQLNotFound(err) {
 			return nil, nil
 		}
 		return nil, infraerrors.InternalServer("AUTH_IDENTITY_LOOKUP_FAILED", "failed to inspect auth identity ownership").WithCause(err)
@@ -648,7 +646,7 @@ func (h *AuthHandler) findOAuthIdentityUser(ctx context.Context, identity servic
 	return findActiveUserByID(ctx, client, record.UserID)
 }
 
-// derefOptionalString 读取 ent 里可空的 string 列。
+// derefOptionalString 读取可空的 string 列。
 func derefOptionalString(value *string) string {
 	if value == nil {
 		return ""
@@ -658,7 +656,7 @@ func derefOptionalString(value *string) string {
 
 // pendingSessionProviderSubject 返回 pending 会话里的 (provider_type, hash, 明文)。
 // 新会话三列都写；历史在途会话可能只有明文。
-func pendingSessionProviderSubject(session *dbent.PendingAuthSession) (string, string, string) {
+func pendingSessionProviderSubject(session *service.PendingAuthSession) (string, string, string) {
 	if session == nil {
 		return "", "", ""
 	}
@@ -667,20 +665,16 @@ func pendingSessionProviderSubject(session *dbent.PendingAuthSession) (string, s
 		service.PendingAuthSubjectPlaintext(derefOptionalString(session.ProviderSubject))
 }
 
-// pendingSessionIdentityPredicate 用 pending 会话的 hash（或过渡期明文）
+// pendingSessionIdentityMatch 用 pending 会话的 hash（或过渡期明文）
 // 匹配 auth_identities，避免中间态明文参与比对。
-func pendingSessionIdentityPredicate(session *dbent.PendingAuthSession) predicate.AuthIdentity {
+func pendingSessionIdentityMatch(session *service.PendingAuthSession) service.AuthSubjectMatch {
 	providerType, hashValue, plaintext := pendingSessionProviderSubject(session)
-	if hashValue != "" || plaintext != "" {
-		return service.AuthIdentitySubjectHashLookupPredicate(providerType, hashValue, plaintext)
-	}
-	// 既无 hash 也无明文的会话不匹配任何身份（fail-closed）。
-	return authidentity.ProviderSubjectHashEQ(service.HashAuthIdentitySubject(providerType, ""))
+	return service.NewAuthIdentitySubjectHashMatch(providerType, hashValue, plaintext)
 }
 
 // pendingSessionSubjectHashPrefix 返回会话 subject 的 keyed hash + 展示前缀，
 // 兼容只有明文的历史会话。
-func pendingSessionSubjectHashPrefix(session *dbent.PendingAuthSession) (string, string) {
+func pendingSessionSubjectHashPrefix(session *service.PendingAuthSession) (string, string) {
 	providerType, hashValue, plaintext := pendingSessionProviderSubject(session)
 	if hashValue == "" && plaintext != "" {
 		hashValue = service.HashAuthIdentitySubject(providerType, plaintext)
@@ -694,13 +688,14 @@ func pendingSessionSubjectHashPrefix(session *dbent.PendingAuthSession) (string,
 
 // applyPendingSessionIdentitySubject 给新建 identity 写 keyed hash + 前缀；
 // 过渡期在会话仍带明文时继续双写明文，保证旧实例混跑期间可回退查询。
-func applyPendingSessionIdentitySubject(create *dbent.AuthIdentityCreate, session *dbent.PendingAuthSession) *dbent.AuthIdentityCreate {
+func applyPendingSessionIdentitySubject(record *service.AuthIdentity, session *service.PendingAuthSession) {
 	providerType, _, plaintext := pendingSessionProviderSubject(session)
 	if plaintext != "" {
-		return service.ApplyAuthIdentitySubjectCreate(create, providerType, plaintext)
+		service.ApplyAuthIdentitySubject(record, providerType, plaintext)
+		return
 	}
 	hashValue, prefix := pendingSessionSubjectHashPrefix(session)
-	return service.ApplyAuthIdentitySubjectOnlyHash(create, hashValue, prefix)
+	service.ApplyAuthIdentitySubjectOnlyHash(record, hashValue, prefix)
 }
 
 // pendingSessionSubjectFields 给未落库的合成 pending 会话准备明文 + keyed hash
@@ -719,13 +714,16 @@ func pendingSessionSubjectFields(providerType, subject string) (*string, *string
 
 // applyPendingSessionIdentitySubjectUpdate 给已有 identity 改 subject 时同步
 // 刷新 keyed hash + 前缀；过渡期仍带明文时继续双写。
-func applyPendingSessionIdentitySubjectUpdate(update *dbent.AuthIdentityUpdateOne, session *dbent.PendingAuthSession) *dbent.AuthIdentityUpdateOne {
+func applyPendingSessionIdentitySubjectUpdate(patch *service.AuthIdentityUpdate, session *service.PendingAuthSession) {
 	providerType, _, plaintext := pendingSessionProviderSubject(session)
 	if plaintext != "" {
-		return service.ApplyAuthIdentitySubjectUpdate(update, providerType, plaintext)
+		service.ApplyAuthIdentitySubjectToUpdate(patch, providerType, plaintext)
+		return
 	}
 	hashValue, prefix := pendingSessionSubjectHashPrefix(session)
-	return update.SetProviderSubjectHash(hashValue).SetProviderSubjectPrefix(prefix)
+	patch.SetHashAndPrefixOnly = true
+	patch.ProviderSubjectHash = &hashValue
+	patch.ProviderSubjectPrefix = &prefix
 }
 
 func (h *AuthHandler) BindLinuxDoOAuthLogin(c *gin.Context) { h.bindPendingOAuthLogin(c, "linuxdo") }
@@ -747,7 +745,7 @@ func (h *AuthHandler) CreatePendingOAuthAccount(c *gin.Context) {
 	h.createPendingOAuthAccount(c, "")
 }
 
-func pendingOAuthSessionIsSameOriginSubsite(session *dbent.PendingAuthSession) bool {
+func pendingOAuthSessionIsSameOriginSubsite(session *service.PendingAuthSession) bool {
 	if session == nil || len(session.LocalFlowState) == 0 {
 		return false
 	}
@@ -773,7 +771,7 @@ func pendingOAuthSessionIsSameOriginSubsite(session *dbent.PendingAuthSession) b
 //     to prevent cross-host cookie replay downgrades.
 func (h *AuthHandler) pendingOAuthCaptchaContext(
 	c *gin.Context,
-	session *dbent.PendingAuthSession,
+	session *service.PendingAuthSession,
 	pendingCtx context.Context,
 ) context.Context {
 	if c == nil || c.Request == nil {
@@ -860,16 +858,14 @@ func (h *AuthHandler) upsertPendingOAuthAdoptionDecision(
 	c *gin.Context,
 	sessionID int64,
 	req oauthAdoptionDecisionRequest,
-) (*dbent.IdentityAdoptionDecision, error) {
+) (*service.IdentityAdoptionDecision, error) {
 	client := h.entClient()
 	if client == nil {
 		return nil, infraerrors.ServiceUnavailable("PENDING_AUTH_NOT_READY", "pending auth service is not ready")
 	}
 
-	existing, err := client.IdentityAdoptionDecision.Query().
-		Where(identityadoptiondecision.PendingAuthSessionIDEQ(sessionID)).
-		Only(c.Request.Context())
-	if err != nil && !dbent.IsNotFound(err) {
+	existing, err := service.GetIdentityAdoptionDecisionBySessionID(c.Request.Context(), client, sessionID)
+	if err != nil && !service.IsAuthIdentitySQLNotFound(err) {
 		return nil, infraerrors.InternalServer("PENDING_AUTH_ADOPTION_LOAD_FAILED", "failed to load oauth profile adoption decision").WithCause(err)
 	}
 	if existing != nil && !req.hasDecision() {
@@ -909,7 +905,7 @@ func (h *AuthHandler) ensurePendingOAuthAdoptionDecision(
 	c *gin.Context,
 	sessionID int64,
 	req oauthAdoptionDecisionRequest,
-) (*dbent.IdentityAdoptionDecision, error) {
+) (*service.IdentityAdoptionDecision, error) {
 	decision, err := h.upsertPendingOAuthAdoptionDecision(c, sessionID, req)
 	if err != nil {
 		return nil, err
@@ -934,12 +930,12 @@ func (h *AuthHandler) ensurePendingOAuthAdoptionDecision(
 func updatePendingOAuthSessionProgress(
 	ctx context.Context,
 	client *dbent.Client,
-	session *dbent.PendingAuthSession,
+	session *service.PendingAuthSession,
 	intent string,
 	resolvedEmail string,
 	targetUserID *int64,
 	completionResponse map[string]any,
-) (*dbent.PendingAuthSession, error) {
+) (*service.PendingAuthSession, error) {
 	if client == nil || session == nil {
 		return nil, infraerrors.BadRequest("PENDING_AUTH_SESSION_INVALID", "pending auth session is invalid")
 	}
@@ -947,19 +943,18 @@ func updatePendingOAuthSessionProgress(
 	localFlowState := clonePendingMap(session.LocalFlowState)
 	localFlowState[oauthCompletionResponseKey] = clonePendingMap(completionResponse)
 
-	update := client.PendingAuthSession.UpdateOneID(session.ID).
-		SetIntent(strings.TrimSpace(intent)).
-		SetResolvedEmail(strings.TrimSpace(resolvedEmail)).
-		SetLocalFlowState(localFlowState)
-	if targetUserID != nil && *targetUserID > 0 {
-		update = update.SetTargetUserID(*targetUserID)
-	} else {
-		update = update.ClearTargetUserID()
-	}
-	return update.Save(ctx)
+	return service.UpdatePendingAuthSessionProgress(
+		ctx,
+		client,
+		session.ID,
+		strings.TrimSpace(intent),
+		strings.TrimSpace(resolvedEmail),
+		targetUserID,
+		localFlowState,
+	)
 }
 
-func resolvePendingOAuthTargetUserID(ctx context.Context, client *dbent.Client, session *dbent.PendingAuthSession) (int64, error) {
+func resolvePendingOAuthTargetUserID(ctx context.Context, client *dbent.Client, session *service.PendingAuthSession) (int64, error) {
 	if session == nil {
 		return 0, infraerrors.BadRequest("PENDING_AUTH_SESSION_INVALID", "pending auth session is invalid")
 	}
@@ -981,30 +976,12 @@ func resolvePendingOAuthTargetUserID(ctx context.Context, client *dbent.Client, 
 	return userEntity.ID, nil
 }
 
-func userNormalizedEmailPredicate(email string) predicate.User {
-	normalized := strings.ToLower(strings.TrimSpace(email))
-	if normalized == "" {
-		return dbuser.EmailEQ(email)
-	}
-	return predicate.User(func(s *entsql.Selector) {
-		s.Where(entsql.P(func(b *entsql.Builder) {
-			b.WriteString("LOWER(TRIM(").
-				Ident(s.C(dbuser.FieldEmail)).
-				WriteString(")) = ").
-				Arg(normalized)
-		}))
-	})
-}
-
-func findUserByNormalizedEmail(ctx context.Context, client *dbent.Client, email string) (*dbent.User, error) {
+func findUserByNormalizedEmail(ctx context.Context, client *dbent.Client, email string) (*service.User, error) {
 	if client == nil {
 		return nil, infraerrors.ServiceUnavailable("PENDING_AUTH_NOT_READY", "pending auth service is not ready")
 	}
 
-	matches, err := client.User.Query().
-		Where(userNormalizedEmailPredicate(email)).
-		Order(dbent.Asc(dbuser.FieldID)).
-		All(ctx)
+	matches, err := service.FindUsersByNormalizedEmailSQL(ctx, client, email)
 	if err != nil {
 		return nil, err
 	}
@@ -1017,20 +994,20 @@ func findUserByNormalizedEmail(ctx context.Context, client *dbent.Client, email 
 	return matches[0], nil
 }
 
-func ensurePendingOAuthRegistrationIdentityAvailable(ctx context.Context, client *dbent.Client, session *dbent.PendingAuthSession) error {
+func ensurePendingOAuthRegistrationIdentityAvailable(ctx context.Context, client *dbent.Client, session *service.PendingAuthSession) error {
 	if client == nil || session == nil {
 		return infraerrors.BadRequest("PENDING_AUTH_SESSION_INVALID", "pending auth registration context is invalid")
 	}
 
-	identity, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.ProviderTypeEQ(strings.TrimSpace(session.ProviderType)),
-			authidentity.ProviderKeyEQ(strings.TrimSpace(session.ProviderKey)),
-			pendingSessionIdentityPredicate(session),
-		).
-		Only(ctx)
+	identity, err := service.GetAuthIdentityByProviderSubject(
+		ctx,
+		client,
+		strings.TrimSpace(session.ProviderType),
+		strings.TrimSpace(session.ProviderKey),
+		pendingSessionIdentityMatch(session),
+	)
 	if err != nil {
-		if dbent.IsNotFound(err) {
+		if service.IsAuthIdentitySQLNotFound(err) {
 			return nil
 		}
 		return err
@@ -1049,7 +1026,7 @@ func ensurePendingOAuthRegistrationIdentityAvailable(ctx context.Context, client
 	return nil
 }
 
-func oauthIdentityIssuer(session *dbent.PendingAuthSession) *string {
+func oauthIdentityIssuer(session *service.PendingAuthSession) *string {
 	if session == nil {
 		return nil
 	}
@@ -1072,20 +1049,20 @@ func oauthIdentityIssuer(session *dbent.PendingAuthSession) *string {
 	}
 }
 
-func ensurePendingOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, session *dbent.PendingAuthSession, userID int64) (*dbent.AuthIdentity, error) {
+func ensurePendingOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, session *service.PendingAuthSession, userID int64) (*service.AuthIdentity, error) {
 	if session != nil && strings.EqualFold(strings.TrimSpace(session.ProviderType), "wechat") {
 		return ensurePendingWeChatOAuthIdentityForUser(ctx, tx, session, userID)
 	}
 
 	client := tx.Client()
-	identity, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.ProviderTypeEQ(strings.TrimSpace(session.ProviderType)),
-			authidentity.ProviderKeyEQ(strings.TrimSpace(session.ProviderKey)),
-			pendingSessionIdentityPredicate(session),
-		).
-		Only(ctx)
-	if err != nil && !dbent.IsNotFound(err) {
+	identity, err := service.GetAuthIdentityByProviderSubject(
+		ctx,
+		client,
+		strings.TrimSpace(session.ProviderType),
+		strings.TrimSpace(session.ProviderKey),
+		pendingSessionIdentityMatch(session),
+	)
+	if err != nil && !service.IsAuthIdentitySQLNotFound(err) {
 		return nil, err
 	}
 	if identity != nil {
@@ -1097,26 +1074,29 @@ func ensurePendingOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, sessio
 			if activeOwner != nil {
 				return nil, infraerrors.Conflict("AUTH_IDENTITY_OWNERSHIP_CONFLICT", "auth identity already belongs to another user")
 			}
-			return client.AuthIdentity.UpdateOneID(identity.ID).
-				SetUserID(userID).
-				Save(ctx)
+			uidCopy := userID
+			return service.UpdateAuthIdentity(ctx, client, identity.ID, service.AuthIdentityUpdate{
+				UserID: &uidCopy,
+			})
 		}
 		return identity, nil
 	}
 
-	create := client.AuthIdentity.Create().
-		SetUserID(userID).
-		SetProviderType(strings.TrimSpace(session.ProviderType)).
-		SetProviderKey(strings.TrimSpace(session.ProviderKey)).
-		SetMetadata(cloneOAuthMetadata(session.UpstreamIdentityClaims))
-	create = applyPendingSessionIdentitySubject(create, session)
-	if issuer := oauthIdentityIssuer(session); issuer != nil {
-		create = create.SetIssuer(strings.TrimSpace(*issuer))
+	record := &service.AuthIdentity{
+		UserID:       userID,
+		ProviderType: strings.TrimSpace(session.ProviderType),
+		ProviderKey:  strings.TrimSpace(session.ProviderKey),
+		Metadata:     cloneOAuthMetadata(session.UpstreamIdentityClaims),
 	}
-	return create.Save(ctx)
+	applyPendingSessionIdentitySubject(record, session)
+	if issuer := oauthIdentityIssuer(session); issuer != nil {
+		trimmed := strings.TrimSpace(*issuer)
+		record.Issuer = &trimmed
+	}
+	return service.CreateAuthIdentity(ctx, client, record)
 }
 
-func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, session *dbent.PendingAuthSession, userID int64) (*dbent.AuthIdentity, error) {
+func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, session *service.PendingAuthSession, userID int64) (*service.AuthIdentity, error) {
 	client := tx.Client()
 	providerType := strings.TrimSpace(session.ProviderType)
 	providerKey := strings.TrimSpace(session.ProviderKey)
@@ -1145,13 +1125,13 @@ func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, 
 	}
 	metadata := cloneOAuthMetadata(session.UpstreamIdentityClaims)
 
-	identityRecords, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.ProviderTypeEQ(providerType),
-			authidentity.ProviderKeyIn(providerKeys...),
-			pendingSessionIdentityPredicate(session),
-		).
-		All(ctx)
+	identityRecords, err := service.ListAuthIdentitiesByProviderKeysAndSubject(
+		ctx,
+		client,
+		providerType,
+		providerKeys,
+		pendingSessionIdentityMatch(session),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -1162,15 +1142,15 @@ func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, 
 
 	// 历史数据里可能有「provider_subject 存的是 openid、unionid 在 metadata」的
 	// 老行：用 channel_subject 的 identity 域 hash 再查一次（不接受明文）。
-	var legacyOpenIDIdentity *dbent.AuthIdentity
+	var legacyOpenIDIdentity *service.AuthIdentity
 	if channelSubjectIdentityHash != "" && channelSubjectIdentityHash != providerSubjectHash {
-		legacyOpenIDRecords, err := client.AuthIdentity.Query().
-			Where(
-				authidentity.ProviderTypeEQ(providerType),
-				authidentity.ProviderKeyIn(providerKeys...),
-				service.AuthIdentitySubjectHashLookupPredicate(providerType, channelSubjectIdentityHash, legacyChannelSubject),
-			).
-			All(ctx)
+		legacyOpenIDRecords, err := service.ListAuthIdentitiesByProviderKeysAndSubject(
+			ctx,
+			client,
+			providerType,
+			providerKeys,
+			service.NewAuthIdentitySubjectHashMatch(providerType, channelSubjectIdentityHash, legacyChannelSubject),
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -1182,44 +1162,55 @@ func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, 
 
 	switch {
 	case identity != nil:
-		update := client.AuthIdentity.UpdateOneID(identity.ID).
-			SetMetadata(mergeOAuthMetadata(identity.Metadata, metadata))
+		patch := service.AuthIdentityUpdate{
+			SetMetadata: true,
+			Metadata:    mergeOAuthMetadata(identity.Metadata, metadata),
+		}
 		if identity.UserID != userID {
-			update = update.SetUserID(userID)
+			uidCopy := userID
+			patch.UserID = &uidCopy
 		}
 		if !strings.EqualFold(strings.TrimSpace(identity.ProviderKey), providerKey) && !hasCanonicalKey {
-			update = update.SetProviderKey(providerKey)
+			keyCopy := providerKey
+			patch.ProviderKey = &keyCopy
 		}
 		if issuer := oauthIdentityIssuer(session); issuer != nil {
-			update = update.SetIssuer(strings.TrimSpace(*issuer))
+			trimmed := strings.TrimSpace(*issuer)
+			patch.Issuer = &trimmed
 		}
-		identity, err = update.Save(ctx)
+		identity, err = service.UpdateAuthIdentity(ctx, client, identity.ID, patch)
 		if err != nil {
 			return nil, err
 		}
 	case legacyOpenIDIdentity != nil:
-		update := client.AuthIdentity.UpdateOneID(legacyOpenIDIdentity.ID).
-			SetProviderKey(providerKey)
-		update = applyPendingSessionIdentitySubjectUpdate(update, session)
-		update = update.SetMetadata(mergeOAuthMetadata(legacyOpenIDIdentity.Metadata, metadata))
-		if issuer := oauthIdentityIssuer(session); issuer != nil {
-			update = update.SetIssuer(strings.TrimSpace(*issuer))
+		keyCopy := providerKey
+		patch := service.AuthIdentityUpdate{
+			ProviderKey: &keyCopy,
+			SetMetadata: true,
+			Metadata:    mergeOAuthMetadata(legacyOpenIDIdentity.Metadata, metadata),
 		}
-		identity, err = update.Save(ctx)
+		applyPendingSessionIdentitySubjectUpdate(&patch, session)
+		if issuer := oauthIdentityIssuer(session); issuer != nil {
+			trimmed := strings.TrimSpace(*issuer)
+			patch.Issuer = &trimmed
+		}
+		identity, err = service.UpdateAuthIdentity(ctx, client, legacyOpenIDIdentity.ID, patch)
 		if err != nil {
 			return nil, err
 		}
 	default:
-		create := client.AuthIdentity.Create().
-			SetUserID(userID).
-			SetProviderType(providerType).
-			SetProviderKey(providerKey).
-			SetMetadata(metadata)
-		create = applyPendingSessionIdentitySubject(create, session)
-		if issuer := oauthIdentityIssuer(session); issuer != nil {
-			create = create.SetIssuer(strings.TrimSpace(*issuer))
+		record := &service.AuthIdentity{
+			UserID:       userID,
+			ProviderType: providerType,
+			ProviderKey:  providerKey,
+			Metadata:     metadata,
 		}
-		identity, err = create.Save(ctx)
+		applyPendingSessionIdentitySubject(record, session)
+		if issuer := oauthIdentityIssuer(session); issuer != nil {
+			trimmed := strings.TrimSpace(*issuer)
+			record.Issuer = &trimmed
+		}
+		identity, err = service.CreateAuthIdentity(ctx, client, record)
 		if err != nil {
 			return nil, err
 		}
@@ -1229,16 +1220,15 @@ func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, 
 		return identity, nil
 	}
 
-	channelRecords, err := client.AuthIdentityChannel.Query().
-		Where(
-			authidentitychannel.ProviderTypeEQ(providerType),
-			authidentitychannel.ProviderKeyIn(providerKeys...),
-			authidentitychannel.ChannelEQ(channel),
-			authidentitychannel.ChannelAppIDEQ(channelAppID),
-			service.AuthChannelSubjectHashLookupPredicate(providerType, channelSubjectHash, legacyChannelSubject),
-		).
-		WithIdentity().
-		All(ctx)
+	channelRecords, err := service.ListAuthIdentityChannelsWithIdentity(
+		ctx,
+		client,
+		providerType,
+		providerKeys,
+		channel,
+		channelAppID,
+		service.NewAuthChannelSubjectHashMatch(providerType, channelSubjectHash, legacyChannelSubject),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -1249,40 +1239,45 @@ func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, 
 
 	channelMetadata := mergeOAuthMetadata(channelRecordMetadata(channelRecord), metadata)
 	if channelRecord == nil {
-		channelCreate := client.AuthIdentityChannel.Create().
-			SetIdentityID(identity.ID).
-			SetProviderType(providerType).
-			SetProviderKey(providerKey).
-			SetChannel(channel).
-			SetChannelAppID(channelAppID).
-			SetMetadata(channelMetadata)
-		if legacyChannelSubject != "" {
-			channelCreate = service.ApplyAuthChannelSubjectCreate(channelCreate, providerType, legacyChannelSubject)
-		} else {
-			channelCreate = service.ApplyAuthChannelSubjectOnlyHash(channelCreate, channelSubjectHash, channelSubjectPrefix)
+		channelRec := &service.AuthIdentityChannel{
+			IdentityID:   identity.ID,
+			ProviderType: providerType,
+			ProviderKey:  providerKey,
+			Channel:      channel,
+			ChannelAppID: channelAppID,
+			Metadata:     channelMetadata,
 		}
-		if _, err := channelCreate.Save(ctx); err != nil {
+		if legacyChannelSubject != "" {
+			service.ApplyAuthChannelSubject(channelRec, providerType, legacyChannelSubject)
+		} else {
+			service.ApplyAuthChannelSubjectOnlyHash(channelRec, channelSubjectHash, channelSubjectPrefix)
+		}
+		if _, err := service.CreateAuthIdentityChannel(ctx, client, channelRec); err != nil {
 			return nil, err
 		}
 		return identity, nil
 	}
 
-	updateChannel := client.AuthIdentityChannel.UpdateOneID(channelRecord.ID).
-		SetIdentityID(identity.ID).
-		SetMetadata(channelMetadata)
-	if !strings.EqualFold(strings.TrimSpace(channelRecord.ProviderKey), providerKey) && !hasCanonicalChannelKey {
-		updateChannel = updateChannel.SetProviderKey(providerKey)
+	identIDCopy := identity.ID
+	patch := service.AuthIdentityChannelUpdate{
+		IdentityID:  &identIDCopy,
+		SetMetadata: true,
+		Metadata:    channelMetadata,
 	}
-	_, err = updateChannel.Save(ctx)
+	if !strings.EqualFold(strings.TrimSpace(channelRecord.ProviderKey), providerKey) && !hasCanonicalChannelKey {
+		keyCopy := providerKey
+		patch.ProviderKey = &keyCopy
+	}
+	_, err = service.UpdateAuthIdentityChannel(ctx, client, channelRecord.ID, patch)
 	if err != nil {
 		return nil, err
 	}
 	return identity, nil
 }
 
-func chooseWeChatIdentityForUser(ctx context.Context, client *dbent.Client, records []*dbent.AuthIdentity, userID int64, preferredProviderKey string) (*dbent.AuthIdentity, bool, error) {
-	var preferred *dbent.AuthIdentity
-	var fallback *dbent.AuthIdentity
+func chooseWeChatIdentityForUser(ctx context.Context, client *dbent.Client, records []*service.AuthIdentity, userID int64, preferredProviderKey string) (*service.AuthIdentity, bool, error) {
+	var preferred *service.AuthIdentity
+	var fallback *service.AuthIdentity
 	hasCanonicalKey := false
 	for _, record := range records {
 		if record == nil {
@@ -1314,16 +1309,16 @@ func chooseWeChatIdentityForUser(ctx context.Context, client *dbent.Client, reco
 	return fallback, hasCanonicalKey, nil
 }
 
-func chooseWeChatChannelForUser(ctx context.Context, client *dbent.Client, records []*dbent.AuthIdentityChannel, userID int64, preferredProviderKey string) (*dbent.AuthIdentityChannel, bool, error) {
-	var preferred *dbent.AuthIdentityChannel
-	var fallback *dbent.AuthIdentityChannel
+func chooseWeChatChannelForUser(ctx context.Context, client *dbent.Client, records []*service.AuthIdentityChannel, userID int64, preferredProviderKey string) (*service.AuthIdentityChannel, bool, error) {
+	var preferred *service.AuthIdentityChannel
+	var fallback *service.AuthIdentityChannel
 	hasCanonicalKey := false
 	for _, record := range records {
 		if record == nil {
 			continue
 		}
-		if record.Edges.Identity != nil && record.Edges.Identity.UserID != userID {
-			activeOwner, err := findActiveUserByID(ctx, client, record.Edges.Identity.UserID)
+		if record.Identity != nil && record.Identity.UserID != userID {
+			activeOwner, err := findActiveUserByID(ctx, client, record.Identity.UserID)
 			if err != nil {
 				return nil, false, err
 			}
@@ -1348,13 +1343,13 @@ func chooseWeChatChannelForUser(ctx context.Context, client *dbent.Client, recor
 	return fallback, hasCanonicalKey, nil
 }
 
-func findActiveUserByID(ctx context.Context, client *dbent.Client, userID int64) (*dbent.User, error) {
+func findActiveUserByID(ctx context.Context, client *dbent.Client, userID int64) (*service.User, error) {
 	if client == nil || userID <= 0 {
 		return nil, nil
 	}
-	userEntity, err := client.User.Get(ctx, userID)
+	userEntity, err := service.GetUserByIDSQL(ctx, client, userID)
 	if err != nil {
-		if dbent.IsNotFound(err) {
+		if service.IsUserSQLNotFound(err) {
 			return nil, nil
 		}
 		return nil, infraerrors.InternalServer("AUTH_IDENTITY_USER_LOOKUP_FAILED", "failed to load auth identity user").WithCause(err)
@@ -1365,14 +1360,14 @@ func findActiveUserByID(ctx context.Context, client *dbent.Client, userID int64)
 	return userEntity, nil
 }
 
-func channelRecordMetadata(channel *dbent.AuthIdentityChannel) map[string]any {
+func channelRecordMetadata(channel *service.AuthIdentityChannel) map[string]any {
 	if channel == nil {
 		return map[string]any{}
 	}
 	return cloneOAuthMetadata(channel.Metadata)
 }
 
-func shouldBindPendingOAuthIdentity(session *dbent.PendingAuthSession, decision *dbent.IdentityAdoptionDecision) bool {
+func shouldBindPendingOAuthIdentity(session *service.PendingAuthSession, decision *service.IdentityAdoptionDecision) bool {
 	if session == nil || decision == nil {
 		return false
 	}
@@ -1395,8 +1390,8 @@ func applyPendingOAuthBinding(
 	client *dbent.Client,
 	authService *service.AuthService,
 	userService *service.UserService,
-	session *dbent.PendingAuthSession,
-	decision *dbent.IdentityAdoptionDecision,
+	session *service.PendingAuthSession,
+	decision *service.IdentityAdoptionDecision,
 	overrideUserID *int64,
 	forceBind bool,
 	applyFirstBindDefaults bool,
@@ -1430,8 +1425,8 @@ func applyPendingOAuthBindingTx(
 	tx *dbent.Tx,
 	authService *service.AuthService,
 	userService *service.UserService,
-	session *dbent.PendingAuthSession,
-	decision *dbent.IdentityAdoptionDecision,
+	session *service.PendingAuthSession,
+	decision *service.IdentityAdoptionDecision,
 	overrideUserID *int64,
 	forceBind bool,
 	applyFirstBindDefaults bool,
@@ -1443,11 +1438,12 @@ func applyPendingOAuthBindingTx(
 		return nil
 	}
 
+	txClient := tx.Client()
 	targetUserID := int64(0)
 	if overrideUserID != nil && *overrideUserID > 0 {
 		targetUserID = *overrideUserID
 	} else {
-		resolvedUserID, err := resolvePendingOAuthTargetUserID(ctx, tx.Client(), session)
+		resolvedUserID, err := resolvePendingOAuthTargetUserID(ctx, txClient, session)
 		if err != nil {
 			return err
 		}
@@ -1472,9 +1468,7 @@ func applyPendingOAuthBindingTx(
 	}
 
 	if decision != nil && decision.AdoptDisplayName && adoptedDisplayName != "" {
-		if err := tx.Client().User.UpdateOneID(targetUserID).
-			SetUsername(adoptedDisplayName).
-			Exec(ctx); err != nil {
+		if err := service.UpdateUserUsernameSQL(ctx, txClient, targetUserID, adoptedDisplayName); err != nil {
 			return err
 		}
 	}
@@ -1495,27 +1489,23 @@ func applyPendingOAuthBindingTx(
 		metadata["avatar_url"] = adoptedAvatarURL
 	}
 
-	updateIdentity := tx.Client().AuthIdentity.UpdateOneID(identity.ID).SetMetadata(service.SanitizeAuthIdentityMetadata(metadata))
-	if issuer := oauthIdentityIssuer(session); issuer != nil {
-		updateIdentity = updateIdentity.SetIssuer(strings.TrimSpace(*issuer))
+	patch := service.AuthIdentityUpdate{
+		SetMetadata: true,
+		Metadata:    service.SanitizeAuthIdentityMetadata(metadata),
 	}
-	if _, err := updateIdentity.Save(ctx); err != nil {
+	if issuer := oauthIdentityIssuer(session); issuer != nil {
+		trimmed := strings.TrimSpace(*issuer)
+		patch.Issuer = &trimmed
+	}
+	if _, err := service.UpdateAuthIdentity(ctx, txClient, identity.ID, patch); err != nil {
 		return err
 	}
 
 	if decision != nil && (decision.IdentityID == nil || *decision.IdentityID != identity.ID) {
-		if _, err := tx.Client().IdentityAdoptionDecision.Update().
-			Where(
-				identityadoptiondecision.IdentityIDEQ(identity.ID),
-				identityadoptiondecision.IDNEQ(decision.ID),
-			).
-			ClearIdentityID().
-			Save(ctx); err != nil {
+		if _, err := service.ClearIdentityAdoptionDecisionIdentityIDExceptID(ctx, txClient, identity.ID, decision.ID); err != nil {
 			return err
 		}
-		if _, err := tx.Client().IdentityAdoptionDecision.UpdateOneID(decision.ID).
-			SetIdentityID(identity.ID).
-			Save(ctx); err != nil {
+		if _, err := service.SetIdentityAdoptionDecisionIdentityID(ctx, txClient, decision.ID, identity.ID); err != nil {
 			return err
 		}
 	}
@@ -1538,15 +1528,16 @@ func applyPendingOAuthBindingTx(
 func consumePendingOAuthBrowserSessionTx(
 	ctx context.Context,
 	tx *dbent.Tx,
-	session *dbent.PendingAuthSession,
+	session *service.PendingAuthSession,
 ) error {
 	if tx == nil || session == nil {
 		return service.ErrPendingAuthSessionNotFound
 	}
 
-	storedSession, err := tx.Client().PendingAuthSession.Get(ctx, session.ID)
+	txClient := tx.Client()
+	storedSession, err := service.GetPendingAuthSessionByID(ctx, txClient, session.ID)
 	if err != nil {
-		if dbent.IsNotFound(err) {
+		if service.IsAuthIdentitySQLNotFound(err) {
 			return service.ErrPendingAuthSessionNotFound
 		}
 		return err
@@ -1565,16 +1556,7 @@ func consumePendingOAuthBrowserSessionTx(
 	}
 
 	sanitizedFlowState := sanitizePendingOAuthLocalFlowStateOnConsume(storedSession.LocalFlowState)
-	affected, err := tx.Client().PendingAuthSession.Update().
-		Where(
-			pendingauthsession.IDEQ(storedSession.ID),
-			pendingauthsession.ConsumedAtIsNil(),
-		).
-		SetConsumedAt(now).
-		SetLocalFlowState(sanitizedFlowState).
-		SetCompletionCodeHash("").
-		ClearCompletionCodeExpiresAt().
-		Save(ctx)
+	affected, err := service.ConsumePendingAuthSessionIfUnconsumed(ctx, txClient, storedSession.ID, now, sanitizedFlowState)
 	if err != nil {
 		return err
 	}
@@ -1607,8 +1589,8 @@ func applyPendingOAuthBindingAndConsumeSession(
 	client *dbent.Client,
 	authService *service.AuthService,
 	userService *service.UserService,
-	session *dbent.PendingAuthSession,
-	decision *dbent.IdentityAdoptionDecision,
+	session *service.PendingAuthSession,
+	decision *service.IdentityAdoptionDecision,
 	userID int64,
 	forceBind bool,
 	applyFirstBindDefaults bool,
@@ -1643,15 +1625,15 @@ func applyPendingOAuthAdoptionAndConsumeSession(
 	client *dbent.Client,
 	authService *service.AuthService,
 	userService *service.UserService,
-	session *dbent.PendingAuthSession,
-	decision *dbent.IdentityAdoptionDecision,
+	session *service.PendingAuthSession,
+	decision *service.IdentityAdoptionDecision,
 	userID int64,
 ) error {
 	applyFirstBindDefaults := session != nil && strings.EqualFold(strings.TrimSpace(session.Intent), oauthIntentBindCurrentUser)
 	return applyPendingOAuthBindingAndConsumeSession(ctx, client, authService, userService, session, decision, userID, false, applyFirstBindDefaults)
 }
 
-func (h *AuthHandler) requiresCrossOriginSubsiteHandoff(ctx context.Context, session *dbent.PendingAuthSession) bool {
+func (h *AuthHandler) requiresCrossOriginSubsiteHandoff(ctx context.Context, session *service.PendingAuthSession) bool {
 	if h == nil || session == nil {
 		return false
 	}
@@ -1668,16 +1650,17 @@ func (h *AuthHandler) requiresCrossOriginSubsiteHandoff(ctx context.Context, ses
 func markPendingOAuthSubsiteHandoffReadyTx(
 	ctx context.Context,
 	tx *dbent.Tx,
-	session *dbent.PendingAuthSession,
+	session *service.PendingAuthSession,
 	userID int64,
 	provider string,
 ) error {
 	if tx == nil || session == nil || userID <= 0 {
 		return service.ErrPendingAuthSessionNotFound
 	}
-	storedSession, err := tx.Client().PendingAuthSession.Get(ctx, session.ID)
+	txClient := tx.Client()
+	storedSession, err := service.GetPendingAuthSessionByID(ctx, txClient, session.ID)
 	if err != nil {
-		if dbent.IsNotFound(err) {
+		if service.IsAuthIdentitySQLNotFound(err) {
 			return service.ErrPendingAuthSessionNotFound
 		}
 		return err
@@ -1706,13 +1689,7 @@ func markPendingOAuthSubsiteHandoffReadyTx(
 		nextState[oauthSubsiteHandoffReadyProviderStateKey] = trimmedProvider
 	}
 
-	affected, err := tx.Client().PendingAuthSession.Update().
-		Where(
-			pendingauthsession.IDEQ(storedSession.ID),
-			pendingauthsession.ConsumedAtIsNil(),
-		).
-		SetLocalFlowState(nextState).
-		Save(ctx)
+	affected, err := service.UpdatePendingAuthSessionLocalFlowStateIfUnconsumed(ctx, txClient, storedSession.ID, nextState)
 	if err != nil {
 		return err
 	}
@@ -1728,8 +1705,8 @@ func applyPendingOAuthBindingForSubsiteHandoff(
 	client *dbent.Client,
 	authService *service.AuthService,
 	userService *service.UserService,
-	session *dbent.PendingAuthSession,
-	decision *dbent.IdentityAdoptionDecision,
+	session *service.PendingAuthSession,
+	decision *service.IdentityAdoptionDecision,
 	userID int64,
 	provider string,
 	forceBind bool,
@@ -1763,8 +1740,8 @@ func applyPendingOAuthAdoptionForSubsiteHandoff(
 	client *dbent.Client,
 	authService *service.AuthService,
 	userService *service.UserService,
-	session *dbent.PendingAuthSession,
-	decision *dbent.IdentityAdoptionDecision,
+	session *service.PendingAuthSession,
+	decision *service.IdentityAdoptionDecision,
 	userID int64,
 	provider string,
 ) error {
@@ -1774,7 +1751,7 @@ func applyPendingOAuthAdoptionForSubsiteHandoff(
 
 func (h *AuthHandler) finishSubsiteHandoffAndConsume(
 	c *gin.Context,
-	session *dbent.PendingAuthSession,
+	session *service.PendingAuthSession,
 	user *service.User,
 	provider string,
 	tokenPair *service.TokenPair,
@@ -1845,7 +1822,7 @@ func (h *AuthHandler) finishSubsiteHandoffAndConsume(
 
 func (h *AuthHandler) tryResumeCommittedSubsiteHandoff(
 	c *gin.Context,
-	session *dbent.PendingAuthSession,
+	session *service.PendingAuthSession,
 	expectedProvider string,
 	clearCookies func(),
 ) bool {
@@ -1955,8 +1932,8 @@ func applyPendingOAuthAdoption(
 	client *dbent.Client,
 	authService *service.AuthService,
 	userService *service.UserService,
-	session *dbent.PendingAuthSession,
-	decision *dbent.IdentityAdoptionDecision,
+	session *service.PendingAuthSession,
+	decision *service.IdentityAdoptionDecision,
 	overrideUserID *int64,
 ) error {
 	return applyPendingOAuthBinding(
@@ -1998,7 +1975,7 @@ func applySuggestedProfileToCompletionResponse(payload map[string]any, upstream 
 func pendingOAuthIdentityExistsForUser(
 	ctx context.Context,
 	client *dbent.Client,
-	session *dbent.PendingAuthSession,
+	session *service.PendingAuthSession,
 	userID int64,
 ) (bool, error) {
 	if client == nil || session == nil || userID <= 0 {
@@ -2015,28 +1992,87 @@ func pendingOAuthIdentityExistsForUser(
 		return false, nil
 	}
 
-	query := client.AuthIdentity.Query().
-		Where(
-			authidentity.ProviderTypeEQ(providerType),
-			service.AuthIdentitySubjectHashLookupPredicate(providerType, providerSubjectHash, providerSubjectPlaintext),
-			authidentity.UserIDEQ(userID),
-		)
+	var providerKeys []string
 	if strings.EqualFold(providerType, "wechat") {
-		query = query.Where(authidentity.ProviderKeyIn(wechatCompatibleProviderKeys(providerKey)...))
+		providerKeys = wechatCompatibleProviderKeys(providerKey)
 	} else if providerKey != "" {
-		query = query.Where(authidentity.ProviderKeyEQ(providerKey))
+		providerKeys = []string{providerKey}
 	}
 
-	count, err := query.Count(ctx)
+	count, err := service.CountAuthIdentitiesForUser(
+		ctx,
+		client,
+		userID,
+		providerType,
+		providerKeys,
+		service.NewAuthIdentitySubjectHashMatch(providerType, providerSubjectHash, providerSubjectPlaintext),
+	)
 	if err != nil {
 		return false, infraerrors.InternalServer("AUTH_IDENTITY_LOOKUP_FAILED", "failed to inspect auth identity ownership").WithCause(err)
 	}
-	return count > 0, nil
+	if count > 0 {
+		return true, nil
+	}
+	if strings.EqualFold(providerType, "wechat") {
+		legacyChannelSubject := strings.TrimSpace(pendingSessionStringValue(session.UpstreamIdentityClaims, "channel_subject"))
+		if legacyChannelSubject == "" {
+			if sealed := pendingSessionStringValue(session.UpstreamIdentityClaims, "channel_subject_sealed"); sealed != "" {
+				legacyChannelSubject = service.PendingAuthSubjectPlaintext(sealed)
+			}
+		}
+		channelSubjectIdentityHash := strings.TrimSpace(pendingSessionStringValue(session.UpstreamIdentityClaims, "channel_subject_identity_hash"))
+		if channelSubjectIdentityHash == "" && legacyChannelSubject != "" {
+			channelSubjectIdentityHash = service.HashAuthIdentitySubject(providerType, legacyChannelSubject)
+		}
+		if channelSubjectIdentityHash != "" && channelSubjectIdentityHash != providerSubjectHash {
+			legacyCount, legacyErr := service.CountAuthIdentitiesForUser(
+				ctx,
+				client,
+				userID,
+				providerType,
+				providerKeys,
+				service.NewAuthIdentitySubjectHashMatch(providerType, channelSubjectIdentityHash, legacyChannelSubject),
+			)
+			if legacyErr != nil {
+				return false, infraerrors.InternalServer("AUTH_IDENTITY_LOOKUP_FAILED", "failed to inspect auth identity ownership").WithCause(legacyErr)
+			}
+			if legacyCount > 0 {
+				return true, nil
+			}
+		}
+
+		channel := strings.TrimSpace(pendingSessionStringValue(session.UpstreamIdentityClaims, "channel"))
+		channelAppID := strings.TrimSpace(pendingSessionStringValue(session.UpstreamIdentityClaims, "channel_app_id"))
+		channelSubjectHash := strings.TrimSpace(pendingSessionStringValue(session.UpstreamIdentityClaims, "channel_subject_hash"))
+		if channelSubjectHash == "" && legacyChannelSubject != "" {
+			channelSubjectHash = service.HashAuthChannelSubject(providerType, legacyChannelSubject)
+		}
+		if channel != "" && channelAppID != "" && (channelSubjectHash != "" || legacyChannelSubject != "") {
+			channelRecords, chErr := service.ListAuthIdentityChannelsWithIdentity(
+				ctx,
+				client,
+				providerType,
+				providerKeys,
+				channel,
+				channelAppID,
+				service.NewAuthChannelSubjectHashMatch(providerType, channelSubjectHash, legacyChannelSubject),
+			)
+			if chErr != nil {
+				return false, infraerrors.InternalServer("AUTH_IDENTITY_CHANNEL_LOOKUP_FAILED", "failed to inspect auth identity channel ownership").WithCause(chErr)
+			}
+			for _, rec := range channelRecords {
+				if rec != nil && rec.Identity != nil && rec.Identity.UserID == userID {
+					return true, nil
+				}
+			}
+		}
+	}
+	return false, nil
 }
 
 func (h *AuthHandler) shouldSkipPendingOAuthAdoptionPrompt(
 	ctx context.Context,
-	session *dbent.PendingAuthSession,
+	session *service.PendingAuthSession,
 	payload map[string]any,
 ) (bool, error) {
 	if session == nil || len(payload) == 0 {
@@ -2053,7 +2089,7 @@ func (h *AuthHandler) shouldSkipPendingOAuthAdoptionPrompt(
 	return pendingOAuthIdentityExistsForUser(ctx, h.entClient(), session, *session.TargetUserID)
 }
 
-func readPendingOAuthBrowserSession(c *gin.Context, h *AuthHandler) (*service.AuthPendingIdentityService, *dbent.PendingAuthSession, func(), error) {
+func readPendingOAuthBrowserSession(c *gin.Context, h *AuthHandler) (*service.AuthPendingIdentityService, *service.PendingAuthSession, func(), error) {
 	secureCookie := h.isRequestHTTPS(c)
 	clearCookies := func() {
 		clearOAuthPendingSessionCookie(c, secureCookie)
@@ -2135,7 +2171,7 @@ func clearOAuthLogoutCookies(c *gin.Context, secureCookie bool) {
 		linuxDoOAuthBindUserCookieName,
 	} {
 		if hasCookie(name) {
-			clearCookie(c, name, secureCookie)
+			clearOAuthScopedCookie(c, linuxDoOAuthCookiePath, name, secureCookie)
 		}
 	}
 
@@ -2148,7 +2184,7 @@ func clearOAuthLogoutCookies(c *gin.Context, secureCookie bool) {
 		oidcOAuthBindUserCookieName,
 	} {
 		if hasCookie(name) {
-			oidcClearCookie(c, name, secureCookie)
+			clearOAuthScopedCookie(c, oidcOAuthCookiePath, name, secureCookie)
 		}
 	}
 
@@ -2160,7 +2196,7 @@ func clearOAuthLogoutCookies(c *gin.Context, secureCookie bool) {
 		wechatOAuthBindUserCookieName,
 	} {
 		if hasCookie(name) {
-			wechatClearCookie(c, name, secureCookie)
+			clearOAuthScopedCookie(c, wechatOAuthCookiePath, name, secureCookie)
 		}
 	}
 
@@ -2171,12 +2207,12 @@ func clearOAuthLogoutCookies(c *gin.Context, secureCookie bool) {
 		wechatPaymentOAuthScope,
 	} {
 		if hasCookie(name) {
-			wechatPaymentClearCookie(c, name, secureCookie)
+			clearOAuthScopedCookie(c, wechatPaymentOAuthCookiePath, name, secureCookie)
 		}
 	}
 }
 
-func buildPendingOAuthSessionStatusPayload(session *dbent.PendingAuthSession) gin.H {
+func buildPendingOAuthSessionStatusPayload(session *service.PendingAuthSession) gin.H {
 	completionResponse := normalizePendingOAuthCompletionResponse(mergePendingCompletionResponse(session, nil))
 	payload := gin.H{
 		"auth_result": "pending_session",
@@ -2215,7 +2251,7 @@ func normalizePendingOAuthCompletionResponse(payload map[string]any) map[string]
 	return normalized
 }
 
-func pendingOAuthChoiceCompletionResponse(session *dbent.PendingAuthSession, email string) map[string]any {
+func pendingOAuthChoiceCompletionResponse(session *service.PendingAuthSession, email string) map[string]any {
 	response := mergePendingCompletionResponse(session, map[string]any{
 		"step":                      oauthPendingChoiceStep,
 		"adoption_required":         true,
@@ -2233,10 +2269,10 @@ func pendingOAuthChoiceCompletionResponse(session *dbent.PendingAuthSession, ema
 func (h *AuthHandler) transitionPendingOAuthAccountToChoiceState(
 	c *gin.Context,
 	client *dbent.Client,
-	session *dbent.PendingAuthSession,
-	targetUser *dbent.User,
+	session *service.PendingAuthSession,
+	targetUser *service.User,
 	email string,
-) (*dbent.PendingAuthSession, error) {
+) (*service.PendingAuthSession, error) {
 	completionResponse := pendingOAuthChoiceCompletionResponse(session, email)
 	var targetUserID *int64
 	if targetUser != nil && targetUser.ID > 0 {
@@ -2284,11 +2320,19 @@ func pendingSessionInt64Value(values map[string]any, key string) (int64, bool) {
 	return 0, false
 }
 
-func pendingOAuthRequiresBindAfter2FA(session *dbent.PendingAuthSession) bool {
+func pendingOAuthRequiresBindAfter2FA(session *service.PendingAuthSession) bool {
 	if session == nil || len(session.LocalFlowState) == 0 {
 		return false
 	}
 	v, ok := session.LocalFlowState[oauthPendingBindAfter2FAStateKey].(bool)
+	return ok && v
+}
+
+func pendingOAuthRequiresPostLoginSyncAfter2FA(session *service.PendingAuthSession) bool {
+	if session == nil || len(session.LocalFlowState) == 0 {
+		return false
+	}
+	v, ok := session.LocalFlowState[oauthPendingPostLoginSyncAfter2FAStateKey].(bool)
 	return ok && v
 }
 
@@ -2678,6 +2722,9 @@ func (h *AuthHandler) createPendingOAuthAccount(c *gin.Context, provider string)
 		response.ErrorFrom(c, infraerrors.InternalServer("PENDING_AUTH_BIND_APPLY_FAILED", "failed to bind pending oauth identity").WithCause(err))
 		return
 	}
+	if h.subsiteService != nil && user != nil && user.ID > 0 {
+		h.subsiteService.InvalidateUserSubsiteCache(user.ID)
+	}
 
 	h.authService.ApplyOAuthSignupPromoCode(c.Request.Context(), user.ID, pendingOAuthPromoCode(session))
 	// createPendingOAuthAccount = 注册新账户，需要把钉钉昵称同步到 users.username 作为初始值
@@ -2797,7 +2844,7 @@ func (h *AuthHandler) ExchangePendingOAuthCompletion(c *gin.Context) {
 		}
 		if len(factors) > 0 {
 			var pendingBind *service.PendingOAuthBindLoginSession
-			if pendingOAuthRequiresBindAfter2FA(session) {
+			if pendingOAuthRequiresBindAfter2FA(session) || pendingOAuthRequiresPostLoginSyncAfter2FA(session) {
 				pendingBind = &service.PendingOAuthBindLoginSession{
 					PendingSessionToken: session.SessionToken,
 					BrowserSessionKey:   session.BrowserSessionKey,
@@ -3107,6 +3154,7 @@ func (h *AuthHandler) ExchangePendingOAuthCompletion(c *gin.Context) {
 		}
 		h.authService.RecordSuccessfulLogin(c.Request.Context(), loginUser.ID)
 		markAuthAuditSuccess(c, loginUser.ID, loginUser.Email)
+		h.maybeSyncDingTalkAfterLogin(pendingCtx, session, loginUser.ID)
 	} else {
 		markAuthAuditPending(c, "binding_applied")
 	}

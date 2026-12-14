@@ -1,8 +1,4 @@
 export default {
-  tabs: {
-    rechargeOrders: 'Recharge Orders',
-    myInvoices: 'My Invoices',
-  },
   ordersSelectionHint: 'Select one or more eligible completed CNY orders or balance redeem code top-ups to combine into a single invoice',
   selectAllOrders: 'Select all eligible items on this page',
   selectOrderAria: 'Select order #{id}',
@@ -22,7 +18,6 @@ export default {
   actions: {
     details: 'Details',
     applySingle: 'Invoice',
-    viewInvoice: 'View Invoice',
     sync: 'Sync Status',
     downloadPdf: 'Download PDF',
     downloadOriginal: 'Original File',
@@ -146,7 +141,7 @@ export default {
   },
   errors: {
     INVOICE_DISABLED: 'Invoice feature is currently disabled',
-    INVOICE_NOT_CONFIGURED: 'Upstream invoice service is not configured',
+    INVOICE_NOT_CONFIGURED: 'Invoicing is not available yet. Please contact support.',
     ORDER_ALREADY_INVOICED: 'One or more selected orders are already linked to an active invoice request',
     ORDER_HAS_ACTIVE_INVOICE: 'This order is linked to an active invoice request; cancel or reject the invoice before refunding',
     INVOICE_IDEMPOTENCY_CONFLICT: 'Duplicate submission conflict; please reopen the dialog and try again',

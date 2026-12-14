@@ -668,4 +668,641 @@ describe('ChannelFormDialog regressions', () => {
     })
     wrapper.unmount()
   })
+
+  it('sanitizes invalid/duplicate pricing-rule IDs while preserving valid positive group_ids when options lag', async () => {
+    const updateChannel = vi.fn().mockResolvedValue(makeChannel())
+    const adapter = createAdapter({ updateChannel, allowAccountStatsRules: true })
+
+    const { wrapper } = mountDialog({
+      channel: makeChannel({
+        group_ids: [11],
+        apply_pricing_to_account_stats: true,
+        account_stats_pricing_rules: [
+          {
+            id: 1,
+            channel_id: 1,
+            name: 'Rule with lagging group option and invalid IDs',
+            group_ids: [11, 0, -3, 11, 77777],
+            account_ids: [0, -1, 501, 501],
+            sort_order: 0,
+            pricing: [
+              {
+                platform: 'anthropic',
+                models: ['claude-sonnet-4'],
+                billing_mode: 'token',
+                input_price: 3e-6,
+                output_price: 15e-6,
+                cache_write_price: null,
+                cache_read_price: null,
+                image_input_price: null,
+                image_output_price: null,
+                per_request_price: null,
+                intervals: [],
+                time_pricing: null,
+              },
+            ],
+          },
+        ],
+      }),
+      adapter,
+    })
+    await flushPromises()
+
+    await wrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+
+    expect(updateChannel).toHaveBeenCalledTimes(1)
+    const payload = updateChannel.mock.calls[0][1] as UpdateChannelRequest
+    expect(payload.group_ids).toEqual([11])
+    expect(payload.account_stats_pricing_rules).toHaveLength(1)
+    // Invalid/non-positive/duplicate IDs are stripped; valid positive ID 77777 not yet in props.groups is preserved.
+    expect(payload.account_stats_pricing_rules?.[0].group_ids).toEqual([11, 77777])
+    expect(payload.account_stats_pricing_rules?.[0].account_ids).toEqual([501])
+    wrapper.unmount()
+  })
+
+  it('normalizes Unicode dashes in time-pricing sync lookup and marks conflicting normalized schedules ambiguous', async () => {
+    const updateChannel = vi.fn().mockResolvedValue(makeChannel())
+    const syncUpstreamTimePricing = vi.fn().mockResolvedValue({
+      matched_models: {
+        'qwen3.8-2.4t-a95b': {
+          timezone: 'Asia/Shanghai',
+          weekdays_only: false,
+          periods: [{ start_time: '00:00:00', end_time: '08:00:00', multiplier: 0.5 }],
+        },
+        'qwen-conflict-1': {
+          timezone: 'Asia/Shanghai',
+          weekdays_only: false,
+          periods: [{ start_time: '00:00:00', end_time: '08:00:00', multiplier: 0.5 }],
+        },
+        'qwen\u2011conflict\u20111': {
+          timezone: 'Asia/Shanghai',
+          weekdays_only: false,
+          periods: [{ start_time: '00:00:00', end_time: '08:00:00', multiplier: 0.8 }],
+        },
+      },
+      ambiguous_models: [],
+      default_time_pricing: null,
+      source: 'model_plaza',
+      upstream_host: 'relay.example.com',
+      scanned_accounts: 1,
+    })
+    const adapter = createAdapter({ updateChannel, syncUpstreamTimePricing })
+
+    const { wrapper } = mountDialog({
+      channel: makeChannel({
+        group_ids: [11],
+        model_pricing: [
+          {
+            platform: 'anthropic',
+            models: ['qwen3.8\u20112.4t\u2011a95b', 'qwen-conflict-1'],
+            billing_mode: 'token',
+            input_price: 3e-6,
+            output_price: 15e-6,
+            cache_write_price: null,
+            cache_read_price: null,
+            image_input_price: null,
+            image_output_price: null,
+            per_request_price: null,
+            intervals: [],
+            time_pricing: null,
+          },
+        ],
+      }),
+      adapter,
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="sync-upstream-time-pricing-btn"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+
+    const payload = updateChannel.mock.calls[0][1] as UpdateChannelRequest
+    const byModel = new Map<string, unknown>()
+    for (const row of payload.model_pricing || []) {
+      for (const m of row.models) {
+        byModel.set(m, row.time_pricing)
+      }
+    }
+    expect(byModel.get('qwen3.8\u20112.4t\u2011a95b')).toEqual({
+      timezone: 'Asia/Shanghai',
+      weekdays_only: false,
+      periods: [{ start_time: '00:00:00', end_time: '08:00:00', multiplier: 0.5 }],
+    })
+    expect(byModel.get('qwen-conflict-1')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('fills domestic official CNY pricing append-only without overwriting exact or wildcard rules', async () => {
+    const updateChannel = vi.fn().mockResolvedValue(makeChannel())
+    const getDomesticPricingBatch = vi.fn().mockResolvedValue({
+      exchange_rate: 7.2,
+      matched_count: 3,
+      unmatched_models: ['custom-local-model'],
+      entries: [
+        {
+          platform: 'anthropic',
+          models: ['deepseek-chat'],
+          source_model: 'deepseek-chat',
+          matched_provider: 'deepseek',
+          billing_mode: 'token',
+          pricing_currency: 'CNY',
+          cny_exchange_rate: 7.2,
+          input_price: 2e-6,
+          output_price: 8e-6,
+          cache_write_price: null,
+          cache_read_price: 0.2e-6,
+          image_input_price: null,
+          image_output_price: null,
+          per_request_price: null,
+          intervals: [],
+          time_pricing: null,
+        },
+        {
+          platform: 'anthropic',
+          models: ['qwen3-max'],
+          source_model: 'qwen3-max',
+          matched_provider: 'qwen',
+          billing_mode: 'token',
+          pricing_currency: 'CNY',
+          cny_exchange_rate: 7.2,
+          input_price: 4e-6,
+          output_price: 16e-6,
+          cache_write_price: null,
+          cache_read_price: null,
+          image_input_price: null,
+          image_output_price: null,
+          per_request_price: null,
+          intervals: [],
+          time_pricing: null,
+        },
+        {
+          platform: 'anthropic',
+          models: ['glm-4.5'],
+          source_model: 'glm-4.5',
+          matched_provider: 'zhipu',
+          billing_mode: 'token',
+          pricing_currency: 'CNY',
+          cny_exchange_rate: 7.2,
+          input_price: 3e-6,
+          output_price: 12e-6,
+          cache_write_price: null,
+          cache_read_price: null,
+          image_input_price: null,
+          image_output_price: null,
+          per_request_price: null,
+          intervals: [],
+          time_pricing: null,
+        },
+      ],
+    })
+    const adapter = createAdapter({ updateChannel, getDomesticPricingBatch })
+
+    const { wrapper } = mountDialog({
+      channel: makeChannel({
+        group_ids: [11],
+        model_pricing: [
+          {
+            platform: 'anthropic',
+            models: ['deepseek-*', 'glm-4.5'],
+            billing_mode: 'token',
+            pricing_currency: 'USD',
+            cny_exchange_rate: null,
+            input_price: 1e-6,
+            output_price: 5e-6,
+            cache_write_price: null,
+            cache_read_price: null,
+            image_input_price: null,
+            image_output_price: null,
+            per_request_price: null,
+            intervals: [],
+            time_pricing: null,
+          },
+        ],
+      }),
+      adapter,
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="fill-domestic-cny-pricing-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(getDomesticPricingBatch).toHaveBeenCalledWith({ group_ids: [11] })
+    expect(showSuccess).toHaveBeenCalledWith('admin.channels.form.fillDomesticPricingSummary')
+
+    // Manual submit should keep existing USD wildcard/exact entry untouched and append only qwen3-max as CNY
+    await wrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+
+    expect(updateChannel).toHaveBeenCalledTimes(1)
+    const payload = updateChannel.mock.calls[0][1] as UpdateChannelRequest
+    expect(payload.model_pricing).toHaveLength(2)
+    expect(payload.model_pricing?.[0]).toMatchObject({
+      models: ['deepseek-*', 'glm-4.5'],
+      pricing_currency: 'USD',
+      input_price: 1e-6,
+      output_price: 5e-6,
+    })
+    expect(payload.model_pricing?.[1]).toMatchObject({
+      models: ['qwen3-max'],
+      pricing_currency: 'CNY',
+      cny_exchange_rate: 7.2,
+      input_price: 4e-6,
+      output_price: 16e-6,
+    })
+    wrapper.unmount()
+  })
+
+  it('requires at least one selected group before filling domestic official CNY pricing', async () => {
+    const getDomesticPricingBatch = vi.fn()
+    const adapter = createAdapter({ getDomesticPricingBatch })
+    const { wrapper } = mountDialog({
+      channel: makeChannel({ group_ids: [], model_pricing: [], model_mapping: { anthropic: {} } }),
+      adapter,
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="fill-domestic-cny-pricing-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(getDomesticPricingBatch).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('admin.channels.form.fillDomesticPricingNeedGroup')
+    wrapper.unmount()
+  })
+
+  it('preserves null cny_exchange_rate for CNY inheritance and supports mixed CNY + USD official batch entries', async () => {
+    const updateChannel = vi.fn().mockResolvedValue(makeChannel())
+    const getDomesticPricingBatch = vi.fn().mockResolvedValue({
+      exchange_rate: 7.14,
+      matched_count: 2,
+      unmatched_models: [],
+      entries: [
+        {
+          platform: 'anthropic',
+          models: ['glm-5.3'],
+          source_model: 'glm-5.3',
+          matched_provider: 'zhipu',
+          billing_mode: 'token',
+          pricing_currency: 'CNY',
+          cny_exchange_rate: null,
+          input_price: 8e-6,
+          output_price: 28e-6,
+          cache_write_price: null,
+          cache_read_price: 2e-6,
+          image_input_price: null,
+          image_output_price: null,
+          per_request_price: null,
+          intervals: [],
+          time_pricing: null,
+        },
+        {
+          platform: 'anthropic',
+          models: ['claude-opus-4-6'],
+          source_model: 'claude-opus-4-6',
+          matched_provider: 'anthropic',
+          billing_mode: 'token',
+          pricing_currency: 'USD',
+          cny_exchange_rate: null,
+          input_price: 5e-6,
+          output_price: 25e-6,
+          cache_write_price: 6.25e-6,
+          cache_write_1h_price: 10e-6,
+          cache_read_price: 0.5e-6,
+          max_reasoning_effort_multiplier: 1.5,
+          image_input_price: null,
+          image_output_price: null,
+          per_request_price: null,
+          intervals: [],
+          time_pricing: null,
+        },
+      ],
+    })
+    const adapter = createAdapter({ updateChannel, getDomesticPricingBatch })
+
+    const { wrapper } = mountDialog({
+      channel: makeChannel({
+        group_ids: [11],
+        domestic_cny_exchange_rate: null,
+        model_pricing: [],
+      }),
+      adapter,
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="fill-domestic-cny-pricing-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(getDomesticPricingBatch).toHaveBeenCalledWith({ group_ids: [11] })
+
+    await wrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+
+    expect(updateChannel).toHaveBeenCalledTimes(1)
+    const payload = updateChannel.mock.calls[0][1] as UpdateChannelRequest
+    expect(payload.model_pricing).toHaveLength(2)
+    expect(payload.model_pricing?.[0]).toMatchObject({
+      models: ['glm-5.3'],
+      pricing_currency: 'CNY',
+      cny_exchange_rate: null,
+      input_price: 8e-6,
+      output_price: 28e-6,
+      cache_read_price: 2e-6,
+    })
+    expect(payload.model_pricing?.[1]).toMatchObject({
+      models: ['claude-opus-4-6'],
+      pricing_currency: 'USD',
+      cny_exchange_rate: null,
+      input_price: 5e-6,
+      output_price: 25e-6,
+      cache_write_price: 6.25e-6,
+      cache_write_1h_price: 10e-6,
+      cache_read_price: 0.5e-6,
+      max_reasoning_effort_multiplier: 1.5,
+    })
+    wrapper.unmount()
+  })
+
+  it('filters batch official pricing entries by current section platform on composite channels', async () => {
+    const updateChannel = vi.fn().mockResolvedValue(makeChannel())
+    const getDomesticPricingBatch = vi.fn().mockResolvedValue({
+      exchange_rate: 7.14,
+      matched_count: 3,
+      unmatched_models: [],
+      entries: [
+        {
+          platform: 'openai',
+          models: ['gpt-6.3-astra'],
+          source_model: 'gpt-6.3-astra',
+          matched_provider: 'openai',
+          billing_mode: 'token',
+          pricing_currency: 'USD',
+          cny_exchange_rate: null,
+          input_price: 2.5e-6,
+          output_price: 15e-6,
+          cache_write_price: null,
+          cache_read_price: 0.25e-6,
+          image_input_price: null,
+          image_output_price: null,
+          per_request_price: null,
+          intervals: [],
+          time_pricing: null,
+        },
+        {
+          platform: 'anthropic',
+          models: ['claude-sonnet-4-6'],
+          source_model: 'claude-sonnet-4-6',
+          matched_provider: 'anthropic',
+          billing_mode: 'token',
+          pricing_currency: 'USD',
+          cny_exchange_rate: null,
+          input_price: 3e-6,
+          output_price: 15e-6,
+          cache_write_price: null,
+          cache_read_price: null,
+          image_input_price: null,
+          image_output_price: null,
+          per_request_price: null,
+          intervals: [],
+          time_pricing: null,
+        },
+        {
+          platform: 'deepseek',
+          models: ['deepseek-v4-pro'],
+          source_model: 'deepseek-v4-pro',
+          matched_provider: 'deepseek',
+          billing_mode: 'token',
+          pricing_currency: 'CNY',
+          cny_exchange_rate: null,
+          input_price: 4.5e-6,
+          output_price: 13.5e-6,
+          cache_write_price: null,
+          cache_read_price: null,
+          image_input_price: null,
+          image_output_price: null,
+          per_request_price: null,
+          intervals: [],
+          time_pricing: null,
+        },
+      ],
+    })
+    const compositeGroups: ChannelGroupOption[] = [
+      { id: 33, name: 'Composite Pool', platform: 'composite', rate_multiplier: 1, account_count: 5 },
+    ]
+    const adapter = createAdapter({ updateChannel, getDomesticPricingBatch, allowCompositeGroups: true })
+
+    const { wrapper } = mountDialog({
+      channel: makeChannel({
+        group_ids: [33],
+        model_pricing: [],
+      }),
+      groups: compositeGroups,
+      adapter,
+    })
+    await flushPromises()
+
+    // Composite group hydrates platform sections in platformOrder: ['anthropic', 'openai', ...]
+    // Index 1 corresponds to the 'openai' platform tab's batch fill button.
+    const fillButtons = wrapper.findAll('[data-testid="fill-domestic-cny-pricing-btn"]')
+    expect(fillButtons.length).toBeGreaterThanOrEqual(2)
+    await fillButtons[1].trigger('click')
+    await flushPromises()
+
+    await wrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+
+    expect(updateChannel).toHaveBeenCalledTimes(1)
+    const payload = updateChannel.mock.calls[0][1] as UpdateChannelRequest
+    expect(payload.model_pricing).toHaveLength(1)
+    expect(payload.model_pricing?.[0]).toMatchObject({
+      platform: 'openai',
+      models: ['gpt-6.3-astra'],
+      pricing_currency: 'USD',
+      cny_exchange_rate: null,
+    })
+    wrapper.unmount()
+  })
+
+  it('defaults auto_sync_group_models_pricing to false and round-trips on main and subsite channels without clobbering other features_config keys', async () => {
+    const updateChannel = vi.fn().mockResolvedValue(makeChannel())
+
+    // 1. Main site: defaults false, toggles ON, preserves existing features_config keys
+    const mainAdapter = createAdapter({ updateChannel, allowPlatformFeatureToggles: true })
+    const { wrapper: mainWrapper } = mountDialog({
+      channel: makeChannel({
+        group_ids: [11],
+        features_config: { custom_flag: 'keep-me' },
+      }),
+      adapter: mainAdapter,
+    })
+    await flushPromises()
+
+    const mainToggle = mainWrapper.get('[data-testid="channel-auto-sync-group-models-pricing-toggle"]')
+    expect(mainToggle.attributes('aria-checked')).toBe('false')
+
+    await mainWrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+    let payload = updateChannel.mock.calls[0][1] as UpdateChannelRequest
+    expect(payload.features_config?.auto_sync_group_models_pricing).toBe(false)
+    expect(payload.features_config?.custom_flag).toBe('keep-me')
+
+    await mainToggle.trigger('click')
+    await flushPromises()
+    expect(mainToggle.attributes('aria-checked')).toBe('true')
+
+    await mainWrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+    payload = updateChannel.mock.calls[1][1] as UpdateChannelRequest
+    expect(payload.features_config?.auto_sync_group_models_pricing).toBe(true)
+    expect(payload.features_config?.custom_flag).toBe('keep-me')
+    mainWrapper.unmount()
+
+    // 2. Subsite self-operated (allowPlatformFeatureToggles: false): handles null features_config and toggles ON/OFF
+    updateChannel.mockClear()
+    const subsiteAdapter = createAdapter({
+      updateChannel,
+      allowCompositeGroups: false,
+      allowPlatformFeatureToggles: false,
+    })
+    const { wrapper: subsiteWrapper } = mountDialog({
+      channel: makeChannel({
+        group_ids: [11],
+        features_config: null,
+      }),
+      adapter: subsiteAdapter,
+    })
+    await flushPromises()
+
+    const subsiteToggle = subsiteWrapper.get('[data-testid="channel-auto-sync-group-models-pricing-toggle"]')
+    expect(subsiteToggle.attributes('aria-checked')).toBe('false')
+
+    await subsiteToggle.trigger('click')
+    await flushPromises()
+    expect(subsiteToggle.attributes('aria-checked')).toBe('true')
+
+    await subsiteWrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+    payload = updateChannel.mock.calls[0][1] as UpdateChannelRequest
+    expect(payload.features_config).toEqual({ auto_sync_group_models_pricing: true })
+    expect('expose_response_model' in (payload.features_config ?? {})).toBe(false)
+
+    // Reopen hydrated with true, then toggle OFF -> explicitly persists false
+    await subsiteWrapper.setProps({
+      channel: makeChannel({
+        group_ids: [11],
+        features_config: { auto_sync_group_models_pricing: true },
+      }),
+    })
+    await flushPromises()
+    expect(subsiteWrapper.get('[data-testid="channel-auto-sync-group-models-pricing-toggle"]').attributes('aria-checked')).toBe('true')
+
+    await subsiteWrapper.get('[data-testid="channel-auto-sync-group-models-pricing-toggle"]').trigger('click')
+    await flushPromises()
+    await subsiteWrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+    payload = updateChannel.mock.calls[1][1] as UpdateChannelRequest
+    expect(payload.features_config).toEqual({ auto_sync_group_models_pricing: false })
+    subsiteWrapper.unmount()
+  })
+
+  it('guards against saving active restrict_models with empty pricing when domestic default is off, and guides domestic default channels', async () => {
+    const updateChannel = vi.fn().mockResolvedValue(makeChannel())
+    const getDomesticPricingBatch = vi.fn().mockResolvedValue({
+      exchange_rate: 7.14,
+      matched_count: 1,
+      unmatched_models: [],
+      entries: [
+        {
+          platform: 'deepseek',
+          models: ['deepseek-v4.1-flash'],
+          source_model: 'deepseek-v4.1-flash',
+          matched_provider: 'deepseek',
+          billing_mode: 'token',
+          pricing_currency: 'CNY',
+          cny_exchange_rate: null,
+          input_price: 2e-6,
+          output_price: 8e-6,
+          cache_write_price: null,
+          cache_read_price: 4e-8,
+          image_input_price: null,
+          image_output_price: null,
+          per_request_price: null,
+          intervals: [],
+          time_pricing: null,
+        },
+      ],
+    })
+    const dsGroups: ChannelGroupOption[] = [
+      { id: 41, name: 'DeepSeek Self', platform: 'deepseek', rate_multiplier: 0.15, account_count: 1 },
+    ]
+    const adapter = createAdapter({ updateChannel, getDomesticPricingBatch })
+
+    // 1. Active channel with restrict_models=true, domestic_default_pricing_enabled=false, model_pricing=[]
+    // must show warning and block submit until fixed or restrict_models turned off.
+    const { wrapper } = mountDialog({
+      channel: makeChannel({
+        id: 50,
+        name: 'DS Broken',
+        status: 'active',
+        group_ids: [41],
+        restrict_models: true,
+        domestic_default_pricing_enabled: false,
+        model_pricing: [],
+      }),
+      groups: dsGroups,
+      adapter,
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="channel-restrict-models-warning"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="channel-restrict-models-domestic-info"]').exists()).toBe(false)
+
+    await wrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+    expect(showError).toHaveBeenCalledWith('admin.channels.form.restrictModelsEmptyPricingError')
+    expect(updateChannel).not.toHaveBeenCalled()
+
+    // Turning off restrict_models via quick action clears warning and allows save.
+    showError.mockClear()
+    await wrapper.get('[data-testid="channel-disable-restrict-models-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="channel-restrict-models-warning"]').exists()).toBe(false)
+
+    await wrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+    expect(updateChannel).toHaveBeenCalledTimes(1)
+    expect((updateChannel.mock.calls[0][1] as UpdateChannelRequest).restrict_models).toBe(false)
+    wrapper.unmount()
+
+    // 2. Active DeepSeek channel with domestic_default_pricing_enabled=true + restrict_models=true + empty pricing
+    // shows calm domestic info banner, guided empty-state card, and allows saving without blocking.
+    updateChannel.mockClear()
+    showError.mockClear()
+    const { wrapper: domesticWrapper } = mountDialog({
+      channel: makeChannel({
+        id: 51,
+        name: 'DS Default OK',
+        status: 'active',
+        group_ids: [41],
+        restrict_models: true,
+        domestic_default_pricing_enabled: true,
+        model_pricing: [],
+      }),
+      groups: dsGroups,
+      adapter,
+    })
+    await flushPromises()
+
+    expect(domesticWrapper.find('[data-testid="channel-restrict-models-warning"]').exists()).toBe(false)
+    expect(domesticWrapper.find('[data-testid="channel-restrict-models-domestic-info"]').exists()).toBe(true)
+    expect(domesticWrapper.find('[data-testid="channel-pricing-empty-card"]').exists()).toBe(true)
+    expect(domesticWrapper.find('[data-testid="empty-fill-domestic-pricing-btn"]').exists()).toBe(true)
+
+    await domesticWrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+    expect(showError).not.toHaveBeenCalled()
+    expect(updateChannel).toHaveBeenCalledTimes(1)
+    expect((updateChannel.mock.calls[0][1] as UpdateChannelRequest).domestic_default_pricing_enabled).toBe(true)
+    domesticWrapper.unmount()
+  })
 })

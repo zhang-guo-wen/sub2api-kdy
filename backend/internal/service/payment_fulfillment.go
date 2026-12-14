@@ -13,11 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"entgo.io/ent/dialect"
-
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/paymentauditlog"
-	"github.com/Wei-Shaw/sub2api/ent/paymentorder"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
@@ -97,14 +93,14 @@ func (s *PaymentService) HandlePaymentNotification(ctx context.Context, n *payme
 		return nil
 	}
 	// Look up order by out_trade_no (the external order ID we sent to the provider)
-	order, err := s.entClient.PaymentOrder.Query().Where(paymentorder.OutTradeNo(n.OrderID)).Only(ctx)
+	order, err := GetPaymentOrderByOutTradeNo(ctx, s.entClient, n.OrderID)
 	if err != nil {
 		// Fallback only for true legacy "sub2_N" DB-ID payloads when the
 		// current out_trade_no lookup genuinely did not find an order.
 		if oid, ok := parseLegacyPaymentOrderID(n.OrderID, err); ok {
 			return s.confirmPayment(ctx, oid, n.TradeNo, n.Amount, pk, n.Metadata)
 		}
-		if dbent.IsNotFound(err) {
+		if IsPaymentSQLNotFound(err) {
 			return fmt.Errorf("%w: out_trade_no=%s", ErrOrderNotFound, n.OrderID)
 		}
 		return fmt.Errorf("lookup order failed for out_trade_no %s: %w", n.OrderID, err)
@@ -113,7 +109,7 @@ func (s *PaymentService) HandlePaymentNotification(ctx context.Context, n *payme
 }
 
 func parseLegacyPaymentOrderID(orderID string, lookupErr error) (int64, bool) {
-	if !dbent.IsNotFound(lookupErr) {
+	if !IsPaymentSQLNotFound(lookupErr) {
 		return 0, false
 	}
 	orderID = strings.TrimSpace(orderID)
@@ -137,7 +133,7 @@ func parseLegacyPaymentOrderID(orderID string, lookupErr error) (int64, bool) {
 }
 
 func (s *PaymentService) confirmPayment(ctx context.Context, oid int64, tradeNo string, paid float64, pk string, metadata map[string]string) error {
-	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
+	o, err := GetPaymentOrderByID(ctx, s.entClient, oid)
 	if err != nil {
 		slog.Error("order not found", "orderID", oid)
 		return nil
@@ -202,7 +198,7 @@ func isValidProviderAmount(amount float64) bool {
 	return amount > 0 && !math.IsNaN(amount) && !math.IsInf(amount, 0)
 }
 
-func validateProviderNotificationMetadata(order *dbent.PaymentOrder, providerKey string, metadata map[string]string) error {
+func validateProviderNotificationMetadata(order *PaymentOrder, providerKey string, metadata map[string]string) error {
 	return validateProviderSnapshotMetadata(order, providerKey, metadata)
 }
 
@@ -221,24 +217,193 @@ func expectedNotificationProviderKey(registry *payment.Registry, orderPaymentTyp
 	return strings.TrimSpace(orderPaymentType)
 }
 
-func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, tradeNo string, paid float64, pk string) error {
+const (
+	paymentOrderSubsiteDriftSubscriptionPrefix = "SUBSITE_MIGRATION_SUBSCRIPTION_BLOCKED:"
+)
+
+func checkPaymentOrderSubscriptionSubsiteDrift(o *PaymentOrder, liveSubsiteID *int64) string {
+	if o == nil {
+		return ""
+	}
+	if o.OrderType == payment.OrderTypeSubscription && (o.SubsiteID == nil || *o.SubsiteID <= 0) && liveSubsiteID != nil && *liveSubsiteID > 0 {
+		return paymentOrderSubsiteDriftSubscriptionPrefix + " user migrated to subsite before late webhook recovery; manual refund required"
+	}
+	return ""
+}
+
+func isSubsiteDriftBlockedReason(reason string) bool {
+	return strings.Contains(strings.TrimSpace(reason), paymentOrderSubsiteDriftSubscriptionPrefix)
+}
+
+func isSubsiteDriftBlockedReasonPtr(reason *string) bool {
+	if reason == nil {
+		return false
+	}
+	return isSubsiteDriftBlockedReason(*reason)
+}
+
+// isSubsiteDriftUndeliveredOrder reports whether o is a paid order whose
+// delivery was permanently blocked due to subsite migration drift, regardless
+// of its current refund lifecycle status (FAILED, PARTIALLY_REFUNDED,
+// REFUND_REQUESTED, REFUND_PENDING, REFUND_FAILED, etc.).
+func isSubsiteDriftUndeliveredOrder(o *PaymentOrder) bool {
+	return o != nil && o.PaidAt != nil && isSubsiteDriftBlockedReasonPtr(o.FailedReason)
+}
+
+func isRefundableSubsiteDriftFailedOrder(o *PaymentOrder) bool {
+	return o != nil && o.Status == OrderStatusFailed && isSubsiteDriftUndeliveredOrder(o)
+}
+
+func (s *PaymentService) verifySubscriptionOrderSubsiteConsistency(ctx context.Context, o *PaymentOrder) error {
+	if s == nil || s.entClient == nil || o == nil || o.OrderType != payment.OrderTypeSubscription {
+		return nil
+	}
+	if o.SubsiteID != nil && *o.SubsiteID > 0 {
+		return nil
+	}
+	tx, err := s.entClient.Tx(ctx)
+	if err != nil {
+		return fmt.Errorf("begin order subsite consistency tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	liveSubsiteID, err := loadLiveUserSubsiteIDForOrderTx(ctx, s.entClient, tx, o.UserID, nil)
+	if err != nil {
+		return err
+	}
+	if driftReason := checkPaymentOrderSubscriptionSubsiteDrift(o, liveSubsiteID); driftReason != "" {
+		return infraerrors.Conflict("ORDER_SUBSITE_DRIFT_BLOCKED", driftReason)
+	}
+	return nil
+}
+
+func (s *PaymentService) toPaid(ctx context.Context, o *PaymentOrder, tradeNo string, paid float64, pk string) error {
 	previousStatus := o.Status
-	now := time.Now()
+	now := time.Now().UTC()
+	isLateRecovery := previousStatus == OrderStatusCancelled || previousStatus == OrderStatusExpired
+	var (
+		reattrOldSubsiteID *int64
+		reattrNewSubsiteID *int64
+		reattributed       bool
+	)
+
 	// A verified success notification means the money has already moved, so
 	// an expired order is recovered no matter how long ago it expired, the
 	// same as a cancelled one. Gateways such as EasyPay keep the hosted
 	// cashier open after our local expiry, so late payments are normal.
-	c, err := s.entClient.PaymentOrder.Update().Where(
-		paymentorder.IDEQ(o.ID),
-		paymentorder.StatusIn(OrderStatusPending, OrderStatusCancelled, OrderStatusExpired),
-	).SetStatus(OrderStatusPaid).SetPayAmount(paid).SetPaymentTradeNo(tradeNo).SetPaidAt(now).ClearFailedAt().ClearFailedReason().Save(ctx)
-	if err != nil {
-		return fmt.Errorf("update to PAID: %w", err)
+	//
+	// For late recovery of CANCELLED/EXPIRED orders, lock the user row FOR SHARE
+	// inside the recovery transaction so concurrent subsite migration/rollback
+	// (which locks users FOR UPDATE) strictly linearizes with reopening:
+	//   - Main-site subscription order whose user has migrated to a subsite:
+	//     mark FAILED (never grant a platform subscription) with audit log so
+	//     super-admin can refund the paid amount through the standard refund path.
+	//   - Subsite balance order whose user's subsite membership changed:
+	//     reattribute order.subsite_id to live users.subsite_id (NULL if rolled
+	//     back to main site) with ORDER_SUBSITE_REATTRIBUTED audit log and fulfill
+	//     normally so the user receives their paid balance without polluting old
+	//     subsite stats.
+	if isLateRecovery {
+		tx, err := s.entClient.Tx(ctx)
+		if err != nil {
+			return fmt.Errorf("begin late recovery tx: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		liveSubsiteID, err := loadLiveUserSubsiteIDForOrderTx(ctx, s.entClient, tx, o.UserID, nil)
+		if err != nil {
+			return err
+		}
+		if driftReason := checkPaymentOrderSubscriptionSubsiteDrift(o, liveSubsiteID); driftReason != "" {
+			c, updErr := paymentExecRowsAffected(
+				ctx, tx,
+				`UPDATE payment_orders
+				 SET status = $1, pay_amount = $2, payment_trade_no = $3,
+				     paid_at = $4, failed_at = $5, failed_reason = $6, updated_at = $7
+				 WHERE id = $8 AND status IN ($9, $10, $11)`,
+				OrderStatusFailed, paid, tradeNo, now, now, driftReason, now,
+				o.ID, OrderStatusPending, OrderStatusCancelled, OrderStatusExpired,
+			)
+			if updErr != nil {
+				return fmt.Errorf("mark drifted recovered subscription order failed: %w", updErr)
+			}
+			if c == 0 {
+				_ = tx.Rollback()
+				return s.alreadyProcessed(ctx, o)
+			}
+			if commitErr := tx.Commit(); commitErr != nil {
+				return fmt.Errorf("commit drifted recovered subscription order tx: %w", commitErr)
+			}
+			s.writeAuditLog(ctx, o.ID, "ORDER_RECOVERED", pk, map[string]any{
+				"previous_status": previousStatus,
+				"tradeNo":         tradeNo,
+				"paidAmount":      paid,
+				"reason":          "webhook payment success received after order " + previousStatus,
+			})
+			s.writeAuditLog(ctx, o.ID, "ORDER_SUBSITE_DRIFT_BLOCKED", pk, map[string]any{
+				"previous_status":  previousStatus,
+				"order_type":       o.OrderType,
+				"order_subsite_id": o.SubsiteID,
+				"live_subsite_id":  liveSubsiteID,
+				"tradeNo":          tradeNo,
+				"paidAmount":       paid,
+				"reason":           driftReason,
+			})
+			return infraerrors.Conflict("ORDER_SUBSITE_DRIFT_BLOCKED", driftReason)
+		}
+
+		setClause := `status = $1, pay_amount = $2, payment_trade_no = $3, paid_at = $4, failed_at = NULL, failed_reason = NULL, updated_at = $5`
+		updArgs := []any{OrderStatusPaid, paid, tradeNo, now, now}
+
+		if o.OrderType == payment.OrderTypeBalance && o.SubsiteID != nil && *o.SubsiteID > 0 &&
+			(liveSubsiteID == nil || *liveSubsiteID != *o.SubsiteID) {
+			oldID := *o.SubsiteID
+			reattrOldSubsiteID = &oldID
+			if liveSubsiteID != nil && *liveSubsiteID > 0 {
+				newID := *liveSubsiteID
+				reattrNewSubsiteID = &newID
+				updArgs = append(updArgs, newID)
+				setClause += fmt.Sprintf(`, subsite_id = $%d`, len(updArgs))
+			} else {
+				setClause += `, subsite_id = NULL`
+			}
+			reattributed = true
+		}
+
+		whereStart := len(updArgs) + 1
+		updArgs = append(updArgs, o.ID, OrderStatusPending, OrderStatusCancelled, OrderStatusExpired)
+		updQuery := fmt.Sprintf(
+			`UPDATE payment_orders SET %s WHERE id = $%d AND status IN ($%d, $%d, $%d)`,
+			setClause, whereStart, whereStart+1, whereStart+2, whereStart+3,
+		)
+		c, updErr := paymentExecRowsAffected(ctx, tx, updQuery, updArgs...)
+		if updErr != nil {
+			return fmt.Errorf("update recovered order to PAID: %w", updErr)
+		}
+		if c == 0 {
+			_ = tx.Rollback()
+			return s.alreadyProcessed(ctx, o)
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return fmt.Errorf("commit recovered order to PAID: %w", commitErr)
+		}
+	} else {
+		c, err := paymentExecRowsAffected(
+			ctx, s.entClient,
+			`UPDATE payment_orders
+			 SET status = $1, pay_amount = $2, payment_trade_no = $3,
+			     paid_at = $4, failed_at = NULL, failed_reason = NULL, updated_at = $5
+			 WHERE id = $6 AND status IN ($7, $8, $9)`,
+			OrderStatusPaid, paid, tradeNo, now, now,
+			o.ID, OrderStatusPending, OrderStatusCancelled, OrderStatusExpired,
+		)
+		if err != nil {
+			return fmt.Errorf("update to PAID: %w", err)
+		}
+		if c == 0 {
+			return s.alreadyProcessed(ctx, o)
+		}
 	}
-	if c == 0 {
-		return s.alreadyProcessed(ctx, o)
-	}
-	if previousStatus == OrderStatusCancelled || previousStatus == OrderStatusExpired {
+	if isLateRecovery {
 		slog.Info("order recovered from webhook payment success",
 			"orderID", o.ID,
 			"previousStatus", previousStatus,
@@ -251,20 +416,34 @@ func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, trad
 			"paidAmount":      paid,
 			"reason":          "webhook payment success received after order " + previousStatus,
 		})
+		if reattributed {
+			s.writeAuditLog(ctx, o.ID, "ORDER_SUBSITE_REATTRIBUTED", pk, map[string]any{
+				"previous_status":     previousStatus,
+				"previous_subsite_id": reattrOldSubsiteID,
+				"live_subsite_id":     reattrNewSubsiteID,
+				"tradeNo":             tradeNo,
+				"paidAmount":          paid,
+			})
+		}
 	}
 	s.writeAuditLog(ctx, o.ID, "ORDER_PAID", pk, map[string]any{"tradeNo": tradeNo, "paidAmount": paid})
 	return s.executeFulfillment(ctx, o.ID)
 }
 
-func (s *PaymentService) alreadyProcessed(ctx context.Context, o *dbent.PaymentOrder) error {
-	cur, err := s.entClient.PaymentOrder.Get(ctx, o.ID)
+func (s *PaymentService) alreadyProcessed(ctx context.Context, o *PaymentOrder) error {
+	cur, err := GetPaymentOrderByID(ctx, s.entClient, o.ID)
 	if err != nil {
 		return nil
 	}
 	switch cur.Status {
 	case OrderStatusCompleted, OrderStatusRefunded:
 		return nil
-	case OrderStatusFailed, OrderStatusPaid, OrderStatusRecharging:
+	case OrderStatusFailed:
+		if isSubsiteDriftBlockedReasonPtr(cur.FailedReason) {
+			return infraerrors.Conflict("ORDER_SUBSITE_DRIFT_BLOCKED", strings.TrimSpace(*cur.FailedReason))
+		}
+		return s.executeFulfillment(ctx, o.ID)
+	case OrderStatusPaid, OrderStatusRecharging:
 		return s.executeFulfillment(ctx, o.ID)
 	default:
 		return nil
@@ -276,9 +455,12 @@ func (s *PaymentService) executeFulfillment(ctx context.Context, oid int64) erro
 	// this detached budget instead of granting a fresh one.
 	ctx, cancel := detachPaymentMoneyContext(ctx, paymentMoneyContextTimeout)
 	defer cancel()
-	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
+	o, err := GetPaymentOrderByID(ctx, s.entClient, oid)
 	if err != nil {
 		return fmt.Errorf("get order: %w", err)
+	}
+	if o.Status == OrderStatusFailed && isSubsiteDriftBlockedReasonPtr(o.FailedReason) {
+		return infraerrors.Conflict("ORDER_SUBSITE_DRIFT_BLOCKED", strings.TrimSpace(*o.FailedReason))
 	}
 	switch o.OrderType {
 	case payment.OrderTypeSubscription:
@@ -296,7 +478,7 @@ func (s *PaymentService) ExecuteBalanceFulfillment(ctx context.Context, oid int6
 	// crediting the user after the payment is recorded.
 	ctx, cancel := detachPaymentMoneyContext(ctx, paymentMoneyContextTimeout)
 	defer cancel()
-	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
+	o, err := GetPaymentOrderByID(ctx, s.entClient, oid)
 	if err != nil {
 		return infraerrors.NotFound("NOT_FOUND", "order not found")
 	}
@@ -323,34 +505,27 @@ func (s *PaymentService) ExecuteBalanceFulfillment(ctx context.Context, oid int6
 	return nil
 }
 
-func (s *PaymentService) acquirePaymentFulfillmentLease(ctx context.Context, o *dbent.PaymentOrder) (*paymentFulfillmentLease, error) {
+func (s *PaymentService) acquirePaymentFulfillmentLease(ctx context.Context, o *PaymentOrder) (*paymentFulfillmentLease, error) {
 	if o == nil {
 		return nil, infraerrors.BadRequest("INVALID_STATUS", "nil payment order")
 	}
 
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	staleBefore := now.Add(-paymentFulfillmentLeaseDuration)
-	updated, err := s.entClient.PaymentOrder.Update().
-		Where(
-			paymentorder.IDEQ(o.ID),
-			paymentorder.Or(
-				paymentorder.StatusIn(OrderStatusPaid, OrderStatusFailed),
-				paymentorder.And(
-					paymentorder.StatusEQ(OrderStatusRecharging),
-					paymentorder.UpdatedAtLTE(staleBefore),
-				),
-			),
-		).
-		SetStatus(OrderStatusRecharging).
-		SetUpdatedAt(now).
-		ClearFailedAt().
-		ClearFailedReason().
-		Save(ctx)
+	updated, err := paymentExecRowsAffected(
+		ctx, s.entClient,
+		`UPDATE payment_orders
+		 SET status = $1, updated_at = $2, failed_at = NULL, failed_reason = NULL
+		 WHERE id = $3
+		   AND (status IN ($4, $5) OR (status = $6 AND updated_at <= $7))`,
+		OrderStatusRecharging, now, o.ID,
+		OrderStatusPaid, OrderStatusFailed, OrderStatusRecharging, staleBefore,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("acquire fulfillment lease: %w", err)
 	}
 	if updated == 0 {
-		current, getErr := s.entClient.PaymentOrder.Get(ctx, o.ID)
+		current, getErr := GetPaymentOrderByID(ctx, s.entClient, o.ID)
 		if getErr != nil {
 			return nil, fmt.Errorf("reload fulfillment lease: %w", getErr)
 		}
@@ -364,7 +539,7 @@ func (s *PaymentService) acquirePaymentFulfillmentLease(ctx context.Context, o *
 	}
 
 	// Reload the persisted timestamp instead of trusting application clock precision.
-	claimed, err := s.entClient.PaymentOrder.Get(ctx, o.ID)
+	claimed, err := GetPaymentOrderByID(ctx, s.entClient, o.ID)
 	if err != nil {
 		return nil, fmt.Errorf("reload acquired fulfillment lease: %w", err)
 	}
@@ -404,7 +579,7 @@ func resolveRedeemAction(existing *RedeemCode, lookupErr error) (redeemAction, e
 	return redeemActionRedeem, nil
 }
 
-func validatePaymentRedeemCode(o *dbent.PaymentOrder, code *RedeemCode) error {
+func validatePaymentRedeemCode(o *PaymentOrder, code *RedeemCode) error {
 	if o == nil || code == nil {
 		return errors.New("payment redeem code validation requires an order and code")
 	}
@@ -434,7 +609,7 @@ func validatePaymentRedeemCode(o *dbent.PaymentOrder, code *RedeemCode) error {
 	return nil
 }
 
-func (s *PaymentService) doBalance(ctx context.Context, o *dbent.PaymentOrder, lease *paymentFulfillmentLease) error {
+func (s *PaymentService) doBalance(ctx context.Context, o *PaymentOrder, lease *paymentFulfillmentLease) error {
 	// Idempotency: check if redeem code already exists (from a previous partial run)
 	existing, lookupErr := s.redeemService.GetByCode(ctx, o.RechargeCode)
 	action, err := resolveRedeemAction(existing, lookupErr)
@@ -471,21 +646,24 @@ func (s *PaymentService) doBalance(ctx context.Context, o *dbent.PaymentOrder, l
 	return s.markCompleted(ctx, o, lease, "RECHARGE_SUCCESS")
 }
 
-func (s *PaymentService) markCompleted(ctx context.Context, o *dbent.PaymentOrder, lease *paymentFulfillmentLease, auditAction string) error {
+func (s *PaymentService) markCompleted(ctx context.Context, o *PaymentOrder, lease *paymentFulfillmentLease, auditAction string) error {
 	if lease == nil {
 		return errors.New("missing payment fulfillment lease")
 	}
-	now := time.Now()
-	updated, err := s.entClient.PaymentOrder.Update().Where(
-		paymentorder.IDEQ(o.ID),
-		paymentorder.StatusEQ(OrderStatusRecharging),
-		paymentorder.UpdatedAtEQ(lease.version),
-	).SetStatus(OrderStatusCompleted).SetCompletedAt(now).Save(ctx)
+	now := time.Now().UTC()
+	updated, err := paymentExecRowsAffected(
+		ctx, s.entClient,
+		`UPDATE payment_orders
+		 SET status = $1, completed_at = $2, updated_at = $3
+		 WHERE id = $4 AND status = $5 AND updated_at = $6`,
+		OrderStatusCompleted, now, now,
+		o.ID, OrderStatusRecharging, lease.version.UTC(),
+	)
 	if err != nil {
 		return fmt.Errorf("mark completed: %w", err)
 	}
 	if updated == 0 {
-		current, getErr := s.entClient.PaymentOrder.Get(ctx, o.ID)
+		current, getErr := GetPaymentOrderByID(ctx, s.entClient, o.ID)
 		if getErr == nil && current.Status == OrderStatusCompleted {
 			return nil
 		}
@@ -509,7 +687,7 @@ func (s *PaymentService) markCompleted(ctx context.Context, o *dbent.PaymentOrde
 	return nil
 }
 
-func (s *PaymentService) dispatchPaymentFulfillmentNotification(o *dbent.PaymentOrder, auditAction string) {
+func (s *PaymentService) dispatchPaymentFulfillmentNotification(o *PaymentOrder, auditAction string) {
 	if s == nil || s.notificationEmailService == nil || o == nil {
 		return
 	}
@@ -531,7 +709,7 @@ func (s *PaymentService) dispatchPaymentFulfillmentNotification(o *dbent.Payment
 	}()
 }
 
-func (s *PaymentService) sendBalanceRechargeSuccessNotification(ctx context.Context, o *dbent.PaymentOrder) error {
+func (s *PaymentService) sendBalanceRechargeSuccessNotification(ctx context.Context, o *PaymentOrder) error {
 	currentBalance := ""
 	if s.userRepo != nil {
 		if user, err := s.userRepo.GetByID(ctx, o.UserID); err == nil && user != nil {
@@ -553,7 +731,7 @@ func (s *PaymentService) sendBalanceRechargeSuccessNotification(ctx context.Cont
 	})
 }
 
-func (s *PaymentService) sendSubscriptionPurchaseSuccessNotification(ctx context.Context, o *dbent.PaymentOrder) error {
+func (s *PaymentService) sendSubscriptionPurchaseSuccessNotification(ctx context.Context, o *PaymentOrder) error {
 	variables := map[string]string{
 		"subscription_group": "Subscription",
 		"subscription_days":  "",
@@ -591,7 +769,7 @@ func (s *PaymentService) ExecuteSubscriptionFulfillment(ctx context.Context, oid
 	// cache invalidation must not be canceled by the caller's connection.
 	ctx, cancel := detachPaymentMoneyContext(ctx, paymentMoneyContextTimeout)
 	defer cancel()
-	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
+	o, err := GetPaymentOrderByID(ctx, s.entClient, oid)
 	if err != nil {
 		return infraerrors.NotFound("NOT_FOUND", "order not found")
 	}
@@ -604,6 +782,9 @@ func (s *PaymentService) ExecuteSubscriptionFulfillment(ctx context.Context, oid
 	if o.Status != OrderStatusPaid && o.Status != OrderStatusFailed && o.Status != OrderStatusRecharging {
 		return infraerrors.BadRequest("INVALID_STATUS", "order cannot fulfill in status "+o.Status)
 	}
+	if o.Status == OrderStatusFailed && isSubsiteDriftBlockedReasonPtr(o.FailedReason) {
+		return infraerrors.Conflict("ORDER_SUBSITE_DRIFT_BLOCKED", strings.TrimSpace(*o.FailedReason))
+	}
 	if o.SubscriptionGroupID == nil || o.SubscriptionDays == nil {
 		return infraerrors.BadRequest("INVALID_STATUS", "missing subscription info")
 	}
@@ -614,6 +795,15 @@ func (s *PaymentService) ExecuteSubscriptionFulfillment(ctx context.Context, oid
 	if lease == nil {
 		return nil
 	}
+	if err := s.verifySubscriptionOrderSubsiteConsistency(ctx, o); err != nil {
+		s.markFailed(ctx, oid, lease, err)
+		s.writeAuditLog(ctx, oid, "ORDER_SUBSITE_DRIFT_BLOCKED", "system", map[string]any{
+			"order_type":       o.OrderType,
+			"order_subsite_id": o.SubsiteID,
+			"reason":           err.Error(),
+		})
+		return err
+	}
 	if err := s.doSub(ctx, o, lease); err != nil {
 		s.markFailed(ctx, oid, lease, err)
 		return err
@@ -621,7 +811,7 @@ func (s *PaymentService) ExecuteSubscriptionFulfillment(ctx context.Context, oid
 	return nil
 }
 
-func (s *PaymentService) doSub(ctx context.Context, o *dbent.PaymentOrder, lease *paymentFulfillmentLease) error {
+func (s *PaymentService) doSub(ctx context.Context, o *PaymentOrder, lease *paymentFulfillmentLease) error {
 	gid := *o.SubscriptionGroupID
 	days := *o.SubscriptionDays
 	g, err := s.groupRepo.GetByID(ctx, gid)
@@ -637,7 +827,7 @@ func (s *PaymentService) doSub(ctx context.Context, o *dbent.PaymentOrder, lease
 	return s.markCompleted(ctx, o, lease, "SUBSCRIPTION_SUCCESS")
 }
 
-func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, o *dbent.PaymentOrder, groupID int64, days int) error {
+func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, o *PaymentOrder, groupID int64, days int) error {
 	if s.subscriptionSvc == nil {
 		return errors.New("subscription service is unavailable")
 	}
@@ -681,13 +871,13 @@ func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, 
 			"validityDays":      days,
 			"recoveredFromNote": recoveredFromNote,
 		})
-		if _, err := txClient.PaymentAuditLog.Create().
-			SetOrderID(strconv.FormatInt(o.ID, 10)).
-			SetAction("SUBSCRIPTION_ASSIGNED").
-			SetDetail(string(detail)).
-			SetOperator("system").
-			Save(txCtx); err != nil {
-			if dbent.IsConstraintError(err) {
+		if _, err := CreatePaymentAuditLog(txCtx, txClient, &PaymentAuditLog{
+			OrderID:  strconv.FormatInt(o.ID, 10),
+			Action:   "SUBSCRIPTION_ASSIGNED",
+			Detail:   string(detail),
+			Operator: "system",
+		}); err != nil {
+			if IsPaymentSQLConstraintError(err) {
 				_ = tx.Rollback()
 				claimed, checkErr := hasPaymentSubscriptionAssignmentAudit(ctx, s.entClient, o.ID)
 				if checkErr == nil && claimed {
@@ -712,14 +902,11 @@ func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, 
 }
 
 func hasPaymentSubscriptionAssignmentAudit(ctx context.Context, client *dbent.Client, orderID int64) (bool, error) {
-	count, err := client.PaymentAuditLog.Query().
-		Where(
-			paymentauditlog.OrderIDEQ(strconv.FormatInt(orderID, 10)),
-			paymentauditlog.ActionIn("SUBSCRIPTION_ASSIGNED", "SUBSCRIPTION_SUCCESS"),
-		).
-		Limit(1).
-		Count(ctx)
-	return count > 0, err
+	return paymentQueryExists(
+		ctx, client,
+		`SELECT 1 FROM payment_audit_logs WHERE order_id = $1 AND action IN ($2, $3) LIMIT 1`,
+		strconv.FormatInt(orderID, 10), "SUBSCRIPTION_ASSIGNED", "SUBSCRIPTION_SUCCESS",
+	)
 }
 
 func paymentSubscriptionOrderNote(orderID int64) string {
@@ -737,13 +924,15 @@ func hasPaymentSubscriptionOrderNote(notes string, orderNote string) bool {
 
 func (s *PaymentService) hasAuditLog(ctx context.Context, orderID int64, action string) bool {
 	oid := strconv.FormatInt(orderID, 10)
-	c, _ := s.entClient.PaymentAuditLog.Query().
-		Where(paymentauditlog.OrderIDEQ(oid), paymentauditlog.ActionEQ(action)).
-		Limit(1).Count(ctx)
-	return c > 0
+	exists, _ := paymentQueryExists(
+		ctx, s.entClient,
+		`SELECT 1 FROM payment_audit_logs WHERE order_id = $1 AND action = $2 LIMIT 1`,
+		oid, action,
+	)
+	return exists
 }
 
-func (s *PaymentService) applyAffiliateRebateForOrder(ctx context.Context, o *dbent.PaymentOrder) error {
+func (s *PaymentService) applyAffiliateRebateForOrder(ctx context.Context, o *PaymentOrder) error {
 	baseAmount := affiliateRebateBaseAmount(o)
 	if o == nil || baseAmount <= 0 {
 		return nil
@@ -823,7 +1012,7 @@ func (s *PaymentService) applyAffiliateRebateForOrder(ctx context.Context, o *db
 	return nil
 }
 
-func affiliateRebateBaseAmount(o *dbent.PaymentOrder) float64 {
+func affiliateRebateBaseAmount(o *PaymentOrder) float64 {
 	if o == nil {
 		return 0
 	}
@@ -865,7 +1054,7 @@ func (s *PaymentService) tryClaimAffiliateRebateAudit(ctx context.Context, clien
 
 func buildAffiliateRebateAuditClaimQuery(client *dbent.Client, orderID, detail string) (string, []any) {
 	nowExpr := paymentAuditCurrentTimestampExpr(client)
-	if paymentAuditDialect(client) == dialect.Postgres {
+	if paymentAuditDialect(client) == dbent.DialectPostgres {
 		return fmt.Sprintf(`
 INSERT INTO payment_audit_logs (order_id, action, detail, operator, created_at)
 SELECT $1::text, 'AFFILIATE_REBATE_APPLIED', $2::text, 'system', %s
@@ -892,7 +1081,7 @@ RETURNING id`, nowExpr), []any{orderID, detail, orderID}
 }
 
 func paymentAuditCurrentTimestampExpr(client *dbent.Client) string {
-	if paymentAuditDialect(client) == dialect.Postgres {
+	if paymentAuditDialect(client) == dbent.DialectPostgres {
 		return "NOW()"
 	}
 	return "CURRENT_TIMESTAMP"
@@ -908,15 +1097,11 @@ func (s *PaymentService) updateClaimedAffiliateRebateAudit(ctx context.Context, 
 	}
 	oid := strconv.FormatInt(orderID, 10)
 	detailJSON, _ := json.Marshal(detail)
-	updated, err := client.PaymentAuditLog.Update().
-		Where(
-			paymentauditlog.OrderIDEQ(oid),
-			paymentauditlog.ActionEQ("AFFILIATE_REBATE_APPLIED"),
-		).
-		SetAction(action).
-		SetDetail(string(detailJSON)).
-		SetOperator("system").
-		Save(ctx)
+	updated, err := paymentExecRowsAffected(
+		ctx, client,
+		`UPDATE payment_audit_logs SET action = $1, detail = $2, operator = $3 WHERE order_id = $4 AND action = $5`,
+		action, string(detailJSON), "system", oid, "AFFILIATE_REBATE_APPLIED",
+	)
 	if err != nil {
 		return err
 	}
@@ -931,16 +1116,17 @@ func (s *PaymentService) markFailed(ctx context.Context, oid int64, lease *payme
 		slog.Error("mark FAILED without fulfillment lease", "orderID", oid)
 		return
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	r := psErrMsg(cause)
 	// The lease version prevents a stale worker from overwriting a newer owner.
-	c, e := s.entClient.PaymentOrder.Update().
-		Where(
-			paymentorder.IDEQ(oid),
-			paymentorder.StatusEQ(OrderStatusRecharging),
-			paymentorder.UpdatedAtEQ(lease.version),
-		).
-		SetStatus(OrderStatusFailed).SetFailedAt(now).SetFailedReason(r).Save(ctx)
+	c, e := paymentExecRowsAffected(
+		ctx, s.entClient,
+		`UPDATE payment_orders
+		 SET status = $1, failed_at = $2, failed_reason = $3, updated_at = $4
+		 WHERE id = $5 AND status = $6 AND updated_at = $7`,
+		OrderStatusFailed, now, r, now,
+		oid, OrderStatusRecharging, lease.version.UTC(),
+	)
 	if e != nil {
 		slog.Error("mark FAILED", "orderID", oid, "error", e)
 	}
@@ -950,7 +1136,7 @@ func (s *PaymentService) markFailed(ctx context.Context, oid int64, lease *payme
 }
 
 func (s *PaymentService) RetryFulfillment(ctx context.Context, oid int64) error {
-	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
+	o, err := GetPaymentOrderByID(ctx, s.entClient, oid)
 	if err != nil {
 		return infraerrors.NotFound("NOT_FOUND", "order not found")
 	}
@@ -966,6 +1152,9 @@ func (s *PaymentService) RetryFulfillment(ctx context.Context, oid int64) error 
 	if o.Status == OrderStatusCompleted {
 		return infraerrors.BadRequest("INVALID_STATUS", "order already completed")
 	}
+	if o.Status == OrderStatusFailed && isSubsiteDriftBlockedReasonPtr(o.FailedReason) {
+		return infraerrors.Conflict("ORDER_SUBSITE_DRIFT_BLOCKED", strings.TrimSpace(*o.FailedReason))
+	}
 	if o.Status != OrderStatusFailed && o.Status != OrderStatusPaid && o.Status != OrderStatusRecharging {
 		return infraerrors.BadRequest("INVALID_STATUS", "only paid, failed, and recoverable recharging orders can retry")
 	}
@@ -977,7 +1166,7 @@ func (s *PaymentService) RetryFulfillment(ctx context.Context, oid int64) error 
 // Crypto deposits are settled only by the protected chain scanner/ledger; the
 // generic admin payment retry endpoint has neither its fresh 2FA boundary nor
 // the chain-observation checks required before issuing balance credit.
-func isCryptoDepositOrder(order *dbent.PaymentOrder) bool {
+func isCryptoDepositOrder(order *PaymentOrder) bool {
 	if order == nil {
 		return false
 	}

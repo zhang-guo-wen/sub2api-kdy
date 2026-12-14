@@ -7,19 +7,19 @@
   <!-- 独立形态:自带导航条(logo/站名 + 登录/回后台) -->
   <div v-else class="console-signal model-plaza-public min-h-dvh">
     <PlazaNavBar />
-    <main class="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+    <main class="mx-auto max-w-[1440px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
       <ModelPlazaContent :response="data" :loading="loading" :error="loadFailed" />
     </main>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import '@/styles/console-signal.css'
 import '@/styles/console-studio.css'
 import '@/styles/console-elevation.css'
-import AppLayout from '@/components/layout/AppLayout.vue'
+const AppLayout = defineAsyncComponent(() => import('@/components/layout/AppLayout.vue'))
 import PlazaNavBar from '@/components/modelPlaza/PlazaNavBar.vue'
 import ModelPlazaContent from '@/components/modelPlaza/ModelPlazaContent.vue'
 import { getModelPlaza, type ModelPlazaResponse } from '@/api/modelPlaza'

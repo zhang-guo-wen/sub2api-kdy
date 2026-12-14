@@ -11,8 +11,6 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/authidentity"
-	"github.com/Wei-Shaw/sub2api/ent/authidentitychannel"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/suite"
@@ -108,34 +106,31 @@ func (s *UserRepoSuite) TestCreateWithEmailAliasGuardAndDomainLimitConcurrent() 
 
 func (s *UserRepoSuite) mustCreateGroup(name string) *service.Group {
 	s.T().Helper()
-
-	g, err := s.client.Group.Create().
-		SetName(name).
-		SetStatus(service.StatusActive).
-		Save(s.ctx)
-	s.Require().NoError(err, "create group")
-	return groupEntityToService(g)
+	return mustCreateGroup(s.T(), s.client, &service.Group{
+		Name:   name,
+		Status: service.StatusActive,
+	})
 }
 
-func (s *UserRepoSuite) mustCreateSubscription(userID, groupID int64, mutate func(*dbent.UserSubscriptionCreate)) *dbent.UserSubscription {
+func (s *UserRepoSuite) mustCreateSubscription(userID, groupID int64, mutate func(*service.UserSubscription)) *service.UserSubscription {
 	s.T().Helper()
 
 	now := time.Now()
-	create := s.client.UserSubscription.Create().
-		SetUserID(userID).
-		SetGroupID(groupID).
-		SetStartsAt(now.Add(-1 * time.Hour)).
-		SetExpiresAt(now.Add(24 * time.Hour)).
-		SetStatus(service.SubscriptionStatusActive).
-		SetAssignedAt(now).
-		SetNotes("")
-
-	if mutate != nil {
-		mutate(create)
+	sub := &service.UserSubscription{
+		UserID:     userID,
+		GroupID:    groupID,
+		StartsAt:   now.Add(-1 * time.Hour),
+		ExpiresAt:  now.Add(24 * time.Hour),
+		Status:     service.SubscriptionStatusActive,
+		AssignedAt: now,
+		Notes:      "",
 	}
 
-	sub, err := create.Save(s.ctx)
-	s.Require().NoError(err, "create subscription")
+	if mutate != nil {
+		mutate(sub)
+	}
+
+	s.Require().NoError(NewUserSubscriptionRepository(s.client).Create(s.ctx, sub), "create subscription")
 	return sub
 }
 
@@ -243,7 +238,7 @@ func (s *UserRepoSuite) TestBatchUpdateLimitsUpdatesBothFieldsToZero() {
 func (s *UserRepoSuite) TestBatchUpdateLimitsIgnoresDeletedUsersAndReturnsAffectedRows() {
 	active := s.mustCreateUser(&service.User{Email: "batch-limits-active@test.com", RPMLimit: 10})
 	deleted := s.mustCreateUser(&service.User{Email: "batch-limits-deleted@test.com", RPMLimit: 10})
-	s.Require().NoError(s.client.User.DeleteOneID(deleted.ID).Exec(s.ctx))
+	s.Require().NoError(func() error { _, err := service.SoftDeleteUserByIDSQL(s.ctx, s.client, deleted.ID); return err }())
 	rpmLimit := 45
 
 	affected, err := s.repo.BatchUpdateLimits(s.ctx, []int64{active.ID, deleted.ID}, nil, &rpmLimit)
@@ -261,14 +256,7 @@ func (s *UserRepoSuite) TestBatchUpdateLimitsIgnoresDeletedUsersAndReturnsAffect
 func (s *UserRepoSuite) TestUpdateIgnoresNoRowsFromConflictingEmailIdentityUpsert() {
 	user := s.mustCreateUser(&service.User{Email: "update-existing-identity@test.com", Username: "original"})
 
-	identityCount, err := s.client.AuthIdentity.Query().
-		Where(
-			authidentity.UserIDEQ(user.ID),
-			authidentity.ProviderTypeEQ("email"),
-			authidentity.ProviderKeyEQ("email"),
-			authidentity.ProviderSubjectEQ("update-existing-identity@test.com"),
-		).
-		Count(s.ctx)
+	identityCount, err := service.CountAuthIdentitiesForUser(s.ctx, s.client, user.ID, "email", []string{"email"}, service.AuthSubjectMatch{Plaintext: "update-existing-identity@test.com"})
 	s.Require().NoError(err)
 	s.Require().Equal(1, identityCount)
 
@@ -295,34 +283,36 @@ func (s *UserRepoSuite) TestDelete() {
 func (s *UserRepoSuite) TestDeleteRemovesAuthIdentitiesAndChannels() {
 	user := s.mustCreateUser(&service.User{Email: "delete-oauth@test.com"})
 
-	identity, err := s.client.AuthIdentity.Create().
-		SetUserID(user.ID).
-		SetProviderType("linuxdo").
-		SetProviderKey("linuxdo").
-		SetProviderSubject("delete-oauth-subject").
-		Save(s.ctx)
+	oauthSubj := "delete-oauth-subject"
+	identity, err := service.CreateAuthIdentity(s.ctx, s.client, &service.AuthIdentity{
+		UserID:          user.ID,
+		ProviderType:    "linuxdo",
+		ProviderKey:     "linuxdo",
+		ProviderSubject: &oauthSubj,
+	})
 	s.Require().NoError(err)
 
-	_, err = s.client.AuthIdentityChannel.Create().
-		SetIdentityID(identity.ID).
-		SetProviderType("wechat").
-		SetProviderKey("wechat").
-		SetChannel("open").
-		SetChannelAppID("app-id").
-		SetChannelSubject("openid-123").
-		Save(s.ctx)
+	openIDSubj := "openid-123"
+	_, err = service.CreateAuthIdentityChannel(s.ctx, s.client, &service.AuthIdentityChannel{
+		IdentityID:     identity.ID,
+		ProviderType:   "wechat",
+		ProviderKey:    "wechat",
+		Channel:        "open",
+		ChannelAppID:   "app-id",
+		ChannelSubject: &openIDSubj,
+	})
 	s.Require().NoError(err)
 
 	err = s.repo.Delete(s.ctx, user.ID)
 	s.Require().NoError(err)
 
-	identityCount, err := s.client.AuthIdentity.Query().Where(authidentity.UserIDEQ(user.ID)).Count(s.ctx)
+	identityCount, err := service.CountAuthIdentitiesByUserID(s.ctx, s.client, user.ID, "")
 	s.Require().NoError(err)
 	s.Require().Zero(identityCount)
 
-	channelCount, err := s.client.AuthIdentityChannel.Query().Where(authidentitychannel.IdentityIDEQ(identity.ID)).Count(s.ctx)
+	channels, err := service.ListAuthIdentityChannelsByIdentityID(s.ctx, s.client, identity.ID)
 	s.Require().NoError(err)
-	s.Require().Zero(channelCount)
+	s.Require().Empty(channels)
 }
 
 // --- List / ListWithFilters ---
@@ -382,13 +372,13 @@ func (s *UserRepoSuite) TestListWithFilters_LoadsActiveSubscriptions() {
 	groupActive := s.mustCreateGroup("g-sub-active")
 	groupExpired := s.mustCreateGroup("g-sub-expired")
 
-	_ = s.mustCreateSubscription(user.ID, groupActive.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetStatus(service.SubscriptionStatusActive)
-		c.SetExpiresAt(time.Now().Add(1 * time.Hour))
+	_ = s.mustCreateSubscription(user.ID, groupActive.ID, func(c *service.UserSubscription) {
+		c.Status = service.SubscriptionStatusActive
+		c.ExpiresAt = time.Now().Add(1 * time.Hour)
 	})
-	_ = s.mustCreateSubscription(user.ID, groupExpired.ID, func(c *dbent.UserSubscriptionCreate) {
-		c.SetStatus(service.SubscriptionStatusExpired)
-		c.SetExpiresAt(time.Now().Add(-1 * time.Hour))
+	_ = s.mustCreateSubscription(user.ID, groupExpired.ID, func(c *service.UserSubscription) {
+		c.Status = service.SubscriptionStatusExpired
+		c.ExpiresAt = time.Now().Add(-1 * time.Hour)
 	})
 
 	users, _, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, service.UserListFilters{Search: "sub@"})

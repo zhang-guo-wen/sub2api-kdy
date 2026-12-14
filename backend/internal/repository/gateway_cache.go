@@ -571,6 +571,16 @@ func buildRouteGroupKey(apiKeyID int64, model, sessionHash string) string {
 }
 
 var _ service.RouteGroupBindingCache = (*gatewayCache)(nil)
+var _ service.RouteGroupBindingDeleter = (*gatewayCache)(nil)
+
+var compareAndDeleteRouteGroupScript = redis.NewScript(`
+local current = redis.call('GET', KEYS[1])
+if current == false or current ~= ARGV[1] then
+  return 0
+end
+redis.call('DEL', KEYS[1])
+return 1
+`)
 
 // GetRouteGroup returns the group a session is bound to, or ErrStickySessionNotFound.
 func (c *gatewayCache) GetRouteGroup(ctx context.Context, apiKeyID int64, model, sessionHash string) (int64, error) {
@@ -587,6 +597,15 @@ func (c *gatewayCache) GetRouteGroup(ctx context.Context, apiKeyID int64, model,
 // SetRouteGroup binds (or re-binds) a session to a group and restarts its lifetime.
 func (c *gatewayCache) SetRouteGroup(ctx context.Context, apiKeyID int64, model, sessionHash string, groupID int64, ttl time.Duration) error {
 	return c.rdb.Set(ctx, buildRouteGroupKey(apiKeyID, model, sessionHash), groupID, ttl).Err()
+}
+
+// DeleteRouteGroup atomically removes a session's group binding only if it still
+// points to expectedGroupID, preventing a late cleanup from erasing a newer binding.
+func (c *gatewayCache) DeleteRouteGroup(ctx context.Context, apiKeyID int64, model, sessionHash string, expectedGroupID int64) error {
+	if c == nil || c.rdb == nil || apiKeyID <= 0 || sessionHash == "" || expectedGroupID <= 0 {
+		return nil
+	}
+	return compareAndDeleteRouteGroupScript.Run(ctx, c.rdb, []string{buildRouteGroupKey(apiKeyID, model, sessionHash)}, strconv.FormatInt(expectedGroupID, 10)).Err()
 }
 
 var claimOpenAIResponsesSessionWindowScript = redis.NewScript(`
@@ -1392,3 +1411,39 @@ func (c *gatewayCache) MarkLiveCallClosed(ctx context.Context, callHash string, 
 	result, err := markLiveCallClosedScript.Run(ctx, c.rdb, []string{liveCallKey(callHash)}, int64(ttl.Seconds())).Int()
 	return result == 1, err
 }
+
+const openAISIWCCapabilityKeyPrefix = "openai:siwc:unsup_cap:"
+
+func buildOpenAISIWCCapabilityKey(accountID int64) string {
+	return openAISIWCCapabilityKeyPrefix + strconv.FormatInt(accountID, 10)
+}
+
+func (c *gatewayCache) GetOpenAISIWCUnsupportedCapabilities(ctx context.Context, accountID int64) (uint32, bool, error) {
+	if c == nil || c.rdb == nil || accountID <= 0 {
+		return 0, false, nil
+	}
+	val, err := c.rdb.Get(ctx, buildOpenAISIWCCapabilityKey(accountID)).Uint64()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	return uint32(val), true, nil
+}
+
+func (c *gatewayCache) SetOpenAISIWCUnsupportedCapabilities(ctx context.Context, accountID int64, mask uint32, ttl time.Duration) error {
+	if c == nil || c.rdb == nil || accountID <= 0 || mask == 0 || ttl <= 0 {
+		return nil
+	}
+	return c.rdb.Set(ctx, buildOpenAISIWCCapabilityKey(accountID), strconv.FormatUint(uint64(mask), 10), ttl).Err()
+}
+
+func (c *gatewayCache) DeleteOpenAISIWCUnsupportedCapabilities(ctx context.Context, accountID int64) error {
+	if c == nil || c.rdb == nil || accountID <= 0 {
+		return nil
+	}
+	return c.rdb.Del(ctx, buildOpenAISIWCCapabilityKey(accountID)).Err()
+}
+
+var _ service.OpenAISIWCCapabilityRedisCache = (*gatewayCache)(nil)

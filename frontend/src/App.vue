@@ -12,7 +12,7 @@ import { stepUpSkipVisible } from '@/composables/useStepUpSkip'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { getSetupStatus } from '@/api/setup'
-import { updateFavicon } from '@/utils/branding'
+import { resetFavicon, updateFavicon } from '@/utils/branding'
 import { applyPlatformProfile } from '@/utils/platform'
 import { useNuxtUiLocale } from '@/plugins/nuxtUiLocale'
 import { applySiteTheme, normalizeSiteTheme, useSiteTheme } from '@/composables/useSiteTheme'
@@ -142,37 +142,66 @@ function updateDocumentTitle() {
 // the light/dark class is only reset when the site default mode itself changed.
 const { theme: appliedSiteTheme } = useSiteTheme()
 watch(
-  () => JSON.stringify(normalizeSiteTheme(appStore.cachedPublicSettings)),
-  (next) => {
-    if (next === JSON.stringify(appliedSiteTheme.value)) return
+  [
+    () => appStore.cachedPublicSettings?.theme_primary,
+    () => appStore.cachedPublicSettings?.theme_neutral,
+    () => appStore.cachedPublicSettings?.theme_radius,
+    () => appStore.cachedPublicSettings?.theme_font,
+    () => appStore.cachedPublicSettings?.theme_default_mode,
+  ],
+  () => {
     const theme = normalizeSiteTheme(appStore.cachedPublicSettings)
-    applySiteTheme(theme, { colorMode: theme.theme_default_mode !== appliedSiteTheme.value.theme_default_mode })
+    const applied = appliedSiteTheme.value
+    if (
+      theme.theme_primary === applied.theme_primary &&
+      theme.theme_neutral === applied.theme_neutral &&
+      theme.theme_radius === applied.theme_radius &&
+      theme.theme_font === applied.theme_font &&
+      theme.theme_default_mode === applied.theme_default_mode
+    ) {
+      return
+    }
+    applySiteTheme(theme, { colorMode: theme.theme_default_mode !== applied.theme_default_mode })
   }
 )
 
-// Watch for site settings changes and update favicon/title
+// Watch for effective site brand changes and update favicon/title
 watch(
-  () => appStore.siteLogo,
-  (newLogo) => {
+  () => appStore.effectiveSiteLogo,
+  (newLogo, oldLogo) => {
     if (newLogo) {
       updateFavicon(newLogo)
+    } else if (oldLogo) {
+      resetFavicon()
     }
   },
   { immediate: true }
 )
+
+const activeCustomMenuLabel = computed(() => {
+  if (route.name !== 'CustomPage') return ''
+  const id = typeof route.params.id === 'string' ? route.params.id : ''
+  if (!id || appStore.isSubsite || authStore.isSubsiteUser) return ''
+  const publicItems = appStore.effectiveCustomMenuItems ?? appStore.cachedPublicSettings?.custom_menu_items ?? []
+  const matchedPublic = publicItems.find((item) => item.id === id)
+  if (matchedPublic) return matchedPublic.label
+  if (authStore.isAdmin) {
+    return readLoadedAdminCustomMenuItems().find((item) => item.id === id)?.label ?? ''
+  }
+  return ''
+})
 
 watch(
   [
     () => route.fullPath,
     () => route.meta.title,
     () => route.meta.titleKey,
-    () => appStore.siteName,
-    () => appStore.cachedPublicSettings?.custom_menu_items,
+    () => appStore.effectiveSiteName,
+    () => appStore.effectiveSiteSubtitle,
     () => authStore.isAdmin,
-    () => readLoadedAdminCustomMenuItems(),
+    activeCustomMenuLabel,
   ],
   updateDocumentTitle,
-  { deep: true }
 )
 
 // Badge counts only. Announcement bodies, the announcement timeline and the
@@ -213,10 +242,44 @@ function clearLoginDelayTimers() {
 }
 
 watch(
-  () => authStore.isAuthenticated,
-  (isAuthenticated, oldValue) => {
+  [
+    () => authStore.isAuthenticated,
+    () => authStore.user?.id ?? null,
+    () => authStore.isSubsiteUser,
+    () => authStore.user?.tenant_profile?.profile_revision ?? '',
+  ],
+  ([isAuthenticated, userId, isSubsiteUser, profileRevision], oldValues) => {
     if (typeof document === 'undefined') return
     clearLoginDelayTimers()
+
+    const [prevAuthenticated, prevUserId, prevIsSubsiteUser, prevRevision] = oldValues ?? [
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]
+    const identityOrTenantChanged =
+      oldValues !== undefined &&
+      (prevUserId !== userId ||
+        prevIsSubsiteUser !== isSubsiteUser ||
+        prevRevision !== profileRevision)
+
+    if (!isAuthenticated || identityOrTenantChanged) {
+      sessionStores.value?.subscriptions.clear()
+      sessionStores.value?.announcements.reset()
+      sessionStores.value?.tickets.reset()
+      adminComplianceStore.value?.reset()
+    }
+
+    if (oldValues !== undefined) {
+      updateDocumentTitle()
+      if (appStore.effectiveSiteLogo) {
+        updateFavicon(appStore.effectiveSiteLogo)
+      } else {
+        resetFavicon()
+      }
+    }
+
     if (isAuthenticated) {
       if (authStore.isAdmin && !authStore.isAdminObserver) {
         void loadAdminComplianceStore()
@@ -229,18 +292,26 @@ watch(
           })
       }
 
-      const isNewLogin = oldValue === false
+      const isNewLogin = prevAuthenticated === false
+      const shouldForceRefresh = isNewLogin || identityOrTenantChanged
       void loadSessionStores()
         .then((loaded) => {
-          if (!authStore.isAuthenticated) return
+          if (
+            !authStore.isAuthenticated ||
+            (authStore.user?.id ?? null) !== userId ||
+            authStore.isSubsiteUser !== isSubsiteUser ||
+            (authStore.user?.tenant_profile?.profile_revision ?? '') !== profileRevision
+          ) {
+            return
+          }
 
           // User logged in: preload subscriptions and start polling
-          loaded.subscriptions.fetchActiveSubscriptions().catch((error) => {
+          loaded.subscriptions.fetchActiveSubscriptions(shouldForceRefresh).catch((error) => {
             console.error('Failed to preload subscriptions:', error)
           })
           loaded.subscriptions.startPolling()
 
-          // Announcements: new login vs page refresh restore.
+          // Announcements: new login vs page refresh restore / in-tab tenant switch.
           // The summary carries the bell count; the popup bootstrap is the only
           // first-paint call that carries bodies, and the server bounds it.
           if (isNewLogin) {
@@ -250,9 +321,9 @@ watch(
               setTimeout(() => void loaded.announcements.fetchPopups(true), 3000),
             )
           } else {
-            // Page refresh restore (oldValue was undefined)
-            refreshBadges()
-            void loaded.announcements.fetchPopups()
+            // Page refresh restore (oldValues was undefined) or account/tenant switch
+            refreshBadges(identityOrTenantChanged)
+            void loaded.announcements.fetchPopups(identityOrTenantChanged)
           }
         })
         .catch((error) => {
@@ -262,11 +333,7 @@ watch(
       // Register visibility change listener
       document.addEventListener('visibilitychange', onVisibilityChange)
     } else {
-      // User logged out: clear data and stop polling
-      sessionStores.value?.subscriptions.clear()
-      sessionStores.value?.announcements.reset()
-      sessionStores.value?.tickets.reset()
-      adminComplianceStore.value?.reset()
+      // User logged out: remove visibility listener (stores already reset above)
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   },

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -193,6 +194,7 @@ func (r *usageLogRepository) runDiagnosticRetentionCycle(ctx context.Context) {
 
 	r.pruneDiagnosticTable(ctx, lockConn, "request_connection_traces", connectionTracePruneSQL(), connectionTracePruneBatch, connectionTracePrunePasses)
 	r.pruneDiagnosticTable(ctx, lockConn, "user_traffic_events", userTrafficEventPruneSQL(), userTrafficEventPruneBatch, userTrafficEventPrunePasses)
+	r.pruneDiagnosticTable(ctx, lockConn, "usage_zero_output_diagnostics", zeroOutputDiagPruneSQL(), zeroOutputDiagPruneBatch, zeroOutputDiagPrunePasses)
 }
 
 func (r *usageLogRepository) pruneDiagnosticTable(parent context.Context, conn *sql.Conn, tableName, query string, batchSize, maxPasses int) {
@@ -381,7 +383,8 @@ func (r *usageLogRepository) writeConnectionTraceRows(parent context.Context, ar
 
 // appendConnectionTraceArgs appends one row's values in column order.
 func appendConnectionTraceArgs(args []any, v service.ConnectionTrace, detail string) []any {
-	return append(args, v.TraceID, v.StartedAt, v.RequestID, v.ClientRequestID, v.UserID, v.APIKeyID, v.AccountID, v.GroupID, v.Model, v.Path, v.ClientIP, v.UserAgent, v.Stream, detail, v.Source, v.Host, connectionTraceProtocolScheme(v.Scheme), v.Method, connectionTraceProtocolVersion(v.HTTPVersion), connectionTraceProtocolVersion(v.TLSVersion), v.UpstreamStatus, v.NetworkError)
+	service.PopulateConnectionTraceFromDetail(&v)
+	return append(args, v.TraceID, v.StartedAt, v.RequestID, v.ClientRequestID, v.UserID, v.APIKeyID, v.AccountID, v.GroupID, v.Model, v.Path, v.ClientIP, v.UserAgent, v.Stream, detail, v.Source, v.Host, connectionTraceProtocolScheme(v.Scheme), v.Method, connectionTraceProtocolVersion(v.HTTPVersion), connectionTraceTLSVersion(v.TLSVersion), v.UpstreamStatus, v.NetworkError)
 }
 
 // connectionTraceInsertSQL builds the multi-row INSERT. The column list,
@@ -604,11 +607,12 @@ func (r *usageLogRepository) ImportEdgeConnections(ctx context.Context, records 
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, v := range records {
+		service.PopulateConnectionTraceFromDetail(&v)
 		raw, e := json.Marshal(v.Detail)
 		if e != nil {
 			return e
 		}
-		_, e = tx.ExecContext(ctx, `INSERT INTO request_connection_traces(trace_id,started_at,request_id,client_request_id,user_id,api_key_id,account_id,group_id,model,path,client_ip,user_agent,stream,detail,source,host,scheme,method,http_version,tls_version,upstream_status,network_error) VALUES($1,$2,$3,'',0,0,0,0,'',$4,$5,'',false,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT(trace_id) DO NOTHING`, v.TraceID, v.StartedAt, v.RequestID, v.Path, v.ClientIP, string(raw), v.Source, v.Host, connectionTraceProtocolScheme(v.Scheme), v.Method, connectionTraceProtocolVersion(v.HTTPVersion), connectionTraceProtocolVersion(v.TLSVersion), v.UpstreamStatus, v.NetworkError)
+		_, e = tx.ExecContext(ctx, `INSERT INTO request_connection_traces(trace_id,started_at,request_id,client_request_id,user_id,api_key_id,account_id,group_id,model,path,client_ip,user_agent,stream,detail,source,host,scheme,method,http_version,tls_version,upstream_status,network_error) VALUES($1,$2,$3,'',0,0,0,0,'',$4,$5,'',false,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT(trace_id) DO NOTHING`, v.TraceID, v.StartedAt, v.RequestID, v.Path, v.ClientIP, string(raw), v.Source, v.Host, connectionTraceProtocolScheme(v.Scheme), v.Method, connectionTraceProtocolVersion(v.HTTPVersion), connectionTraceTLSVersion(v.TLSVersion), v.UpstreamStatus, v.NetworkError)
 		if e != nil {
 			return e
 		}
@@ -619,6 +623,7 @@ func (r *usageLogRepository) ImportEdgeConnections(ctx context.Context, records 
 // StopConnectionDiagnostics stops the writer and gives it a bounded moment to
 // persist what is already queued; the process closes the database right after.
 func (r *usageLogRepository) StopConnectionDiagnostics() {
+	r.stopZeroOutputDiagWriter()
 	r.startConnectionWriter()
 	r.connectionStop.Do(func() { close(r.connectionDone) })
 	timer := time.NewTimer(connectionTraceShutdownBudget + time.Second)
@@ -640,7 +645,7 @@ const (
 	diagnosticRetentionLockKey     int64 = 0x5355423244524554 // "SUB2DRET"
 	connectionRetentionLockTimeout       = 5 * time.Second
 
-	connectionTraceRetentionDays = 3
+	connectionTraceRetentionDays = service.DefaultConnectionTraceRetentionDays
 	connectionTracePruneBatch    = 10000
 	connectionTracePrunePasses   = 400
 
@@ -662,3 +667,11 @@ var (
 // an operator actually reads when a request is slow or failing.
 func connectionTraceProtocolScheme(string) string  { return "" }
 func connectionTraceProtocolVersion(string) string { return "" }
+
+func connectionTraceTLSVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) > 32 {
+		return v[:32]
+	}
+	return v
+}

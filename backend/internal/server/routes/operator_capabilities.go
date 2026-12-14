@@ -22,11 +22,6 @@ func registerAccountOperationsRoutes(admin *gin.RouterGroup, h *handler.Handlers
 		r := admin.Group("/ops-automation")
 		r.GET("", v.Get)
 		r.PUT("", v.Save)
-		r.GET("/reasoning", v.Plans)
-		r.PUT("/reasoning", v.SavePlan)
-		r.POST("/reasoning/:id/run", v.RunPlan)
-		r.GET("/reasoning/:id/ownership", v.Ownership)
-		r.POST("/reasoning/:id/ownership", v.Ownership)
 	}
 	if v := h.Admin.CredentialGuard; v != nil {
 		r := admin.Group("/credential-guard")
@@ -55,20 +50,4 @@ func registerAccountOperationsRoutes(admin *gin.RouterGroup, h *handler.Handlers
 	r.PUT("/rules/batch", v.SaveRulesBatch)
 	r.PUT("/rules/:id", v.SaveRule)
 	r.DELETE("/rules/:id", v.DeleteRule)
-}
-
-func registerMihomoRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
-	if h.Admin.Mihomo == nil {
-		return
-	}
-	v := h.Admin.Mihomo
-	r := admin.Group("/system/mihomo")
-	r.GET("", v.GetMihomo)
-	r.POST("", v.ManageMihomo)
-	r.PUT("/download-mode", v.SetMihomoDownloadMode)
-	r.PUT("/exposure", v.SetMihomoExposure)
-	r.POST("/nodes/:name/test", v.TestMihomoNode)
-	r.POST("/nodes/:name/quality-check", v.CheckMihomoNodeQuality)
-	r.POST("/nodes/static-proxies", v.AddMihomoNodesAsStaticProxies)
-	r.POST("/nodes/static-proxies/remove", v.RemoveMihomoNodesAsStaticProxies)
 }

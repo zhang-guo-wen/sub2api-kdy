@@ -6,26 +6,22 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os"
-	"strings"
-	"testing"
-	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	_ "github.com/Wei-Shaw/sub2api/ent/runtime"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
+	"os"
+	"strings"
+	"testing"
+	"time"
 )
 
 func TestScopedAdminAccountListScopesCountAndPageInSQL(t *testing.T) {
 	var countScope string
 	matcher := sqlmock.QueryMatcherFunc(func(expected, actual string) error {
-		if !strings.Contains(actual, `"type"`) || !strings.Contains(actual, `"account_groups"`) || !strings.Contains(actual, " OR ") {
+		if !strings.Contains(actual, `type`) || !strings.Contains(actual, `account_groups`) || !strings.Contains(actual, " OR ") {
 			return fmt.Errorf("查询缺少完整规则: %s", actual)
 		}
 		where := actual[strings.Index(actual, " WHERE "):]
@@ -42,8 +38,8 @@ func TestScopedAdminAccountListScopesCountAndPageInSQL(t *testing.T) {
 				return fmt.Errorf("分页和统计范围不同")
 			}
 			// 允许模型映射子字段投影，禁止读取完整 credentials。
-			projected := strings.ReplaceAll(actual, `"accounts"."credentials"->'model_mapping' AS model_mapping`, "model_mapping")
-			if strings.Contains(projected, `"credentials"`) || strings.Contains(projected, `"extra"`) {
+			projected := strings.ReplaceAll(actual, `credentials->'model_mapping' AS model_mapping`, "model_mapping")
+			if strings.Contains(projected, `credentials`) || strings.Contains(projected, `extra`) {
 				return fmt.Errorf("读取了敏感字段")
 			}
 		}
@@ -53,9 +49,9 @@ func TestScopedAdminAccountListScopesCountAndPageInSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
-	defer client.Close()
+	defer func() { _ = db.Close() }()
+	client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
+	defer func() { _ = client.Close() }()
 	repo := newAccountRepositoryWithSQL(client, db, nil)
 	mock.ExpectQuery("count").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 	mock.ExpectQuery("page").WillReturnRows(sqlmock.NewRows([]string{"id"}))
@@ -87,7 +83,7 @@ func TestScopedAdminAccountListPostgresRulesAndPagination(t *testing.T) {
 	require.NoError(t, err)
 	db, err := sql.Open("postgres", dsn+" search_path="+schema)
 	require.NoError(t, err)
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	t.Cleanup(func() {
 		_ = client.Close()
 		_, _ = base.Exec(`DROP SCHEMA ` + schema + ` CASCADE`)
@@ -157,9 +153,9 @@ func TestScopedAdminCodexCandidatesQueryIsBounded(t *testing.T) {
 	})
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(matcher))
 	require.NoError(t, err)
-	defer db.Close()
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
-	defer client.Close()
+	defer func() { _ = db.Close() }()
+	client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
+	defer func() { _ = client.Close() }()
 	repo := newAccountRepositoryWithSQL(client, db, nil)
 	ctx := adminaccess.WithPrincipal(context.Background(), &adminaccess.Principal{Policy: adminaccess.Policy{Rules: []adminaccess.Rule{{Permissions: []string{"accounts.credentials"}, AccountTypes: []string{"oauth"}, AllGroups: true, IncludeUngrouped: true}}}})
 	mock.ExpectQuery("候选身份").WillReturnRows(sqlmock.NewRows([]string{"id", "credentials"}))
@@ -179,7 +175,7 @@ func TestScopedAdminCodexCandidatesUseCredentialWriteScope(t *testing.T) {
  UPDATE accounts SET deleted_at=NOW() WHERE id=6;
  UPDATE accounts SET credentials='{"access_token":"inside"}';`)
 	require.NoError(t, err)
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	repo := newAccountRepositoryWithSQL(client, db, nil)
 	principal := &adminaccess.Principal{Policy: adminaccess.Policy{Rules: []adminaccess.Rule{{Permissions: []string{"accounts.credentials"}, AccountTypes: []string{"oauth"}, GroupIDs: []int64{1}}, {Permissions: []string{"accounts.read"}, AccountTypes: []string{"oauth"}, GroupIDs: []int64{2}}}}}
 	ctx := adminaccess.WithPrincipal(context.Background(), principal)
@@ -213,7 +209,7 @@ func TestScopedAdminCodexCandidatesMatchIdentityWithoutLoadingUnrelatedCredentia
  (7,'openai','oauth','{"chatgpt_account_id":123.00,"chatgpt_user_id":9007199254740993,"access_token":"numeric-legacy"}');
  INSERT INTO accounts SELECT id,'openai','oauth',jsonb_build_object('access_token','unrelated-'||id,'refresh_token',repeat('x',8192)),NULL FROM generate_series(100,1100) AS id;`)
 	require.NoError(t, err)
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	repo := newAccountRepositoryWithSQL(client, db, nil)
 	ctx := adminaccess.WithPrincipal(context.Background(), &adminaccess.Principal{Policy: adminaccess.Policy{Rules: []adminaccess.Rule{{Permissions: []string{"accounts.credentials"}, AccountTypes: []string{"oauth"}, AllGroups: true, IncludeUngrouped: true}}}})
 	for _, tc := range []struct {

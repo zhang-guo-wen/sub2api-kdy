@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -71,10 +72,14 @@ func (s *APIKeyService) loadActiveTeamAndMember(ctx context.Context, teamID, use
 }
 
 func (s *APIKeyService) overlaySubsiteGroupForTeam(ctx context.Context, subsiteID *int64, key *APIKey) {
-	if s == nil || s.subsiteService == nil || key == nil || key.Group == nil {
+	if key == nil || key.Group == nil {
 		return
 	}
 	if subsiteID == nil || *subsiteID <= 0 {
+		projectGroupStatusForSubsiteID(nil, key)
+		return
+	}
+	if s == nil || s.subsiteService == nil {
 		return
 	}
 	proj := s.subsiteService.ProjectSubsiteGroupForUser(ctx, 0, subsiteID, key.Group.ID, key.Group.Name, key.Group.Description, key.Group.RateMultiplier)
@@ -92,7 +97,16 @@ func (s *APIKeyService) overlaySubsiteGroupForTeam(ctx context.Context, subsiteI
 }
 
 func (s *APIKeyService) overlaySubsiteGroupsForTeam(ctx context.Context, subsiteID *int64, keys []APIKey) {
-	if s == nil || s.subsiteService == nil || subsiteID == nil || *subsiteID <= 0 || len(keys) == 0 {
+	if len(keys) == 0 {
+		return
+	}
+	if subsiteID == nil || *subsiteID <= 0 {
+		for i := range keys {
+			projectGroupStatusForSubsiteID(nil, &keys[i])
+		}
+		return
+	}
+	if s == nil || s.subsiteService == nil {
 		return
 	}
 	for i := range keys {
@@ -128,7 +142,11 @@ func (s *APIKeyService) validateTeamAPIKeyGroupRoutes(
 		if group.IsSelfOperated() {
 			return nil, nil, nil, ErrTeamSelfOperatedNotSupported
 		}
-		if group.Status != StatusActive {
+		var teamSubsiteID *int64
+		if team != nil && team.SubsiteID != nil && *team.SubsiteID > 0 {
+			teamSubsiteID = team.SubsiteID
+		}
+		if !group.IsActiveForSubsiteID(teamSubsiteID) {
 			return nil, nil, nil, ErrGroupNotAllowed
 		}
 		if group.IsSubscriptionType() {
@@ -308,12 +326,14 @@ func (s *APIKeyService) CreateTeamAPIKey(ctx context.Context, teamID, callerUser
 	}
 
 	var key string
-	if req.CustomKey != nil && *req.CustomKey != "" {
+	isCustomKey := req.CustomKey != nil && *req.CustomKey != ""
+	if isCustomKey {
 		if err := s.checkAPIKeyRateLimit(ctx, callerUserID); err != nil {
 			return nil, err
 		}
 		if err := s.ValidateCustomKey(*req.CustomKey); err != nil {
-			return nil, err
+			slog.Info("custom_api_key_rejected", "user_id", callerUserID, "team_id", teamID, "reason", "invalid_format", "detail", err)
+			return nil, ErrAPIKeyUnavailable
 		}
 		exists, err := s.apiKeyRepo.ExistsByKey(ctx, *req.CustomKey)
 		if err != nil {
@@ -321,7 +341,8 @@ func (s *APIKeyService) CreateTeamAPIKey(ctx context.Context, teamID, callerUser
 		}
 		if exists {
 			s.incrementAPIKeyErrorCount(ctx, callerUserID)
-			return nil, ErrAPIKeyExists
+			slog.Warn("custom_api_key_rejected", "user_id", callerUserID, "team_id", teamID, "reason", "already_exists")
+			return nil, ErrAPIKeyUnavailable
 		}
 		key = *req.CustomKey
 	} else {
@@ -358,6 +379,11 @@ func (s *APIKeyService) CreateTeamAPIKey(ctx context.Context, teamID, callerUser
 
 	apiKey.EnsureKeyHash()
 	if err := s.apiKeyRepo.Create(ctx, apiKey); err != nil {
+		if isCustomKey && errors.Is(err, ErrAPIKeyExists) {
+			s.incrementAPIKeyErrorCount(ctx, callerUserID)
+			slog.Warn("custom_api_key_rejected", "user_id", callerUserID, "team_id", teamID, "reason", "already_exists")
+			return nil, ErrAPIKeyUnavailable
+		}
 		return nil, fmt.Errorf("create team api key: %w", err)
 	}
 	if err := s.replaceAPIKeyGroupRoutes(ctx, apiKey.ID, routeIDs); err != nil {

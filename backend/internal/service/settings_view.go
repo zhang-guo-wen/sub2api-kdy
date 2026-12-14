@@ -1,6 +1,9 @@
 package service
 
-import "strings"
+import (
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
+	"strings"
+)
 
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
@@ -42,7 +45,7 @@ type SystemSettings struct {
 	SMTPFromName           string
 	SMTPUseTLS             bool
 	SMTPDispatchStrategy   string
-	SMTPRelays             []SMTPRelayConfig
+	SMTPRelays             []email.SMTPRelayConfig
 
 	TurnstileEnabled                       bool
 	TurnstileSiteKey                       string
@@ -203,12 +206,9 @@ type SystemSettings struct {
 	OpsMetricsIntervalSeconds    int
 
 	// Channel Monitor feature
-	ChannelMonitorEnabled                bool   `json:"channel_monitor_enabled"`
-	ChannelMonitorMode                   string `json:"channel_monitor_mode"`
-	ChannelMonitorDefaultIntervalSeconds int    `json:"channel_monitor_default_interval_seconds"`
-	ChannelMonitorHideThroughput         bool   `json:"channel_monitor_hide_throughput"`
-	ChannelMonitorShowQuota              bool   `json:"channel_monitor_show_quota"`
-	ChannelMonitorHideUserRanking        bool   `json:"channel_monitor_hide_user_ranking"`
+	ChannelMonitorEnabled         bool `json:"channel_monitor_enabled"`
+	ChannelMonitorHideThroughput  bool `json:"channel_monitor_hide_throughput"`
+	ChannelMonitorHideUserRanking bool `json:"channel_monitor_hide_user_ranking"`
 
 	// Grok model mapping policy (admin settings; empty mapping falls back to these).
 	GrokDefaultTextModel           string `json:"grok_default_text_model"`
@@ -219,10 +219,9 @@ type SystemSettings struct {
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
 
 	// Model Plaza feature (public group/model pricing showcase)
-	ModelPlazaEnabled       bool   `json:"model_plaza_enabled"`
-	ModelPlazaRequireAuth   bool   `json:"model_plaza_require_auth"`
-	ModelPlazaDescription   string `json:"model_plaza_description"`
-	PluginManagementEnabled bool   `json:"plugin_management_enabled"`
+	ModelPlazaEnabled     bool   `json:"model_plaza_enabled"`
+	ModelPlazaRequireAuth bool   `json:"model_plaza_require_auth"`
+	ModelPlazaDescription string `json:"model_plaza_description"`
 
 	// Claude Code version check
 	MinClaudeCodeVersion string
@@ -281,6 +280,7 @@ type SystemSettings struct {
 	OpenAIAdvancedSchedulerEnabled                         bool
 	OpenAIAdvancedSchedulerStickyWeightedEnabled           bool
 	OpenAIAdvancedSchedulerSubscriptionPriorityEnabled     bool
+	OpenAICapabilityAutoDetectEnabled                      bool
 	OpenAIAdvancedSchedulerLBTopK                          string
 	OpenAIAdvancedSchedulerWeightPriority                  string
 	OpenAIAdvancedSchedulerWeightLoad                      string
@@ -345,6 +345,22 @@ type SystemSettings struct {
 
 	// 用户端 Bark 推送通知开关（默认开启）
 	BarkNotifyEnabled bool
+
+	// 用户端飞书机器人通知开关（默认开启）
+	FeishuNotifyEnabled bool
+
+	// 用户端企业微信机器人通知开关（默认开启）
+	WeComNotifyEnabled bool
+
+	// 零输出客户端取消默认计费策略与 1h 高撤单软保护
+	ZeroOutputClientCancelDefaultPolicy  string
+	ZeroOutputCancelGuardEnabled         bool
+	ZeroOutputCancelGuardHourlyThreshold int
+	ZeroOutputCancelGuardRatioThreshold  float64
+
+	// 出站 max_output_tokens 自动钳制保护
+	MaxOutputTokensCapEnabled bool
+	MaxOutputTokensGlobalCap  int
 }
 
 type DefaultSubscriptionSetting struct {
@@ -420,12 +436,9 @@ type PublicSettings struct {
 	BalanceLowNotifyRechargeURL string
 
 	// Channel Monitor feature
-	ChannelMonitorEnabled                bool   `json:"channel_monitor_enabled"`
-	ChannelMonitorMode                   string `json:"channel_monitor_mode"`
-	ChannelMonitorDefaultIntervalSeconds int    `json:"channel_monitor_default_interval_seconds"`
-	ChannelMonitorHideThroughput         bool   `json:"channel_monitor_hide_throughput"`
-	ChannelMonitorShowQuota              bool   `json:"channel_monitor_show_quota"`
-	ChannelMonitorHideUserRanking        bool   `json:"channel_monitor_hide_user_ranking"`
+	ChannelMonitorEnabled         bool `json:"channel_monitor_enabled"`
+	ChannelMonitorHideThroughput  bool `json:"channel_monitor_hide_throughput"`
+	ChannelMonitorHideUserRanking bool `json:"channel_monitor_hide_user_ranking"`
 
 	// Grok model mapping policy (admin settings).
 	GrokDefaultTextModel           string `json:"grok_default_text_model"`
@@ -436,9 +449,8 @@ type PublicSettings struct {
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
 
 	// Model Plaza feature (public group/model pricing showcase)
-	ModelPlazaEnabled       bool `json:"model_plaza_enabled"`
-	ModelPlazaRequireAuth   bool `json:"model_plaza_require_auth"`
-	PluginManagementEnabled bool `json:"plugin_management_enabled"`
+	ModelPlazaEnabled     bool `json:"model_plaza_enabled"`
+	ModelPlazaRequireAuth bool `json:"model_plaza_require_auth"`
 
 	// Affiliate (邀请返利) feature toggle
 	AffiliateEnabled bool `json:"affiliate_enabled"`
@@ -466,6 +478,12 @@ type PublicSettings struct {
 
 	// 用户端 Bark 推送通知开关（默认开启）
 	BarkNotifyEnabled bool `json:"bark_notify_enabled"`
+
+	// 用户端飞书机器人通知开关（默认开启）
+	FeishuNotifyEnabled bool `json:"feishu_notify_enabled"`
+
+	// 用户端企业微信机器人通知开关（默认开启）
+	WeComNotifyEnabled bool `json:"wecom_notify_enabled"`
 
 	// 站点主题（只读公开；写入见 UpdateSiteTheme）
 	SiteTheme SiteThemeSettings

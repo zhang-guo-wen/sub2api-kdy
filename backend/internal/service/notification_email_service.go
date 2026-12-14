@@ -18,6 +18,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
+	"github.com/Wei-Shaw/sub2api/internal/service/ticket"
 )
 
 const (
@@ -29,6 +32,7 @@ const (
 	NotificationEmailEventBalanceLow                  = "balance.low"
 	NotificationEmailEventBalanceRechargeSuccess      = "balance.recharge_success"
 	NotificationEmailEventAccountQuotaAlert           = "account.quota_alert"
+	NotificationEmailEventUpstreamBalanceAlert        = "account.upstream_balance_alert"
 	NotificationEmailEventContentModerationViolation  = "content_moderation.violation_notice"
 	NotificationEmailEventContentModerationDisabled   = "content_moderation.account_disabled"
 	NotificationEmailEventCyberPolicyNotice           = "content_moderation.cyber_policy_notice"
@@ -45,17 +49,22 @@ const (
 	NotificationEmailEventGroupWatchStatusGreen       = "group.watch_status_green"
 	NotificationEmailEventSubsiteApplicationApproved  = "subsite.application_approved"
 
-	notificationEmailTemplateKeyPrefix    = "notification_email_template:"
-	notificationEmailPreferenceKeyPrefix  = "notification_email_preference:"
-	notificationEmailDeliveryKeyPrefix    = "notification_email_delivery:"
-	notificationEmailLocaleUserKeyPrefix  = "notification_email_locale:user:"
-	notificationEmailLocaleEmailKeyPrefix = "notification_email_locale:email:"
-	notificationEmailUnsubscribeSecretKey = "notification_email_unsubscribe_secret"
-	notificationEmailDefaultLocale        = "en"
-	notificationEmailLocaleChinese        = "zh"
-	notificationEmailMaxSubjectLength     = 200
-	notificationEmailMaxHTMLLength        = 30000
-	notificationEmailUnsubscribeTTL       = 365 * 24 * time.Hour
+	notificationEmailTemplateKeyPrefix      = "notification_email_template:"
+	notificationEmailPreferenceKeyPrefix    = "notification_email_preference:"
+	notificationEmailDeliveryKeyPrefix      = "notification_email_delivery:"
+	notificationEmailLocaleUserKeyPrefix    = "notification_email_locale:user:"
+	notificationEmailLocaleEmailKeyPrefix   = "notification_email_locale:email:"
+	notificationEmailUnsubscribeSecretKey   = "notification_email_unsubscribe_secret"
+	notificationEmailDefaultLocale          = "en"
+	notificationEmailLocaleChinese          = "zh"
+	notificationEmailMaxSubjectLength       = 200
+	notificationEmailMaxHTMLLength          = 30000
+	notificationEmailUnsubscribeTTL         = 365 * 24 * time.Hour
+	notificationEmailDeliveryRetention      = 14 * 24 * time.Hour
+	notificationEmailDeliveryPruneInterval  = time.Hour
+	notificationEmailDeliveryPruneBatch     = 500
+	notificationEmailDeliveryPruneMaxPasses = 10
+	notificationEmailDeliveryPruneBudget    = 5 * time.Second
 )
 
 // NotificationEmailRecordKeyPrefixes 返回「按记录存储、不是配置」的 settings 键前缀。
@@ -106,10 +115,10 @@ var (
 
 type NotificationEmailService struct {
 	settingRepo       SettingRepository
-	emailService      *EmailService
+	emailService      *email.EmailService
 	subsiteService    *SubsiteService
 	fallbackGuardOnce sync.Once
-	fallbackGuard     *emailRateGuard
+	fallbackGuard     *email.RateGuard
 }
 
 func (s *NotificationEmailService) SetSubsiteService(subsiteService *SubsiteService) {
@@ -232,10 +241,10 @@ type notificationEmailUnsubscribeClaims struct {
 	Exp   int64  `json:"exp"`
 }
 
-func NewNotificationEmailService(settingRepo SettingRepository, emailService *EmailService) *NotificationEmailService {
+func NewNotificationEmailService(settingRepo SettingRepository, emailService *email.EmailService) *NotificationEmailService {
 	svc := &NotificationEmailService{settingRepo: settingRepo, emailService: emailService}
 	if emailService != nil {
-		emailService.SetNotificationEmailService(svc)
+		emailService.SetNotificationSender(newNotificationEmailSenderAdapter(svc))
 	}
 	return svc
 }
@@ -417,7 +426,7 @@ func (s *NotificationEmailService) PreviewTemplate(ctx context.Context, input No
 	var rawHTML map[string]string
 	if normalizedEvent == NotificationEmailEventTicketReply || normalizedEvent == NotificationEmailEventTicketAdminNotify {
 		if _, customConversation := input.Variables["conversation_html"]; !customConversation {
-			rawHTML = map[string]string{"conversation_html": ticketEmailPreviewConversation(normalizedLocale == notificationEmailLocaleChinese)}
+			rawHTML = map[string]string{"conversation_html": ticket.EmailPreviewConversation(normalizedLocale == notificationEmailLocaleChinese)}
 		}
 	}
 	return renderNotificationEmail(normalizedEvent, subject, htmlBody, variables, rawHTML)
@@ -425,14 +434,14 @@ func (s *NotificationEmailService) PreviewTemplate(ctx context.Context, input No
 
 func (s *NotificationEmailService) checkRateGuard(ctx context.Context, input NotificationEmailSendInput) (bool, string) {
 	if s.emailService != nil {
-		return s.emailService.checkEmailRateGuard(ctx, input)
+		return s.emailService.CheckEmailRateGuard(ctx, toEmailNotificationInput(input))
 	}
 	s.fallbackGuardOnce.Do(func() {
 		if s.fallbackGuard == nil {
-			s.fallbackGuard = newEmailRateGuard()
+			s.fallbackGuard = email.NewRateGuard()
 		}
 	})
-	return s.fallbackGuard.allow(ctx, nil, input)
+	return s.fallbackGuard.Allow(ctx, nil, toEmailNotificationInput(input))
 }
 
 func (s *NotificationEmailService) Send(ctx context.Context, input NotificationEmailSendInput) error {
@@ -454,7 +463,7 @@ func (s *NotificationEmailService) SendDetailed(ctx context.Context, input Notif
 	if recipient == "" {
 		return false, nil
 	}
-	if !IsTransactionalEmailEvent(normalizedEvent) && isUnroutableSyntheticEmailDomain(recipient) {
+	if !email.IsTransactionalEmailEvent(normalizedEvent) && email.IsUnroutableSyntheticEmailDomain(recipient) {
 		slog.Info("notification email skipped for synthetic/unroutable domain",
 			"event", normalizedEvent,
 			"recipient_hash", notificationEmailHash(recipient),
@@ -530,11 +539,11 @@ func (s *NotificationEmailService) SendDetailed(ctx context.Context, input Notif
 		return false, nil
 	}
 
-	if IsTransactionalEmailEvent(normalizedEvent) {
-		sendCtx = WithTransactionalEmail(sendCtx)
+	if email.IsTransactionalEmailEvent(normalizedEvent) {
+		sendCtx = email.WithTransactionalEmail(sendCtx)
 	}
-	if IsCloudflareEligibleEmailEvent(normalizedEvent) {
-		sendCtx = WithCloudflareEligibleEmail(sendCtx)
+	if email.IsCloudflareEligibleEmailEvent(normalizedEvent) {
+		sendCtx = email.WithCloudflareEligibleEmail(sendCtx)
 	}
 	if err := s.emailService.SendEmail(sendCtx, recipient, rendered.Subject, rendered.HTML); err != nil {
 		return false, notificationEmailDeliveryErr(err)
@@ -553,11 +562,53 @@ func (s *NotificationEmailService) RememberRecipientLocale(ctx context.Context, 
 		return
 	}
 	if userID > 0 {
-		_ = s.settingRepo.Set(ctx, notificationEmailLocaleUserKeyPrefix+strconv.FormatInt(userID, 10), locale)
+		key := notificationEmailLocaleUserKeyPrefix + strconv.FormatInt(userID, 10)
+		if existing, err := s.settingRepo.GetValue(ctx, key); err != nil || normalizeNotificationLocale(existing) != locale {
+			_ = s.settingRepo.Set(ctx, key, locale)
+		}
 	}
 	if emailHash := notificationEmailHash(email); emailHash != "" {
-		_ = s.settingRepo.Set(ctx, notificationEmailLocaleEmailKeyPrefix+emailHash, locale)
+		key := notificationEmailLocaleEmailKeyPrefix + emailHash
+		if existing, err := s.settingRepo.GetValue(ctx, key); err != nil || normalizeNotificationLocale(existing) != locale {
+			_ = s.settingRepo.Set(ctx, key, locale)
+		}
 	}
+}
+
+// PruneExpiredDeliveryRecords removes historical notification_email_delivery:*
+// deduplication receipts older than notificationEmailDeliveryRetention in
+// bounded batches. Active recipient locale preferences and unsubscribe records
+// are never pruned.
+func (s *NotificationEmailService) PruneExpiredDeliveryRecords(ctx context.Context, now time.Time) (int64, error) {
+	if s == nil || s.settingRepo == nil {
+		return 0, nil
+	}
+	pruner, ok := s.settingRepo.(SettingPrefixPruner)
+	if !ok {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cutoff := now.UTC().Add(-notificationEmailDeliveryRetention)
+	pruneCtx, cancel := context.WithTimeout(ctx, notificationEmailDeliveryPruneBudget)
+	defer cancel()
+
+	var total int64
+	for pass := 0; pass < notificationEmailDeliveryPruneMaxPasses; pass++ {
+		if pruneCtx.Err() != nil {
+			return total, pruneCtx.Err()
+		}
+		deleted, err := pruner.PruneExpiredByKeyPrefix(pruneCtx, notificationEmailDeliveryKeyPrefix, cutoff, notificationEmailDeliveryPruneBatch)
+		total += deleted
+		if err != nil {
+			return total, err
+		}
+		if deleted < int64(notificationEmailDeliveryPruneBatch) {
+			break
+		}
+	}
+	return total, nil
 }
 
 func (s *NotificationEmailService) ResolveRecipientLocale(ctx context.Context, userID int64, email string) string {
@@ -1587,12 +1638,12 @@ var notificationEmailEventDefinitions = map[string]NotificationEmailEventInfo{
 
 var notificationEmailOfficialTemplates = map[string]map[string]notificationEmailOfficialTemplate{
 	NotificationEmailEventTicketReply: {
-		notificationEmailDefaultLocale: {Subject: "[{{site_name}}] New reply to ticket #{{ticket_id}} · {{ticket_subject}}", HTML: ticketReplyEmailTemplate(false)},
-		notificationEmailLocaleChinese: {Subject: "[{{site_name}}] 您的工单已有新的回复 · #{{ticket_id}} {{ticket_subject}}", HTML: ticketReplyEmailTemplate(true)},
+		notificationEmailDefaultLocale: {Subject: "[{{site_name}}] New reply to ticket #{{ticket_id}} · {{ticket_subject}}", HTML: ticket.ReplyEmailTemplate(false)},
+		notificationEmailLocaleChinese: {Subject: "[{{site_name}}] 您的工单已有新的回复 · #{{ticket_id}} {{ticket_subject}}", HTML: ticket.ReplyEmailTemplate(true)},
 	},
 	NotificationEmailEventTicketAdminNotify: {
-		notificationEmailDefaultLocale: {Subject: "[{{site_name}}] Ticket #{{ticket_id}} has a new message · {{ticket_subject}}", HTML: ticketAdminNotifyEmailTemplate(false)},
-		notificationEmailLocaleChinese: {Subject: "[{{site_name}}] 工单有新消息 · #{{ticket_id}} {{ticket_subject}}", HTML: ticketAdminNotifyEmailTemplate(true)},
+		notificationEmailDefaultLocale: {Subject: "[{{site_name}}] Ticket #{{ticket_id}} has a new message · {{ticket_subject}}", HTML: ticket.AdminNotifyEmailTemplate(false)},
+		notificationEmailLocaleChinese: {Subject: "[{{site_name}}] 工单有新消息 · #{{ticket_id}} {{ticket_subject}}", HTML: ticket.AdminNotifyEmailTemplate(true)},
 	},
 	NotificationEmailEventAuthVerifyCode: {
 		notificationEmailDefaultLocale: {

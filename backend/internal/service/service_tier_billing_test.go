@@ -25,7 +25,11 @@ func TestResolveBillingServiceTier(t *testing.T) {
 		{name: "no declaration keeps request", requested: "priority", observed: "", billing: "priority"},
 		{name: "no request no declaration", requested: "", observed: "", billing: ""},
 		{name: "response never raises the tier", requested: "", observed: "priority", billing: ""},
-		{name: "flex never raised to default", requested: "flex", observed: "default", billing: "flex"},
+		{name: "flex confirmed by upstream stays flex", requested: "flex", observed: "flex", billing: "flex"},
+		{name: "flex answered with default normalizes to default", requested: "flex", observed: "default", billing: "default"},
+		{name: "flex without upstream confirmation normalizes to default", requested: "flex", observed: "", billing: "default"},
+		{name: "flex answered with priority caps at default", requested: "flex", observed: "priority", billing: "default"},
+		{name: "flex answered with unknown tier normalizes to default", requested: "flex", observed: "turbo", billing: "default"},
 		{name: "default echoed for untiered request", requested: "", observed: "default", billing: ""},
 		{name: "unknown response tier ignored", requested: "priority", observed: "turbo", billing: "priority"},
 		{name: "case and whitespace normalised", requested: " Priority ", observed: "DEFAULT", billing: "default", downgraded: true},
@@ -95,6 +99,21 @@ func TestApplyServiceTierBillingResolutionOnlyRewritesDowngrades(t *testing.T) {
 			require.Equal(t, "flex", *result.ServiceTier)
 		})
 
+		t.Run("codex "+accountType+" normalizes unconfirmed flex to default despite default echo", func(t *testing.T) {
+			requested := "flex"
+			result := &OpenAIForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: "default"}
+			resolution := ApplyOpenAIServiceTierBillingResolution(
+				&Account{Platform: PlatformOpenAI, Type: accountType},
+				result,
+			)
+			require.False(t, resolution.Downgraded)
+			require.Equal(t, "flex", resolution.Requested)
+			require.Equal(t, "default", resolution.Observed)
+			require.Equal(t, "default", resolution.Billing)
+			require.NotNil(t, result.ServiceTier)
+			require.Equal(t, "default", *result.ServiceTier)
+		})
+
 		t.Run("codex "+accountType+" response never promotes an untiered request", func(t *testing.T) {
 			result := &OpenAIForwardResult{UpstreamResponseServiceTier: "priority"}
 			resolution := ApplyOpenAIServiceTierBillingResolution(
@@ -112,6 +131,170 @@ func TestApplyServiceTierBillingResolutionOnlyRewritesDowngrades(t *testing.T) {
 		result := &OpenAIForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: "default"}
 		resolution := ApplyOpenAIServiceTierBillingResolution(
 			&Account{Platform: PlatformGrok, Type: AccountTypeOAuth},
+			result,
+		)
+		require.True(t, resolution.Downgraded)
+		require.Equal(t, "default", resolution.Billing)
+		require.Equal(t, "default", *result.ServiceTier)
+	})
+
+	t.Run("openai unconfirmed flex rewrites tier to default", func(t *testing.T) {
+		for _, observed := range []string{"", "default", "priority"} {
+			requested := "flex"
+			result := &OpenAIForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: observed}
+			resolution := ApplyOpenAIServiceTierBillingResolution(&Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, result)
+			require.False(t, resolution.Downgraded)
+			require.Equal(t, "default", resolution.Billing)
+			require.NotNil(t, result.ServiceTier)
+			require.Equal(t, "default", *result.ServiceTier)
+		}
+	})
+
+	t.Run("openai confirmed flex keeps flex tier", func(t *testing.T) {
+		requested := "flex"
+		result := &OpenAIForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: "flex"}
+		resolution := ApplyOpenAIServiceTierBillingResolution(&Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, result)
+		require.False(t, resolution.Downgraded)
+		require.Equal(t, "flex", resolution.Billing)
+		require.Same(t, &requested, result.ServiceTier)
+	})
+
+	t.Run("forward unconfirmed flex rewrites tier to default", func(t *testing.T) {
+		requested := "flex"
+		result := &ForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: "default"}
+		resolution := ApplyForwardServiceTierBillingResolution(result)
+		require.False(t, resolution.Downgraded)
+		require.Equal(t, "default", resolution.Billing)
+		require.NotNil(t, result.ServiceTier)
+		require.Equal(t, "default", *result.ServiceTier)
+	})
+
+	t.Run("relay switched to official endpoint honors default", func(t *testing.T) {
+		account := &Account{
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"base_url": "https://relay.example/v1"},
+			Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
+		}
+		require.Equal(t, "priority", ResolveOpenAIServiceTierBilling(account, "priority", "default").Billing)
+		for _, baseURL := range []string{"", "https://api.openai.com", "https://API.OPENAI.COM.:443/v1", "not a url", "ftp://relay.example"} {
+			account.Credentials["base_url"] = baseURL
+			resolution := ResolveOpenAIServiceTierBilling(account, "priority", "default")
+			require.True(t, resolution.Downgraded, baseURL)
+			require.Equal(t, "default", resolution.Billing, baseURL)
+		}
+	})
+
+	t.Run("openai apikey opt-in keeps outbound priority and ultrafast despite default echo", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			requested string
+			observed  string
+		}{
+			{name: "priority", requested: "priority", observed: "default"},
+			{name: "fast", requested: "fast", observed: "default"},
+			{name: "ultrafast", requested: "ultrafast", observed: "default"},
+			{name: "uppercase and whitespace default", requested: "priority", observed: " DEFAULT "},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				requested := tc.requested
+				result := &OpenAIForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: tc.observed}
+				account := &Account{
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeAPIKey,
+					Credentials: map[string]any{"base_url": "https://relay.example/v1"},
+					Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
+				}
+				resolution := ApplyOpenAIServiceTierBillingResolution(account, result)
+				require.False(t, resolution.Downgraded)
+				require.Equal(t, tc.requested, resolution.Requested)
+				require.Equal(t, "default", resolution.Observed)
+				require.Equal(t, tc.requested, resolution.Billing)
+				require.Same(t, &requested, result.ServiceTier)
+			})
+		}
+	})
+
+	t.Run("openai apikey opt-in still accepts explicit cheaper downgrades", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			requested string
+			observed  string
+			want      string
+		}{
+			{name: "priority to flex", requested: "priority", observed: "flex", want: "flex"},
+			{name: "ultrafast to priority", requested: "ultrafast", observed: "priority", want: "priority"},
+			{name: "ultrafast to flex", requested: "ultrafast", observed: "flex", want: "flex"},
+			{name: "priority to standard", requested: "priority", observed: "standard", want: "standard"},
+		}
+		account := &Account{
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"base_url": "https://relay.example/v1"},
+			Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				requested := tc.requested
+				result := &OpenAIForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: tc.observed}
+				resolution := ApplyOpenAIServiceTierBillingResolution(account, result)
+				require.True(t, resolution.Downgraded)
+				require.Equal(t, tc.want, resolution.Billing)
+				require.Equal(t, tc.want, *result.ServiceTier)
+			})
+		}
+	})
+
+	t.Run("openai apikey opt-in never promotes untiered requests and keeps unconfirmed flex normalized to default", func(t *testing.T) {
+		account := &Account{
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"base_url": "https://relay.example/v1"},
+			Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
+		}
+		untiered := &OpenAIForwardResult{UpstreamResponseServiceTier: "priority"}
+		res := ApplyOpenAIServiceTierBillingResolution(account, untiered)
+		require.False(t, res.Downgraded)
+		require.Empty(t, res.Billing)
+		require.Nil(t, untiered.ServiceTier)
+
+		flex := "flex"
+		flexResult := &OpenAIForwardResult{ServiceTier: &flex, UpstreamResponseServiceTier: "default"}
+		flexRes := ApplyOpenAIServiceTierBillingResolution(account, flexResult)
+		require.False(t, flexRes.Downgraded)
+		require.Equal(t, "default", flexRes.Billing)
+		require.NotNil(t, flexResult.ServiceTier)
+		require.Equal(t, "default", *flexResult.ServiceTier)
+	})
+
+	t.Run("openai apikey disabled or malformed opt-in still downgrades default echo", func(t *testing.T) {
+		for _, extra := range []map[string]any{
+			nil,
+			{},
+			{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: false},
+			{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: "true"},
+		} {
+			requested := "ultrafast"
+			result := &OpenAIForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: "default"}
+			resolution := ApplyOpenAIServiceTierBillingResolution(
+				&Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://relay.example/v1"}, Extra: extra},
+				result,
+			)
+			require.True(t, resolution.Downgraded)
+			require.Equal(t, "default", resolution.Billing)
+			require.Equal(t, "default", *result.ServiceTier)
+		}
+	})
+
+	t.Run("non-openai apikey ignores openai default-downgrade flag", func(t *testing.T) {
+		requested := "priority"
+		result := &OpenAIForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: "default"}
+		resolution := ApplyOpenAIServiceTierBillingResolution(
+			&Account{
+				Platform: PlatformGrok,
+				Type:     AccountTypeAPIKey,
+				Extra:    map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
+			},
 			result,
 		)
 		require.True(t, resolution.Downgraded)

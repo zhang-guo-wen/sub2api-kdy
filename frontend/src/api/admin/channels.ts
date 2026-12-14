@@ -97,7 +97,7 @@ export interface Channel {
   status: ChannelStatus
   billing_model_source: BillingModelSource
   restrict_models: boolean
-  features_config?: Record<string, unknown>
+  features_config?: Record<string, unknown> | null
   group_ids: number[]
   model_pricing: ChannelModelPricing[]
   model_mapping: Record<string, Record<string, string>> // platform → {src→dst}
@@ -295,6 +295,37 @@ export async function syncUpstreamTimePricing(
   return data
 }
 
+export interface DomesticPricingBatchRequest {
+  group_ids: number[]
+  cny_exchange_rate?: number
+}
+
+export interface DomesticPricingBatchEntry extends ChannelModelPricing {
+  source_model?: string
+  matched_provider?: string
+}
+
+export interface DomesticPricingBatchResult {
+  exchange_rate: number
+  matched_count: number
+  unmatched_models: string[]
+  entries: DomesticPricingBatchEntry[]
+}
+
+/**
+ * Resolve official pricing drafts (CNY for domestic models, exact USD for non-domestic models)
+ * belonging to selected groups (read-only)
+ */
+export async function getDomesticPricingBatch(
+  req: DomesticPricingBatchRequest
+): Promise<DomesticPricingBatchResult> {
+  const { data } = await apiClient.post<DomesticPricingBatchResult>(
+    '/admin/channels/domestic-pricing-batch',
+    req
+  )
+  return data
+}
+
 const channelsAPI = {
   list,
   getById,
@@ -304,6 +335,7 @@ const channelsAPI = {
   remove,
   getModelDefaultPricing,
   syncPricingModels,
-  syncUpstreamTimePricing
+  syncUpstreamTimePricing,
+  getDomesticPricingBatch
 }
 export default channelsAPI

@@ -17,8 +17,157 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
+
+const (
+	openAIPersistentRequestContextKey      = "openai_persistent_request"
+	openAIExtendedResponseStickyContextKey = "openai_extended_response_sticky_ttl"
+	openAIPersistentResponseStickyTTL      = 25 * time.Hour
+)
+
+func isOpenAIPersistentExperimentalField(top BodyTop) bool {
+	if !top.Get("reasoning").Exists() {
+		return false
+	}
+	if exp := top.Get("reasoning.experimental"); exp.Exists() && exp.IsObject() {
+		p := exp.Get("persistent")
+		return p.Exists() && p.Type != gjson.Null
+	}
+	return false
+}
+
+func isOpenAIPersistentRequestWithTop(top BodyTop, body []byte, model string) bool {
+	if len(body) == 0 {
+		return false
+	}
+	if top.idx == nil && !bytes.Contains(body, []byte("reasoning")) && !bytes.Contains(body, []byte(`\u`)) {
+		return false
+	}
+	if isOpenAIPersistentExperimentalField(top) {
+		return true
+	}
+	targetModel := strings.TrimSpace(model)
+	if targetModel == "" {
+		targetModel = strings.TrimSpace(top.Get("model").String())
+	}
+	if openai.GPT63ModelID(targetModel) != "" {
+		if strings.EqualFold(strings.TrimSpace(top.Get("reasoning.effort").String()), "disabled") {
+			return true
+		}
+	}
+	return false
+}
+
+// isOpenAIPersistentRequest reports whether an OpenAI Responses request uses
+// Persistent Mode: either direct Responses API reasoning.experimental.persistent
+// or Codex CLI's GPT-6.3 wire encoding reasoning.effort == "disabled".
+func isOpenAIPersistentRequest(body []byte, model string) bool {
+	if len(body) == 0 {
+		return false
+	}
+	if !bytes.Contains(body, []byte("reasoning")) && !bytes.Contains(body, []byte(`\u`)) {
+		return false
+	}
+	var (
+		reasoningRaw string
+		modelRaw     string
+		seenReason   bool
+		seenModel    bool
+		dup          bool
+	)
+	if jsonForEachMember(jsonView(body), func(k, v string) bool {
+		switch k {
+		case "reasoning":
+			if seenReason {
+				dup = true
+				return false
+			}
+			seenReason = true
+			reasoningRaw = v
+		case "model":
+			if seenModel {
+				dup = true
+				return false
+			}
+			seenModel = true
+			modelRaw = v
+		}
+		return true
+	}) && !dup {
+		if !seenReason || len(reasoningRaw) == 0 || reasoningRaw[0] != '{' {
+			return false
+		}
+		if p := gjson.Get(reasoningRaw, "experimental.persistent"); p.Exists() && p.Type != gjson.Null {
+			return true
+		}
+		targetModel := strings.TrimSpace(model)
+		if targetModel == "" && seenModel {
+			targetModel = strings.TrimSpace(gjson.Parse(modelRaw).String())
+		}
+		if openai.GPT63ModelID(targetModel) != "" {
+			if strings.EqualFold(strings.TrimSpace(gjson.Get(reasoningRaw, "effort").String()), "disabled") {
+				return true
+			}
+		}
+		return false
+	}
+	view := jsonView(body)
+	if p := gjson.Get(view, "reasoning.experimental.persistent"); p.Exists() && p.Type != gjson.Null {
+		return true
+	}
+	targetModel := strings.TrimSpace(model)
+	if targetModel == "" {
+		targetModel = strings.TrimSpace(gjson.Get(view, "model").String())
+	}
+	if openai.GPT63ModelID(targetModel) != "" {
+		if strings.EqualFold(strings.TrimSpace(gjson.Get(view, "reasoning.effort").String()), "disabled") {
+			return true
+		}
+	}
+	return false
+}
+
+func markOpenAIPersistentContext(c *gin.Context, body []byte, model string) bool {
+	top := RequestBodyTop(c, body)
+	var persistent bool
+	if top.idx != nil {
+		persistent = isOpenAIPersistentRequestWithTop(top, body, model)
+	} else {
+		persistent = isOpenAIPersistentRequest(body, model)
+	}
+	if c != nil {
+		extendedSticky := persistent
+		if !extendedSticky && len(body) > 0 {
+			if top.idx != nil {
+				extendedSticky = top.Get("background").Bool()
+			} else if bytes.Contains(body, []byte("background")) || bytes.Contains(body, []byte(`\u`)) {
+				extendedSticky = gjson.Get(jsonView(body), "background").Bool()
+			}
+		}
+		c.Set(openAIPersistentRequestContextKey, persistent)
+		c.Set(openAIExtendedResponseStickyContextKey, extendedSticky)
+	}
+	return persistent
+}
+
+func isOpenAIPersistentRequestContext(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	v, ok := c.Get(openAIPersistentRequestContextKey)
+	return ok && v == true
+}
+
+func hasOpenAIExtendedResponseStickyContext(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	v, ok := c.Get(openAIExtendedResponseStickyContextKey)
+	return ok && v == true
+}
 
 const (
 	openAIFirstOutputStageMemoryLimit        = 512 * 1024
@@ -290,7 +439,7 @@ func (s *OpenAIGatewayService) openAIFirstOutputTimeout(reasoningEffort string) 
 	}
 	seconds := s.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds
 	switch strings.ToLower(strings.TrimSpace(reasoningEffort)) {
-	case "high", "xhigh", "max":
+	case "high", "xhigh", "max", "persistent":
 		if override := s.cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds; override > 0 {
 			seconds = override
 		}

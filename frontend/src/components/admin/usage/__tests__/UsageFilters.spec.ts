@@ -21,6 +21,7 @@ const messages: Record<string, string> = {
   'usage.stream': 'Stream',
   'usage.sync': 'Sync',
   'usage.claudeRefusal': 'Claude policy refusal',
+  'usage.upstreamZeroOutput': 'Upstream zero output',
   'usage.compactionFilter': 'Request Kind',
   'usage.allCompactionTypes': 'All Requests',
   'usage.compactionOnly': 'Compaction Only',
@@ -688,12 +689,17 @@ describe('UsageFilters — request type filter', () => {
     expect(typeSelect!.props('options')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ value: 'claude_refusal', label: 'Claude policy refusal' }),
+        expect.objectContaining({ value: 'upstream_zero_output', label: 'Upstream zero output' }),
       ])
     )
 
     typeSelect!.vm.$emit('update:modelValue', 'claude_refusal')
     await wrapper.vm.$nextTick()
     expect(filters.request_type).toBe('claude_refusal')
+
+    typeSelect!.vm.$emit('update:modelValue', 'upstream_zero_output')
+    await wrapper.vm.$nextTick()
+    expect(filters.request_type).toBe('upstream_zero_output')
     wrapper.unmount()
   })
 })
@@ -1018,6 +1024,42 @@ describe('UsageFilters — custom fetchers and scoped visibility props', () => {
     await flushPromises()
     expect(customSearchApiKeys).toHaveBeenCalledWith(77, '')
     expect(mockSearchApiKeys).not.toHaveBeenCalled()
+
+    wrapper.unmount()
+  })
+
+  it('renders compact single-line group options with icons and omits group descriptions', async () => {
+    window.innerWidth = 1440
+    mockGroupsList.mockResolvedValueOnce({
+      items: [
+        {
+          id: 1,
+          name: 'Claude Pool',
+          platform: 'anthropic',
+          description: '96% cache\nMust use Claude Code',
+        },
+        {
+          id: 2,
+          name: 'DeepSeek Official',
+          platform: 'deepseek',
+          description: 'Full quota',
+        },
+      ],
+      total: 2,
+    })
+
+    const wrapper = mountFiltersExpanded()
+    await flushPromises()
+
+    const groupField = fieldByLabel(wrapper, 'Group')
+    const select = groupField.findComponent(SelectStub)
+    expect(select.props('options')).toEqual([
+      { value: null, label: 'All Groups', icon: 'i-lucide-layers' },
+      { value: 1, label: 'Claude Pool', platformIcon: 'anthropic' },
+      { value: 2, label: 'DeepSeek Official', platformIcon: 'deepseek' },
+    ])
+    expect(groupField.text()).not.toContain('96% cache')
+    expect(groupField.text()).not.toContain('Full quota')
 
     wrapper.unmount()
   })

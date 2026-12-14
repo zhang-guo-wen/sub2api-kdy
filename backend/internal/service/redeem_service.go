@@ -23,6 +23,7 @@ var (
 	ErrInsufficientBalance       = infraerrors.BadRequest("INSUFFICIENT_BALANCE", "insufficient balance")
 	ErrRedeemRateLimited         = infraerrors.TooManyRequests("REDEEM_RATE_LIMITED", "too many failed attempts, please try again later")
 	ErrRedeemCodeLocked          = infraerrors.Conflict("REDEEM_CODE_LOCKED", "redeem code is being processed, please try again")
+	ErrRedeemCodeDeleteUsed      = infraerrors.Conflict("REDEEM_CODE_DELETE_USED", "cannot delete used redeem code")
 	ErrRedeemCodeSubsiteMismatch = infraerrors.Forbidden("REDEEM_CODE_SITE_MISMATCH", "this redeem code is restricted to its issuing site")
 )
 
@@ -75,21 +76,6 @@ type RedeemCodeRepository interface {
 	ListByUserPaginated(ctx context.Context, userID int64, params pagination.PaginationParams, codeType string) ([]RedeemCode, *pagination.PaginationResult, error)
 	// SumPositiveBalanceByUser returns the total recharged amount (sum of positive balance values) for a user.
 	SumPositiveBalanceByUser(ctx context.Context, userID int64) (float64, error)
-}
-
-// GenerateCodesRequest 生成兑换码请求
-type GenerateCodesRequest struct {
-	Count int     `json:"count"`
-	Value float64 `json:"value"`
-	Type  string  `json:"type"`
-}
-
-// RedeemCodeResponse 兑换码响应
-type RedeemCodeResponse struct {
-	Code      string    `json:"code"`
-	Value     float64   `json:"value"`
-	Status    string    `json:"status"`
-	CreatedAt time.Time `json:"created_at"`
 }
 
 type NullableTimeUpdate struct {
@@ -206,59 +192,6 @@ func (s *RedeemService) GenerateRandomCode() (string, error) {
 	}
 
 	return strings.Join(parts, "-"), nil
-}
-
-// GenerateCodes 批量生成兑换码
-func (s *RedeemService) GenerateCodes(ctx context.Context, req GenerateCodesRequest) ([]RedeemCode, error) {
-	if req.Count <= 0 {
-		return nil, errors.New("count must be greater than 0")
-	}
-
-	// 邀请码类型不需要数值，其他类型需要非零值（支持负数用于退款）
-	if req.Type != RedeemTypeInvitation && req.Value == 0 {
-		return nil, errors.New("value must not be zero")
-	}
-
-	if req.Count > MaxRedeemCodesPerBatch {
-		return nil, fmt.Errorf("cannot generate more than %d codes at once", MaxRedeemCodesPerBatch)
-	}
-
-	codeType := req.Type
-	if codeType == "" {
-		codeType = RedeemTypeBalance
-	}
-
-	// 邀请码类型的 value 设为 0
-	value := req.Value
-	if codeType == RedeemTypeInvitation {
-		value = 0
-	}
-
-	codes := make([]RedeemCode, 0, req.Count)
-	for i := 0; i < req.Count; i++ {
-		code, err := s.GenerateRandomCode()
-		if err != nil {
-			return nil, fmt.Errorf("generate code: %w", err)
-		}
-
-		item := RedeemCode{
-			Code:   code,
-			Type:   codeType,
-			Value:  value,
-			Status: StatusUnused,
-		}
-		// 服务层显式补齐哈希：仓储也会再兜一层，但生成回执与「只落哈希」的
-		// 不变量不应依赖具体仓储实现。
-		item.EnsureCodeHash()
-		codes = append(codes, item)
-	}
-
-	// 批量插入
-	if err := s.redeemRepo.CreateBatch(ctx, codes); err != nil {
-		return nil, fmt.Errorf("create batch codes: %w", err)
-	}
-
-	return codes, nil
 }
 
 // CreateCode creates a redeem code with caller-provided code value.
@@ -562,6 +495,27 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 	// 将事务放入 context，使 repository 方法能够使用同一事务
 	txCtx := dbent.NewTxContext(ctx, tx)
 
+	// 卡密兑换前在事务内加用户行 FOR NO KEY UPDATE 复核实时 subsite_id，
+	// 既与超管批量迁移/回滚（users FOR UPDATE）严格串行，又避免并发兑换同用户两张余额码时
+	// 从 FOR SHARE 升级 UPDATE users 触发 PG 死锁。
+	if redeemCode.SubsiteID != nil && *redeemCode.SubsiteID > 0 {
+		liveSubsiteID, subErr := loadLiveUserSubsiteIDForRedeemTx(ctx, s.entClient, tx, userID, user)
+		if subErr != nil {
+			return nil, fmt.Errorf("verify live subsite membership for redeem: %w", subErr)
+		}
+		if liveSubsiteID == nil || *liveSubsiteID != *redeemCode.SubsiteID {
+			return nil, ErrRedeemCodeSubsiteMismatch
+		}
+	} else if rateLimitPolicy == enforceRedeemRateLimit {
+		liveSubsiteID, subErr := loadLiveUserSubsiteIDForRedeemTx(ctx, s.entClient, tx, userID, user)
+		if subErr != nil {
+			return nil, fmt.Errorf("verify live subsite membership for redeem: %w", subErr)
+		}
+		if liveSubsiteID != nil && *liveSubsiteID > 0 {
+			return nil, ErrRedeemCodeSubsiteMismatch
+		}
+	}
+
 	// 【关键】先标记兑换码为已使用，确保并发安全
 	// 利用数据库乐观锁（WHERE status = 'unused'）保证原子性
 	if err := s.redeemRepo.Use(txCtx, redeemCode.ID, userID); err != nil {
@@ -734,6 +688,13 @@ func (s *RedeemService) invalidateRedeemCaches(ctx context.Context, userID int64
 		if s.billingCacheService == nil {
 			return
 		}
+	case RedeemTypeSubsiteBonus:
+		if s.authCacheInvalidator != nil {
+			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
+		}
+		if s.billingCacheService != nil && redeemCode.SubsiteID != nil && *redeemCode.SubsiteID > 0 {
+			_ = s.billingCacheService.InvalidateSubsiteBonusBalance(ctx, *redeemCode.SubsiteID, userID)
+		}
 	case RedeemTypeSubscription:
 		if s.authCacheInvalidator != nil {
 			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
@@ -813,7 +774,7 @@ func (s *RedeemService) Delete(ctx context.Context, id int64) error {
 
 	// 不允许删除已使用的兑换码
 	if code.IsUsed() {
-		return infraerrors.Conflict("REDEEM_CODE_DELETE_USED", "cannot delete used redeem code")
+		return ErrRedeemCodeDeleteUsed
 	}
 
 	if err := s.redeemRepo.Delete(ctx, id); err != nil {

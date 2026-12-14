@@ -74,11 +74,22 @@
               required
               autocomplete="username"
               :disabled="registrationFieldsDisabled"
+              :aria-invalid="Boolean(errors.email) || undefined"
               class="input"
               :class="{ 'input-error': errors.email }"
               :placeholder="t('auth.emailPlaceholder')"
+              @input="errors.email = ''"
             />
           </div>
+          <p
+            v-if="errors.email"
+            role="alert"
+            class="mt-1.5 flex items-center gap-1.5 text-xs text-error"
+            data-testid="register-email-error"
+          >
+            <Icon name="exclamationCircle" size="xs" class="shrink-0" />
+            <span>{{ errors.email }}</span>
+          </p>
         </div>
 
         <!-- Password Input -->
@@ -95,9 +106,11 @@
               required
               autocomplete="new-password"
               :disabled="registrationFieldsDisabled"
+              :aria-invalid="Boolean(errors.password) || undefined"
               class="input pr-10"
               :class="{ 'input-error': errors.password }"
               :placeholder="t('auth.createPasswordPlaceholder')"
+              @input="errors.password = ''"
             />
             <button
               type="button"
@@ -111,7 +124,16 @@
               <Icon v-else name="eye" size="md" />
             </button>
           </div>
-          <p class="input-hint">
+          <p
+            v-if="errors.password"
+            role="alert"
+            class="mt-1.5 flex items-center gap-1.5 text-xs text-error"
+            data-testid="register-password-error"
+          >
+            <Icon name="exclamationCircle" size="xs" class="shrink-0" />
+            <span>{{ errors.password }}</span>
+          </p>
+          <p v-else class="input-hint">
             {{ t('auth.passwordHint') }}
           </p>
         </div>
@@ -159,6 +181,15 @@
               </span>
             </div>
           </transition>
+          <p
+            v-if="errors.invitation_code || (invitationValidation.invalid && invitationValidation.message)"
+            role="alert"
+            class="mt-1.5 flex items-center gap-1.5 text-xs text-error"
+            data-testid="register-invitation-error"
+          >
+            <Icon name="exclamationCircle" size="xs" class="shrink-0" />
+            <span>{{ errors.invitation_code || invitationValidation.message }}</span>
+          </p>
         </div>
 
         <!-- Affiliate Invitation Code Input (Optional) -->
@@ -222,6 +253,15 @@
               </span>
             </div>
           </transition>
+          <p
+            v-if="promoValidation.invalid && promoValidation.message"
+            role="alert"
+            class="mt-1.5 flex items-center gap-1.5 text-xs text-error"
+            data-testid="register-promo-error"
+          >
+            <Icon name="exclamationCircle" size="xs" class="shrink-0" />
+            <span>{{ promoValidation.message }}</span>
+          </p>
         </div>
 
         </div>
@@ -253,6 +293,15 @@
             @expire="onTurnstileExpire"
             @error="onTurnstileError"
           />
+          <p
+            v-if="errors.turnstile"
+            role="alert"
+            class="mt-1.5 flex items-center gap-1.5 text-xs text-error"
+            data-testid="register-turnstile-error"
+          >
+            <Icon name="exclamationCircle" size="xs" class="shrink-0" />
+            <span>{{ errors.turnstile }}</span>
+          </p>
         </div>
 
         <!-- Agreement confirmation: sentence + document links + checkbox.
@@ -406,7 +455,7 @@
 import { computed, nextTick, ref, reactive, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { AuthLayout } from '@/components/layout'
+import AuthLayout from '@/components/layout/AuthLayout.vue'
 import LinuxDoOAuthSection from '@/components/auth/LinuxDoOAuthSection.vue'
 import OidcOAuthSection from '@/components/auth/OidcOAuthSection.vue'
 import WechatOAuthSection from '@/components/auth/WechatOAuthSection.vue'
@@ -1253,10 +1302,10 @@ function validateForm(scope: 'account' | 'full' = 'full'): boolean {
     errors.email = t('auth.emailFormatInvalid')
     isValid = false
   } else if (
-    !emailDomainQuotaEnabled.value &&
+    (!emailDomainQuotaEnabled.value || !emailVerifyEnabled.value) &&
     !isRegistrationEmailSuffixAllowed(formData.email, registrationEmailSuffixWhitelist.value)
   ) {
-    // 域名限量注册关闭时保持严格白名单预检；开启时交给后端按域名额度判定
+    // 域名限量注册关闭或注册邮箱验证关闭时保持严格白名单预检；两者同时开启时交给后端按域名额度判定
     errors.email = buildEmailSuffixNotAllowedMessage()
     isValid = false
   }
@@ -1265,7 +1314,7 @@ function validateForm(scope: 'account' | 'full' = 'full'): boolean {
   if (!formData.password) {
     errors.password = t('auth.passwordRequired')
     isValid = false
-  } else if (formData.password.length < 6) {
+  } else if (Array.from(formData.password).length < 8) {
     errors.password = t('auth.passwordMinLength')
     isValid = false
   }

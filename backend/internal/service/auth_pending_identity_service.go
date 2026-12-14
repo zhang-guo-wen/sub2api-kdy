@@ -13,14 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"entgo.io/ent/dialect"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/identityadoptiondecision"
-	"github.com/Wei-Shaw/sub2api/ent/pendingauthsession"
-	dbpredicate "github.com/Wei-Shaw/sub2api/ent/predicate"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
-
-	entsql "entgo.io/ent/dialect/sql"
 )
 
 var (
@@ -80,7 +74,12 @@ type AuthPendingIdentityService struct {
 	entClient *dbent.Client
 }
 
-var authPendingIdentityScopedKeyLocks = newAuthPendingIdentityScopedKeyLockRegistry()
+var (
+	authPendingIdentityScopedKeyLocks = newAuthPendingIdentityScopedKeyLockRegistry()
+	// authPendingAdoptionUpsertHook is an optional package-internal test hook invoked
+	// immediately before upserting identity_adoption_decisions inside UpsertAdoptionDecision.
+	authPendingAdoptionUpsertHook func(context.Context)
+)
 
 type authPendingIdentityScopedKeyLockRegistry struct {
 	mu    sync.Mutex
@@ -172,13 +171,13 @@ func authPendingIdentityAdvisoryLockHash(key string) int64 {
 func lockAuthPendingIdentityKeys(ctx context.Context, client *dbent.Client, keys ...string) (func(), error) {
 	release := authPendingIdentityScopedKeyLocks.lock(keys...)
 	normalized := normalizeAuthPendingIdentityLockKeys(keys...)
-	if len(normalized) == 0 || client == nil || client.Driver().Dialect() != dialect.Postgres {
+	if len(normalized) == 0 || client == nil || client.Dialect() != dbent.DialectPostgres {
 		return release, nil
 	}
 
 	for _, key := range normalized {
-		var rows entsql.Rows
-		if err := client.Driver().Query(ctx, "SELECT pg_advisory_xact_lock($1)", []any{authPendingIdentityAdvisoryLockHash(key)}, &rows); err != nil {
+		rows, err := client.QueryContext(ctx, "SELECT pg_advisory_xact_lock($1)", authPendingIdentityAdvisoryLockHash(key))
+		if err != nil {
 			release()
 			return nil, err
 		}
@@ -200,7 +199,7 @@ func NewAuthPendingIdentityService(entClient *dbent.Client) *AuthPendingIdentity
 	return &AuthPendingIdentityService{entClient: entClient}
 }
 
-func (s *AuthPendingIdentityService) CreatePendingSession(ctx context.Context, input CreatePendingAuthSessionInput) (*dbent.PendingAuthSession, error) {
+func (s *AuthPendingIdentityService) CreatePendingSession(ctx context.Context, input CreatePendingAuthSessionInput) (*PendingAuthSession, error) {
 	if s == nil || s.entClient == nil {
 		return nil, fmt.Errorf("pending auth ent client is not configured")
 	}
@@ -219,26 +218,27 @@ func (s *AuthPendingIdentityService) CreatePendingSession(ctx context.Context, i
 		expiresAt = time.Now().UTC().Add(defaultPendingAuthTTL)
 	}
 
-	create := s.entClient.PendingAuthSession.Create().
-		SetSessionToken(sessionToken).
-		SetIntent(strings.TrimSpace(input.Intent)).
-		SetProviderType(strings.TrimSpace(input.Identity.ProviderType)).
-		SetProviderKey(strings.TrimSpace(input.Identity.ProviderKey)).
-		SetRedirectTo(strings.TrimSpace(input.RedirectTo)).
-		SetResolvedEmail(strings.TrimSpace(input.ResolvedEmail)).
-		SetRegistrationPasswordHash(strings.TrimSpace(input.RegistrationPasswordHash)).
-		SetBrowserSessionKey(strings.TrimSpace(input.BrowserSessionKey)).
-		SetUpstreamIdentityClaims(copyPendingMap(SanitizeOAuthIdentityClaims(input.Identity.ProviderType, input.UpstreamIdentityClaims))).
-		SetLocalFlowState(copyPendingMap(input.LocalFlowState)).
-		SetExpiresAt(expiresAt)
-	create, err := ApplyPendingAuthSubjectCreate(create, input.Identity.ProviderType, input.Identity.ProviderSubject)
-	if err != nil {
+	record := &PendingAuthSession{
+		SessionToken:             sessionToken,
+		Intent:                   strings.TrimSpace(input.Intent),
+		ProviderType:             strings.TrimSpace(input.Identity.ProviderType),
+		ProviderKey:              strings.TrimSpace(input.Identity.ProviderKey),
+		RedirectTo:               strings.TrimSpace(input.RedirectTo),
+		ResolvedEmail:            strings.TrimSpace(input.ResolvedEmail),
+		RegistrationPasswordHash: strings.TrimSpace(input.RegistrationPasswordHash),
+		BrowserSessionKey:        strings.TrimSpace(input.BrowserSessionKey),
+		UpstreamIdentityClaims:   copyPendingMap(SanitizeOAuthIdentityClaims(input.Identity.ProviderType, input.UpstreamIdentityClaims)),
+		LocalFlowState:           copyPendingMap(input.LocalFlowState),
+		ExpiresAt:                expiresAt,
+	}
+	if err := ApplyPendingAuthSubject(record, input.Identity.ProviderType, input.Identity.ProviderSubject); err != nil {
 		return nil, fmt.Errorf("seal pending auth subject: %w", err)
 	}
 	if input.TargetUserID != nil {
-		create = create.SetTargetUserID(*input.TargetUserID)
+		targetID := *input.TargetUserID
+		record.TargetUserID = &targetID
 	}
-	return create.Save(ctx)
+	return CreatePendingAuthSession(ctx, clientFromContext(ctx, s.entClient), record)
 }
 
 func (s *AuthPendingIdentityService) IssueCompletionCode(ctx context.Context, input IssuePendingAuthCompletionCodeInput) (*IssuePendingAuthCompletionCodeResult, error) {
@@ -246,9 +246,10 @@ func (s *AuthPendingIdentityService) IssueCompletionCode(ctx context.Context, in
 		return nil, fmt.Errorf("pending auth ent client is not configured")
 	}
 
-	session, err := s.entClient.PendingAuthSession.Get(ctx, input.PendingAuthSessionID)
+	exec := clientFromContext(ctx, s.entClient)
+	session, err := GetPendingAuthSessionByID(ctx, exec, input.PendingAuthSessionID)
 	if err != nil {
-		if dbent.IsNotFound(err) {
+		if IsAuthIdentitySQLNotFound(err) {
 			return nil, ErrPendingAuthSessionNotFound
 		}
 		return nil, err
@@ -264,13 +265,11 @@ func (s *AuthPendingIdentityService) IssueCompletionCode(ctx context.Context, in
 	}
 	expiresAt := time.Now().UTC().Add(ttl)
 
-	update := s.entClient.PendingAuthSession.UpdateOneID(session.ID).
-		SetCompletionCodeHash(hashPendingAuthCode(code)).
-		SetCompletionCodeExpiresAt(expiresAt)
-	if strings.TrimSpace(input.BrowserSessionKey) != "" {
-		update = update.SetBrowserSessionKey(strings.TrimSpace(input.BrowserSessionKey))
+	var browserKey *string
+	if trimmed := strings.TrimSpace(input.BrowserSessionKey); trimmed != "" {
+		browserKey = &trimmed
 	}
-	if _, err := update.Save(ctx); err != nil {
+	if _, err := UpdatePendingAuthSessionCompletionCode(ctx, exec, session.ID, hashPendingAuthCode(code), expiresAt, browserKey); err != nil {
 		return nil, err
 	}
 
@@ -280,17 +279,15 @@ func (s *AuthPendingIdentityService) IssueCompletionCode(ctx context.Context, in
 	}, nil
 }
 
-func (s *AuthPendingIdentityService) ConsumeCompletionCode(ctx context.Context, rawCode, browserSessionKey string) (*dbent.PendingAuthSession, error) {
+func (s *AuthPendingIdentityService) ConsumeCompletionCode(ctx context.Context, rawCode, browserSessionKey string) (*PendingAuthSession, error) {
 	if s == nil || s.entClient == nil {
 		return nil, fmt.Errorf("pending auth ent client is not configured")
 	}
 
 	codeHash := hashPendingAuthCode(strings.TrimSpace(rawCode))
-	session, err := s.entClient.PendingAuthSession.Query().
-		Where(pendingauthsession.CompletionCodeHashEQ(codeHash)).
-		Only(ctx)
+	session, err := GetPendingAuthSessionByCompletionCodeHash(ctx, clientFromContext(ctx, s.entClient), codeHash)
 	if err != nil {
-		if dbent.IsNotFound(err) {
+		if IsAuthIdentitySQLNotFound(err) {
 			return nil, ErrPendingAuthCodeInvalid
 		}
 		return nil, err
@@ -299,7 +296,7 @@ func (s *AuthPendingIdentityService) ConsumeCompletionCode(ctx context.Context, 
 	return s.consumeSession(ctx, session, browserSessionKey, ErrPendingAuthCodeExpired, ErrPendingAuthCodeConsumed)
 }
 
-func (s *AuthPendingIdentityService) ConsumeBrowserSession(ctx context.Context, sessionToken, browserSessionKey string) (*dbent.PendingAuthSession, error) {
+func (s *AuthPendingIdentityService) ConsumeBrowserSession(ctx context.Context, sessionToken, browserSessionKey string) (*PendingAuthSession, error) {
 	if s == nil || s.entClient == nil {
 		return nil, fmt.Errorf("pending auth ent client is not configured")
 	}
@@ -312,7 +309,7 @@ func (s *AuthPendingIdentityService) ConsumeBrowserSession(ctx context.Context, 
 	return s.consumeSession(ctx, session, browserSessionKey, ErrPendingAuthSessionExpired, ErrPendingAuthSessionConsumed)
 }
 
-func (s *AuthPendingIdentityService) GetBrowserSession(ctx context.Context, sessionToken, browserSessionKey string) (*dbent.PendingAuthSession, error) {
+func (s *AuthPendingIdentityService) GetBrowserSession(ctx context.Context, sessionToken, browserSessionKey string) (*PendingAuthSession, error) {
 	if s == nil || s.entClient == nil {
 		return nil, fmt.Errorf("pending auth ent client is not configured")
 	}
@@ -327,7 +324,7 @@ func (s *AuthPendingIdentityService) GetBrowserSession(ctx context.Context, sess
 	return session, nil
 }
 
-func (s *AuthPendingIdentityService) getBrowserSession(ctx context.Context, sessionToken string) (*dbent.PendingAuthSession, error) {
+func (s *AuthPendingIdentityService) getBrowserSession(ctx context.Context, sessionToken string) (*PendingAuthSession, error) {
 	if s == nil || s.entClient == nil {
 		return nil, fmt.Errorf("pending auth ent client is not configured")
 	}
@@ -337,11 +334,9 @@ func (s *AuthPendingIdentityService) getBrowserSession(ctx context.Context, sess
 		return nil, ErrPendingAuthSessionNotFound
 	}
 
-	session, err := s.entClient.PendingAuthSession.Query().
-		Where(pendingauthsession.SessionTokenEQ(sessionToken)).
-		Only(ctx)
+	session, err := GetPendingAuthSessionByToken(ctx, clientFromContext(ctx, s.entClient), sessionToken)
 	if err != nil {
-		if dbent.IsNotFound(err) {
+		if IsAuthIdentitySQLNotFound(err) {
 			return nil, ErrPendingAuthSessionNotFound
 		}
 		return nil, err
@@ -351,44 +346,30 @@ func (s *AuthPendingIdentityService) getBrowserSession(ctx context.Context, sess
 
 func (s *AuthPendingIdentityService) consumeSession(
 	ctx context.Context,
-	session *dbent.PendingAuthSession,
+	session *PendingAuthSession,
 	browserSessionKey string,
 	expiredErr error,
 	consumedErr error,
-) (*dbent.PendingAuthSession, error) {
+) (*PendingAuthSession, error) {
 	if err := validatePendingSessionState(session, browserSessionKey, expiredErr, consumedErr); err != nil {
 		return nil, err
 	}
 
+	exec := clientFromContext(ctx, s.entClient)
 	sanitizedLocalFlowState := sanitizePendingAuthLocalFlowState(session.LocalFlowState)
 	now := time.Now().UTC()
-	update := s.entClient.PendingAuthSession.UpdateOneID(session.ID).
-		Where(
-			pendingauthsession.ConsumedAtIsNil(),
-			pendingauthsession.ExpiresAtGTE(now),
-			pendingauthsession.Or(
-				pendingauthsession.CompletionCodeExpiresAtIsNil(),
-				pendingauthsession.CompletionCodeExpiresAtGTE(now),
-			),
-		).
-		SetConsumedAt(now).
-		SetLocalFlowState(sanitizedLocalFlowState).
-		SetCompletionCodeHash("").
-		ClearCompletionCodeExpiresAt()
-	if expectedBrowserSessionKey := strings.TrimSpace(session.BrowserSessionKey); expectedBrowserSessionKey != "" {
-		update = update.Where(pendingauthsession.BrowserSessionKeyEQ(expectedBrowserSessionKey))
-	}
-	updated, err := update.Save(ctx)
+	expectedBrowserSessionKey := strings.TrimSpace(session.BrowserSessionKey)
+	updated, err := ConsumePendingAuthSessionAtomic(ctx, exec, session.ID, now, expectedBrowserSessionKey, sanitizedLocalFlowState)
 	if err == nil {
 		return updated, nil
 	}
-	if !dbent.IsNotFound(err) {
+	if !IsAuthIdentitySQLNotFound(err) {
 		return nil, err
 	}
 
-	current, currentErr := s.entClient.PendingAuthSession.Get(ctx, session.ID)
+	current, currentErr := GetPendingAuthSessionByID(ctx, exec, session.ID)
 	if currentErr != nil {
-		if dbent.IsNotFound(currentErr) {
+		if IsAuthIdentitySQLNotFound(currentErr) {
 			return nil, ErrPendingAuthSessionNotFound
 		}
 		return nil, currentErr
@@ -422,7 +403,7 @@ func sanitizePendingAuthLocalFlowState(localFlowState map[string]any) map[string
 	return sanitized
 }
 
-func validatePendingSessionState(session *dbent.PendingAuthSession, browserSessionKey string, expiredErr error, consumedErr error) error {
+func validatePendingSessionState(session *PendingAuthSession, browserSessionKey string, expiredErr error, consumedErr error) error {
 	if session == nil {
 		return ErrPendingAuthSessionNotFound
 	}
@@ -443,24 +424,31 @@ func validatePendingSessionState(session *dbent.PendingAuthSession, browserSessi
 	return nil
 }
 
-func (s *AuthPendingIdentityService) UpsertAdoptionDecision(ctx context.Context, input PendingIdentityAdoptionDecisionInput) (*dbent.IdentityAdoptionDecision, error) {
+func (s *AuthPendingIdentityService) UpsertAdoptionDecision(ctx context.Context, input PendingIdentityAdoptionDecisionInput) (*IdentityAdoptionDecision, error) {
 	if s == nil || s.entClient == nil {
 		return nil, fmt.Errorf("pending auth ent client is not configured")
 	}
 
-	tx, err := s.entClient.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
-		return nil, err
-	}
-
-	client := s.entClient
-	txCtx := ctx
-	if err == nil {
-		defer func() { _ = tx.Rollback() }()
-		client = tx.Client()
-		txCtx = dbent.NewTxContext(ctx, tx)
-	} else if existingTx := dbent.TxFromContext(ctx); existingTx != nil {
+	var (
+		client  *dbent.Client
+		txCtx   = ctx
+		ownedTx *dbent.Tx
+	)
+	if existingTx := dbent.TxFromContext(ctx); existingTx != nil {
 		client = existingTx.Client()
+	} else {
+		tx, err := s.entClient.Tx(ctx)
+		switch {
+		case errors.Is(err, dbent.ErrTxStarted):
+			client = s.entClient
+		case err != nil:
+			return nil, err
+		default:
+			ownedTx = tx
+			defer func() { _ = ownedTx.Rollback() }()
+			client = tx.Client()
+			txCtx = dbent.NewTxContext(ctx, tx)
+		}
 	}
 
 	releaseLocks, err := lockAuthPendingIdentityKeys(txCtx, client, pendingIdentityAdoptionLockKeys(input.PendingAuthSessionID, input.IdentityID)...)
@@ -470,47 +458,30 @@ func (s *AuthPendingIdentityService) UpsertAdoptionDecision(ctx context.Context,
 	defer releaseLocks()
 
 	if input.IdentityID != nil && *input.IdentityID > 0 {
-		if _, err := client.IdentityAdoptionDecision.Update().
-			Where(
-				identityadoptiondecision.IdentityIDEQ(*input.IdentityID),
-				dbpredicate.IdentityAdoptionDecision(func(s *entsql.Selector) {
-					col := s.C(identityadoptiondecision.FieldPendingAuthSessionID)
-					s.Where(entsql.Or(
-						entsql.IsNull(col),
-						entsql.NEQ(col, input.PendingAuthSessionID),
-					))
-				}),
-			).
-			ClearIdentityID().
-			Save(txCtx); err != nil {
+		if _, err := ClearIdentityAdoptionDecisionIdentityIDExceptSession(txCtx, client, *input.IdentityID, input.PendingAuthSessionID); err != nil {
 			return nil, err
 		}
 	}
 
-	create := client.IdentityAdoptionDecision.Create().
-		SetPendingAuthSessionID(input.PendingAuthSessionID).
-		SetAdoptDisplayName(input.AdoptDisplayName).
-		SetAdoptAvatar(input.AdoptAvatar).
-		SetDecidedAt(time.Now().UTC())
-	if input.IdentityID != nil && *input.IdentityID > 0 {
-		create = create.SetIdentityID(*input.IdentityID)
+	if hook := authPendingAdoptionUpsertHook; hook != nil {
+		hook(txCtx)
 	}
 
-	decisionID, err := create.
-		OnConflictColumns(identityadoptiondecision.FieldPendingAuthSessionID).
-		UpdateNewValues().
-		ID(txCtx)
+	decision, err := UpsertIdentityAdoptionDecisionRow(
+		txCtx,
+		client,
+		input.PendingAuthSessionID,
+		input.IdentityID,
+		input.AdoptDisplayName,
+		input.AdoptAvatar,
+		time.Now().UTC(),
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	decision, err := client.IdentityAdoptionDecision.Get(txCtx, decisionID)
-	if err != nil {
-		return nil, err
-	}
-
-	if tx != nil {
-		if err := tx.Commit(); err != nil {
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
 			return nil, err
 		}
 	}

@@ -11,9 +11,6 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/authidentity"
-	"github.com/Wei-Shaw/sub2api/ent/redeemcode"
-	dbuser "github.com/Wei-Shaw/sub2api/ent/user"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -57,11 +54,11 @@ func TestEmailOAuthCallbackRequiresPendingRegistrationWhenInvitationEnabled(t *t
 	require.Contains(t, location, "/auth/oauth/callback")
 	require.NotContains(t, location, "access_token=")
 
-	userCount, err := client.User.Query().Where(dbuser.EmailEQ("fresh@example.com")).Count(ctx)
+	userCount, err := service.CountUsersByEmailSQL(ctx, client, "fresh@example.com")
 	require.NoError(t, err)
 	require.Zero(t, userCount)
 
-	session, err := client.PendingAuthSession.Query().Only(ctx)
+	session, err := testOnlyPendingAuthSession(ctx, client)
 	require.NoError(t, err)
 	require.Equal(t, "github", session.ProviderType)
 	require.Equal(t, "github", session.ProviderKey)
@@ -88,13 +85,7 @@ func TestEmailOAuthCallbackExistingEmailLogsInWhenInvitationEnabled(t *testing.T
 	handler, client := newOAuthPendingFlowTestHandler(t, true)
 	ctx := context.Background()
 
-	user, err := client.User.Create().
-		SetEmail("existing@example.com").
-		SetUsername("existing").
-		SetPasswordHash("hash").
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	user, err := service.CreateUserSQL(ctx, client, &service.User{Email: "existing@example.com", Username: "existing", PasswordHash: "hash", Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
 
 	recorder := httptest.NewRecorder()
@@ -119,14 +110,11 @@ func TestEmailOAuthCallbackExistingEmailLogsInWhenInvitationEnabled(t *testing.T
 	require.Contains(t, location, "access_token=")
 	require.Contains(t, location, "redirect=%252Fdashboard")
 
-	sessionCount, err := client.PendingAuthSession.Query().Count(ctx)
+	sessionCount, err := testCountPendingAuthSessions(ctx, client)
 	require.NoError(t, err)
 	require.Zero(t, sessionCount)
 
-	identityCount, err := client.AuthIdentity.Query().Where(
-		authidentity.ProviderTypeEQ("google"),
-		authidentity.ProviderSubjectEQ("google-123"),
-	).Count(ctx)
+	identityCount, err := testCountAuthIdentitiesByProviderAndSubject(ctx, client, "google", "google-123")
 	require.NoError(t, err)
 	require.Equal(t, 1, identityCount)
 	_ = user
@@ -165,13 +153,13 @@ func TestEmailOAuthCallbackCreatesPasswordRegistrationSessionForNewEmail(t *test
 
 	require.Equal(t, http.StatusFound, recorder.Code)
 	require.NotContains(t, recorder.Header().Get("Location"), "access_token=")
-	userCount, err := client.User.Query().Where(dbuser.EmailEQ("aff-user@example.com")).Count(ctx)
+	userCount, err := service.CountUsersByEmailSQL(ctx, client, "aff-user@example.com")
 	require.NoError(t, err)
 	require.Zero(t, userCount)
 	require.Empty(t, affiliateRepo.ensureUserIDs)
 	require.Empty(t, affiliateRepo.bindCalls)
 
-	session, err := client.PendingAuthSession.Query().Only(ctx)
+	session, err := testOnlyPendingAuthSession(ctx, client)
 	require.NoError(t, err)
 	require.Equal(t, "aff-user@example.com", session.ResolvedEmail)
 	require.Equal(t, "AFF123", pendingSessionStringValue(session.UpstreamIdentityClaims, "aff_code"))
@@ -224,7 +212,7 @@ func TestEmailOAuthStartPreservesPromoCodeInPendingSession(t *testing.T) {
 	})
 
 	require.Equal(t, http.StatusFound, callbackRecorder.Code)
-	session, err := client.PendingAuthSession.Query().Only(ctx)
+	session, err := testOnlyPendingAuthSession(ctx, client)
 	require.NoError(t, err)
 	require.Equal(t, "WELCOME2024", pendingOAuthPromoCode(session))
 }
@@ -241,24 +229,18 @@ func TestCompleteEmailOAuthRegistrationUsesAffiliateCodeFromPendingSession(t *te
 		},
 	})
 	ctx := context.Background()
-	invitation, err := client.RedeemCode.Create().
-		SetCode("INVITE456").
-		SetType(service.RedeemTypeInvitation).
-		SetStatus(service.StatusUnused).
-		SetValue(0).
-		Save(ctx)
-	require.NoError(t, err)
+	invitationID := mustInsertOAuthTestInvitation(t, ctx, client, "INVITE456")
 
-	session, err := client.PendingAuthSession.Create().
-		SetSessionToken("email-oauth-aff-session-token").
-		SetIntent(oauthIntentLogin).
-		SetProviderType("google").
-		SetProviderKey("google").
-		SetProviderSubject("google-aff-user").
-		SetResolvedEmail("pending-aff@example.com").
-		SetRedirectTo("/dashboard").
-		SetBrowserSessionKey("browser-aff-key").
-		SetUpstreamIdentityClaims(map[string]any{
+	session, err := service.CreatePendingAuthSession(ctx, client, &service.PendingAuthSession{
+		SessionToken:      "email-oauth-aff-session-token",
+		Intent:            oauthIntentLogin,
+		ProviderType:      "google",
+		ProviderKey:       "google",
+		ProviderSubject:   testStrPtr("google-aff-user"),
+		ResolvedEmail:     "pending-aff@example.com",
+		RedirectTo:        "/dashboard",
+		BrowserSessionKey: "browser-aff-key",
+		UpstreamIdentityClaims: map[string]any{
 			"email":            "pending-aff@example.com",
 			"email_verified":   true,
 			"username":         "pending-aff",
@@ -266,13 +248,13 @@ func TestCompleteEmailOAuthRegistrationUsesAffiliateCodeFromPendingSession(t *te
 			"provider_key":     "google",
 			"provider_subject": "google-aff-user",
 			"aff_code":         "AFF456",
-		}).
-		SetLocalFlowState(map[string]any{
+		},
+		LocalFlowState: map[string]any{
 			"step":  oauthPendingChoiceStep,
 			"error": "invitation_required",
-		}).
-		SetExpiresAt(time.Now().UTC().Add(10 * time.Minute)).
-		Save(ctx)
+		},
+		ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+	})
 	require.NoError(t, err)
 
 	recorder := httptest.NewRecorder()
@@ -286,16 +268,15 @@ func TestCompleteEmailOAuthRegistrationUsesAffiliateCodeFromPendingSession(t *te
 	handler.completeEmailOAuthRegistration(c, "google")
 
 	require.Equal(t, http.StatusOK, recorder.Code)
-	user, err := client.User.Query().Where(dbuser.EmailEQ("pending-aff@example.com")).Only(ctx)
+	user, err := service.GetUserByExactEmailSQL(ctx, client, "pending-aff@example.com")
 	require.NoError(t, err)
 	require.NotEmpty(t, user.PasswordHash)
 	require.NotEqual(t, "secret-123", user.PasswordHash)
-	tamperedCount, err := client.User.Query().Where(dbuser.EmailEQ("tampered@example.com")).Count(ctx)
+	tamperedCount, err := service.CountUsersByEmailSQL(ctx, client, "tampered@example.com")
 	require.NoError(t, err)
 	require.Zero(t, tamperedCount)
 	require.Equal(t, []oauthEmailAffiliateBindCall{{userID: user.ID, inviterID: 2002, code: "AFF456"}}, affiliateRepo.bindCalls)
-	storedInvitation, err := client.RedeemCode.Query().Where(redeemcode.IDEQ(invitation.ID)).Only(ctx)
-	require.NoError(t, err)
+	storedInvitation := mustLoadOAuthTestInvitation(t, ctx, client, invitationID)
 	require.NotNil(t, storedInvitation.UsedBy)
 	require.Equal(t, user.ID, *storedInvitation.UsedBy)
 }
@@ -304,29 +285,29 @@ func TestCompleteEmailOAuthRegistrationRequiresPassword(t *testing.T) {
 	handler, client := newOAuthPendingFlowTestHandler(t, false)
 	ctx := context.Background()
 
-	session, err := client.PendingAuthSession.Create().
-		SetSessionToken("email-oauth-password-session-token").
-		SetIntent(oauthIntentLogin).
-		SetProviderType("github").
-		SetProviderKey("github").
-		SetProviderSubject("github-password-user").
-		SetResolvedEmail("password-required@example.com").
-		SetRedirectTo("/dashboard").
-		SetBrowserSessionKey("browser-password-key").
-		SetUpstreamIdentityClaims(map[string]any{
+	session, err := service.CreatePendingAuthSession(ctx, client, &service.PendingAuthSession{
+		SessionToken:      "email-oauth-password-session-token",
+		Intent:            oauthIntentLogin,
+		ProviderType:      "github",
+		ProviderKey:       "github",
+		ProviderSubject:   testStrPtr("github-password-user"),
+		ResolvedEmail:     "password-required@example.com",
+		RedirectTo:        "/dashboard",
+		BrowserSessionKey: "browser-password-key",
+		UpstreamIdentityClaims: map[string]any{
 			"email":            "password-required@example.com",
 			"email_verified":   true,
 			"username":         "password-required",
 			"provider":         "github",
 			"provider_key":     "github",
 			"provider_subject": "github-password-user",
-		}).
-		SetLocalFlowState(map[string]any{
+		},
+		LocalFlowState: map[string]any{
 			"step":  oauthPendingChoiceStep,
 			"error": "registration_completion_required",
-		}).
-		SetExpiresAt(time.Now().UTC().Add(10 * time.Minute)).
-		Save(ctx)
+		},
+		ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+	})
 	require.NoError(t, err)
 
 	recorder := httptest.NewRecorder()
@@ -340,7 +321,7 @@ func TestCompleteEmailOAuthRegistrationRequiresPassword(t *testing.T) {
 	handler.completeEmailOAuthRegistration(c, "github")
 
 	require.Equal(t, http.StatusBadRequest, recorder.Code)
-	userCount, err := client.User.Query().Where(dbuser.EmailEQ("password-required@example.com")).Count(ctx)
+	userCount, err := service.CountUsersByEmailSQL(ctx, client, "password-required@example.com")
 	require.NoError(t, err)
 	require.Zero(t, userCount)
 }
@@ -489,13 +470,7 @@ func TestEmailOAuthCallbackBindCurrentUserCreatesBindingPendingSession(t *testin
 	handler.cfg = &config.Config{JWT: config.JWTConfig{Secret: "test-secret"}}
 	ctx := context.Background()
 
-	user, err := client.User.Create().
-		SetEmail("bind@example.com").
-		SetUsername("bind-user").
-		SetPasswordHash("hash").
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	user, err := service.CreateUserSQL(ctx, client, &service.User{Email: "bind@example.com", Username: "bind-user", PasswordHash: "hash", Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
 
 	bindCookieValue, err := buildOAuthBindUserCookieValue(user.ID, "test-secret")
@@ -517,7 +492,7 @@ func TestEmailOAuthCallbackBindCurrentUserCreatesBindingPendingSession(t *testin
 	require.Contains(t, recorder.Header().Get("Location"), "/auth/oauth/callback")
 	require.NotContains(t, recorder.Header().Get("Location"), "access_token=")
 
-	session, err := client.PendingAuthSession.Query().Only(ctx)
+	session, err := testOnlyPendingAuthSession(ctx, client)
 	require.NoError(t, err)
 	require.Equal(t, oauthIntentBindCurrentUser, session.Intent)
 	require.Equal(t, "github", session.ProviderType)
@@ -544,13 +519,7 @@ func TestEmailOAuthBindPendingExchangeBindsIdentityToCurrentUser(t *testing.T) {
 	handler.cfg = &config.Config{JWT: config.JWTConfig{Secret: "test-secret"}}
 	ctx := context.Background()
 
-	user, err := client.User.Create().
-		SetEmail("bind-exchange@example.com").
-		SetUsername("bind-exchange").
-		SetPasswordHash("hash").
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		Save(ctx)
+	user, err := service.CreateUserSQL(ctx, client, &service.User{Email: "bind-exchange@example.com", Username: "bind-exchange", PasswordHash: "hash", Role: service.RoleUser, Status: service.StatusActive})
 	require.NoError(t, err)
 
 	bindCookieValue, err := buildOAuthBindUserCookieValue(user.ID, "test-secret")
@@ -594,12 +563,7 @@ func TestEmailOAuthBindPendingExchangeBindsIdentityToCurrentUser(t *testing.T) {
 	require.Equal(t, "/profile", resp.Data["redirect"])
 	require.Nil(t, resp.Data["access_token"])
 
-	identity, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.ProviderTypeEQ("google"),
-			authidentity.ProviderSubjectEQ("google-456"),
-		).
-		Only(ctx)
+	identity, err := testGetAuthIdentityByProviderAndSubject(ctx, client, "google", "google-456")
 	require.NoError(t, err)
 	require.Equal(t, user.ID, identity.UserID)
 }

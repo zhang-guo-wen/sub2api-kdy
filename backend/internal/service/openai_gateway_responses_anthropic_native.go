@@ -9,19 +9,15 @@ package service
 // 发送/错误处理对齐 OpenAI 网关语义（模型映射、failover、transport error）。
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
-	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
@@ -71,15 +67,12 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		return nil, err
 	}
 
-	// 4. Convert Responses → Anthropic。国产 Anthropic 协议端点（DeepSeek / Kimi / 智谱 /
-	// MiniMax）保持 2.3.153 的转换口径：reasoning.effort 映射成 thinking/output_config，
-	// 只放行 Anthropic 白名单顶层键，其余未映射字段丢弃。整包透传是透明账号
-	// （accounts.extra.anthropic_passthrough，仅 Anthropic API Key）的账号级选择，见
-	// ForwardAsResponses。
+	// 4. Convert Responses → Anthropic。国产 Anthropic 协议端点保持 2.3.153 转换口径。
 	anthropicReq, passthroughFields, err := apicompat.ResponsesToAnthropicRequestWithPassthrough(&responsesReq, adaptedBody, &apicompat.ResponsesToAnthropicOptions{
-		PreserveReasoningText: account.Platform == PlatformDeepseek,
-		PreserveSafetyCheck:   account.Platform == PlatformDeepseek,
-		TargetModel:           upstreamModel,
+		PreserveReasoningText:      account.Platform == PlatformDeepseek,
+		PreserveSafetyCheck:        account.Platform == PlatformDeepseek,
+		PreservePromptCacheOptions: account.Platform == PlatformKimi,
+		TargetModel:                upstreamModel,
 	})
 	if err != nil {
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", "Failed to convert request")
@@ -93,7 +86,6 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 	// 5. Force upstream streaming（客户端原始终决定响应格式；
 	// 上游恒为流式，非流式由缓冲路径组装）。
 	anthropicReq.Stream = true
-	reqStream := true
 
 	logger.L().Debug("openai responses: forwarding via native anthropic endpoint",
 		zap.Int64("account_id", account.ID),
@@ -109,103 +101,28 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 	}
 	anthropicBody = mergeResponsesPassthroughFieldsBestEffort(anthropicBody, passthroughFields)
 
-	// 与 /v1/messages 直通路径相同的 pre-filter。
-	anthropicBody = StripEmptyTextBlocks(anthropicBody)
-	anthropicBody = FilterWebSearchHistoryBlocks(anthropicBody, upstreamModel)
-	// Claude 5.x 只认 adaptive thinking；Responses→Anthropic 的合成会把
-	// reasoning.effort 落成 enabled+budget_tokens，出站前按模型名修正。
-	// 改写开关默认关闭：关闭时不碰 thinking，原样透传。
-	anthropicBody = s.settingService.RewriteAnthropicThinkingForModel(ctx, anthropicBody, upstreamModel)
-	if inlinedBody, inlined, inlineErr := inlineKimiMediaURLsForRequest(ctx, c, account, upstreamModel, anthropicBody, kimiMediaEndpointMessages, s.cfg); inlineErr != nil {
-		writeKimiMediaValidationError(c, kimiMediaEndpointResponses, inlineErr)
-		return nil, inlineErr
-	} else if inlined {
-		anthropicBody = inlinedBody
-	}
-
-	apiKey := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
-	if apiKey == "" {
-		return nil, fmt.Errorf("account %d missing api_key", account.ID)
-	}
-	targetURL, err := s.nativeAnthropicTargetURL(account)
-	if err != nil {
-		return nil, err
-	}
-
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
-
-	clientCtx := openAIClientContext(ctx, c)
-	upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
-	upstreamReq, _, err := s.buildNativeAnthropicUpstreamRequest(upstreamCtx, c, account, anthropicBody, apiKey, targetURL)
-	releaseUpstreamCtx()
-	if err != nil {
-		return nil, fmt.Errorf("build upstream request: %w", err)
-	}
-
-	resp, err := s.doOpenAIUpstreamWithHeaderCancel(clientCtx, upstreamReq, proxyURL, account)
-	if err != nil {
-		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
-			if errors.Is(err, errOpenAIRequestNotSent) {
-				return nil, clientErr
-			}
-			return newClientGoneOpenAIForwardResult(
-				c, account, anthropicBody, originalModel, billingModel, upstreamModel, reasoningEffort, clientStream, startTime,
-			), clientErr
-		}
-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
-	}
-	if !reqStream || resp.StatusCode >= http.StatusBadRequest {
-		resp.Body = s.openAIBufferedBodyWithCancel(clientCtx, resp.Body)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode >= 400 {
-		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
-			return nil, clientErr
-		}
-		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
-		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
-			return nil, clientErr
-		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel, billingModel); foErr != nil {
-			return nil, foErr
-		}
-		if isDeepSeekSafetyInputBlocked400(account, billingModel, upstreamModel, resp.StatusCode, respBody) {
-			defer GuardUpstreamFinancialError(c, resp.StatusCode, respBody)()
-			redactedBody := s.redactAgentIdentitySensitiveBody(ctx, account, respBody)
-			return s.handleDeepSeekSafetyInputBlocked400(c, resp, account, anthropicBody, redactedBody, deepSeekSafetyRequestMeta{
-				RequestBody:      anthropicBody,
-				OriginalModel:    originalModel,
-				BillingModel:     billingModel,
-				UpstreamModel:    upstreamModel,
-				UpstreamEndpoint: "/v1/messages",
-				Stream:           clientStream,
-				HasStream:        true,
-				StartTime:        startTime,
-				ReasoningEffort:  reasoningEffort,
-			}, func(c *gin.Context, clientMsg string) {
-				writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", clientMsg)
-			})
-		}
-		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
-		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
-	}
-
-	stashCompatUpstreamRequestBody(c, account, anthropicBody)
-	if clientStream {
-		ctx, releaseNativeResp := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+	return s.forwardViaNativeAnthropicCommon(ctx, c, account, openAINativeAnthropicForwardSpec{
+		startTime:                   startTime,
+		originalModel:               originalModel,
+		billingModel:                billingModel,
+		upstreamModel:               upstreamModel,
+		clientStream:                clientStream,
+		reasoningEffort:             reasoningEffort,
+		anthropicBody:               anthropicBody,
+		kimiMediaValidationEndpoint: kimiMediaEndpointResponses,
+		writeError:                  writeResponsesError,
+		releaseCallerBuffers: func() {
 			body = nil
 			adaptedBody = nil
 			anthropicBody = nil
-		})
-		defer releaseNativeResp()
-		TriggerRequestBodyRelease(ctx, c, account)
-		return s.handleResponsesStreamingFromNativeAnthropic(resp, c, originalModel, billingModel, upstreamModel, reasoningEffort, startTime, clientToolMapping)
-	}
-	return s.handleResponsesBufferedFromNativeAnthropic(resp, c, originalModel, billingModel, upstreamModel, reasoningEffort, startTime, clientToolMapping)
+		},
+		handleStreaming: func(resp *http.Response) (*OpenAIForwardResult, error) {
+			return s.handleResponsesStreamingFromNativeAnthropicForAccount(resp, c, account, originalModel, billingModel, upstreamModel, reasoningEffort, startTime, clientToolMapping)
+		},
+		handleBuffered: func(resp *http.Response) (*OpenAIForwardResult, error) {
+			return s.handleResponsesBufferedFromNativeAnthropicForAccount(resp, c, account, originalModel, billingModel, upstreamModel, reasoningEffort, startTime, clientToolMapping)
+		},
+	})
 }
 
 // anthropicCompatOutcome retains provider failures until a successful stop,
@@ -242,268 +159,82 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 	startTime time.Time,
 	clientToolMapping apicompat.ResponsesClientToolMapping,
 ) (*OpenAIForwardResult, error) {
-	requestID := resp.Header.Get("x-request-id")
+	return s.handleResponsesBufferedFromNativeAnthropicForAccount(resp, c, nil, originalModel, billingModel, upstreamModel, reasoningEffort, startTime, clientToolMapping)
+}
 
-	// The client leaving closes the upstream body immediately (no drain window);
-	// input and partial output are billed from observed usage plus estimates.
-	watch := newCompatClientWatch(c, resp.Body)
-	defer watch.Stop()
-	var tally compatAnthropicTally
-	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(context.Background(), c)
-	sawMessageStop := false
-	var readErr error
+func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropicForAccount(
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	originalModel string,
+	billingModel string,
+	upstreamModel string,
+	reasoningEffort *string,
+	startTime time.Time,
+	clientToolMapping apicompat.ResponsesClientToolMapping,
+) (*OpenAIForwardResult, error) {
+	sawSynthCacheBuckets := false
+	sawExplicitCacheCreationBuckets := false
 
-	scanner := bufio.NewScanner(watch.wrapResponse(resp).Body)
-	maxLineSize := defaultMaxLineSize
-	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-		maxLineSize = s.cfg.Gateway.MaxLineSize
-	}
-	attachSSEScannerBuffer(scanner, nil, maxLineSize)
-
-	var finalResp *apicompat.AnthropicResponse
-	var rawJSON strings.Builder
-	var usage ClaudeUsage
-	var outcome anthropicCompatOutcome
-
-	// 读间隔上限：上游挂住 SSE 时中止组装（缓冲路径尚未提交响应头，可回 502）。
-	streamInterval := s.anthropicNativeStreamInterval()
-	pump := newAnthropicNativeLinePump(scanner, streamInterval)
-	defer pump.stop()
-
-	logReadErr := func(err error) {
-		if !errors.Is(err, io.EOF) && !isGinClientContextErrorMatch(c, err) && !errors.Is(err, context.DeadlineExceeded) {
-			logger.L().Warn("openai responses via native anthropic buffered: read error",
-				zap.Error(err),
-				zap.String("request_id", requestID),
-			)
-		}
-	}
-	onIdle := func() (*OpenAIForwardResult, error) {
-		_ = resp.Body.Close()
-		logger.L().Warn("openai responses via native anthropic buffered: data interval timeout",
-			zap.String("request_id", requestID),
-			zap.Duration("interval", streamInterval),
-		)
-		writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream data interval timeout")
-		return nil, fmt.Errorf("stream data interval timeout")
-	}
-
-	for {
-		line, rerr := pump.next()
-		if rerr != nil {
-			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
-				if watch.Gone() {
-					readErr = context.Canceled
-					break
+	return s.handleNativeAnthropicBufferedCommon(resp, c, openAINativeAnthropicBufferedSpec{
+		logPrefix:          "openai responses via native anthropic buffered",
+		incompletePath:     "responses_native_anthropic_buffered",
+		originalModel:      originalModel,
+		billingModel:       billingModel,
+		upstreamModel:      upstreamModel,
+		reasoningEffort:    reasoningEffort,
+		startTime:          startTime,
+		detectRawJSONError: true,
+		writeError:         writeResponsesError,
+		onEventParsed: func(event *apicompat.AnthropicStreamEvent, payload []byte) {
+			if event.Type == "message_start" && event.Message != nil {
+				if event.Message.Usage.CacheCreation != nil {
+					sawExplicitCacheCreationBuckets = true
 				}
-				return onIdle()
-			}
-			if !errors.Is(rerr, io.EOF) {
-				readErr = rerr
-			}
-			logReadErr(rerr)
-			break
-		}
-		// A provider may return a JSON rejection despite the requested SSE format.
-		// Keep that source before the SSE parser would discard its physical lines.
-		if rawJSON.Len() > 0 || strings.HasPrefix(strings.TrimSpace(line), "{") {
-			if int64(rawJSON.Len()+len(line)+1) > resolveUpstreamResponseReadLimit(s.cfg) {
-				openAITooLargeError(c)
-				return nil, ErrUpstreamResponseBodyTooLarge
-			}
-			_, _ = rawJSON.WriteString(line)
-			_ = rawJSON.WriteByte('\n')
-			continue
-		}
-		// SSE 规范允许 `event:xxx`（冒号后无空格）：Kimi 等上游返回紧凑格式。
-		eventType, ok := extractOpenAISSEEventLine(line)
-		if !ok {
-			continue
-		}
-		if eventType == "error" {
-			outcome.failed = true
-		}
-
-		dataLine, rerr := pump.next()
-		if rerr != nil {
-			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
-				if watch.Gone() {
-					readErr = context.Canceled
-					break
-				}
-				return onIdle()
-			}
-			if !errors.Is(rerr, io.EOF) {
-				readErr = rerr
-			}
-			logReadErr(rerr)
-			break
-		}
-		payload, ok := extractOpenAISSEDataLine(dataLine)
-		if !ok {
-			continue
-		}
-
-		var event apicompat.AnthropicStreamEvent
-		if err := json.Unmarshal([]byte(payload), &event); err != nil {
-			continue
-		}
-		observedBytes := tally.AddData(payload)
-		outcome.observe(&event, eventType, []byte(payload))
-		if event.Type == "message_stop" {
-			sawMessageStop = true
-		}
-		if event.Type == "message_start" && event.Message != nil {
-			finalResp = event.Message
-			mergeAnthropicUsage(&usage, event.Message.Usage)
-		}
-		if event.Type == "message_delta" {
-			if event.Usage != nil {
-				mergeAnthropicUsage(&usage, *event.Usage)
-				if finalResp != nil {
-					finalResp.Usage.Merge(*event.Usage)
+				if !sawSynthCacheBuckets {
+					if _, _, parsed := parseCacheCreationBucketsFromJSONBytes(payload); parsed {
+						sawSynthCacheBuckets = true
+					}
 				}
 			}
-			if event.Delta != nil && finalResp != nil {
-				if event.Delta.StopReason != "" {
-					finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
-				}
-				if event.Delta.StopDetails != nil {
-					finalResp.StopDetails = event.Delta.StopDetails
-				}
-			}
-		}
-		if event.Type == "content_block_start" && event.ContentBlock != nil && finalResp != nil {
-			finalResp.Content = append(finalResp.Content, *event.ContentBlock)
-		}
-		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil && event.Index != nil {
-			idx := *event.Index
-			if idx >= 0 && idx < len(finalResp.Content) {
-				switch event.Delta.Type {
-				case "text_delta":
-					finalResp.Content[idx].Text += event.Delta.Text
-				case "thinking_delta":
-					finalResp.Content[idx].Thinking += event.Delta.Thinking
-				case "input_json_delta":
-					finalResp.Content[idx].Input = appendRawJSON(finalResp.Content[idx].Input, event.Delta.PartialJSON)
+			if event.Type == "message_delta" && event.Usage != nil {
+				if event.Usage.CacheCreation != nil {
+					sawExplicitCacheCreationBuckets = true
+				} else if event.Usage.HasCacheCreationInputTokens() && event.Usage.CacheCreationInputTokens == 0 {
+					sawExplicitCacheCreationBuckets = false
 				}
 			}
-		}
-		if observedBytes > 0 {
-			if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, observedBytes); topUpErr != nil {
-				_ = resp.Body.Close()
-				abortErr := wrapStreamOutputHoldTopUpFailure(topUpErr)
-				if c != nil && c.Writer != nil && !c.Writer.Written() {
-					status, errType, message := balanceHoldAbortClientError(abortErr)
-					writeResponsesError(c, status, errType, message)
+		},
+		beforeFinalize: func(usage *ClaudeUsage) {
+			applyMSHCacheWriteBucketsToClaudeUsage(usage, resp.Header, sawExplicitCacheCreationBuckets)
+		},
+		convertResponse: func(finalResp *apicompat.AnthropicResponse) any {
+			responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
+			responsesResp.Model = originalModel
+			return responsesResp
+		},
+		writeExtraHeaders: func(c *gin.Context, resp *http.Response, usage *ClaudeUsage) {
+			if account != nil && account.Platform == PlatformKimi && sawSynthCacheBuckets {
+				// Use final reconciled usage so an authoritative message_delta zero
+				// cannot publish stale provisional message_start counts in buffered headers.
+				finalFive, finalOne := usage.CacheCreation5mTokens, usage.CacheCreation1hTokens
+				if usage.CacheCreationInputTokens == 0 {
+					finalFive, finalOne = 0, 0
 				}
-				result := &OpenAIForwardResult{
-					RequestID: requestID, UpstreamHeaders: resp.Header,
-					Usage: claudeUsageToOpenAIUsage(&usage), SearchCount: usage.WebSearchRequests,
-					NonBillableUpstreamError: outcome.failed,
-					Model:                    originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel,
-					UpstreamEndpoint: "/v1/messages", ReasoningEffort: reasoningEffort,
-					Stream: false, Duration: time.Since(startTime),
-					ClientDisconnect: watch.Gone(),
-				}
-				replaceUpTo := 0
-				if !tally.sawFinalOutput {
-					replaceUpTo = result.Usage.OutputTokens
-				}
-				applyCompatIncompleteUsage(c, &result.Usage, compatIncompleteUsage{
-					Path: "responses_native_anthropic_buffered", Model: originalModel, RequestID: requestID,
-					ClientGone: watch.Gone(), Cause: abortErr, OutputEstimate: tally.EstimateTokens(),
-					ReplaceOutputUpTo: replaceUpTo,
-				})
-				return result, abortErr
+				writeSyntheticMSHCacheWriteHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter, finalFive, finalOne)
 			}
-		}
-	}
-
-	if rawJSON.Len() > 0 && openAIExplicitUpstreamError(gjson.Parse(rawJSON.String()), "") {
-		observeDeepSeekHostedUpstreamEvent(c.Request.Context(), "error")
-		writeResponsesError(c, http.StatusBadGateway, "upstream_error", "Upstream response failed")
-		MarkResponseCommitted(c)
-		return nil, fmt.Errorf("upstream response failed: invalid upstream JSON envelope")
-	}
-	clientGone := isGinClientStreamDisconnect(c, false, watch.Gone())
-	result := &OpenAIForwardResult{
-		RequestID: requestID, UpstreamHeaders: resp.Header,
-		Usage: claudeUsageToOpenAIUsage(&usage), SearchCount: usage.WebSearchRequests,
-		NonBillableUpstreamError: outcome.failed,
-		Model:                    originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel,
-		UpstreamEndpoint: "/v1/messages", ReasoningEffort: reasoningEffort,
-		Stream: false, Duration: time.Since(startTime),
-		ClientDisconnect: clientGone,
-	}
-	if outcome.failed {
-		message := sanitizeUpstreamErrorMessage(extractOpenAISSEErrorMessage(outcome.source))
-		writeResponsesError(c, http.StatusBadGateway, "upstream_error", message)
-		MarkResponseCommitted(c)
-		return result, fmt.Errorf("upstream response failed: %s", message)
-	}
-	if errors.Is(readErr, errOpenAISSEPanic) && !sawMessageStop {
-		applyAnthropicNativeIncompleteUsage(c, result, &tally, "responses_native_anthropic_buffered", originalModel, requestID, clientGone, errOpenAISSEPanic)
-		return result, errOpenAISSEPanic
-	}
-	if clientGone && !sawMessageStop {
-		replaceUpTo := 0
-		if !tally.sawFinalOutput {
-			replaceUpTo = result.Usage.OutputTokens
-		}
-		cause := readErr
-		if cause == nil {
-			cause = context.Canceled
-		}
-		applyCompatIncompleteUsage(c, &result.Usage, compatIncompleteUsage{
-			Path: "responses_native_anthropic_buffered", Model: originalModel, RequestID: requestID,
-			ClientGone: true, Cause: cause, OutputEstimate: tally.EstimateTokens(),
-			ReplaceOutputUpTo: replaceUpTo,
-		})
-		return result, nil
-	}
-	if finalResp == nil {
-		writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream ended without a response")
-		return nil, fmt.Errorf("upstream stream ended without response")
-	}
-
-	outputTokensDetails := finalResp.Usage.OutputTokensDetails
-	finalResp.Usage = claudeUsageToAnthropicUsage(usage)
-	finalResp.Usage.OutputTokensDetails = outputTokensDetails
-
-	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
-	responsesResp.Model = originalModel
-
-	if s.responseHeaderFilter != nil {
-		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	}
-	// 非流式响应必须是 application/json（上游被强制流式，透传头会污染）。
-	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if respBytes, err := json.Marshal(responsesResp); err == nil {
-		respBytes = reverseToolNamesIfPresent(c, respBytes)
-		respBytes, _, err = apicompat.RestoreResponsesClientToolPayload(respBytes, clientToolMapping)
-		if err != nil {
-			return nil, fmt.Errorf("restore responses client tools: %w", err)
-		}
-		c.Data(http.StatusOK, "application/json; charset=utf-8", respBytes)
-	} else {
-		c.JSON(http.StatusOK, responsesResp)
-	}
-
-	return &OpenAIForwardResult{
-		RequestID:                requestID,
-		UpstreamHeaders:          resp.Header,
-		Usage:                    claudeUsageToOpenAIUsage(&usage),
-		SearchCount:              usage.WebSearchRequests,
-		NonBillableUpstreamError: outcome.failed,
-		Model:                    originalModel,
-		BillingModel:             billingModel,
-		UpstreamModel:            upstreamModel,
-		UpstreamEndpoint:         "/v1/messages",
-		ReasoningEffort:          reasoningEffort,
-		Stream:                   false,
-		Duration:                 time.Since(startTime),
-	}, nil
+		},
+		transformBytes: func(respBytes []byte, usage *ClaudeUsage) ([]byte, error) {
+			restored, _, err := apicompat.RestoreResponsesClientToolPayload(respBytes, clientToolMapping)
+			if err != nil {
+				return nil, fmt.Errorf("restore responses client tools: %w", err)
+			}
+			if usage.CacheCreationInputTokens > 0 && (usage.CacheCreation5mTokens > 0 || usage.CacheCreation1hTokens > 0) {
+				restored = injectResponsesCacheCreationWithBuckets(restored, usage.CacheCreation5mTokens, usage.CacheCreation1hTokens)
+			}
+			return restored, nil
+		},
+	})
 }
 
 // handleResponsesStreamingFromNativeAnthropic reads Anthropic SSE events, converts
@@ -518,268 +249,132 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 	startTime time.Time,
 	clientToolMapping apicompat.ResponsesClientToolMapping,
 ) (*OpenAIForwardResult, error) {
-	requestID := resp.Header.Get("x-request-id")
+	return s.handleResponsesStreamingFromNativeAnthropicForAccount(resp, c, nil, originalModel, billingModel, upstreamModel, reasoningEffort, startTime, clientToolMapping)
+}
 
-	if s.responseHeaderFilter != nil {
-		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	}
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
-	c.Writer.Header().Set("X-Accel-Buffering", "no")
-	c.Writer.WriteHeader(http.StatusOK)
+func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropicForAccount(
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	originalModel string,
+	billingModel string,
+	upstreamModel string,
+	reasoningEffort *string,
+	startTime time.Time,
+	clientToolMapping apicompat.ResponsesClientToolMapping,
+) (*OpenAIForwardResult, error) {
+	headerCacheFiveMinute, headerCacheOneHour, headerCacheBucketsOK := ParseMSHCacheWriteBuckets(resp.Header)
+	var synthCacheFiveMinute, synthCacheOneHour int
+	sawSynthCacheBuckets := false
+	sawExplicitCacheCreationBuckets := false
 
 	state := apicompat.NewAnthropicEventToResponsesState()
 	state.Model = originalModel
 	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 
-	var usage ClaudeUsage
-	var outcome anthropicCompatOutcome
-	var firstTokenMs *int
-	firstChunk := true
-	clientDisconnected := false
-	sawMessageStop := false
-	var readErr error
-
-	// The client leaving (request context ends or client write fails) closes the upstream
-	// body immediately so we never drain upstream tokens after disconnect; input and partial
-	// output are billed from observed usage plus estimates.
-	watch := newCompatClientWatch(c, resp.Body)
-	defer watch.Stop()
-	var tally compatAnthropicTally
-	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(context.Background(), c)
-
-	scanner := bufio.NewScanner(watch.wrapResponse(resp).Body)
-	maxLineSize := defaultMaxLineSize
-	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-		maxLineSize = s.cfg.Gateway.MaxLineSize
-	}
-	attachSSEScannerBuffer(scanner, nil, maxLineSize)
-
-	resultWithUsage := func() *OpenAIForwardResult {
-		return &OpenAIForwardResult{
-			RequestID:                requestID,
-			UpstreamHeaders:          resp.Header,
-			Usage:                    claudeUsageToOpenAIUsage(&usage),
-			SearchCount:              usage.WebSearchRequests,
-			NonBillableUpstreamError: outcome.failed,
-			Model:                    originalModel,
-			BillingModel:             billingModel,
-			UpstreamModel:            upstreamModel,
-			UpstreamEndpoint:         "/v1/messages",
-			ReasoningEffort:          reasoningEffort,
-			Stream:                   true,
-			Duration:                 time.Since(startTime),
-			FirstTokenMs:             firstTokenMs,
-			ClientDisconnect:         clientDisconnected || watch.Gone(),
-		}
-	}
-
-	streamInterval := s.anthropicNativeStreamInterval()
-	pump := newAnthropicNativeLinePump(scanner, streamInterval)
-	defer pump.stop()
-
-	logReadErr := func(err error) {
-		if !errors.Is(err, io.EOF) && !isGinClientContextErrorMatch(c, err) && !errors.Is(err, context.DeadlineExceeded) {
-			logger.L().Warn("openai responses via native anthropic stream: read error",
-				zap.Error(err),
-				zap.String("request_id", requestID),
-			)
-		}
-	}
-	onIdle := func() (*OpenAIForwardResult, error) {
-		_ = resp.Body.Close()
-		gone := clientDisconnected || watch.Gone()
-		if !gone {
-			logger.L().Warn("openai responses via native anthropic stream: data interval timeout",
-				zap.String("request_id", requestID),
-				zap.Duration("interval", streamInterval),
-			)
-		}
-		res := resultWithUsage()
-		if gone {
-			replaceUpTo := 0
-			if !tally.sawFinalOutput {
-				replaceUpTo = res.Usage.OutputTokens
-			}
-			applyCompatIncompleteUsage(c, &res.Usage, compatIncompleteUsage{
-				Path: "responses_native_anthropic_stream", Model: originalModel, RequestID: requestID,
-				ClientGone: true, Cause: context.Canceled, OutputEstimate: tally.EstimateTokens(),
-				ReplaceOutputUpTo: replaceUpTo,
-			})
-			return res, nil
-		}
-		return res, fmt.Errorf("stream data interval timeout")
-	}
-
-	processAnthropicEvent := func(event *apicompat.AnthropicStreamEvent) {
-		if firstChunk {
-			firstChunk = false
-			ms := int(time.Since(startTime).Milliseconds())
-			firstTokenMs = &ms
-		}
-
-		if event.Type == "message_stop" {
-			if outcome.failed {
-				return
-			}
-			sawMessageStop = true
-		}
-		if event.Type == "message_delta" && event.Usage != nil {
-			mergeAnthropicUsage(&usage, *event.Usage)
-		}
-		if event.Type == "message_start" && event.Message != nil {
-			mergeAnthropicUsage(&usage, event.Message.Usage)
-		}
-
-		events := apicompat.AnthropicEventToResponsesEvents(event, state)
-		if clientDisconnected || watch.Gone() {
-			return
-		}
+	emitResponsesBatch := func(env *openAINativeAnthropicStreamEnv, events []apicompat.ResponsesStreamEvent, disconnectOnErr bool) bool {
+		wrote := false
 		for _, evt := range events {
 			payload, err := json.Marshal(evt)
 			if err != nil {
 				continue
 			}
-			payload = reverseToolNamesIfPresent(c, payload)
+			payload = reverseToolNamesIfPresent(env.c, payload)
 			payloads, _, err := clientToolRestorer.RestoreEvent(payload)
 			if err != nil {
 				continue
 			}
 			for _, restored := range payloads {
-				eventType := gjson.GetBytes(restored, "type").String()
-				if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
-					clientDisconnected = true
-					watch.Disconnect()
-					return
+				if env.usage.CacheCreationInputTokens > 0 {
+					five, one := env.usage.CacheCreation5mTokens, env.usage.CacheCreation1hTokens
+					if five == 0 && one == 0 && headerCacheBucketsOK && !sawExplicitCacheCreationBuckets {
+						five, one = headerCacheFiveMinute, headerCacheOneHour
+					}
+					if five > 0 || one > 0 {
+						if injected, ok := InjectResponsesCacheCreationIntoDataBytes(restored, five, one); ok {
+							restored = injected
+						}
+					}
 				}
-			}
-		}
-		if len(events) > 0 {
-			c.Writer.Flush()
-		}
-	}
-
-	for {
-		line, rerr := pump.next()
-		if rerr != nil {
-			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
-				return onIdle()
-			}
-			if !errors.Is(rerr, io.EOF) {
-				readErr = rerr
-			}
-			logReadErr(rerr)
-			break
-		}
-		eventType, ok := extractOpenAISSEEventLine(line)
-		if !ok {
-			continue
-		}
-		if eventType == "error" {
-			outcome.failed = true
-		}
-
-		dataLine, rerr := pump.next()
-		if rerr != nil {
-			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
-				return onIdle()
-			}
-			if !errors.Is(rerr, io.EOF) {
-				readErr = rerr
-			}
-			logReadErr(rerr)
-			break
-		}
-		payload, ok := extractOpenAISSEDataLine(dataLine)
-		if !ok {
-			continue
-		}
-
-		var event apicompat.AnthropicStreamEvent
-		if err := json.Unmarshal([]byte(payload), &event); err != nil {
-			continue
-		}
-
-		observedBytes := tally.AddData(payload)
-		outcome.observe(&event, eventType, []byte(payload))
-		processAnthropicEvent(&event)
-		if observedBytes > 0 {
-			if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, observedBytes); topUpErr != nil {
-				_ = resp.Body.Close()
-				abortErr := wrapStreamOutputHoldTopUpFailure(topUpErr)
-				res := resultWithUsage()
-				replaceUpTo := 0
-				if !tally.sawFinalOutput {
-					replaceUpTo = res.Usage.OutputTokens
-				}
-				applyCompatIncompleteUsage(c, &res.Usage, compatIncompleteUsage{
-					Path: "responses_native_anthropic_stream", Model: originalModel, RequestID: requestID,
-					ClientGone: clientDisconnected || watch.Gone(), Cause: abortErr, OutputEstimate: tally.EstimateTokens(),
-					ReplaceOutputUpTo: replaceUpTo,
-				})
-				return res, abortErr
-			}
-		}
-	}
-
-	if outcome.failed {
-		return resultWithUsage(), writeCompatUpstreamStreamError(c, "responses", originalModel, outcome.source)
-	}
-	if errors.Is(readErr, errOpenAISSEPanic) && !sawMessageStop {
-		res := resultWithUsage()
-		applyAnthropicNativeIncompleteUsage(c, res, &tally, "responses_native_anthropic_stream", originalModel, requestID, clientDisconnected || watch.Gone(), errOpenAISSEPanic)
-		return res, errOpenAISSEPanic
-	}
-	if gone := isGinClientStreamDisconnect(c, clientDisconnected, watch.Gone()); gone && !sawMessageStop {
-		res := resultWithUsage()
-		replaceUpTo := 0
-		if !tally.sawFinalOutput {
-			replaceUpTo = res.Usage.OutputTokens
-		}
-		cause := readErr
-		if cause == nil {
-			cause = context.Canceled
-		}
-		applyCompatIncompleteUsage(c, &res.Usage, compatIncompleteUsage{
-			Path: "responses_native_anthropic_stream", Model: originalModel, RequestID: requestID,
-			ClientGone: true, Cause: cause, OutputEstimate: tally.EstimateTokens(),
-			ReplaceOutputUpTo: replaceUpTo,
-		})
-		return res, nil
-	}
-
-	// Finalize state machine（客户端已断开时仍推进，保证 usage 汇总完整；仅在
-	// 客户端仍连接时写出）。终态帧与逐事件路径一致过工具名反转与客户端工具还原，
-	// 避免流截断时终态帧携带改写后的工具名。
-	if finalEvents := apicompat.FinalizeAnthropicResponsesStream(state); len(finalEvents) > 0 && !clientDisconnected {
-		wrote := false
-		for _, evt := range finalEvents {
-			payload, err := json.Marshal(evt)
-			if err != nil {
-				continue
-			}
-			payload = reverseToolNamesIfPresent(c, payload)
-			payloads, _, err := clientToolRestorer.RestoreEvent(payload)
-			if err != nil {
-				continue
-			}
-			for _, restored := range payloads {
+				env.commitHeaders()
 				eventType := gjson.GetBytes(restored, "type").String()
-				if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
-					clientDisconnected = true
-					break
+				env.directOutcome.ObserveEvent(eventType)
+				if eventType == "response.output_text.delta" && gjson.GetBytes(restored, "delta").String() != "" {
+					env.directOutcome.MarkTextDelta()
+				}
+				isTerminal := eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete"
+				sealingTerminal := isTerminal && !env.watch.TerminalDelivered() && env.watch.BeginTerminalDelivery(env.isDisconnected())
+				if _, err := fmt.Fprintf(env.c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
+					env.markDisconnected()
+					if sealingTerminal {
+						env.watch.AbortTerminalDelivery()
+					} else if disconnectOnErr {
+						env.watch.Disconnect()
+					}
+					return wrote
 				}
 				wrote = true
 			}
-			if clientDisconnected {
+			if env.isDisconnected() {
 				break
 			}
 		}
-		if wrote {
-			c.Writer.Flush()
-		}
+		return wrote
 	}
 
-	return resultWithUsage(), nil
+	return s.handleNativeAnthropicStreamingCommon(resp, c, openAINativeAnthropicStreamSpec{
+		logPrefix:       "openai responses via native anthropic stream",
+		incompletePath:  "responses_native_anthropic_stream",
+		errorStreamKind: "responses",
+		originalModel:   originalModel,
+		billingModel:    billingModel,
+		upstreamModel:   upstreamModel,
+		reasoningEffort: reasoningEffort,
+		startTime:       startTime,
+		deferHeaders:    account != nil && account.Platform == PlatformKimi,
+		writeExtraHeaders: func(c *gin.Context, resp *http.Response) {
+			if account != nil && account.Platform == PlatformKimi && sawSynthCacheBuckets {
+				writeSyntheticMSHCacheWriteHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter, synthCacheFiveMinute, synthCacheOneHour)
+			}
+		},
+		onRawEvent: func(event *apicompat.AnthropicStreamEvent, payload []byte) {
+			if !sawSynthCacheBuckets && event.Type == "message_start" {
+				if five, one, parsed := parseCacheCreationBucketsFromJSONBytes(payload); parsed {
+					synthCacheFiveMinute, synthCacheOneHour, sawSynthCacheBuckets = five, one, true
+				}
+			}
+		},
+		onUsageEvent: func(event *apicompat.AnthropicStreamEvent) {
+			if event.Type == "message_delta" && event.Usage != nil {
+				if event.Usage.CacheCreation != nil {
+					sawExplicitCacheCreationBuckets = true
+				} else if event.Usage.HasCacheCreationInputTokens() && event.Usage.CacheCreationInputTokens == 0 {
+					sawExplicitCacheCreationBuckets = false
+				}
+			}
+			if event.Type == "message_start" && event.Message != nil && event.Message.Usage.CacheCreation != nil {
+				sawExplicitCacheCreationBuckets = true
+			}
+		},
+		beforeBuildUsage: func(usage *ClaudeUsage) {
+			applyMSHCacheWriteBucketsToClaudeUsage(usage, resp.Header, sawExplicitCacheCreationBuckets)
+		},
+		emitEvent: func(env *openAINativeAnthropicStreamEnv, event *apicompat.AnthropicStreamEvent, clientGone bool) {
+			events := apicompat.AnthropicEventToResponsesEvents(event, state)
+			if clientGone {
+				return
+			}
+			emitResponsesBatch(env, events, true)
+			if len(events) > 0 && !env.isDisconnected() {
+				env.c.Writer.Flush()
+			}
+		},
+		finalize: func(env *openAINativeAnthropicStreamEnv) {
+			if finalEvents := apicompat.FinalizeAnthropicResponsesStream(state); len(finalEvents) > 0 && !env.isDisconnected() {
+				if emitResponsesBatch(env, finalEvents, false) {
+					env.c.Writer.Flush()
+				}
+			}
+		},
+	})
 }

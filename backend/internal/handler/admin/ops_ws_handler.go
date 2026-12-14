@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net"
 	"net/http"
@@ -19,8 +20,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
-	"github.com/gorilla/websocket"
 )
 
 type OpsWSProxyConfig struct {
@@ -45,14 +46,35 @@ const (
 
 var opsWSProxyConfig = loadOpsWSProxyConfigFromEnv()
 
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		return isAllowedOpsWSOrigin(r)
-	},
-	// Subprotocol negotiation:
-	// - The frontend passes ["sub2api-admin", "jwt.<token>"].
-	// - We always select "sub2api-admin" so the token is never echoed back in the handshake response.
-	Subprotocols: []string{"sub2api-admin"},
+var errOpsWSOriginNotAllowed = errors.New("websocket origin not allowed")
+
+func acceptOpsWS(c *gin.Context) (*coderws.Conn, error) {
+	if c == nil || c.Request == nil {
+		return nil, errOpsWSOriginNotAllowed
+	}
+	if !isAllowedOpsWSOrigin(c.Request) {
+		http.Error(c.Writer, "websocket: request origin not allowed", http.StatusForbidden)
+		return nil, errOpsWSOriginNotAllowed
+	}
+	if timingHeaders := servermiddleware.ServerTimingResponseHeader(c); timingHeaders != nil {
+		for k, vals := range timingHeaders {
+			c.Writer.Header().Del(k)
+			for _, v := range vals {
+				c.Writer.Header().Add(k, v)
+			}
+		}
+	}
+	return coderws.Accept(c.Writer, c.Request, &coderws.AcceptOptions{
+		// Subprotocol negotiation:
+		// - The frontend passes ["sub2api-admin", "jwt.<token>"].
+		// - We always select "sub2api-admin" so the token is never echoed back in the handshake response.
+		Subprotocols: []string{"sub2api-admin"},
+		// Origin is strictly validated above by isAllowedOpsWSOrigin against r.Host
+		// (never trusting Referer or X-Forwarded-Host, while allowing same-host non-default ports
+		// and configurable permissive/strict empty-Origin policy).
+		InsecureSkipVerify: true,
+		CompressionMode:    coderws.CompressionNoContextTakeover,
+	})
 }
 
 const (
@@ -68,10 +90,10 @@ var wsConnCount atomic.Int32
 var wsConnCountByIPMu sync.Mutex
 var wsConnCountByIP = make(map[string]int32)
 
-const qpsWSIdleStopDelay = 30 * time.Second
+var qpsWSIdleStopDelay = 30 * time.Second
 
 const (
-	opsWSCloseRealtimeDisabled = 4001
+	opsWSCloseRealtimeDisabled coderws.StatusCode = 4001
 )
 
 var qpsWSIdleStopMu sync.Mutex
@@ -86,22 +108,36 @@ func cancelQPSWSIdleStop() {
 	qpsWSIdleStopMu.Unlock()
 }
 
+func startQPSWSCache(opsService *service.OpsService) {
+	qpsWSIdleStopMu.Lock()
+	defer qpsWSIdleStopMu.Unlock()
+	if qpsWSIdleStopTimer != nil {
+		qpsWSIdleStopTimer.Stop()
+		qpsWSIdleStopTimer = nil
+	}
+	qpsWSCache.start(opsService)
+}
+
 func scheduleQPSWSIdleStop() {
 	qpsWSIdleStopMu.Lock()
-	if qpsWSIdleStopTimer != nil {
-		qpsWSIdleStopMu.Unlock()
+	defer qpsWSIdleStopMu.Unlock()
+	if qpsWSIdleStopTimer != nil || wsConnCount.Load() != 0 {
 		return
 	}
-	qpsWSIdleStopTimer = time.AfterFunc(qpsWSIdleStopDelay, func() {
+	var self *time.Timer
+	self = time.AfterFunc(qpsWSIdleStopDelay, func() {
+		qpsWSIdleStopMu.Lock()
+		defer qpsWSIdleStopMu.Unlock()
+		if qpsWSIdleStopTimer != self {
+			return
+		}
+		qpsWSIdleStopTimer = nil
 		// Only stop if truly idle at fire time.
 		if wsConnCount.Load() == 0 {
 			qpsWSCache.Stop()
 		}
-		qpsWSIdleStopMu.Lock()
-		qpsWSIdleStopTimer = nil
-		qpsWSIdleStopMu.Unlock()
 	})
-	qpsWSIdleStopMu.Unlock()
+	qpsWSIdleStopTimer = self
 }
 
 type opsWSRuntimeLimits struct {
@@ -304,13 +340,12 @@ func (c *opsWSQPSCache) getPayload() []byte {
 	return nil
 }
 
-func closeWS(conn *websocket.Conn, code int, reason string) {
+func closeWS(conn *coderws.Conn, code coderws.StatusCode, reason string) {
 	if conn == nil {
 		return
 	}
-	msg := websocket.FormatCloseMessage(code, reason)
-	_ = conn.WriteControl(websocket.CloseMessage, msg, time.Now().Add(qpsWSWriteTimeout))
-	_ = conn.Close()
+	_ = conn.Close(code, reason)
+	_ = conn.CloseNow()
 }
 
 // QPSWSHandler handles realtime QPS push via WebSocket.
@@ -326,21 +361,19 @@ func (h *OpsHandler) QPSWSHandler(c *gin.Context) {
 	// If realtime monitoring is disabled, prefer a successful WS upgrade followed by a clean close
 	// with a deterministic close code. This prevents clients from spinning on 404/1006 reconnect loops.
 	if !h.opsService.IsRealtimeMonitoringEnabled(c.Request.Context()) {
-		conn, err := upgrader.Upgrade(c.Writer, c.Request, servermiddleware.ServerTimingResponseHeader(c))
+		conn, err := acceptOpsWS(c)
 		if err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "ops realtime monitoring is disabled"})
+			if !c.Writer.Written() {
+				c.JSON(http.StatusNotFound, gin.H{"error": "ops realtime monitoring is disabled"})
+			}
 			return
 		}
 		closeWS(conn, opsWSCloseRealtimeDisabled, "realtime_disabled")
 		return
 	}
 
-	cancelQPSWSIdleStop()
-	// Lazily start the background refresh loop so unit tests that never hit the
-	// websocket route don't spawn goroutines that depend on DB/Redis stubs.
-	qpsWSCache.start(h.opsService)
-
-	// Reserve a global slot before upgrading the connection to keep the limit strict.
+	// Reserve a global slot before cancelling idle stop or starting the cache so
+	// wsConnCount > 0 is visible to any concurrent idle-stop callback.
 	if !tryAcquireOpsWSTotalSlot(opsWSLimits.MaxConns) {
 		logger.LegacyPrintf("handler.admin.ops_ws", "[OpsWS] connection limit reached: %d/%d", wsConnCount.Load(), opsWSLimits.MaxConns)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "too many connections"})
@@ -352,6 +385,11 @@ func (h *OpsHandler) QPSWSHandler(c *gin.Context) {
 		}
 	}()
 
+	// Lazily start the background refresh loop under qpsWSIdleStopMu so unit tests
+	// that never hit the websocket route don't spawn goroutines and an idle-stop
+	// timer callback cannot race with start().
+	startQPSWSCache(h.opsService)
+
 	if opsWSLimits.MaxConnsPerIP > 0 && clientIP != "" {
 		if !tryAcquireOpsWSIPSlot(clientIP, opsWSLimits.MaxConnsPerIP) {
 			logger.LegacyPrintf("handler.admin.ops_ws", "[OpsWS] per-ip connection limit reached: ip=%s limit=%d", clientIP, opsWSLimits.MaxConnsPerIP)
@@ -361,14 +399,14 @@ func (h *OpsHandler) QPSWSHandler(c *gin.Context) {
 		defer releaseOpsWSIPSlot(clientIP)
 	}
 
-	conn, err := upgrader.Upgrade(c.Writer, c.Request, servermiddleware.ServerTimingResponseHeader(c))
+	conn, err := acceptOpsWS(c)
 	if err != nil {
 		logger.LegacyPrintf("handler.admin.ops_ws", "[OpsWS] upgrade failed: %v", err)
 		return
 	}
 
 	defer func() {
-		_ = conn.Close()
+		_ = conn.CloseNow()
 	}()
 
 	handleQPSWebSocket(c.Request.Context(), conn)
@@ -420,50 +458,77 @@ func releaseOpsWSIPSlot(clientIP string) {
 	wsConnCountByIP[clientIP] = current - 1
 }
 
-func handleQPSWebSocket(parentCtx context.Context, conn *websocket.Conn) {
+func isExpectedOpsWSCloseError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return true
+	}
+	status := coderws.CloseStatus(err)
+	return status == coderws.StatusNormalClosure ||
+		status == coderws.StatusGoingAway ||
+		status == coderws.StatusNoStatusRcvd
+}
+
+func handleQPSWebSocket(parentCtx context.Context, conn *coderws.Conn) {
+	handleQPSWebSocketWithIntervals(parentCtx, conn, qpsWSPushInterval, qpsWSPingInterval, qpsWSPongWait, qpsWSWriteTimeout)
+}
+
+func handleQPSWebSocketWithIntervals(
+	parentCtx context.Context,
+	conn *coderws.Conn,
+	pushInterval time.Duration,
+	pingInterval time.Duration,
+	pongWait time.Duration,
+	writeTimeout time.Duration,
+) {
 	if conn == nil {
 		return
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
 	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
+	readCtx, readCancel := context.WithCancel(context.Background())
+	defer readCancel()
+
+	var closing atomic.Bool
 	var closeOnce sync.Once
-	closeConn := func() {
+	closeConnNow := func() {
 		closeOnce.Do(func() {
-			_ = conn.Close()
+			closing.Store(true)
+			readCancel()
+			_ = conn.CloseNow()
+		})
+	}
+	closeConnGraceful := func() {
+		closeOnce.Do(func() {
+			closing.Store(true)
+			_ = conn.Close(coderws.StatusNormalClosure, "")
+			readCancel()
+			_ = conn.CloseNow()
 		})
 	}
 
-	closeFrameCh := make(chan []byte, 1)
-
+	var forceImmediateClose atomic.Bool
 	var wg sync.WaitGroup
+
+	// Reader goroutine: enforces read limit and pumps control frames (Pong/Close)
+	// required by coder/websocket for Ping and graceful close handling.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		defer cancel()
 
 		conn.SetReadLimit(qpsWSMaxReadBytes)
-		if err := conn.SetReadDeadline(time.Now().Add(qpsWSPongWait)); err != nil {
-			logger.LegacyPrintf("handler.admin.ops_ws", "[OpsWS] set read deadline failed: %v", err)
-			return
-		}
-		conn.SetPongHandler(func(string) error {
-			return conn.SetReadDeadline(time.Now().Add(qpsWSPongWait))
-		})
-		conn.SetCloseHandler(func(code int, text string) error {
-			select {
-			case closeFrameCh <- websocket.FormatCloseMessage(code, text):
-			default:
-			}
-			cancel()
-			return nil
-		})
-
 		for {
-			_, _, err := conn.ReadMessage()
+			_, _, err := conn.Read(readCtx)
 			if err != nil {
-				if websocket.IsUnexpectedCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived) {
+				if coderws.CloseStatus(err) != -1 {
+					forceImmediateClose.Store(true)
+				}
+				if !closing.Load() && readCtx.Err() == nil && !isExpectedOpsWSCloseError(err) {
 					logger.LegacyPrintf("handler.admin.ops_ws", "[OpsWS] read failed: %v", err)
 				}
 				return
@@ -471,27 +536,41 @@ func handleQPSWebSocket(parentCtx context.Context, conn *websocket.Conn) {
 		}
 	}()
 
+	// Heartbeat goroutine: sends Ping every pingInterval and waits up to pongWait
+	// for Pong without blocking periodic QPS payload pushes.
+	// Ping uses readCtx (not ctx) so server-initiated ctx cancellation can send a
+	// clean 1000 Close frame without an in-flight Ping context cancellation aborting
+	// the underlying TCP connection first.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+
+		pingTicker := time.NewTicker(pingInterval)
+		defer pingTicker.Stop()
+
+		for {
+			select {
+			case <-pingTicker.C:
+				pingCtx, pingCancel := context.WithTimeout(readCtx, pongWait)
+				err := conn.Ping(pingCtx)
+				pingCancel()
+				if err != nil {
+					if !closing.Load() && ctx.Err() == nil {
+						logger.LegacyPrintf("handler.admin.ops_ws", "[OpsWS] ping failed: %v", err)
+						forceImmediateClose.Store(true)
+						cancel()
+					}
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
 	// Push QPS data every 2 seconds (values are globally cached and refreshed at most once per qpsWSRefreshInterval).
-	pushTicker := time.NewTicker(qpsWSPushInterval)
+	pushTicker := time.NewTicker(pushInterval)
 	defer pushTicker.Stop()
-
-	// Heartbeat ping every 30 seconds.
-	pingTicker := time.NewTicker(qpsWSPingInterval)
-	defer pingTicker.Stop()
-
-	writeWithTimeout := func(messageType int, data []byte) error {
-		if err := conn.SetWriteDeadline(time.Now().Add(qpsWSWriteTimeout)); err != nil {
-			return err
-		}
-		return conn.WriteMessage(messageType, data)
-	}
-
-	sendClose := func(closeFrame []byte) {
-		if closeFrame == nil {
-			closeFrame = websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
-		}
-		_ = writeWithTimeout(websocket.CloseMessage, closeFrame)
-	}
 
 	for {
 		select {
@@ -500,38 +579,27 @@ func handleQPSWebSocket(parentCtx context.Context, conn *websocket.Conn) {
 			if msg == nil {
 				continue
 			}
-			if err := writeWithTimeout(websocket.TextMessage, msg); err != nil {
-				logger.LegacyPrintf("handler.admin.ops_ws", "[OpsWS] write failed: %v", err)
+			// Use a detached timeout so outer ctx cancellation does not abort an
+			// in-flight coder/websocket Write and drop the subsequent Close frame.
+			writeCtx, writeCancel := context.WithTimeout(context.Background(), writeTimeout)
+			err := conn.Write(writeCtx, coderws.MessageText, msg)
+			writeCancel()
+			if err != nil {
+				if !closing.Load() && ctx.Err() == nil {
+					logger.LegacyPrintf("handler.admin.ops_ws", "[OpsWS] write failed: %v", err)
+				}
 				cancel()
-				closeConn()
+				closeConnNow()
 				wg.Wait()
 				return
 			}
-
-		case <-pingTicker.C:
-			if err := writeWithTimeout(websocket.PingMessage, nil); err != nil {
-				logger.LegacyPrintf("handler.admin.ops_ws", "[OpsWS] ping failed: %v", err)
-				cancel()
-				closeConn()
-				wg.Wait()
-				return
-			}
-
-		case closeFrame := <-closeFrameCh:
-			sendClose(closeFrame)
-			closeConn()
-			wg.Wait()
-			return
 
 		case <-ctx.Done():
-			var closeFrame []byte
-			select {
-			case closeFrame = <-closeFrameCh:
-			default:
+			if forceImmediateClose.Load() {
+				closeConnNow()
+			} else {
+				closeConnGraceful()
 			}
-			sendClose(closeFrame)
-
-			closeConn()
 			wg.Wait()
 			return
 		}

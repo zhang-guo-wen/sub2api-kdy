@@ -72,6 +72,12 @@ type APIKey struct {
 	CurrentConcurrency  int
 	ConcurrencyLimit    int
 
+	// Non-persisted runtime subsite model-blacklist projections populated by
+	// ApplySubsiteRuntimeGroupConstraints for smart-routing keys.
+	SubsiteAllGroupsDisabledModels   []string `json:"-"`
+	SubsiteAllGroupsModelsFailClosed bool     `json:"-"`
+	SubsiteHasAnyModelRestrictions   bool     `json:"-"`
+
 	// Quota fields
 	Quota     float64    // Quota limit in USD (0 = unlimited)
 	QuotaUsed float64    // Used quota amount
@@ -150,6 +156,24 @@ func (k *APIKey) ResolveAnthropicCacheTTLMode(global1hEnabled bool) string {
 
 func (k *APIKey) IsActive() bool {
 	return k.Status == StatusActive
+}
+
+// EffectiveSubsiteID returns the authoritative subsite ID for this API key's
+// caller (Team.SubsiteID for team keys, else User.SubsiteID). Nil means main-site.
+func (k *APIKey) EffectiveSubsiteID() *int64 {
+	if k == nil {
+		return nil
+	}
+	if k.TeamID != nil && *k.TeamID > 0 {
+		if k.Team != nil && k.Team.SubsiteID != nil && *k.Team.SubsiteID > 0 {
+			return k.Team.SubsiteID
+		}
+		return nil
+	}
+	if k.User != nil && k.User.SubsiteID != nil && *k.User.SubsiteID > 0 {
+		return k.User.SubsiteID
+	}
+	return nil
 }
 
 // DisplayPrefix 返回可对外展示的前缀：优先用落库的 key_prefix；内存里只有

@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/streamengine"
 	"github.com/Wei-Shaw/sub2api/internal/util/clientprivacy"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
@@ -79,10 +80,7 @@ func newOpenAIWSDownstreamWriteContext(controlCtx context.Context, hooks *OpenAI
 	if hooks != nil && hooks.ClientLifecycleContext != nil {
 		writeParent = hooks.ClientLifecycleContext
 	}
-	if writeParent == nil {
-		writeParent = context.Background()
-	}
-	return context.WithTimeout(writeParent, timeout)
+	return streamengine.WithOptionalTimeout(writeParent, timeout)
 }
 
 func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
@@ -138,8 +136,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
-	forceHTTPBridge := account.Platform == PlatformGrok ||
-		(s.pluginManager != nil && s.pluginManager.ShouldRouteOpenAIOAuth(account))
+	forceHTTPBridge := account.Platform == PlatformGrok
 	modeRouterV2Enabled := s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled
 	ingressMode := OpenAIWSIngressModeCtxPool
 	if modeRouterV2Enabled && !forceHTTPBridge {
@@ -494,6 +491,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			)
 		}
 		normalized = policyApplied
+		normalized = s.prepareDeepSeekNativeReasoningReplay(c, account, normalized)
+		normalized = applyOutboundMaxOutputTokensCap(ctx, c, s.settingService, s.billingService, account, normalized, incompleteProtocolOpenAIResponses, upstreamModel, originalModel)
 		ingressSessionOriginalModel = originalModel
 
 		return openAIWSClientPayload{
@@ -1137,6 +1136,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if atEvent != "error" || turnOutput.HasOutput() {
 				result.NonBillableUpstreamError = false
 			}
+			result.IncompleteStream = !result.NonBillableUpstreamError
 			applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput.Tokens(), payload, incompleteOpenAIWSTurn{
 				mode:       "ctx_pool",
 				model:      mappedModel,
@@ -1356,7 +1356,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					if stripped, changed := stripOpenAISafetyReviewMisalignmentDetails(clientMessage); changed {
 						clientMessage = stripped
 					}
-					if ContextShouldRedactUpstreamErrors(c) {
+					if ContextShouldRedactUpstreamErrors(c) || clientprivacy.HasVendorPromoBytes(clientMessage) {
 						clientMessage = clientprivacy.JSON(clientMessage)
 					}
 				}
@@ -1398,6 +1398,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, "OpenAI WS ingress", topUpErr)
 						nonBillableUpstreamError = false
 						result := buildTurnResult("")
+						result.IncompleteStream = true
 						applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput.Tokens(), payload, incompleteOpenAIWSTurn{
 							mode:       "ctx_pool",
 							model:      mappedModel,

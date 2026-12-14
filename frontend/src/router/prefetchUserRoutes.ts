@@ -17,7 +17,6 @@ import { prefetchViewCache } from '@/utils/viewCache'
 import { fetchUserDashboardStats } from '@/composables/useTodaySpendSummary'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
-import { useSubscriptionStore } from '@/stores/subscriptions'
 import { paymentAPI } from '@/api/payment'
 import {
   getDepositHistory,
@@ -31,7 +30,6 @@ import { keysAPI } from '@/api/keys'
 import userGroupsAPI from '@/api/groups'
 import userChannelsAPI from '@/api/channels'
 import * as channelMonitorV2API from '@/api/channelMonitorV2'
-import { list as listChannelMonitorV1 } from '@/api/channelMonitor'
 import { groupWatchAPI } from '@/api/groupWatch'
 import subscriptionsAPI from '@/api/subscriptions'
 import userAPI from '@/api/user'
@@ -40,7 +38,6 @@ import { teamsAPI } from '@/api/teams'
 import {
   FeatureFlags,
   isChannelMonitorRouteEnabled,
-  isChannelMonitorV1Mode,
   isFeatureFlagEnabled,
 } from '@/utils/featureFlags'
 import { formatDateLocalInput } from '@/utils/format'
@@ -69,13 +66,10 @@ function getStores() {
 async function prefetchBillingData(): Promise<void> {
   const stores = getStores()
   if (!stores) return
-  const { appStore, authStore } = stores
+  const { authStore } = stores
   const paymentEnabled = isFeatureFlagEnabled(FeatureFlags.payment)
   const cryptoEnabled = isFeatureFlagEnabled(FeatureFlags.crypto)
-  const isSubsite = Boolean(appStore.isSubsite || (appStore.subsiteId ?? 0) > 0)
   const invoiceEnabled =
-    !isSubsite &&
-    !authStore.isSubsiteUser &&
     !authStore.isSimpleMode &&
     isFeatureFlagEnabled(FeatureFlags.invoice)
 
@@ -143,14 +137,6 @@ async function prefetchChannelStatusData(): Promise<void> {
   if (!stores) return
   if (!isChannelMonitorRouteEnabled()) return
 
-  if (isChannelMonitorV1Mode()) {
-    await prefetchViewCache('user:monitor:v1:list', async () => {
-      const res = await listChannelMonitorV1()
-      return res.items || []
-    })
-    return
-  }
-
   const defaultFilter: channelMonitorV2API.MonitorFilter = {
     range: '90m',
     platforms: [],
@@ -180,21 +166,17 @@ export function registerUserRoutePrefetchers(): void {
   if (registered) return
   registered = true
 
-  // /purchase — PaymentView
+  // /purchase — PaymentView (read-only into scoped viewCache; never mutate Pinia stores on hover)
   registerRouteDataPrefetcher('/purchase', async () => {
     const stores = getStores()
     if (!stores) return
     const { authStore } = stores
     if (authStore.isSimpleMode || !isFeatureFlagEnabled(FeatureFlags.payment)) return
 
-    const subscriptionStore = useSubscriptionStore()
-    await Promise.allSettled([
-      prefetchViewCache('user:purchase:init', async () => {
-        const res = await paymentAPI.getCheckoutInfo()
-        return res.data
-      }),
-      subscriptionStore.fetchActiveSubscriptions().catch(() => undefined),
-    ])
+    await prefetchViewCache('user:purchase:init', async () => {
+      const res = await paymentAPI.getCheckoutInfo()
+      return res.data
+    })
   })
 
   // /deposit — DepositView
@@ -354,17 +336,8 @@ export function registerUserRoutePrefetchers(): void {
     await prefetchViewCache('user:affiliate:detail', () => userAPI.getAffiliateDetail())
   })
 
-  // /profile — ProfileView
-  registerRouteDataPrefetcher('/profile', async () => {
-    const stores = getStores()
-    if (!stores) return
-    const { appStore, authStore } = stores
-
-    await Promise.allSettled([
-      appStore.fetchPublicSettings().catch(() => undefined),
-      authStore.refreshUser().catch(() => undefined),
-    ])
-  })
+  // /profile — ProfileView hydrates synchronously from already-loaded authStore/appStore;
+  // do not mutate Pinia stores or trigger hot /auth/me reads on hover.
 
   // /tickets — TicketsView (user inbox)
   registerRouteDataPrefetcher('/tickets', async () => {

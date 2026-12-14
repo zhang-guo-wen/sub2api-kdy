@@ -284,8 +284,13 @@ func TestOpenAIForward_ClientLeavesBeforeAnyOutputIsBilledForInputOnly(t *testin
 	require.Zero(t, out.result.Usage.CacheReadInputTokens)
 	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result)
 	require.Equal(t, 1, usageRepo.calls)
+	require.NotNil(t, usageRepo.lastLog)
+	require.Zero(t, usageRepo.lastLog.TotalCost)
+	require.Zero(t, usageRepo.lastLog.ActualCost)
+	require.NotNil(t, usageRepo.lastLog.AccountStatsCost)
+	require.Zero(t, *usageRepo.lastLog.AccountStatsCost)
 	require.NotNil(t, billingRepo.lastCmd)
-	require.Greater(t, billingRepo.lastCmd.BalanceCost, 0.0)
+	require.Zero(t, billingRepo.lastCmd.BalanceCost)
 	body, _ := h.recorder.snapshot()
 	require.Empty(t, body, "no output may be committed to a canceled client")
 }
@@ -306,7 +311,7 @@ func TestOpenAIForward_UpstreamCutBeforeAnyOutputRetainsInputEstimate(t *testing
 	require.True(t, failoverErr.StreamEndedWithoutTerminal, "the attempt must stay replayable but retain its usage")
 	require.NotNil(t, out.result, "an accepted request that may already be billed upstream must reach the handler")
 	require.Zero(t, out.result.Usage.OutputTokens)
-	require.Equal(t, estimateRequestInputTokens(h.upstream.lastBody), out.result.Usage.InputTokens,
+	require.Equal(t, estimateRequestInputTokensForProtocol(h.upstream.lastBody, incompleteProtocolOpenAIResponses), out.result.Usage.InputTokens,
 		"input is estimated from the request body that went upstream")
 	require.Zero(t, out.result.Usage.CacheReadInputTokens, "no cache discount is invented")
 	require.True(t, out.result.Usage.CacheReadEstimated)

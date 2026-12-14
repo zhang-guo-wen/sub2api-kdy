@@ -25,6 +25,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 )
@@ -545,9 +546,11 @@ type ContentModerationService struct {
 	hashCache            ContentModerationHashCache
 	groupRepo            GroupRepository
 	userRepo             UserRepository
+	apiKeyRepo           APIKeyRepository
 	proxyRepo            ProxyRepository
 	authCacheInvalidator APIKeyAuthCacheInvalidator
-	emailService         *EmailService
+	auditLog             *AuditLogService
+	emailService         *email.EmailService
 	opsService           *OpsService
 	// adminNotifier 自动封禁时的管理员通知出口；nil 表示用默认实现
 	// （ops 告警收件人 → 工单管理员邮箱 → 首个管理员账号），测试可替换。
@@ -635,7 +638,7 @@ func NewContentModerationService(
 	userRepo UserRepository,
 	proxyRepo ProxyRepository,
 	authCacheInvalidator APIKeyAuthCacheInvalidator,
-	emailService *EmailService,
+	emailService *email.EmailService,
 ) *ContentModerationService {
 	svc := &ContentModerationService{
 		settingRepo:          settingRepo,
@@ -2478,7 +2481,7 @@ func (s *ContentModerationService) applyFlaggedAccountSideEffects(ctx context.Co
 		}
 		if user.IsAdmin() {
 			slog.Warn("content_moderation.autoban_skipped_admin", "user_id", *log.UserID, "role", user.Role, "count", count, "threshold", cfg.BanThreshold)
-			// TODO: Disable the triggering API key instead when API key mutation is available here.
+			s.disableTriggeringAdminAPIKey(ctx, cfg, log, user, count)
 			return false
 		}
 		if user.Status != StatusDisabled {
@@ -2498,6 +2501,84 @@ func (s *ContentModerationService) applyFlaggedAccountSideEffects(ctx context.Co
 		log.AutoBanned = true
 	}
 	return autoBanJustApplied
+}
+
+// SetAPIKeyRepository injects the API key repository so admin auto-ban thresholds
+// can immediately disable a leaked triggering admin API key without locking out the admin user.
+func (s *ContentModerationService) SetAPIKeyRepository(repo APIKeyRepository) {
+	if s != nil {
+		s.apiKeyRepo = repo
+	}
+}
+
+// SetAuditLogService injects the audit log service for recording security actions
+// such as disabling a leaked admin API key upon content moderation threshold breach.
+func (s *ContentModerationService) SetAuditLogService(auditLog *AuditLogService) {
+	if s != nil {
+		s.auditLog = auditLog
+	}
+}
+
+func (s *ContentModerationService) disableTriggeringAdminAPIKey(
+	ctx context.Context,
+	cfg *ContentModerationConfig,
+	log *ContentModerationLog,
+	user *User,
+	count int,
+) {
+	if s == nil || log == nil || user == nil || log.APIKeyID == nil || *log.APIKeyID <= 0 || s.apiKeyRepo == nil {
+		return
+	}
+	apiKey, err := s.apiKeyRepo.GetByID(ctx, *log.APIKeyID)
+	if err != nil {
+		slog.Warn("content_moderation.admin_apikey_get_failed", "user_id", user.ID, "api_key_id", *log.APIKeyID, "error", err)
+		return
+	}
+	if apiKey == nil || apiKey.UserID != user.ID {
+		slog.Warn("content_moderation.admin_apikey_owner_mismatch", "user_id", user.ID, "api_key_id", *log.APIKeyID)
+		return
+	}
+	if apiKey.Status == StatusDisabled {
+		return
+	}
+	apiKey.Status = StatusDisabled
+	if err := s.apiKeyRepo.Update(ctx, apiKey, APIKeyUpdateFields{Status: true}); err != nil {
+		slog.Warn("content_moderation.admin_apikey_disable_failed", "user_id", user.ID, "api_key_id", apiKey.ID, "error", err)
+		return
+	}
+	if s.authCacheInvalidator != nil {
+		s.authCacheInvalidator.InvalidateAuthCacheForAPIKey(ctx, apiKey)
+	}
+	slog.Warn("content_moderation.autoban_admin_apikey_disabled",
+		"user_id", user.ID,
+		"api_key_id", apiKey.ID,
+		"api_key_name", apiKey.Name,
+		"count", count,
+		"threshold", cfg.BanThreshold,
+		"category", log.HighestCategory,
+	)
+	if s.auditLog != nil {
+		actorID := user.ID
+		s.auditLog.Record(&AuditLog{
+			ActorUserID: &actorID,
+			ActorEmail:  user.Email,
+			ActorRole:   user.Role,
+			AuthMethod:  "system",
+			Action:      "content_moderation.admin_api_key_disabled",
+			Method:      "INTERNAL",
+			Path:        log.Endpoint,
+			StatusCode:  http.StatusForbidden,
+			Extra: map[string]any{
+				"api_key_id":      apiKey.ID,
+				"api_key_name":    apiKey.Name,
+				"violation_count": count,
+				"ban_threshold":   cfg.BanThreshold,
+				"category":        log.HighestCategory,
+				"model":           log.Model,
+				"reason":          "admin_account_preserved_triggering_api_key_disabled",
+			},
+		})
+	}
 }
 
 const (
@@ -2650,7 +2731,7 @@ func (s *ContentModerationService) adminBanRecipients(ctx context.Context) ([]st
 		if addr == "" {
 			return
 		}
-		if _, err := parseSMTPAddress(addr, "recipient"); err != nil {
+		if _, err := email.ParseSMTPAddress(addr, "recipient"); err != nil {
 			slog.Warn("content_moderation.autoban_admin_recipient_invalid")
 			return
 		}
@@ -2761,16 +2842,16 @@ func (s *ContentModerationService) sendViolationEmail(ctx context.Context, cfg *
 	userID := contentModerationEmailUserID(log)
 	siteName := s.siteNameForUser(ctx, userID)
 	emailLog := s.emailLogForUser(ctx, userID, log)
-	return sendTemplatedOrFallbackEmail(ctx, s.emailService, s.emailService.notificationEmailService, NotificationEmailSendInput{
+	return sendTemplatedOrFallbackEmail(ctx, s.emailService, nil, NotificationEmailSendInput{
 		Event:            NotificationEmailEventContentModerationViolation,
 		RecipientEmail:   emailLog.UserEmail,
-		RecipientName:    emailRecipientName(emailLog.UserEmail),
+		RecipientName:    email.EmailRecipientName(emailLog.UserEmail),
 		UserID:           userID,
 		SourceType:       "content_moderation",
 		SourceID:         contentModerationEmailSourceID(emailLog),
 		CooldownOverride: contentModerationEmailCooldownOverride(cfg),
 		Variables:        contentModerationEmailVariables(emailLog, cfg),
-	}, templatedEmailFallback{
+	}, email.TemplatedEmailFallback{
 		LogMsg:  "template content moderation violation email failed; falling back to built-in body",
 		LogArgs: []any{"log_id", emailLog.ID},
 		Build: func() (string, string) {
@@ -2784,15 +2865,15 @@ func (s *ContentModerationService) sendAccountDisabledEmail(ctx context.Context,
 	userID := contentModerationEmailUserID(log)
 	siteName := s.siteNameForUser(ctx, userID)
 	emailLog := s.emailLogForUser(ctx, userID, log)
-	return sendTemplatedOrFallbackEmail(ctx, s.emailService, s.emailService.notificationEmailService, NotificationEmailSendInput{
+	return sendTemplatedOrFallbackEmail(ctx, s.emailService, nil, NotificationEmailSendInput{
 		Event:          NotificationEmailEventContentModerationDisabled,
 		RecipientEmail: emailLog.UserEmail,
-		RecipientName:  emailRecipientName(emailLog.UserEmail),
+		RecipientName:  email.EmailRecipientName(emailLog.UserEmail),
 		UserID:         userID,
 		SourceType:     "content_moderation",
 		SourceID:       contentModerationEmailSourceID(emailLog),
 		Variables:      contentModerationEmailVariables(emailLog, cfg),
-	}, templatedEmailFallback{
+	}, email.TemplatedEmailFallback{
 		LogMsg:  "template content moderation disabled email failed; falling back to built-in body",
 		LogArgs: []any{"log_id", emailLog.ID},
 		Build: func() (string, string) {
@@ -2806,7 +2887,7 @@ func (s *ContentModerationService) emailLogForUser(ctx context.Context, userID i
 	if log == nil || log.GroupID == nil || *log.GroupID <= 0 || userID <= 0 || s == nil || s.emailService == nil {
 		return log
 	}
-	subSvc := s.emailService.resolveSubsiteService()
+	subSvc := resolveSubsiteServiceFromEmail(s.emailService)
 	if subSvc == nil {
 		return log
 	}
@@ -2879,7 +2960,7 @@ func (s *ContentModerationService) siteNameForUser(ctx context.Context, userID i
 	if s == nil {
 		return defaultSiteName
 	}
-	return s.emailService.resolveSiteNameForUser(ctx, userID, s.settingRepo)
+	return s.emailService.ResolveSiteNameForUser(ctx, userID, s.settingRepo)
 }
 
 func defaultContentModerationConfig() *ContentModerationConfig {
@@ -4008,16 +4089,16 @@ func (s *ContentModerationService) sendCyberPolicyEmail(ctx context.Context, cfg
 		"group_name":       defaultContentModerationString(emailLog.GroupName, "-"),
 		"upstream_message": defaultContentModerationString(emailLog.Error, "-"),
 	}
-	return sendTemplatedOrFallbackEmail(ctx, s.emailService, s.emailService.notificationEmailService, NotificationEmailSendInput{
+	return sendTemplatedOrFallbackEmail(ctx, s.emailService, nil, NotificationEmailSendInput{
 		Event:            NotificationEmailEventCyberPolicyNotice,
 		RecipientEmail:   emailLog.UserEmail,
-		RecipientName:    emailRecipientName(emailLog.UserEmail),
+		RecipientName:    email.EmailRecipientName(emailLog.UserEmail),
 		UserID:           userID,
 		SourceType:       "content_moderation",
 		SourceID:         contentModerationEmailSourceID(emailLog),
 		CooldownOverride: contentModerationEmailCooldownOverride(cfg),
 		Variables:        variables,
-	}, templatedEmailFallback{
+	}, email.TemplatedEmailFallback{
 		LogMsg: "template cyber policy email failed; falling back",
 		Build: func() (string, string) {
 			subject := fmt.Sprintf("[%s] 网络安全策略拦截 / Cyber Policy Notice", sanitizeEmailHeader(siteName))

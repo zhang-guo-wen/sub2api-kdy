@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
@@ -508,11 +509,12 @@ func TestSubsiteConsole_SelfApplyDualThreshold_ConcurrencyAndRefundIdempotency(t
 			} else {
 				_, rErr = consoleSvc.AdminCloseSubsiteApplication(ctx, latest102.ID, 1, "超时关闭")
 			}
-			if rErr == nil {
+			switch rErr {
+			case nil:
 				atomic.AddInt64(&reviewOK, 1)
-			} else if rErr == ErrSubsiteApplicationNotPending {
+			case ErrSubsiteApplicationNotPending:
 				atomic.AddInt64(&reviewNotPending, 1)
-			} else {
+			default:
 				t.Errorf("unexpected error: %v", rErr)
 			}
 		}()
@@ -689,7 +691,7 @@ func TestSubsiteConsole_AdminApproveApplication_EmailNotificationAndDefaults(t *
 	// 5. Fallback path (notificationEmailService == nil) escapes HTML & strips unsafe javascript: URL
 	fallbackEmailSvc := NewEmailService(settingRepo, nil)
 	fallbackEmailSvc.SetSubsiteSecurityReader(secSvc)
-	okFallback := fallbackEmailSvc.SendSubsiteApplicationApprovedNotice(subCtx, SubsiteApplicationApprovedEmailInput{
+	okFallback := fallbackEmailSvc.SendSubsiteApplicationApprovedNotice(subCtx, email.SubsiteApplicationApprovedEmailInput{
 		ApplicationID:  9005,
 		UserID:         201,
 		RecipientEmail: "owner201@example.test",

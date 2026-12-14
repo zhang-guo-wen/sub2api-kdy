@@ -129,11 +129,22 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			return
 		}
 
+		// ── 3. 基础鉴权（始终执行） ─────────────────────────────────
+
+		// 活跃分站域名强租户隔离：拒绝主站用户、平台管理员及其他分站用户的 API Key。
+		// 置于 Ops 回退归因与停用/过期/IP 限制/用户状态等检查之前，既避免跨站枚举泄露
+		// Key 状态，也不向 ingress_reject / request_timing 附加跨租户 UserID/APIKeyID；
+		// 统一返回中性 401 INVALID_API_KEY（/v1/messages* 为 Anthropic authentication_error），
+		// 不触发匿名暴力破解封禁（Key 本身合法，仅为跨域名误用/探测）。
+		if !isSubsiteAPIKeyHostAllowed(c.Request.Context(), apiKey.User) {
+			MarkIngressRejected(c, IngressRejectInvalidAPIKey)
+			abortWithAPIKeyAuthError(c, http.StatusUnauthorized, "INVALID_API_KEY", "Invalid API key")
+			return
+		}
+
 		// apiKey 已加载（含 User/Group）。即便后续因分组停用/Key 停用/用户停用/
 		// IP 限制等早退中断，也让 Ops 错误日志能回退取到 user/group/platform。
 		SetOpsFallbackAPIKey(c, apiKey)
-
-		// ── 3. 基础鉴权（始终执行） ─────────────────────────────────
 
 		// disabled / 未知状态 → 无条件拦截（expired 紧随其后在基础鉴权拦截；quota_exhausted 留给账号级门禁与计费阶段）
 		if !apiKey.IsActive() &&
@@ -208,6 +219,9 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		if abortIfAPIKeyGroupNotAllowed(c, apiKeyService, apiKey) {
 			return
 		}
+		if apiKeyService != nil {
+			apiKeyService.ApplySubsiteRuntimeGroupConstraints(c.Request.Context(), apiKey)
+		}
 		var selfOperatedSnap *service.SubsiteSelfOperatedSnapshot
 		if apiKey.Group != nil && apiKey.Group.IsSelfOperated() {
 			if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
@@ -228,6 +242,9 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				ctx = context.WithValue(ctx, ctxkey.TeamSubsiteID, *apiKey.Team.SubsiteID)
 			}
 			c.Set(string(ContextKeyTeamID), *apiKey.TeamID)
+		}
+		if subID := apiKey.EffectiveSubsiteID(); subID != nil && *subID > 0 {
+			ctx = context.WithValue(ctx, ctxkey.CallerSubsiteID, *subID)
 		}
 		c.Request = c.Request.WithContext(ctx)
 		// /v1/sub2api/billing and the key self-service endpoints (key, groups, usage, account): authentication only.
@@ -346,8 +363,8 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				// 自营 bonus_only 仅校验子站点赠送余额，忽略 users.balance。
 				var bonusBalance float64
 				if subSvc := apiKeyService.SubsiteService(); subSvc != nil {
-					if bonusRepo := subSvc.BonusRepository(); bonusRepo != nil {
-						balDec, balErr := bonusRepo.GetBalance(c.Request.Context(), selfOperatedSnap.SubsiteID, apiKey.User.ID)
+					if subSvc.BonusRepository() != nil {
+						balDec, balErr := subSvc.GetBonusBalanceCached(c.Request.Context(), selfOperatedSnap.SubsiteID, apiKey.User.ID)
 						if balErr != nil {
 							AbortWithError(c, http.StatusServiceUnavailable, "BILLING_SERVICE_ERROR", "Billing service temporarily unavailable. Please retry later.")
 							return
@@ -638,6 +655,18 @@ func validateAPIKeyGroupAllowedForSubsite(ctx context.Context, apiKeyService *se
 	return apiKeyService.IsGroupAllowedForSubsiteAPIKey(ctx, apiKey, apiKey.Group)
 }
 
+// isSubsiteAPIKeyHostAllowed enforces active-subsite host tenant isolation on
+// API key gateway auth paths (parity with jwt_auth.go and
+// user_personal_api_key_auth.go). On the main-site host (no active
+// SubsiteTenant in ctx), it returns true to preserve existing compatibility.
+func isSubsiteAPIKeyHostAllowed(ctx context.Context, user *service.User) bool {
+	tenant, ok := service.SubsiteTenantFromContext(ctx)
+	if !ok || tenant == nil || !tenant.IsActive() {
+		return true
+	}
+	return service.EnsureSubsiteAllowsUser(ctx, user) == nil
+}
+
 func teamInt64PtrEqual(a, b *int64) bool {
 	if a == nil && b == nil {
 		return true
@@ -667,7 +696,7 @@ func validateAPIKeyGroupAvailable(apiKey *service.APIKey) (string, string, bool)
 	if group == nil || strings.EqualFold(group.Status, "deleted") {
 		return "GROUP_DELETED", "API Key 所属分组已删除", false
 	}
-	if !group.IsActive() {
+	if !group.IsActiveForSubsiteID(apiKey.EffectiveSubsiteID()) {
 		return "GROUP_DISABLED", "API Key 所属分组已停用", false
 	}
 	return "", "", true

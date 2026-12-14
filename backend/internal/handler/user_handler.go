@@ -13,6 +13,7 @@ import (
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/gin-gonic/gin"
 )
 
@@ -20,8 +21,8 @@ import (
 type UserHandler struct {
 	userService           *service.UserService
 	authService           *service.AuthService
-	emailService          *service.EmailService
-	emailCache            service.EmailCache
+	emailService          *email.EmailService
+	emailCache            email.EmailCache
 	affiliateService      *service.AffiliateService
 	userPlatformQuotaRepo service.UserPlatformQuotaRepository
 	// totpService 用于「校验当前密码」类入口的 5 分钟 2FA 凭证门控。
@@ -33,8 +34,8 @@ type UserHandler struct {
 func NewUserHandler(
 	userService *service.UserService,
 	authService *service.AuthService,
-	emailService *service.EmailService,
-	emailCache service.EmailCache,
+	emailService *email.EmailService,
+	emailCache email.EmailCache,
 	affiliateService *service.AffiliateService,
 	userPlatformQuotaRepo service.UserPlatformQuotaRepository,
 ) *UserHandler {
@@ -100,7 +101,7 @@ func (h *UserHandler) GetMyPlatformQuotas(c *gin.Context) {
 // ChangePasswordRequest represents the change password request payload
 type ChangePasswordRequest struct {
 	OldPassword string `json:"old_password" binding:"required"`
-	NewPassword string `json:"new_password" binding:"required,min=6"`
+	NewPassword string `json:"new_password" binding:"required,min=8"`
 }
 
 // UpdateProfileRequest represents the update profile request payload

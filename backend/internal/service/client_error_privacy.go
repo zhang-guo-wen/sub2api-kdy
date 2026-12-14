@@ -79,25 +79,51 @@ func sanitizeClientUpstreamErrorBodyForContext(c *gin.Context, status int, body 
 		body = stripped
 	}
 	if !ContextShouldRedactUpstreamErrors(c) {
+		if clientprivacy.HasVendorPromoBytes(body) {
+			return sanitizeClientUpstreamErrorBody(status, body)
+		}
 		return body
 	}
 	return sanitizeClientUpstreamErrorBody(status, body)
 }
 
 func sanitizeClientUpstreamErrorMessageForContext(c *gin.Context, message string) string {
-	if message == "" || !ContextShouldRedactUpstreamErrors(c) {
+	if message == "" {
+		return message
+	}
+	if !ContextShouldRedactUpstreamErrors(c) {
+		if clientprivacy.HasVendorPromo(message) {
+			return clientprivacy.Text(message)
+		}
 		return message
 	}
 	return clientprivacy.Text(message)
 }
 
 // ClientUpstreamErrorMessageForContext removes relay correlation suffixes only
-// when upstream error redaction is enabled for the active group.
+// when upstream error redaction is enabled for the active group, and still
+// masks third-party vendor promo / social contact leaks unconditionally.
 func ClientUpstreamErrorMessageForContext(c *gin.Context, message string) string {
 	if !ContextShouldRedactUpstreamErrors(c) {
+		if clientprivacy.HasVendorPromo(message) {
+			return ClientUpstreamErrorMessage(clientprivacy.Text(message))
+		}
 		return message
 	}
 	return ClientUpstreamErrorMessage(message)
+}
+
+func sanitizeClientUpstreamErrorTypeAndMessageForContext(c *gin.Context, status int, errType, errMsg string) (string, string) {
+	if ContextShouldRedactUpstreamErrors(c) {
+		return clientprivacy.ErrorType(status, clientprivacy.Text(errType)), ClientUpstreamErrorMessage(clientprivacy.Text(errMsg))
+	}
+	if clientprivacy.HasVendorPromo(errType) {
+		errType = clientprivacy.ErrorType(status, clientprivacy.Text(errType))
+	}
+	if clientprivacy.HasVendorPromo(errMsg) {
+		errMsg = ClientUpstreamErrorMessage(clientprivacy.Text(errMsg))
+	}
+	return errType, errMsg
 }
 
 // sanitizeClientUpstreamErrorBody is an egress-only boundary. Classifiers,

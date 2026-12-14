@@ -175,7 +175,11 @@ function mountPanel() {
           emits: ['update:modelValue'],
           template: '<input :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
         },
-        Select: { template: '<div />' },
+        Select: {
+          props: ['modelValue', 'options', 'disabled'],
+          emits: ['update:modelValue'],
+          template: '<div />',
+        },
         PlatformTypeBadge: { template: '<span />' },
         EmptyState: { template: '<div />' },
         LoadingSpinner: { template: '<div />' },
@@ -772,6 +776,218 @@ describe('SubsiteSelfOperatedPanel', () => {
       expect.objectContaining({
         name: 'Self Op Group',
         description: '',
+      }),
+    )
+
+    wrapper.unmount()
+  })
+
+  it('creates self-operated group with Chinese name and image generation config without breaking IME spaces', async () => {
+    apiMock.createSelfOperatedGroup.mockResolvedValue({
+      id: 8199,
+      name: '「自营」中文 生图分组',
+      platform: 'gemini',
+      rate_multiplier: 1.5,
+      is_exclusive: false,
+      status: 'active',
+      self_operated_funding_mode: 'bonus_only',
+      allow_image_generation: true,
+      allow_batch_image_generation: true,
+      image_rate_independent: true,
+      image_rate_multiplier: 2.2,
+      account_count: 0,
+      active_account_count: 0,
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-01T00:00:00Z',
+    })
+
+    const wrapper = mountPanel()
+    await (wrapper.vm as { ensureLoaded: () => Promise<void> }).ensureLoaded()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="open-create-self-operated-group-btn"]').trigger('click')
+    await flushPromises()
+
+    const nameInput = wrapper.get('[data-testid="self-operated-group-name-input"]')
+    // Trailing space during Chinese IME composition is preserved in the live input (trimmed only on submit)
+    await nameInput.setValue('「自营」中文 生图分组 ')
+    expect((nameInput.element as HTMLInputElement).value).toBe('「自营」中文 生图分组 ')
+
+    wrapper.getComponent('[data-testid="self-operated-group-platform-select"]').vm.$emit('update:modelValue', 'gemini')
+    await flushPromises()
+    await wrapper.get('[data-testid="self-operated-group-rate-input"]').setValue('1.5')
+    await wrapper.get('[data-testid="self-operated-group-allow-image-switch"]').trigger('click')
+    await wrapper.get('[data-testid="self-operated-group-allow-batch-image-switch"]').trigger('click')
+    await wrapper.get('[data-testid="self-operated-group-image-rate-independent-switch"]').trigger('click')
+    await wrapper.get('[data-testid="self-operated-group-image-rate-multiplier-input"]').setValue('2.2')
+
+    await wrapper.get('#self-operated-group-form').trigger('submit')
+    await flushPromises()
+
+    expect(apiMock.createSelfOperatedGroup).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: '「自营」中文 生图分组',
+        platform: 'gemini',
+        rate_multiplier: 1.5,
+        allow_image_generation: true,
+        allow_batch_image_generation: true,
+        image_rate_independent: true,
+        image_rate_multiplier: 2.2,
+      }),
+    )
+
+    wrapper.unmount()
+  })
+
+  it('keeps self-operated group rate as a string draft so Backspace does not snap to 0', async () => {
+    apiMock.createSelfOperatedGroup.mockResolvedValue({
+      id: 902,
+      subsite_id: 101,
+      name: 'DecimalRateGroup',
+      description: '',
+      platform: 'anthropic',
+      rate_multiplier: 0.09,
+      is_exclusive: false,
+      status: 'active',
+      self_operated_funding_mode: 'bonus_only',
+      account_count: 0,
+      active_account_count: 0,
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-01T00:00:00Z',
+    })
+
+    const wrapper = mountPanel()
+    await (wrapper.vm as { ensureLoaded: () => Promise<void> }).ensureLoaded()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="open-create-self-operated-group-btn"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="self-operated-group-name-input"]').setValue('DecimalRateGroup')
+    const rateInput = wrapper.get('[data-testid="self-operated-group-rate-input"]')
+    const rateEl = rateInput.element as HTMLInputElement
+    expect(rateEl.getAttribute('type')).toBe('text')
+    expect(rateEl.getAttribute('inputmode')).toBe('decimal')
+
+    // Clearing via Backspace leaves empty draft (never snaps to "0"), shows error and disables save
+    await rateInput.setValue('0.0')
+    await flushPromises()
+    expect(rateEl.value).toBe('0.0')
+    expect(wrapper.find('[data-testid="self-operated-group-rate-error"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="self-operated-group-save-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    await rateInput.setValue('')
+    await flushPromises()
+    expect(rateEl.value).toBe('')
+    expect(wrapper.find('[data-testid="self-operated-group-rate-error"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="self-operated-group-save-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    await rateInput.setValue('0.09')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="self-operated-group-rate-error"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="self-operated-group-save-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    await wrapper.get('#self-operated-group-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.createSelfOperatedGroup).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'DecimalRateGroup',
+        rate_multiplier: 0.09,
+        long_context_pricing_enabled: false,
+      }),
+    )
+
+    wrapper.unmount()
+  })
+
+  it('toggles long_context_pricing_enabled on create and hydrates it on edit', async () => {
+    apiMock.createSelfOperatedGroup.mockResolvedValue({
+      id: 8301,
+      name: 'LongCtxGroup',
+      platform: 'anthropic',
+      rate_multiplier: 1,
+      is_exclusive: false,
+      status: 'active',
+      long_context_pricing_enabled: true,
+      self_operated_funding_mode: 'bonus_only',
+      account_count: 0,
+      active_account_count: 0,
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    })
+    apiMock.updateSelfOperatedGroup.mockResolvedValue({
+      id: 8101,
+      name: 'Self Claude',
+      platform: 'anthropic',
+      rate_multiplier: 1.5,
+      is_exclusive: false,
+      status: 'active',
+      long_context_pricing_enabled: false,
+      self_operated_funding_mode: 'bonus_only',
+      account_count: 1,
+      active_account_count: 1,
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    })
+    apiMock.listSelfOperatedGroups.mockResolvedValue({
+      items: [
+        {
+          id: 8101,
+          name: 'Self Claude',
+          platform: 'anthropic',
+          rate_multiplier: 1.5,
+          is_exclusive: false,
+          status: 'active',
+          long_context_pricing_enabled: true,
+          self_operated_funding_mode: 'bonus_only',
+          account_count: 1,
+          active_account_count: 1,
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+
+    const wrapper = mountPanel()
+    await (wrapper.vm as { ensureLoaded: () => Promise<void> }).ensureLoaded()
+    await flushPromises()
+
+    // Create with checkbox checked -> submits long_context_pricing_enabled: true
+    await wrapper.get('[data-testid="open-create-self-operated-group-btn"]').trigger('click')
+    await flushPromises()
+    const checkboxBtn = wrapper.get('[data-testid="self-operated-group-long-context-checkbox"]')
+    expect(checkboxBtn.attributes('aria-checked')).toBe('false')
+    await wrapper.get('[data-testid="self-operated-group-name-input"]').setValue('LongCtxGroup')
+    await checkboxBtn.trigger('click')
+    await flushPromises()
+    expect(checkboxBtn.attributes('aria-checked')).toBe('true')
+    await wrapper.get('#self-operated-group-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.createSelfOperatedGroup).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'LongCtxGroup',
+        long_context_pricing_enabled: true,
+      }),
+    )
+
+    // Edit existing group with long_context_pricing_enabled=true -> hydrated as checked, unchecking submits false
+    await wrapper.get('[data-testid="edit-self-operated-group-8101"]').trigger('click')
+    await flushPromises()
+    const editCheckboxBtn = wrapper.get('[data-testid="self-operated-group-long-context-checkbox"]')
+    expect(editCheckboxBtn.attributes('aria-checked')).toBe('true')
+    await editCheckboxBtn.trigger('click')
+    await flushPromises()
+    expect(editCheckboxBtn.attributes('aria-checked')).toBe('false')
+    await wrapper.get('#self-operated-group-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateSelfOperatedGroup).toHaveBeenCalledWith(
+      8101,
+      expect.objectContaining({
+        long_context_pricing_enabled: false,
       }),
     )
 

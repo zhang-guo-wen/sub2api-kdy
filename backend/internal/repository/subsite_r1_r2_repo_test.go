@@ -4,16 +4,13 @@ package repository
 
 import (
 	"context"
-	"testing"
-	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
+	"testing"
+	"time"
 )
 
 func TestAffiliateRepository_BindInviter_AntiAbuseCyclesAndBoundary(t *testing.T) {
@@ -325,24 +322,24 @@ func TestAccountAndGroupRepo_SelfOperatedTenantIsolation(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 		t.Cleanup(func() { _ = client.Close() })
 
 		accRepo := &accountRepository{client: client, sql: db}
 		// loadAccountGroupIDs
-		mock.ExpectQuery(`FROM "account_groups"`).
+		mock.ExpectQuery(`SELECT group_id FROM account_groups WHERE account_id = \$1`).
 			WithArgs(int64(1)).
-			WillReturnRows(sqlmock.NewRows([]string{"account_id", "group_id", "priority", "created_at"}))
+			WillReturnRows(sqlmock.NewRows([]string{"group_id"}))
 		mock.ExpectBegin()
 		// lockLiveGroups
 		mock.ExpectQuery(`SELECT id FROM groups`).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(20)))
 		// account subsite_id (NULL = main-site)
-		mock.ExpectQuery(`SELECT "accounts"\."id", "accounts"\."subsite_id" FROM "accounts"`).
+		mock.ExpectQuery(`SELECT id, subsite_id FROM accounts WHERE id = \$1 AND deleted_at IS NULL`).
 			WithArgs(int64(1)).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "subsite_id"}).AddRow(int64(1), nil))
 		// group subsite_id (10 = subsite 10)
-		mock.ExpectQuery(`SELECT "groups"\."id", "groups"\."subsite_id" FROM "groups"`).
+		mock.ExpectQuery(`SELECT id, subsite_id FROM groups WHERE id IN \(\$1\) AND deleted_at IS NULL`).
 			WithArgs(int64(20)).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "subsite_id"}).AddRow(int64(20), int64(10)))
 		mock.ExpectRollback()
@@ -356,17 +353,17 @@ func TestAccountAndGroupRepo_SelfOperatedTenantIsolation(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 		t.Cleanup(func() { _ = client.Close() })
 
 		grpRepo := &groupRepository{client: client, sql: db}
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT id FROM groups`).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(20)))
-		mock.ExpectQuery(`SELECT "groups"\."id", "groups"\."subsite_id" FROM "groups"`).
+		mock.ExpectQuery(`SELECT id, subsite_id FROM groups WHERE id = \$1 AND deleted_at IS NULL`).
 			WithArgs(int64(20)).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "subsite_id"}).AddRow(int64(20), int64(10)))
-		mock.ExpectQuery(`SELECT "accounts"\."id", "accounts"\."subsite_id" FROM "accounts"`).
+		mock.ExpectQuery(`SELECT id, subsite_id FROM accounts WHERE id IN \(\$1\) AND deleted_at IS NULL`).
 			WithArgs(int64(5)).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "subsite_id"}).AddRow(int64(5), int64(99)))
 		mock.ExpectRollback()

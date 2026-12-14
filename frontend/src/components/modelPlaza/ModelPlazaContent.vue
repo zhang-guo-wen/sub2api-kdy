@@ -69,6 +69,7 @@ import PlazaFilterBar from './PlazaFilterBar.vue'
 import PlazaGroupSection from './PlazaGroupSection.vue'
 import type { ModelPlazaGroup, ModelPlazaResponse } from '@/api/modelPlaza'
 import { matchesDeepSeekToolQuery } from '@/utils/deepseekTools'
+import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 
 const props = defineProps<{
@@ -80,6 +81,7 @@ const props = defineProps<{
 }>()
 
 const { t } = useI18n()
+const appStore = useAppStore()
 const authStore = useAuthStore()
 const isAuthenticated = computed(() => authStore.isAuthenticated)
 
@@ -95,7 +97,10 @@ const descriptionHtml = computed(() => {
   if (!md) return ''
   return sanitizeMarkdownHtml(
     marked.parse(md) as string,
-    props.response?.custom_description || props.response?.description_is_subsite
+    props.response?.custom_description ||
+    props.response?.description_is_subsite ||
+    appStore.isSubsite ||
+    authStore.isSubsiteUser
       ? { forbidExternalImages: true }
       : undefined
   )
@@ -154,10 +159,16 @@ const filteredGroups = computed(() => {
       }))
       .filter((g) => g.models.length > 0)
   }
-  // 专属倍率会改变生效值,不能只依赖后端按默认倍率的排序。
-  return [...groups].sort(
-    (a, b) => effectiveRate(a) - effectiveRate(b) || a.name.localeCompare(b.name)
-  )
+  // 若服务端下发了显式 sort_order（自定义分组排序），优先按 sort_order 升序；
+  // 否则按生效倍率升序（专属倍率会改变生效值，不能只依赖后端默认倍率排序）。
+  return [...groups].sort((a, b) => {
+    const sortA = typeof a.sort_order === 'number' && Number.isFinite(a.sort_order) ? a.sort_order : null
+    const sortB = typeof b.sort_order === 'number' && Number.isFinite(b.sort_order) ? b.sort_order : null
+    if (sortA !== null && sortB !== null && sortA !== sortB) {
+      return sortA - sortB
+    }
+    return effectiveRate(a) - effectiveRate(b) || a.name.localeCompare(b.name)
+  })
 })
 </script>
 

@@ -346,7 +346,7 @@ func TestAnchored24h_OneDayExtendedToTwoDaysGetsExactlyTwoWindows(t *testing.T) 
 		UserID: 1, GroupID: group.ID, ValidityDays: 1,
 	})
 	require.NoError(t, err)
-	sub, err = simulateRequestAt(t, svc, repo, sub.ID, group, day1Noon.Add(10*time.Minute), 100.01)
+	_, err = simulateRequestAt(t, svc, repo, sub.ID, group, day1Noon.Add(10*time.Minute), 100.01)
 	require.NoError(t, err)
 
 	// Step 2: Day 1 18:00 extend by 1 day -> StartsAt stays Day 1 12:00, ExpiresAt becomes Day 3 12:00.
@@ -705,7 +705,7 @@ func TestGroupDailyResetMode_ValidationNormalizationDuplicateAndAuthSnapshot(t *
 	require.Equal(t, DailyResetModeCalendar, legacyRestored.Group.DailyResetMode)
 
 	// Rolling-upgrade safety: v28+ rejects legacy v27 snapshots that omit daily_reset_mode.
-	require.Equal(t, 30, APIKeyAuthCacheSchemaVersion)
+	require.Equal(t, 31, APIKeyAuthCacheSchemaVersion)
 	legacyV27Entry := &APIKeyAuthCacheEntry{
 		Snapshot: &APIKeyAuthSnapshot{
 			Version:  27,

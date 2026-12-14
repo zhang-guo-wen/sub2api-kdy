@@ -92,28 +92,29 @@ func (s *APIKeyRepoSuite) TestGetByKey_NotFound() {
 
 func (s *APIKeyRepoSuite) TestGetByKeyForAuth_PreservesMessagesDispatchModelConfig() {
 	user := s.mustCreateUser("getbykey-auth-dispatch@test.com")
-	group, err := s.client.Group.Create().
-		SetName("g-auth-dispatch").
-		SetPlatform(service.PlatformOpenAI).
-		SetStatus(service.StatusActive).
-		SetSubscriptionType(service.SubscriptionTypeStandard).
-		SetRateMultiplier(1).
-		SetAllowMessagesDispatch(true).
-		SetDefaultMappedModel("gpt-5.4").
-		SetMessagesDispatchModelConfig(service.OpenAIMessagesDispatchModelConfig{
+	groupRepo := newGroupRepositoryWithSQL(s.client, nil)
+	group := &service.Group{
+		Name:                  "g-auth-dispatch",
+		Platform:              service.PlatformOpenAI,
+		Status:                service.StatusActive,
+		SubscriptionType:      service.SubscriptionTypeStandard,
+		RateMultiplier:        1,
+		AllowMessagesDispatch: true,
+		DefaultMappedModel:    "gpt-5.4",
+		MessagesDispatchModelConfig: service.OpenAIMessagesDispatchModelConfig{
 			OpusMappedModel:   "gpt-5.4-nano",
 			SonnetMappedModel: "gpt-5.3-codex",
 			HaikuMappedModel:  "gpt-5.4-mini",
 			ExactModelMappings: map[string]string{
 				"claude-sonnet-4.5": "gpt-5.4-nano",
 			},
-		}).
-		Save(s.ctx)
-	s.Require().NoError(err)
+		},
+	}
+	s.Require().NoError(groupRepo.Create(s.ctx, group))
 
 	key := &service.APIKey{
 		UserID:  user.ID,
-		Key:     "sk-getbykey-auth-dispatch",
+		Key:     "test-getbykey-auth-dispatch",
 		Name:    "Dispatch Key",
 		GroupID: &group.ID,
 		Status:  service.StatusActive,
@@ -197,7 +198,7 @@ func (s *APIKeyRepoSuite) TestDelete() {
 
 func (s *APIKeyRepoSuite) TestCreate_AfterSoftDelete_AllowsSameKey() {
 	user := s.mustCreateUser("recreate-after-soft-delete@test.com")
-	const reusedKey = "sk-reuse-after-soft-delete"
+	const reusedKey = "test-reuse-after-soft-delete"
 
 	first := &service.APIKey{
 		UserID: user.ID,
@@ -422,25 +423,17 @@ func (s *APIKeyRepoSuite) TestCRUD_Search_ClearGroupID() {
 func (s *APIKeyRepoSuite) mustCreateUser(email string) *service.User {
 	s.T().Helper()
 
-	u, err := s.client.User.Create().
-		SetEmail(email).
-		SetPasswordHash("test-password-hash").
-		SetStatus(service.StatusActive).
-		SetRole(service.RoleUser).
-		Save(s.ctx)
+	u, err := service.CreateUserSQL(s.ctx, s.client, &service.User{Email: email, PasswordHash: "test-password-hash", Status: service.StatusActive, Role: service.RoleUser})
 	s.Require().NoError(err, "create user")
-	return userEntityToService(u)
+	return u
 }
 
 func (s *APIKeyRepoSuite) mustCreateGroup(name string) *service.Group {
 	s.T().Helper()
-
-	g, err := s.client.Group.Create().
-		SetName(name).
-		SetStatus(service.StatusActive).
-		Save(s.ctx)
-	s.Require().NoError(err, "create group")
-	return groupEntityToService(g)
+	return mustCreateGroup(s.T(), s.client, &service.Group{
+		Name:   name,
+		Status: service.StatusActive,
+	})
 }
 
 func (s *APIKeyRepoSuite) mustCreateApiKey(userID int64, key, name string, groupID *int64) *service.APIKey {
@@ -516,12 +509,7 @@ func TestIncrementQuotaUsed_Concurrent(t *testing.T) {
 	ctx := context.Background()
 
 	// 创建测试用户和 API Key
-	u, err := client.User.Create().
-		SetEmail("concurrent-incr-" + time.Now().Format(time.RFC3339Nano) + "@test.com").
-		SetPasswordHash("hash").
-		SetStatus(service.StatusActive).
-		SetRole(service.RoleUser).
-		Save(ctx)
+	u, err := service.CreateUserSQL(ctx, client, &service.User{Email: "concurrent-incr-" + time.Now().Format(time.RFC3339Nano) + "@test.com", PasswordHash: "hash", Status: service.StatusActive, Role: service.RoleUser})
 	require.NoError(t, err, "create user")
 
 	k := &service.APIKey{
@@ -532,8 +520,8 @@ func TestIncrementQuotaUsed_Concurrent(t *testing.T) {
 	}
 	require.NoError(t, repo.Create(ctx, k), "create api key")
 	t.Cleanup(func() {
-		_ = client.APIKey.DeleteOneID(k.ID).Exec(ctx)
-		_ = client.User.DeleteOneID(u.ID).Exec(ctx)
+		_, _ = client.ExecContext(ctx, `UPDATE api_keys SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL`, k.ID)
+		_ = func() error { _, err := service.SoftDeleteUserByIDSQL(ctx, client, u.ID); return err }()
 	})
 
 	// 10 个 goroutine 各递增 1.0，总计应为 10.0

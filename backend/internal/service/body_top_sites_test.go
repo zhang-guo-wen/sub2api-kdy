@@ -1,3 +1,5 @@
+//go:build unit
+
 package service
 
 import (
@@ -223,6 +225,7 @@ func TestMigratedSitesMatchGJSONOnCodexBodies(t *testing.T) {
 func TestMigratedSitesSeeRewrittenBody(t *testing.T) {
 	apiKey, _ := topTestAccounts()
 	base := string(codexBenchBody(40<<10, 3))
+	base = strings.Replace(base, `"model":"gpt-5.5"`, `"model":"gpt-4o"`, 1)
 	base = strings.Replace(base, `"reasoning":{"effort":"high","summary":"auto"}`, `"reasoning":{"effort":"none"}`, 1)
 	body := []byte(base[:len(base)-1] + `,"reasoning_effort":"none"}`)
 	c := newTopTestContext()

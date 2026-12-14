@@ -39,7 +39,7 @@ type disconnectOutcome struct {
 
 // asIncomplete adapts the outcome to the shared billing assertions.
 func (o disconnectOutcome) asIncomplete() incompleteStreamOutcome {
-	return incompleteStreamOutcome{result: o.result, err: o.err}
+	return incompleteStreamOutcome(o)
 }
 
 type disconnectPipeHarness struct {
@@ -198,8 +198,13 @@ func TestOpenAIPassthroughStream_ClientLeavesBeforeAnyOutputIsBilledForInputOnly
 	require.True(t, out.result.Usage.CacheReadEstimated)
 	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result)
 	require.Equal(t, 1, usageRepo.calls)
+	require.NotNil(t, usageRepo.lastLog)
+	require.Zero(t, usageRepo.lastLog.TotalCost)
+	require.Zero(t, usageRepo.lastLog.ActualCost)
+	require.NotNil(t, usageRepo.lastLog.AccountStatsCost)
+	require.Zero(t, *usageRepo.lastLog.AccountStatsCost)
 	require.NotNil(t, billingRepo.lastCmd)
-	require.Greater(t, billingRepo.lastCmd.BalanceCost, 0.0)
+	require.Zero(t, billingRepo.lastCmd.BalanceCost)
 	body, _ := h.recorder.snapshot()
 	require.Empty(t, body, "no output may be committed to a canceled client")
 	h.requireUpstreamClosed()
@@ -400,8 +405,13 @@ func TestOpenAIPassthrough_ClientLeavesBeforeResponseHeadersCancelsUpstreamAndBi
 				require.True(t, out.result.Usage.CacheReadEstimated)
 				usageRepo, billingRepo := billIncompleteStreamResult(t, out.result)
 				require.Equal(t, 1, usageRepo.calls)
+				require.NotNil(t, usageRepo.lastLog)
+				require.Zero(t, usageRepo.lastLog.TotalCost)
+				require.Zero(t, usageRepo.lastLog.ActualCost)
+				require.NotNil(t, usageRepo.lastLog.AccountStatsCost)
+				require.Zero(t, *usageRepo.lastLog.AccountStatsCost)
 				require.NotNil(t, billingRepo.lastCmd)
-				require.Greater(t, billingRepo.lastCmd.BalanceCost, 0.0)
+				require.Zero(t, billingRepo.lastCmd.BalanceCost)
 			case <-time.After(3 * time.Second):
 				t.Fatal("the upstream request outlived the departed client")
 			}
@@ -432,8 +442,13 @@ func TestOpenAIPassthroughBuffered_ClientLeavesWhileBodyArrivesBillsInputOnly(t 
 	require.True(t, out.result.Usage.CacheReadEstimated)
 	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result)
 	require.Equal(t, 1, usageRepo.calls)
+	require.NotNil(t, usageRepo.lastLog)
+	require.Zero(t, usageRepo.lastLog.TotalCost)
+	require.Zero(t, usageRepo.lastLog.ActualCost)
+	require.NotNil(t, usageRepo.lastLog.AccountStatsCost)
+	require.Zero(t, *usageRepo.lastLog.AccountStatsCost)
 	require.NotNil(t, billingRepo.lastCmd)
-	require.Greater(t, billingRepo.lastCmd.BalanceCost, 0.0)
+	require.Zero(t, billingRepo.lastCmd.BalanceCost)
 	body, _ := h.recorder.snapshot()
 	require.Empty(t, body, "no response may be committed to a canceled client")
 }

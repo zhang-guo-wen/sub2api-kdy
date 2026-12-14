@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, nextTick } from 'vue'
+import UDropdownMenu from '@nuxt/ui/components/DropdownMenu.vue'
 
 import UsageView from '../UsageView.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
@@ -13,6 +14,10 @@ const {
   getDashboardModels,
   getDashboardSnapshotV2,
   listMyErrorRequests,
+  createExportJob,
+  listExportJobs,
+  cancelExportJob,
+  downloadExportJob,
   list,
   getAvailable,
   showError,
@@ -25,6 +30,10 @@ const {
   getDashboardModels: vi.fn(),
   getDashboardSnapshotV2: vi.fn(),
   listMyErrorRequests: vi.fn(),
+  createExportJob: vi.fn(),
+  listExportJobs: vi.fn(),
+  cancelExportJob: vi.fn(),
+  downloadExportJob: vi.fn(),
   list: vi.fn(),
   getAvailable: vi.fn(),
   showError: vi.fn(),
@@ -68,11 +77,13 @@ const messages: Record<string, string> = {
   'usage.sync': 'Sync',
   'usage.cyber': 'Cyber',
   'usage.claudeRefusal': 'Claude policy refusal',
+  'usage.upstreamZeroOutput': 'Upstream zero output',
   'usage.compactionFilter': 'Request Kind',
   'usage.allCompactionTypes': 'All Requests',
   'usage.compactionOnly': 'Compaction Only',
   'usage.exporting': 'Exporting',
   'usage.exportCsv': 'Export CSV',
+  'usage.exportExcel': 'Export Excel',
   'usage.failedToLoad': 'Failed to load',
   'usage.statsBusy': 'Statistics are busy, retrying shortly',
   'usage.statsBusyGaveUp': 'Statistics are still busy, showing the previous data',
@@ -80,6 +91,7 @@ const messages: Record<string, string> = {
   'usage.preparingExport': 'Preparing export',
   'usage.exportSuccess': 'Export success',
   'usage.exportFailed': 'Export failed',
+  'common.export': 'Export',
   'common.refresh': 'Refresh',
   'common.reset': 'Reset',
 }
@@ -91,6 +103,10 @@ vi.mock('@/api', () => ({
     getDashboardModels,
     getDashboardSnapshotV2,
     listMyErrorRequests,
+    createExportJob,
+    listExportJobs,
+    cancelExportJob,
+    downloadExportJob,
   },
   keysAPI: {
     list,
@@ -187,12 +203,18 @@ describe('user UsageView', () => {
     getDashboardModels.mockReset()
     getDashboardSnapshotV2.mockReset()
     listMyErrorRequests.mockReset()
+    createExportJob.mockReset()
+    listExportJobs.mockReset()
+    cancelExportJob.mockReset()
+    downloadExportJob.mockReset()
     list.mockReset()
     getAvailable.mockReset()
     showError.mockReset()
     showWarning.mockReset()
     showSuccess.mockReset()
     showInfo.mockReset()
+    window.sessionStorage.removeItem('usage_export_pending_autodl_user')
+    listExportJobs.mockResolvedValue([])
 
     query.mockResolvedValue({ items: [usageLog], total: 1, pages: 1 })
     getStats.mockResolvedValue({
@@ -252,7 +274,13 @@ describe('user UsageView', () => {
     await flushPromises()
     expect(query).toHaveBeenCalled()
     expect(wrapper.get('button[aria-label="Reset"]').attributes('title')).toBe('Reset')
-    expect(wrapper.findAll('button').some(button => button.text().includes('Export CSV'))).toBe(true)
+    expect(wrapper.get('[data-testid="usage-export-trigger"]').text()).toContain('Export')
+    const exportMenu = wrapper.findAllComponents(UDropdownMenu).find((menu) =>
+      (menu.props('items') as any[]).flat().some((item: any) => item?.label === 'Export CSV')
+    )
+    expect(exportMenu).toBeDefined()
+    const exportLabels = (exportMenu!.props('items') as any[]).flat().map((item: any) => item?.label)
+    expect(exportLabels).toEqual(['Export CSV', 'Export Excel'])
     wrapper.unmount()
   })
 
@@ -525,367 +553,142 @@ describe('user UsageView', () => {
     expect(getDashboardSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
   })
 
-  it('exports csv with current filters and without admin-only fields', async () => {
+  it('queues server-side async CSV export with current filters without looping heavy list queries', async () => {
+    listExportJobs.mockResolvedValue([])
+    createExportJob.mockResolvedValue({
+      id: 501,
+      scope: 'user',
+      actor_user_id: 1,
+      format: 'csv',
+      locale: 'zh',
+      status: 'pending',
+      total_rows: 0,
+      processed_rows: 0,
+      truncated: false,
+      file_name: 'usage_2026-03-01_to_2026-03-08.csv',
+      content_type: 'text/csv; charset=utf-8',
+      file_size_bytes: 0,
+      created_at: '2026-03-08T00:00:00Z',
+      updated_at: '2026-03-08T00:00:00Z',
+    })
     const wrapper = mountUsageView()
     await flushPromises()
     ;(wrapper.vm as any).filters.native_compaction_v2 = true
-
-    let exportedBlob: Blob | null = null
-    let csvContent = ''
-    const OriginalBlob = globalThis.Blob
-    vi.stubGlobal('Blob', vi.fn((parts: BlobPart[], options?: BlobPropertyBag) => {
-      csvContent = parts.map((part) => String(part)).join('')
-      return new OriginalBlob(parts, options)
-    }))
-    const originalCreateObjectURL = window.URL.createObjectURL
-    const originalRevokeObjectURL = window.URL.revokeObjectURL
-    window.URL.createObjectURL = vi.fn((blob: Blob | MediaSource) => {
-      exportedBlob = blob as Blob
-      return 'blob:usage-export'
-    }) as typeof window.URL.createObjectURL
-    window.URL.revokeObjectURL = vi.fn(() => {}) as typeof window.URL.revokeObjectURL
-    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    query.mockClear()
 
     await (wrapper.vm as any).exportToCSV()
+    await flushPromises()
 
-    expect(exportedBlob).not.toBeNull()
-    expect(query).toHaveBeenCalledWith(expect.objectContaining({
-      page_size: 100,
-      sort_by: 'created_at',
-      sort_order: 'desc',
+    expect(createExportJob).toHaveBeenCalledTimes(1)
+    expect(createExportJob).toHaveBeenCalledWith(expect.objectContaining({
+      format: 'csv',
       native_compaction_v2: true,
-    }), expect.objectContaining({ signal: expect.any(AbortSignal) }))
-    expect(clickSpy).toHaveBeenCalled()
-    expect(showSuccess).toHaveBeenCalled()
-    expect(csvContent.startsWith('\uFEFF')).toBe(true)
-    expect(csvContent.slice(1)).toBe([
-      'Time,API Key Name,Model,Reasoning Effort,Inbound Endpoint,IP Address,Type,Billing Mode,Input Tokens,Output Tokens,Cache Read Tokens,Cache Creation Tokens,Rate Multiplier,Billed Cost,Original Cost,First Token (ms),Duration (ms),X-Request-Id,X-Client-Request-Id,Message ID',
-      '2026-03-08T00:00:00Z,demo-key,gpt-5.4,"\'-",,203.0.113.10,Sync,Token,4057,101,278272,4,1,0.09288300,0.09288300,12,345,,,',
-    ].join('\n'))
-    expect(csvContent).toContain('IP Address')
-    expect(csvContent).toContain('203.0.113.10')
-    expect(csvContent).toContain('Billed Cost')
-    expect(csvContent).toContain('Original Cost')
-    expect(csvContent).not.toContain('Upstream Endpoint')
-    expect(csvContent).not.toContain('account_cost')
-    expect(csvContent).not.toContain('account_rate_multiplier')
-
-    window.URL.createObjectURL = originalCreateObjectURL
-    window.URL.revokeObjectURL = originalRevokeObjectURL
-    vi.unstubAllGlobals()
-    clickSpy.mockRestore()
+    }))
+    // Must never loop GET /api/v1/usage (prevents Heavy() 429 rate limits).
+    expect(query).not.toHaveBeenCalled()
+    expect(showInfo).toHaveBeenCalled()
+    wrapper.unmount()
   })
 
-  it('keeps the initial filters, sort, and filename while exporting multiple pages', async () => {
-    const pageResponse = {
-      items: Array.from({ length: 50 }, (_, id) => ({ ...usageLog, id: id + 1 })),
-      total: 101, pages: 3, page_size: 50
+  it('queues server-side async Excel export from the export dropdown and auto-downloads when completed', async () => {
+    const completedJob = {
+      id: 502,
+      scope: 'user',
+      actor_user_id: 1,
+      format: 'xlsx',
+      locale: 'zh',
+      status: 'completed',
+      total_rows: 12,
+      processed_rows: 12,
+      truncated: false,
+      file_name: 'usage_2026-03-01_to_2026-03-08.xlsx',
+      content_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      file_size_bytes: 2048,
+      created_at: '2026-03-08T00:00:00Z',
+      updated_at: '2026-03-08T00:00:02Z',
+      expires_at: '2026-03-09T00:00:02Z',
     }
-    query.mockResolvedValue(pageResponse)
-    const wrapper = mountUsageView()
-    await flushPromises()
+    listExportJobs
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([completedJob])
+      .mockResolvedValueOnce([completedJob])
+    createExportJob.mockResolvedValue({ ...completedJob, status: 'pending', processed_rows: 0, file_size_bytes: 0 })
+    downloadExportJob.mockResolvedValue(new Blob([new Uint8Array([80, 75, 3, 4])], { type: completedJob.content_type }))
 
-    const datePicker = wrapper.findComponent(DateRangePicker)
-    datePicker.vm.$emit('change', { startDate: '2026-03-01', endDate: '2026-03-08', preset: null })
-    await flushPromises()
-
-    let resolveFirstPage!: (value: typeof pageResponse) => void
-    const firstPage = new Promise<typeof pageResponse>((resolve) => { resolveFirstPage = resolve })
-    query.mockClear()
-    let exportSignal: AbortSignal | undefined
-    query.mockImplementation((params, options) => {
-      if (params.page === 1 && params.page_size === 100) {
-        exportSignal = options?.signal
-        return firstPage
-      }
-      if (exportSignal && options?.signal === exportSignal && params.page === 2) {
-        return Promise.resolve({ ...pageResponse, page: 2, items: Array.from({ length: 50 }, (_, id) => ({ ...usageLog, id: id + 51 })) })
-      }
-      if (exportSignal && options?.signal === exportSignal && params.page === 3) {
-        return Promise.resolve({ ...pageResponse, page: 3, items: [{ ...usageLog, id: 101 }] })
-      }
-      return Promise.resolve(pageResponse)
-    })
     const originalCreateObjectURL = window.URL.createObjectURL
     const originalRevokeObjectURL = window.URL.revokeObjectURL
-    window.URL.createObjectURL = vi.fn(() => 'blob:usage-export')
-    window.URL.revokeObjectURL = vi.fn()
-    let filename = ''
-    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function () {
-      filename = this.download
+    window.URL.createObjectURL = vi.fn(() => 'blob:usage-xlsx') as typeof window.URL.createObjectURL
+    window.URL.revokeObjectURL = vi.fn(() => {}) as typeof window.URL.revokeObjectURL
+    let downloadedName = ''
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloadedName = this.download
     })
 
+    const wrapper = mountUsageView()
+    let remounted: ReturnType<typeof mountUsageView> | null = null
+    await flushPromises()
     try {
-      await wrapper.findAll('button').find((button) => button.text() === 'Export CSV')!.trigger('click')
-      const initialParams = { ...query.mock.calls[0][0] }
-      expect(initialParams).toMatchObject({
-        page: 1, page_size: 100, start_date: '2026-03-01', end_date: '2026-03-08',
-        sort_by: 'created_at', sort_order: 'desc',
-      })
-
-      const keySelect = wrapper.findAllComponents(Select).find((select) =>
-        select.props('options').some((option: SelectOption) => option.label === 'All API Keys')
-      )!
-      keySelect.vm.$emit('update:modelValue', 1)
-      keySelect.vm.$emit('change', 1)
-      datePicker.vm.$emit('change', { startDate: '2026-04-01', endDate: '2026-04-08', preset: null })
-      wrapper.findComponent(UsageTable).vm.$emit('sort', 'actual_cost', 'asc')
-      await flushPromises()
-      expect(query).toHaveBeenCalledWith(expect.objectContaining({
-        api_key_id: 1, start_date: '2026-04-01', end_date: '2026-04-08',
-        sort_by: 'actual_cost', sort_order: 'asc',
-      }), expect.anything())
-
-      resolveFirstPage(pageResponse)
+      const exportMenu = wrapper.findAllComponents(UDropdownMenu).find((menu) =>
+        (menu.props('items') as any[]).flat().some((item: any) => item?.label === 'Export Excel')
+      )
+      expect(exportMenu).toBeDefined()
+      const xlsxItem = (exportMenu!.props('items') as any[]).flat().find((item: any) => item?.label === 'Export Excel')
+      xlsxItem.onSelect()
       await flushPromises()
 
-      expect(exportSignal).toBeInstanceOf(AbortSignal)
-      const { cursor_mode: _probeCursorMode, ...offsetParams } = initialParams
-      const exportCalls = query.mock.calls.filter(([, options]) => options?.signal === exportSignal).map(([params]) => params)
-      expect.soft(exportCalls).toEqual([
-        initialParams,
-        { ...offsetParams, page: 2, page_size: 50 },
-        { ...offsetParams, page: 3, page_size: 50 },
-      ])
-      expect.soft(filename).toBe('usage_2026-03-01_to_2026-03-08.csv')
-      expect(showSuccess).toHaveBeenCalledWith('Export success')
-      expect(showError).not.toHaveBeenCalled()
-    } finally {
-      window.URL.createObjectURL = originalCreateObjectURL
-      window.URL.revokeObjectURL = originalRevokeObjectURL
-      clickSpy.mockRestore()
-      wrapper.unmount()
-    }
-  })
-
-  it('exports historical image rows with image billing mode derived from image_count', async () => {
-    query.mockResolvedValue({
-      items: [
-        {
-          ...usageLog,
-          request_id: 'req-user-export-legacy-image',
-          actual_cost: 0.2,
-          total_cost: 0.2,
-          input_cost: 0,
-          output_cost: 0,
-          cache_creation_cost: 0,
-          cache_read_cost: 0,
-          input_tokens: 0,
-          output_tokens: 0,
-          cache_creation_tokens: 0,
-          cache_read_tokens: 0,
-          image_count: 1,
-          model: 'gpt-image-2',
-          billing_mode: null,
-          ip_address: null,
-        },
-      ],
-      total: 1,
-      pages: 1,
-    })
-
-    const wrapper = mountUsageView()
-    await flushPromises()
-
-    let csvContent = ''
-    const OriginalBlob = globalThis.Blob
-    vi.stubGlobal('Blob', vi.fn((parts: BlobPart[], options?: BlobPropertyBag) => {
-      csvContent = parts.map((part) => String(part)).join('')
-      return new OriginalBlob(parts, options)
-    }))
-    const originalCreateObjectURL = window.URL.createObjectURL
-    const originalRevokeObjectURL = window.URL.revokeObjectURL
-    window.URL.createObjectURL = vi.fn(() => 'blob:usage-export') as typeof window.URL.createObjectURL
-    window.URL.revokeObjectURL = vi.fn(() => {}) as typeof window.URL.revokeObjectURL
-    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
-
-    await (wrapper.vm as any).exportToCSV()
-
-    expect(csvContent).toContain('Billing Mode')
-    expect(csvContent).toContain('Image')
-    expect(csvContent).not.toContain(',Token,0,0,0,0,')
-
-    window.URL.createObjectURL = originalCreateObjectURL
-    window.URL.revokeObjectURL = originalRevokeObjectURL
-    vi.unstubAllGlobals()
-    clickSpy.mockRestore()
-  })
-
-  it('exports multiple pages via cursor_mode without failing when live traffic arrives', async () => {
-    query.mockResolvedValue({
-      items: [{ ...usageLog, id: 10 }],
-      total: 10,
-      page: 1,
-      page_size: 20,
-      pages: 1,
-    })
-    const wrapper = mountUsageView()
-    await flushPromises()
-
-    let csvContent = ''
-    const OriginalBlob = globalThis.Blob
-    vi.stubGlobal('Blob', vi.fn((parts: BlobPart[], options?: BlobPropertyBag) => {
-      csvContent = parts.map((part) => String(part)).join('')
-      return new OriginalBlob(parts, options)
-    }))
-    const originalCreateObjectURL = window.URL.createObjectURL
-    const originalRevokeObjectURL = window.URL.revokeObjectURL
-    window.URL.createObjectURL = vi.fn(() => 'blob:usage-export') as typeof window.URL.createObjectURL
-    window.URL.revokeObjectURL = vi.fn(() => {}) as typeof window.URL.revokeObjectURL
-    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
-
-    query.mockClear()
-    query
-      .mockResolvedValueOnce({
-        items: [{ ...usageLog, id: 10, request_id: 'req-10' }, { ...usageLog, id: 9, request_id: 'req-9' }],
-        page_size: 2,
-        has_more: true,
-        next_cursor: 'cur-9',
-      })
-      .mockResolvedValueOnce({
-        items: [{ ...usageLog, id: 8, request_id: 'req-8' }],
-        page_size: 2,
-        has_more: false,
-      })
-
-    try {
-      await (wrapper.vm as any).exportToCSV()
-
-      expect(query).toHaveBeenCalledTimes(2)
-      expect(query.mock.calls[0][0]).toMatchObject({
-        cursor_mode: true,
-        page: 1,
-        page_size: 100,
+      expect(createExportJob).toHaveBeenCalledWith(expect.objectContaining({
+        format: 'xlsx',
         sort_by: 'created_at',
         sort_order: 'desc',
-      })
-      expect(query.mock.calls[0][0]).not.toHaveProperty('cursor')
-      expect(query.mock.calls[1][0]).toMatchObject({
-        cursor_mode: true,
-        cursor: 'cur-9',
-        page: undefined,
-        page_size: 2,
-        sort_by: 'created_at',
-        sort_order: 'desc',
-      })
-      expect(showSuccess).toHaveBeenCalledWith('Export success')
-      expect(showError).not.toHaveBeenCalled()
-      expect(csvContent.trim().split('\n')).toHaveLength(4)
+      }))
+
+      // Unmount submitting view and mount a fresh view to prove pending auto-download
+      // survives actual component teardown/page refresh and triggers exactly once.
+      wrapper.unmount()
+      remounted = mountUsageView()
+      await flushPromises()
+
+      expect(downloadExportJob).toHaveBeenCalledTimes(1)
+      expect(downloadExportJob).toHaveBeenCalledWith(502)
+      expect(downloadedName).toBe('usage_2026-03-01_to_2026-03-08.xlsx')
+      expect(showSuccess).toHaveBeenCalledTimes(1)
+
+      // Subsequent list refresh containing the same completed job must not re-download.
+      await (remounted.vm as any).asyncExport.refreshJobs(true)
+      await flushPromises()
+      expect(downloadExportJob).toHaveBeenCalledTimes(1)
     } finally {
       window.URL.createObjectURL = originalCreateObjectURL
       window.URL.revokeObjectURL = originalRevokeObjectURL
-      vi.unstubAllGlobals()
       clickSpy.mockRestore()
-      wrapper.unmount()
+      remounted?.unmount()
     }
   })
 
-  it('handles mixed-version rolling canary in both directions without sending cursor_mode with page>1', async () => {
-    query.mockResolvedValue({
-      items: [{ ...usageLog, id: 10 }],
-      total: 3,
-      page: 1,
-      page_size: 20,
-      pages: 1,
-    })
+  it('restores in-progress export badge on mount so page refreshes do not lose exports', async () => {
+    listExportJobs.mockResolvedValue([
+      {
+        id: 503,
+        scope: 'user',
+        actor_user_id: 1,
+        format: 'csv',
+        locale: 'zh',
+        status: 'running',
+        total_rows: 0,
+        processed_rows: 3000,
+        truncated: false,
+        file_name: 'usage_2026-03-01_to_2026-03-08.csv',
+        content_type: 'text/csv; charset=utf-8',
+        file_size_bytes: 0,
+        created_at: '2026-03-08T00:00:00Z',
+        updated_at: '2026-03-08T00:00:05Z',
+      },
+    ])
     const wrapper = mountUsageView()
     await flushPromises()
 
-    let csvContent = ''
-    const OriginalBlob = globalThis.Blob
-    vi.stubGlobal('Blob', vi.fn((parts: BlobPart[], options?: BlobPropertyBag) => {
-      csvContent = parts.map((part) => String(part)).join('')
-      return new OriginalBlob(parts, options)
-    }))
-    const originalCreateObjectURL = window.URL.createObjectURL
-    const originalRevokeObjectURL = window.URL.revokeObjectURL
-    window.URL.createObjectURL = vi.fn(() => 'blob:usage-export') as typeof window.URL.createObjectURL
-    window.URL.revokeObjectURL = vi.fn(() => {}) as typeof window.URL.revokeObjectURL
-    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
-
-    try {
-      // Direction 1: page 1 hits legacy node (no has_more), page 2 must omit cursor_mode so new nodes do not 400.
-      query.mockClear()
-      showSuccess.mockClear()
-      showError.mockClear()
-      query
-        .mockResolvedValueOnce({
-          items: [{ ...usageLog, id: 10 }, { ...usageLog, id: 9 }],
-          total: 3,
-          page: 1,
-          page_size: 2,
-          pages: 2,
-        })
-        .mockResolvedValueOnce({
-          items: [{ ...usageLog, id: 8 }],
-          total: 3,
-          page: 2,
-          page_size: 2,
-          pages: 2,
-        })
-
-      await (wrapper.vm as any).exportToCSV()
-      expect(query).toHaveBeenCalledTimes(2)
-      expect(query.mock.calls[0][0]).toMatchObject({ page: 1, cursor_mode: true })
-      expect(query.mock.calls[1][0]).toMatchObject({ page: 2, page_size: 2 })
-      expect(query.mock.calls[1][0]).not.toHaveProperty('cursor_mode')
-      expect(query.mock.calls[1][0]).not.toHaveProperty('cursor')
-      expect(showSuccess).toHaveBeenCalledWith('Export success')
-      expect(showError).not.toHaveBeenCalled()
-      expect(csvContent.trim().split('\n')).toHaveLength(4)
-
-      // Direction 2: page 1 hits new node (has_more=true), page 2 hits legacy node (no has_more) ->
-      // restarts cleanly in pure offset mode without cursor_mode.
-      query.mockClear()
-      showSuccess.mockClear()
-      showError.mockClear()
-      query
-        .mockResolvedValueOnce({
-          items: [{ ...usageLog, id: 10 }, { ...usageLog, id: 9 }],
-          page_size: 2,
-          has_more: true,
-          next_cursor: 'cur-9',
-        })
-        .mockResolvedValueOnce({
-          items: [{ ...usageLog, id: 10 }, { ...usageLog, id: 9 }],
-          total: 3,
-          page: 1,
-          page_size: 2,
-          pages: 2,
-        })
-        .mockResolvedValueOnce({
-          items: [{ ...usageLog, id: 10 }, { ...usageLog, id: 9 }],
-          total: 3,
-          page: 1,
-          page_size: 2,
-          pages: 2,
-        })
-        .mockResolvedValueOnce({
-          items: [{ ...usageLog, id: 8 }],
-          total: 3,
-          page: 2,
-          page_size: 2,
-          pages: 2,
-        })
-
-      await (wrapper.vm as any).exportToCSV()
-      expect(query).toHaveBeenCalledTimes(4)
-      expect(query.mock.calls[0][0]).toMatchObject({ page: 1, cursor_mode: true })
-      expect(query.mock.calls[1][0]).toMatchObject({ cursor_mode: true, cursor: 'cur-9', page: undefined })
-      expect(query.mock.calls[2][0]).toMatchObject({ page: 1, page_size: 100 })
-      expect(query.mock.calls[2][0]).not.toHaveProperty('cursor_mode')
-      expect(query.mock.calls[3][0]).toMatchObject({ page: 2, page_size: 2 })
-      expect(query.mock.calls[3][0]).not.toHaveProperty('cursor_mode')
-      expect(showSuccess).toHaveBeenCalledWith('Export success')
-      expect(showError).not.toHaveBeenCalled()
-      expect(csvContent.trim().split('\n')).toHaveLength(4)
-    } finally {
-      window.URL.createObjectURL = originalCreateObjectURL
-      window.URL.revokeObjectURL = originalRevokeObjectURL
-      vi.unstubAllGlobals()
-      clickSpy.mockRestore()
-      wrapper.unmount()
-    }
+    expect(wrapper.get('[data-testid="usage-export-tasks-trigger"]').text()).toContain('1')
+    wrapper.unmount()
   })
 
   describe('when the backend turns an aggregate away (429 USAGE_STATS_BUSY)', () => {
@@ -1243,9 +1046,10 @@ describe('user UsageView refresh window', () => {
       { value: 'sync', label: 'Sync', icon: 'i-lucide-arrow-left-right' },
       { value: 'cyber', label: 'Cyber', icon: 'i-lucide-shield-ban', iconClass: 'text-error' },
       { value: 'claude_refusal', label: 'Claude policy refusal', icon: 'i-lucide-shield-alert', iconClass: 'text-amber-500' },
+      { value: 'upstream_zero_output', label: 'Upstream zero output', icon: 'i-lucide-alert-triangle', iconClass: 'text-orange-500' },
     ])
 
-    for (const requestType of ['claude_refusal', 'cyber'] as const) {
+    for (const requestType of ['claude_refusal', 'upstream_zero_output', 'cyber'] as const) {
       query.mockClear()
       getStats.mockClear()
       getDashboardModels.mockClear()

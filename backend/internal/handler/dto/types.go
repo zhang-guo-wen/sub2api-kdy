@@ -7,6 +7,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/service/invoice"
 )
 
 type User struct {
@@ -257,6 +258,9 @@ type GroupRecentRateChange struct {
 // 注意：普通用户接口不得返回 model_routing/account_count/account_groups 等内部信息。
 type AdminGroup struct {
 	Group
+	// SubsiteOnly 仅限分站对接使用（主站用户/匿名/主站 API Key 均视为已停用下架）。
+	// 仅超级管理员 DTO 暴露，严禁下放到 dto.Group 或任何终端用户响应。
+	SubsiteOnly bool `json:"subsite_only"`
 	// 内部故障转移与账号过滤调度策略（仅管理端可见，不下发到普通用户分组目录）。
 	FallbackGroupID                 *int64                          `json:"fallback_group_id"`
 	FallbackGroupIDOnInvalidRequest *int64                          `json:"fallback_group_id_on_invalid_request"`
@@ -649,7 +653,7 @@ type RedeemCode struct {
 	NewConcurrency         *int     `json:"new_concurrency,omitempty"`
 
 	// Invoice enrichment (main-site only; omitted for subsites or when invoicing is disabled).
-	Invoice          *service.OrderInvoiceSummary `json:"invoice,omitempty"`
+	Invoice          *invoice.OrderInvoiceSummary `json:"invoice,omitempty"`
 	InvoiceEligible  bool                         `json:"invoice_eligible,omitempty"`
 	InvoiceAmountCNY *float64                     `json:"invoice_amount_cny,omitempty"`
 }
@@ -906,6 +910,12 @@ type AdminUsageLog struct {
 	AccountRateMultiplier *float64 `json:"account_rate_multiplier"`
 	// AccountStatsCost 自定义定价规则计算的账号统计费用（nil 表示使用默认公式）
 	AccountStatsCost *float64 `json:"account_stats_cost,omitempty"`
+
+	// Diagnostic metadata (migration 457)
+	DiagFlags          int16   `json:"diag_flags,omitempty"`
+	UpstreamStatusCode *int16  `json:"upstream_status_code,omitempty"`
+	FailoverAttempts   *int16  `json:"failover_attempts,omitempty"`
+	StopReason         *string `json:"stop_reason,omitempty"`
 
 	// IPAddress 用户请求 IP
 	IPAddress *string `json:"ip_address,omitempty"`

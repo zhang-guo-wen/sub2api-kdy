@@ -14,6 +14,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/service/announcement"
+	"github.com/Wei-Shaw/sub2api/internal/service/ticket"
 	"github.com/gin-gonic/gin"
 )
 
@@ -103,6 +105,7 @@ type subsiteWalletDTO struct {
 type subsiteOverviewStatsDTO struct {
 	TotalUsers    int64   `json:"total_users"`
 	ActiveUsers   int64   `json:"active_users"`
+	TodayNewUsers int64   `json:"today_new_users"`
 	TodayRequests int64   `json:"today_requests"`
 	TodayTokens   int64   `json:"today_tokens"`
 	TodayBilled   float64 `json:"today_billed"`
@@ -192,20 +195,35 @@ type subsiteDomainHTTPSCheckDTO struct {
 }
 
 type subsiteGroupConfigDTO struct {
-	GroupID             int64      `json:"group_id"`
-	GroupName           string     `json:"group_name"`
-	GroupDescription    string     `json:"group_description"`
-	Platform            string     `json:"platform"`
-	FloorRateMultiplier float64    `json:"floor_rate_multiplier"`
-	MaxRateMultiplier   float64    `json:"max_rate_multiplier"`
-	RateMultiplier      float64    `json:"rate_multiplier"`
-	Enabled             bool       `json:"enabled"`
-	Configured          bool       `json:"configured"`
-	DisplayName         string     `json:"display_name"`
-	Description         string     `json:"description"`
-	HideDescription     bool       `json:"hide_description"`
-	SortOrder           int        `json:"sort_order"`
-	UpdatedAt           *time.Time `json:"updated_at,omitempty"`
+	GroupID                        int64      `json:"group_id"`
+	GroupName                      string     `json:"group_name"`
+	GroupDescription               string     `json:"group_description"`
+	Platform                       string     `json:"platform"`
+	FloorRateMultiplier            float64    `json:"floor_rate_multiplier"`
+	BaseFloorRateMultiplier        float64    `json:"base_floor_rate_multiplier"`
+	OwnerDiscountRateMultiplier    *float64   `json:"owner_discount_rate_multiplier,omitempty"`
+	MaxRateMultiplier              float64    `json:"max_rate_multiplier"`
+	RateMultiplier                 float64    `json:"rate_multiplier"`
+	Enabled                        bool       `json:"enabled"`
+	Configured                     bool       `json:"configured"`
+	DisplayName                    string     `json:"display_name"`
+	Description                    string     `json:"description"`
+	HideDescription                bool       `json:"hide_description"`
+	SortOrder                      int        `json:"sort_order"`
+	GroupAllowImageGeneration      bool       `json:"group_allow_image_generation"`
+	GroupAllowBatchImageGeneration bool       `json:"group_allow_batch_image_generation"`
+	GroupImageRateIndependent      bool       `json:"group_image_rate_independent"`
+	GroupImageRateMultiplier       float64    `json:"group_image_rate_multiplier"`
+	ImageFloorRateMultiplier       float64    `json:"image_floor_rate_multiplier"`
+	GroupImagePrice1K              *float64   `json:"group_image_price_1k,omitempty"`
+	GroupImagePrice2K              *float64   `json:"group_image_price_2k,omitempty"`
+	GroupImagePrice4K              *float64   `json:"group_image_price_4k,omitempty"`
+	AllowImageGeneration           *bool      `json:"allow_image_generation"`
+	EffectiveAllowImageGeneration  bool       `json:"effective_allow_image_generation"`
+	ImageRateMultiplier            *float64   `json:"image_rate_multiplier"`
+	EffectiveImageRateMultiplier   float64    `json:"effective_image_rate_multiplier"`
+	DisabledModels                 []string   `json:"disabled_models"`
+	UpdatedAt                      *time.Time `json:"updated_at,omitempty"`
 }
 
 type subsiteAnnouncementDTO struct {
@@ -221,25 +239,35 @@ type subsiteAnnouncementDTO struct {
 	UpdatedAt  time.Time  `json:"updated_at"`
 }
 
+type subsiteUserFundingBreakdownDTO struct {
+	OwnerTransferIn  float64 `json:"owner_transfer_in"`
+	OwnerRedeemIn    float64 `json:"owner_redeem_in"`
+	OwnerClawbackOut float64 `json:"owner_clawback_out"`
+	OwnerNetFunded   float64 `json:"owner_net_funded"`
+	UserRecharged    float64 `json:"user_recharged"`
+	TotalFunded      float64 `json:"total_funded"`
+}
+
 type subsiteUserDTO struct {
-	ID                    int64             `json:"id"`
-	Email                 string            `json:"email"`
-	Username              string            `json:"username"`
-	Status                string            `json:"status"`
-	BalanceDisabled       bool              `json:"balance_disabled"`
-	Balance               float64           `json:"balance"`
-	BonusBalance          float64           `json:"bonus_balance"`
-	OwnerNetFunded        float64           `json:"owner_net_funded"`
-	MaxRefundableClawback float64           `json:"max_refundable_clawback"`
-	MaxBalanceClawback    float64           `json:"max_balance_clawback"`
-	TotalSpent            float64           `json:"total_spent"`
-	TotalRecharged        float64           `json:"total_recharged"`
-	TotalRequests         int64             `json:"total_requests"`
-	AllowedGroups         []int64           `json:"allowed_groups"`
-	GroupRates            map[int64]float64 `json:"group_rates,omitempty"`
-	APIKeysCount          int64             `json:"api_keys_count"`
-	LastActiveAt          *time.Time        `json:"last_active_at,omitempty"`
-	CreatedAt             time.Time         `json:"created_at"`
+	ID                    int64                          `json:"id"`
+	Email                 string                         `json:"email"`
+	Username              string                         `json:"username"`
+	Status                string                         `json:"status"`
+	BalanceDisabled       bool                           `json:"balance_disabled"`
+	Balance               float64                        `json:"balance"`
+	BonusBalance          float64                        `json:"bonus_balance"`
+	OwnerNetFunded        float64                        `json:"owner_net_funded"`
+	MaxRefundableClawback float64                        `json:"max_refundable_clawback"`
+	MaxBalanceClawback    float64                        `json:"max_balance_clawback"`
+	TotalSpent            float64                        `json:"total_spent"`
+	TotalRecharged        float64                        `json:"total_recharged"`
+	FundingBreakdown      subsiteUserFundingBreakdownDTO `json:"funding_breakdown"`
+	TotalRequests         int64                          `json:"total_requests"`
+	AllowedGroups         []int64                        `json:"allowed_groups"`
+	GroupRates            map[int64]float64              `json:"group_rates,omitempty"`
+	APIKeysCount          int64                          `json:"api_keys_count"`
+	LastActiveAt          *time.Time                     `json:"last_active_at,omitempty"`
+	CreatedAt             time.Time                      `json:"created_at"`
 }
 
 type subsiteUserAPIKeyDTO struct {
@@ -323,6 +351,21 @@ type subsiteRedeemCodeDTO struct {
 	CreatedAt    time.Time  `json:"created_at"`
 }
 
+type subsiteRedeemCodeLookupDTO struct {
+	ID             int64      `json:"id"`
+	Code           string     `json:"code"`
+	Type           string     `json:"type"`
+	Value          float64    `json:"value"`
+	Status         string     `json:"status"`
+	UsedBy         *int64     `json:"used_by,omitempty"`
+	UsedByUsername *string    `json:"used_by_username,omitempty"`
+	UsedByEmail    *string    `json:"used_by_email,omitempty"`
+	UsedAt         *time.Time `json:"used_at,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	Notes          string     `json:"notes,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+}
+
 type subsiteTicketSummaryDTO struct {
 	ID          int64      `json:"id"`
 	UserID      int64      `json:"user_id"`
@@ -337,14 +380,14 @@ type subsiteTicketSummaryDTO struct {
 }
 
 type subsiteTicketMessageDTO struct {
-	ID          int64                      `json:"id"`
-	SenderID    int64                      `json:"sender_id"`
-	SenderRole  string                     `json:"sender_role"`
-	SenderName  string                     `json:"sender_name,omitempty"`
-	Content     string                     `json:"content"`
-	ImageOnly   bool                       `json:"image_only,omitempty"`
-	Attachments []service.TicketAttachment `json:"attachments,omitempty"`
-	CreatedAt   time.Time                  `json:"created_at"`
+	ID          int64                     `json:"id"`
+	SenderID    int64                     `json:"sender_id"`
+	SenderRole  string                    `json:"sender_role"`
+	SenderName  string                    `json:"sender_name,omitempty"`
+	Content     string                    `json:"content"`
+	ImageOnly   bool                      `json:"image_only,omitempty"`
+	Attachments []ticket.TicketAttachment `json:"attachments,omitempty"`
+	CreatedAt   time.Time                 `json:"created_at"`
 }
 
 type subsiteTicketDetailDTO struct {
@@ -429,25 +472,44 @@ func toSubsiteProfileDTO(s *service.Subsite) subsiteProfileDTO {
 }
 
 func toSubsiteGroupConfigDTO(v service.SubsiteOwnerGroupView) subsiteGroupConfigDTO {
+	disabledModels := v.DisabledModels
+	if disabledModels == nil {
+		disabledModels = []string{}
+	}
 	return subsiteGroupConfigDTO{
-		GroupID:             v.GroupID,
-		GroupName:           v.GroupName,
-		GroupDescription:    v.GroupDescription,
-		Platform:            v.Platform,
-		FloorRateMultiplier: v.FloorRateMultiplier,
-		MaxRateMultiplier:   v.MaxRateMultiplier,
-		RateMultiplier:      v.RateMultiplier,
-		Enabled:             v.Enabled,
-		Configured:          v.Configured,
-		DisplayName:         v.DisplayName,
-		Description:         v.Description,
-		HideDescription:     v.HideDescription,
-		SortOrder:           v.SortOrder,
-		UpdatedAt:           v.UpdatedAt,
+		GroupID:                        v.GroupID,
+		GroupName:                      v.GroupName,
+		GroupDescription:               v.GroupDescription,
+		Platform:                       v.Platform,
+		FloorRateMultiplier:            v.FloorRateMultiplier,
+		BaseFloorRateMultiplier:        v.BaseFloorRateMultiplier,
+		OwnerDiscountRateMultiplier:    v.OwnerDiscountRateMultiplier,
+		MaxRateMultiplier:              v.MaxRateMultiplier,
+		RateMultiplier:                 v.RateMultiplier,
+		Enabled:                        v.Enabled,
+		Configured:                     v.Configured,
+		DisplayName:                    v.DisplayName,
+		Description:                    v.Description,
+		HideDescription:                v.HideDescription,
+		SortOrder:                      v.SortOrder,
+		GroupAllowImageGeneration:      v.GroupAllowImageGeneration,
+		GroupAllowBatchImageGeneration: v.GroupAllowBatchImageGeneration,
+		GroupImageRateIndependent:      v.GroupImageRateIndependent,
+		GroupImageRateMultiplier:       v.GroupImageRateMultiplier,
+		ImageFloorRateMultiplier:       v.ImageFloorRateMultiplier,
+		GroupImagePrice1K:              v.GroupImagePrice1K,
+		GroupImagePrice2K:              v.GroupImagePrice2K,
+		GroupImagePrice4K:              v.GroupImagePrice4K,
+		AllowImageGeneration:           v.AllowImageGeneration,
+		EffectiveAllowImageGeneration:  v.EffectiveAllowImageGeneration,
+		ImageRateMultiplier:            v.ImageRateMultiplier,
+		EffectiveImageRateMultiplier:   v.EffectiveImageRateMultiplier,
+		DisabledModels:                 disabledModels,
+		UpdatedAt:                      v.UpdatedAt,
 	}
 }
 
-func toSubsiteAnnouncementDTO(a service.Announcement) subsiteAnnouncementDTO {
+func toSubsiteAnnouncementDTO(a announcement.Announcement) subsiteAnnouncementDTO {
 	return subsiteAnnouncementDTO{
 		ID:         a.ID,
 		SubsiteID:  a.SubsiteID,
@@ -484,12 +546,20 @@ func toSubsiteUserDTO(u service.SubsiteUserSummary) subsiteUserDTO {
 		MaxBalanceClawback:    u.MaxBalanceClawback,
 		TotalSpent:            u.TotalSpent,
 		TotalRecharged:        u.TotalRecharged,
-		TotalRequests:         u.TotalRequests,
-		AllowedGroups:         allowed,
-		GroupRates:            u.GroupRates,
-		APIKeysCount:          u.APIKeysCount,
-		LastActiveAt:          u.LastActiveAt,
-		CreatedAt:             u.CreatedAt,
+		FundingBreakdown: subsiteUserFundingBreakdownDTO{
+			OwnerTransferIn:  u.FundingBreakdown.OwnerTransferIn,
+			OwnerRedeemIn:    u.FundingBreakdown.OwnerRedeemIn,
+			OwnerClawbackOut: u.FundingBreakdown.OwnerClawbackOut,
+			OwnerNetFunded:   u.FundingBreakdown.OwnerNetFunded,
+			UserRecharged:    u.FundingBreakdown.UserRecharged,
+			TotalFunded:      u.FundingBreakdown.TotalFunded,
+		},
+		TotalRequests: u.TotalRequests,
+		AllowedGroups: allowed,
+		GroupRates:    u.GroupRates,
+		APIKeysCount:  u.APIKeysCount,
+		LastActiveAt:  u.LastActiveAt,
+		CreatedAt:     u.CreatedAt,
 	}
 }
 
@@ -523,6 +593,40 @@ func toSubsiteRedeemCodeDTO(r service.SubsiteRedeemCodeSummary) subsiteRedeemCod
 	}
 }
 
+func toSubsiteRedeemCodeLookupDTO(r service.SubsiteRedeemCodeSummary) subsiteRedeemCodeLookupDTO {
+	code := strings.TrimSpace(r.CodePrefix)
+	if code == "" {
+		code = "****"
+	} else if !strings.Contains(code, "*") {
+		code += "****"
+	}
+	status := r.Status
+	if status == service.StatusUnused && r.ExpiresAt != nil && !r.ExpiresAt.After(time.Now().UTC()) {
+		status = service.StatusExpired
+	}
+	dto := subsiteRedeemCodeLookupDTO{
+		ID:        r.ID,
+		Code:      code,
+		Type:      r.Type,
+		Value:     r.Value,
+		Status:    status,
+		ExpiresAt: r.ExpiresAt,
+		Notes:     r.Notes,
+		CreatedAt: r.CreatedAt,
+	}
+	if r.UsedBy != nil {
+		dto.UsedBy = r.UsedBy
+		if username := strings.TrimSpace(r.UsedByUsername); username != "" {
+			dto.UsedByUsername = &username
+		}
+		if email := strings.TrimSpace(r.UsedByEmail); email != "" {
+			dto.UsedByEmail = &email
+		}
+		dto.UsedAt = r.UsedAt
+	}
+	return dto
+}
+
 func mapSubsiteTicketStatusToDTO(dbStatus string) string {
 	if dbStatus == "waiting_user" {
 		return "pending"
@@ -530,7 +634,7 @@ func mapSubsiteTicketStatusToDTO(dbStatus string) string {
 	return dbStatus
 }
 
-func toSubsiteTicketSummaryDTO(t service.Ticket) subsiteTicketSummaryDTO {
+func toSubsiteTicketSummaryDTO(t ticket.Ticket) subsiteTicketSummaryDTO {
 	var lastReply *time.Time
 	if !t.LastMessageAt.IsZero() {
 		v := t.LastMessageAt
@@ -618,6 +722,7 @@ func (h *SubsiteAdminHandler) GetOverview(c *gin.Context) {
 		Stats: subsiteOverviewStatsDTO{
 			TotalUsers:    res.Summary.TotalUsers,
 			ActiveUsers:   res.Summary.ActiveUsers,
+			TodayNewUsers: res.Summary.TodayNewUsers,
 			TodayRequests: res.Summary.TodayRequests,
 			TodayTokens:   res.Summary.TodayTokens,
 			TodayBilled:   res.Summary.TodayBilled,
@@ -900,6 +1005,8 @@ func (h *SubsiteAdminHandler) ListGroups(c *gin.Context) {
 	if ruleErr != nil {
 		autoSyncRule = service.NormalizeSubsiteGroupAutoSyncRule(subsite.GroupAutoSyncRule)
 	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("Vary", "Authorization, Cookie")
 	response.Success(c, gin.H{
 		"items":            items,
 		"max_markup_ratio": subsite.MaxMarkupRatio,
@@ -965,8 +1072,30 @@ func (h *SubsiteAdminHandler) ListAssignableGroups(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("Vary", "Authorization, Cookie")
 	response.Success(c, gin.H{
 		"items": views,
+	})
+}
+
+// ListGroupModels GET /api/v1/subsite-admin/groups/:group_id/models
+func (h *SubsiteAdminHandler) ListGroupModels(c *gin.Context) {
+	subsite, _, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	groupID, valid := parsePositiveInt64Param(c, "group_id")
+	if !valid {
+		return
+	}
+	models, err := h.consoleSvc.GetOwnerGroupAvailableModelsWithChannel(c.Request.Context(), subsite, groupID, h.channelSvc)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{
+		"models": models,
 	})
 }
 
@@ -981,12 +1110,15 @@ func (h *SubsiteAdminHandler) UpdateGroup(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Enabled         *bool    `json:"enabled"`
-		DisplayName     *string  `json:"display_name"`
-		Description     *string  `json:"description"`
-		HideDescription *bool    `json:"hide_description"`
-		RateMultiplier  *float64 `json:"rate_multiplier"`
-		SortOrder       *int     `json:"sort_order"`
+		Enabled              *bool                   `json:"enabled"`
+		DisplayName          *string                 `json:"display_name"`
+		Description          *string                 `json:"description"`
+		HideDescription      *bool                   `json:"hide_description"`
+		RateMultiplier       *float64                `json:"rate_multiplier"`
+		AllowImageGeneration optionalNullableBool    `json:"allow_image_generation"`
+		ImageRateMultiplier  optionalNullableFloat64 `json:"image_rate_multiplier"`
+		DisabledModels       optionalStringSlice     `json:"disabled_models"`
+		SortOrder            *int                    `json:"sort_order"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
@@ -994,9 +1126,10 @@ func (h *SubsiteAdminHandler) UpdateGroup(c *gin.Context) {
 	}
 	// Display-only inline update (display_name, description, and/or hide_description):
 	// atomically update only the provided metadata columns without touching stored
-	// enabled/rate_multiplier/sort_order (prevents stale overwrites).
+	// enabled/rate_multiplier/allow_image_generation/image_rate_multiplier/disabled_models/sort_order (prevents stale overwrites).
 	isDisplayOnly := (req.DisplayName != nil || req.Description != nil || req.HideDescription != nil) &&
-		req.RateMultiplier == nil && req.Enabled == nil && req.SortOrder == nil
+		req.RateMultiplier == nil && req.Enabled == nil && req.SortOrder == nil &&
+		!req.AllowImageGeneration.Set && !req.ImageRateMultiplier.Set && !req.DisabledModels.Set
 	if isDisplayOnly {
 		updated, err := h.consoleSvc.UpdateOwnerGroupDisplay(c.Request.Context(), subsite, groupID, service.SubsiteOwnerGroupDisplayInput{
 			DisplayName:     req.DisplayName,
@@ -1037,23 +1170,33 @@ func (h *SubsiteAdminHandler) UpdateGroup(c *gin.Context) {
 		sortOrder = *req.SortOrder
 	}
 	updated, err := h.consoleSvc.UpdateOwnerGroup(c.Request.Context(), subsite, groupID, service.SubsiteOwnerGroupUpdateInput{
-		Enabled:          enabled,
-		DisplayName:      displayName,
-		DescriptionPatch: req.Description,
-		HideDescription:  req.HideDescription,
-		RateMultiplier:   *req.RateMultiplier,
-		SortOrder:        sortOrder,
+		Enabled:                 enabled,
+		DisplayName:             displayName,
+		DescriptionPatch:        req.Description,
+		HideDescription:         req.HideDescription,
+		RateMultiplier:          *req.RateMultiplier,
+		AllowImageGenerationSet: req.AllowImageGeneration.Set,
+		AllowImageGeneration:    req.AllowImageGeneration.Value,
+		ImageRateMultiplierSet:  req.ImageRateMultiplier.Set,
+		ImageRateMultiplier:     req.ImageRateMultiplier.Value,
+		DisabledModelsSet:       req.DisabledModels.Set,
+		DisabledModels:          req.DisabledModels.Value,
+		SortOrder:               sortOrder,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.group.update", "group", strconv.FormatInt(groupID, 10), map[string]any{
-		"enabled":             updated.Enabled,
-		"rate_multiplier":     updated.RateMultiplier,
-		"display_name":        updated.DisplayName,
-		"description_updated": req.Description != nil,
-		"hide_description":    updated.HideDescription,
+		"enabled":                          updated.Enabled,
+		"rate_multiplier":                  updated.RateMultiplier,
+		"display_name":                     updated.DisplayName,
+		"description_updated":              req.Description != nil,
+		"hide_description":                 updated.HideDescription,
+		"allow_image_generation":           updated.AllowImageGeneration,
+		"effective_allow_image_generation": updated.EffectiveAllowImageGeneration,
+		"image_rate_multiplier":            updated.ImageRateMultiplier,
+		"disabled_models_count":            len(updated.DisabledModels),
 	}, ip.GetClientIP(c))
 	response.Success(c, toSubsiteGroupConfigDTO(*updated))
 }
@@ -1066,13 +1209,16 @@ func (h *SubsiteAdminHandler) BatchUpdateGroups(c *gin.Context) {
 	}
 	var req struct {
 		Items []struct {
-			GroupID         int64   `json:"group_id" binding:"required"`
-			Enabled         bool    `json:"enabled"`
-			DisplayName     string  `json:"display_name"`
-			Description     *string `json:"description"`
-			HideDescription *bool   `json:"hide_description"`
-			RateMultiplier  float64 `json:"rate_multiplier" binding:"required"`
-			SortOrder       int     `json:"sort_order"`
+			GroupID              int64                   `json:"group_id" binding:"required"`
+			Enabled              bool                    `json:"enabled"`
+			DisplayName          string                  `json:"display_name"`
+			Description          *string                 `json:"description"`
+			HideDescription      *bool                   `json:"hide_description"`
+			RateMultiplier       float64                 `json:"rate_multiplier" binding:"required"`
+			AllowImageGeneration optionalNullableBool    `json:"allow_image_generation"`
+			ImageRateMultiplier  optionalNullableFloat64 `json:"image_rate_multiplier"`
+			DisabledModels       optionalStringSlice     `json:"disabled_models"`
+			SortOrder            int                     `json:"sort_order"`
 		} `json:"items" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -1083,39 +1229,81 @@ func (h *SubsiteAdminHandler) BatchUpdateGroups(c *gin.Context) {
 	groupIDs := make([]int64, 0, len(req.Items))
 	for _, it := range req.Items {
 		inputs = append(inputs, service.SubsiteOwnerGroupBatchUpdateItem{
-			GroupID:          it.GroupID,
-			Enabled:          it.Enabled,
-			DisplayName:      it.DisplayName,
-			DescriptionPatch: it.Description,
-			HideDescription:  it.HideDescription,
-			RateMultiplier:   it.RateMultiplier,
-			SortOrder:        it.SortOrder,
+			GroupID:                 it.GroupID,
+			Enabled:                 it.Enabled,
+			DisplayName:             it.DisplayName,
+			DescriptionPatch:        it.Description,
+			HideDescription:         it.HideDescription,
+			RateMultiplier:          it.RateMultiplier,
+			AllowImageGenerationSet: it.AllowImageGeneration.Set,
+			AllowImageGeneration:    it.AllowImageGeneration.Value,
+			ImageRateMultiplierSet:  it.ImageRateMultiplier.Set,
+			ImageRateMultiplier:     it.ImageRateMultiplier.Value,
+			DisabledModelsSet:       it.DisabledModels.Set,
+			DisabledModels:          it.DisabledModels.Value,
+			SortOrder:               it.SortOrder,
 		})
 		groupIDs = append(groupIDs, it.GroupID)
 	}
-	if err := h.consoleSvc.BatchUpdateOwnerGroups(c.Request.Context(), subsite, inputs); err != nil {
-		response.ErrorFrom(c, err)
-		return
-	}
-	// Record batch audit right after persistence commits, before any response refresh read
-	// so a transient read failure on ListOwnerGroups never drops the audit trail.
-	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.group.batch_update", "group", "batch", map[string]any{
-		"updated_count": len(inputs),
-		"group_ids":     groupIDs,
-	}, ip.GetClientIP(c))
-	views, err := h.consoleSvc.ListOwnerGroups(c.Request.Context(), subsite)
+	views, err := h.consoleSvc.BatchUpdateOwnerGroupsWithViews(c.Request.Context(), subsite, inputs)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
+	// Record batch audit right after persistence commits.
+	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.group.batch_update", "group", "batch", map[string]any{
+		"updated_count": len(inputs),
+		"group_ids":     groupIDs,
+	}, ip.GetClientIP(c))
 	items := make([]subsiteGroupConfigDTO, 0, len(views))
 	for _, v := range views {
 		items = append(items, toSubsiteGroupConfigDTO(v))
 	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("Vary", "Authorization, Cookie")
 	response.Success(c, gin.H{
 		"items":            items,
 		"updated_count":    len(inputs),
 		"max_markup_ratio": subsite.MaxMarkupRatio,
+	})
+}
+
+// UpdateGroupSortOrders PUT /api/v1/subsite-admin/groups/sort-order
+func (h *SubsiteAdminHandler) UpdateGroupSortOrders(c *gin.Context) {
+	subsite, actorID, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Updates []struct {
+			GroupID   int64 `json:"group_id" binding:"required"`
+			SortOrder int   `json:"sort_order"`
+		} `json:"updates" binding:"required,min=1"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
+		return
+	}
+	updates := make([]service.SubsiteGroupSortOrderUpdate, 0, len(req.Updates))
+	groupIDs := make([]int64, 0, len(req.Updates))
+	for _, u := range req.Updates {
+		updates = append(updates, service.SubsiteGroupSortOrderUpdate{
+			GroupID:   u.GroupID,
+			SortOrder: u.SortOrder,
+		})
+		groupIDs = append(groupIDs, u.GroupID)
+	}
+	updatedCount, err := h.consoleSvc.UpdateOwnerGroupSortOrders(c.Request.Context(), subsite, updates)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.group.sort_order.update", "group", "sort_order", map[string]any{
+		"updated_count": updatedCount,
+		"group_ids":     groupIDs,
+	}, ip.GetClientIP(c))
+	response.Success(c, gin.H{
+		"updated_count": updatedCount,
 	})
 }
 
@@ -1168,7 +1356,7 @@ func (h *SubsiteAdminHandler) CreateAnnouncement(c *gin.Context) {
 		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
 		return
 	}
-	created, err := h.consoleSvc.CreateOwnerAnnouncement(c.Request.Context(), subsite, actorID, &service.CreateAnnouncementInput{
+	created, err := h.consoleSvc.CreateOwnerAnnouncement(c.Request.Context(), subsite, actorID, &announcement.CreateAnnouncementInput{
 		Title:      req.Title,
 		Content:    req.Content,
 		Status:     req.Status,
@@ -1229,7 +1417,7 @@ func (h *SubsiteAdminHandler) UpdateAnnouncement(c *gin.Context) {
 		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
 		return
 	}
-	input := &service.UpdateAnnouncementInput{
+	input := &announcement.UpdateAnnouncementInput{
 		Title:      req.Title,
 		Content:    req.Content,
 		Status:     req.Status,
@@ -2005,6 +2193,48 @@ func (h *SubsiteAdminHandler) ListRedeemCodes(c *gin.Context) {
 	response.Paginated(c, out, total, page, pageSize)
 }
 
+// LookupRedeemCode POST /api/v1/subsite-admin/redeem-codes/lookup
+// Read-only exact lookup by plaintext redeem code (sent in JSON body to keep
+// credentials out of URL access logs and browser history). Enforces strict
+// subsite_id isolation and returns an identical neutral not-found payload for
+// missing, main-site, and cross-subsite codes (zero existence oracle).
+func (h *SubsiteAdminHandler) LookupRedeemCode(c *gin.Context) {
+	middleware2.SkipAudit(c)
+	c.Header("Cache-Control", "no-store")
+	subsite, _, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
+		return
+	}
+	normalized := service.NormalizeRedeemCode(req.Code)
+	if normalized == "" || len(normalized) > 128 {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid redeem code", "INVALID_REDEEM_CODE", nil)
+		return
+	}
+	item, err := h.consoleSvc.LookupOwnerRedeemCode(c.Request.Context(), subsite, normalized)
+	if err != nil {
+		if errors.Is(err, service.ErrRedeemCodeNotFound) {
+			response.Success(c, gin.H{
+				"found":       false,
+				"redeem_code": nil,
+			})
+			return
+		}
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{
+		"found":       true,
+		"redeem_code": toSubsiteRedeemCodeLookupDTO(*item),
+	})
+}
+
 // CreateRedeemCodes POST /api/v1/subsite-admin/redeem-codes
 func (h *SubsiteAdminHandler) CreateRedeemCodes(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
@@ -2264,7 +2494,7 @@ func (h *SubsiteAdminHandler) ListTickets(c *gin.Context) {
 	if statusFilter == "pending" {
 		statusFilter = "waiting_user"
 	}
-	tickets, total, err := h.consoleSvc.SubsiteService().Repository().ListSubsiteTickets(c.Request.Context(), subsite.ID, service.TicketFilter{
+	tickets, total, err := h.consoleSvc.SubsiteService().Repository().ListSubsiteTickets(c.Request.Context(), subsite.ID, ticket.TicketFilter{
 		PaginationParams: pagination.PaginationParams{Page: page, PageSize: pageSize},
 		Status:           statusFilter,
 		Search:           strings.TrimSpace(c.Query("search")),
@@ -2315,11 +2545,11 @@ func (h *SubsiteAdminHandler) UploadTicketAttachment(c *gin.Context) {
 	if !ok {
 		return
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, service.TicketMaxAttachmentBytes+(1<<20))
-	if err := c.Request.ParseMultipartForm(service.TicketMaxAttachmentBytes + (256 << 10)); err != nil {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, ticket.TicketMaxAttachmentBytes+(1<<20))
+	if err := c.Request.ParseMultipartForm(ticket.TicketMaxAttachmentBytes + (256 << 10)); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			_ = response.ErrorFrom(c, service.ErrTicketAttachmentTooLarge)
+			_ = response.ErrorFrom(c, ticket.ErrTicketAttachmentTooLarge)
 			return
 		}
 		response.BadRequest(c, "invalid multipart image upload")
@@ -2334,21 +2564,21 @@ func (h *SubsiteAdminHandler) UploadTicketAttachment(c *gin.Context) {
 		return
 	}
 	defer func() { _ = file.Close() }()
-	data, err := io.ReadAll(io.LimitReader(file, service.TicketMaxAttachmentBytes+1))
+	data, err := io.ReadAll(io.LimitReader(file, ticket.TicketMaxAttachmentBytes+1))
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			_ = response.ErrorFrom(c, service.ErrTicketAttachmentTooLarge)
+			_ = response.ErrorFrom(c, ticket.ErrTicketAttachmentTooLarge)
 			return
 		}
 		response.BadRequest(c, "failed to read image file")
 		return
 	}
-	if len(data) > service.TicketMaxAttachmentBytes {
-		_ = response.ErrorFrom(c, service.ErrTicketAttachmentTooLarge)
+	if len(data) > ticket.TicketMaxAttachmentBytes {
+		_ = response.ErrorFrom(c, ticket.ErrTicketAttachmentTooLarge)
 		return
 	}
-	att, err := h.consoleSvc.UploadOwnerTicketAttachment(c.Request.Context(), subsite, service.UploadTicketAttachmentInput{
+	att, err := h.consoleSvc.UploadOwnerTicketAttachment(c.Request.Context(), subsite, ticket.UploadTicketAttachmentInput{
 		FileName: header.Filename,
 		Data:     data,
 	})
@@ -2392,8 +2622,8 @@ func (h *SubsiteAdminHandler) GetTicketAttachment(c *gin.Context) {
 	if response.ErrorFrom(c, err) {
 		return
 	}
-	if !service.IsAllowedTicketImageContentType(att.ContentType) {
-		_ = response.ErrorFrom(c, service.ErrTicketAttachmentNotFound)
+	if !ticket.IsAllowedTicketImageContentType(att.ContentType) {
+		_ = response.ErrorFrom(c, ticket.ErrTicketAttachmentNotFound)
 		return
 	}
 	c.Header("X-Content-Type-Options", "nosniff")
@@ -2712,6 +2942,46 @@ func (o *optionalNullableFloat64) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	o.Value = &v
+	return nil
+}
+
+type optionalNullableBool struct {
+	Set   bool
+	Value *bool
+}
+
+func (o *optionalNullableBool) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		o.Value = nil
+		return nil
+	}
+	var v bool
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	o.Value = &v
+	return nil
+}
+
+type optionalStringSlice struct {
+	Set   bool
+	Value []string
+}
+
+func (o *optionalStringSlice) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		o.Value = nil
+		return nil
+	}
+	var v []string
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	o.Value = v
 	return nil
 }
 

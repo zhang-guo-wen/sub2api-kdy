@@ -3,17 +3,14 @@ package repository
 import (
 	"context"
 	"encoding/json"
-	"regexp"
-	"testing"
-	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/accounttimer"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
+	"regexp"
+	"testing"
+	"time"
 )
 
 // #873: an explicit administrator "off" stamps the operator-owned marker in the
@@ -23,7 +20,7 @@ func TestManualSchedulingSwitchOwnsManualOffMarker(t *testing.T) {
 		t.Run(map[bool]string{false: "manual off stamps marker", true: "manual on clears marker"}[enabled], func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
-			client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+			client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 			t.Cleanup(func() { _ = client.Close() })
 			repo := newAccountRepositoryWithSQL(client, db, nil)
 			mock.ExpectBegin()
@@ -63,7 +60,7 @@ func TestAutomaticReenableRespectsManualOffMarker(t *testing.T) {
 		require.NoError(t, repo.SetSchedulable(ctx, 2, true))
 		require.NotEmpty(t, exec.execQueries)
 		q := normalizeSQLWhitespace(exec.execQueries[0])
-		require.Contains(t, q, "OR "+accounttimer.ManualOffSQL+" THEN FALSE ELSE $1 END", "scoped=%v", scoped)
+		require.Contains(t, q, "OR "+accounttimer.ManualOffSQL+" OR "+accounttimer.BalancePauseSQL+" THEN FALSE ELSE $1 END", "scoped=%v", scoped)
 		require.NotContains(t, q, "'{schedulable_manual_off}'", "automatic writers never stamp the marker")
 		require.NotContains(t, q, "- 'schedulable_manual_off'", "automatic writers never clear the marker")
 	}

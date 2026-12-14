@@ -27,8 +27,8 @@ const compatPromptCacheKeyPrefix = "compat_cc_"
 func shouldAutoInjectPromptCacheKeyForCompat(model string) bool {
 	trimmed := strings.TrimSpace(strings.ToLower(model))
 	canonical := canonicalizeOpenAIModelAliasSpelling(trimmed)
-	// GPT-6 Sol/Luna share the supported Responses cache identity contract.
-	if canonical == "gpt-6" || canonical == "gpt-6-astra" || openai.IsGPT6SolOrLunaModelSpelling(canonical) || openai.IsGPT61SolModelSpelling(canonical) || openai.IsGPT61TerraModelSpelling(canonical) {
+	// GPT-6 Sol/Luna, GPT-6.1 Sol/Terra, GPT-6.2, and GPT-6.3 share the supported Responses cache identity contract.
+	if openai.GPT63ModelID(canonical) != "" || openai.GPT62ModelID(canonical) != "" || canonical == "gpt-6" || canonical == "gpt-6-astra" || openai.IsGPT6SolOrLunaModelSpelling(canonical) || openai.IsGPT61SolModelSpelling(canonical) || openai.IsGPT61TerraModelSpelling(canonical) {
 		return true
 	}
 	// 仅对 Responses 兼容路径支持的 GPT-5 族开启自动注入，避免 normalizeCodexModel
@@ -92,61 +92,6 @@ func deriveCompatPromptCacheKey(req *apicompat.ChatCompletionsRequest, mappedMod
 				firstUserCaptured = true
 			}
 		}
-	}
-	scratch.outBuf = buf
-
-	return compatPromptCacheKeyPrefix + hashSensitiveBytesForLog(buf)
-}
-
-func deriveAnthropicCompatPromptCacheKey(req *apicompat.AnthropicRequest, mappedModel string) string {
-	if req == nil {
-		return ""
-	}
-	if anchorKey := deriveAnthropicCacheControlPromptCacheKey(req); anchorKey != "" {
-		return anchorKey
-	}
-
-	normalizedModel := normalizeCodexModel(strings.TrimSpace(mappedModel))
-	if normalizedModel == "" {
-		normalizedModel = normalizeCodexModel(strings.TrimSpace(req.Model))
-	}
-	if normalizedModel == "" {
-		normalizedModel = strings.TrimSpace(req.Model)
-	}
-
-	scratch := getCanonScratch()
-	defer putCanonScratch(scratch)
-
-	buf := scratch.outBuf[:0]
-	buf = append(buf, "model="...)
-	buf = append(buf, normalizedModel...)
-	if req.OutputConfig != nil && strings.TrimSpace(req.OutputConfig.Effort) != "" {
-		buf = append(buf, "|effort="...)
-		buf = append(buf, strings.TrimSpace(req.OutputConfig.Effort)...)
-	}
-	if len(req.ToolChoice) > 0 {
-		buf = append(buf, "|tool_choice="...)
-		buf = appendCompatSeedJSON(buf, jsonView(req.ToolChoice), scratch)
-	}
-	if len(req.Tools) > 0 {
-		if raw, err := json.Marshal(req.Tools); err == nil {
-			buf = append(buf, "|tools="...)
-			buf = appendCompatSeedJSON(buf, jsonView(raw), scratch)
-		}
-	}
-	if len(req.System) > 0 {
-		buf = append(buf, "|system="...)
-		buf = appendCompatSeedJSON(buf, jsonView(req.System), scratch)
-	}
-
-	firstUserCaptured := false
-	for _, msg := range req.Messages {
-		if strings.TrimSpace(msg.Role) != "user" || firstUserCaptured {
-			continue
-		}
-		buf = append(buf, "|first_user="...)
-		buf = appendCompatSeedJSON(buf, jsonView(msg.Content), scratch)
-		firstUserCaptured = true
 	}
 	scratch.outBuf = buf
 

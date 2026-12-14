@@ -13,7 +13,6 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/paymentproviderinstance"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/payment/provider"
@@ -126,7 +125,7 @@ type OrderListParams struct {
 
 type RefundPlan struct {
 	OrderID                  int64
-	Order                    *dbent.PaymentOrder
+	Order                    *PaymentOrder
 	RefundAmount             float64
 	PriorRefundedAmount      float64
 	RefundEventID            string
@@ -220,6 +219,11 @@ type PaymentService struct {
 	depositAddressResolver DepositAddressResolver
 	// invoiceChecker blocks refunds on payment orders locked by an active invoice request.
 	invoiceChecker InvoiceOrderChecker
+	// ledgerService centralizes authoritative balance mutations, live wallet sync,
+	// auth cache invalidation, and post-commit settlement steps. Guarded by
+	// ledgerMu so struct-literal PaymentService instances in tests lazily initialize safely.
+	ledgerMu      sync.RWMutex
+	ledgerService *LedgerService
 	// orderIDGen overrides random payment order ID generation in tests.
 	orderIDGen func() (int64, error)
 }
@@ -250,7 +254,52 @@ func (s *PaymentService) SetDepositAddressResolver(resolver DepositAddressResolv
 func NewPaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService) *PaymentService {
 	svc := &PaymentService{entClient: entClient, registry: registry, loadBalancer: newVisibleMethodLoadBalancer(loadBalancer, configService), redeemService: redeemService, subscriptionSvc: subscriptionSvc, configService: configService, userRepo: userRepo, groupRepo: groupRepo, affiliateService: affiliateService}
 	svc.resumeService = psNewPaymentResumeService(configService)
+	svc.ledgerService = svc.newDefaultLedgerService()
 	return svc
+}
+
+// SetLedgerService overrides the authoritative LedgerService used by payment
+// refund, rollback, and finalizer flows.
+func (s *PaymentService) SetLedgerService(ledger *LedgerService) {
+	if s == nil {
+		return
+	}
+	s.ledgerMu.Lock()
+	s.ledgerService = ledger
+	s.ledgerMu.Unlock()
+}
+
+// Ledger returns the authoritative LedgerService for this PaymentService,
+// lazily initializing a default instance backed by PaymentService's dynamic
+// collaborators when PaymentService was constructed as a struct literal.
+func (s *PaymentService) Ledger() *LedgerService {
+	return s.ledger()
+}
+
+func (s *PaymentService) ledger() *LedgerService {
+	if s == nil {
+		return &LedgerService{}
+	}
+	s.ledgerMu.RLock()
+	l := s.ledgerService
+	s.ledgerMu.RUnlock()
+	if l != nil {
+		return l
+	}
+	s.ledgerMu.Lock()
+	defer s.ledgerMu.Unlock()
+	if s.ledgerService == nil {
+		s.ledgerService = s.newDefaultLedgerService()
+	}
+	return s.ledgerService
+}
+
+func (s *PaymentService) newDefaultLedgerService() *LedgerService {
+	return NewLedgerServiceWithOptions(LedgerServiceOptions{
+		UserRepoResolver:     func() UserRepository { return s.userRepo },
+		BillingCacheResolver: s.provisionalRevokeBillingCache,
+		AuthCacheResolver:    s.provisionalRevokeAuthCacheInvalidator,
+	})
 }
 
 func (s *PaymentService) SetNotificationEmailService(notificationEmailService *NotificationEmailService) {
@@ -299,9 +348,10 @@ func (s *PaymentService) loadProviders(ctx context.Context) {
 	if s.configService != nil {
 		s.configService.ensureProviderConfigsMigrated(ctx)
 	}
-	instances, err := s.entClient.PaymentProviderInstance.Query().
-		Where(paymentproviderinstance.EnabledEQ(true)).
-		All(ctx)
+	instances, err := queryPaymentProviderInstanceRows(
+		ctx, s.entClient,
+		`SELECT `+paymentProviderInstanceColumns+` FROM payment_provider_instances WHERE enabled = TRUE`,
+	)
 	if err != nil {
 		slog.Error("[PaymentService] failed to query provider instances", "error", err)
 		return

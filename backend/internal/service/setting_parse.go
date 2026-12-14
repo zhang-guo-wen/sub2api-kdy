@@ -1,9 +1,7 @@
 package service
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -16,275 +14,9 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 )
-
-// InitializeDefaultSettings 初始化默认设置
-func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
-	// 检查是否已有设置
-	_, err := s.settingRepo.GetValue(ctx, SettingKeyRegistrationEnabled)
-	if err == nil {
-		// 已有设置，不需要初始化
-		return nil
-	}
-	if !errors.Is(err, ErrSettingNotFound) {
-		return fmt.Errorf("check existing settings: %w", err)
-	}
-
-	oidcUsePKCEDefault := true
-	oidcValidateIDTokenDefault := true
-	if s != nil && s.cfg != nil {
-		if s.cfg.OIDC.UsePKCEExplicit {
-			oidcUsePKCEDefault = s.cfg.OIDC.UsePKCE
-		}
-		if s.cfg.OIDC.ValidateIDTokenExplicit {
-			oidcValidateIDTokenDefault = s.cfg.OIDC.ValidateIDToken
-		}
-	}
-	loginAgreementDocumentsJSON, err := marshalLoginAgreementDocuments(defaultLoginAgreementDocuments())
-	if err != nil {
-		return err
-	}
-	forwardedClientIPHeaders := []string{}
-	if s != nil && s.cfg != nil {
-		forwardedClientIPHeaders = s.cfg.ForwardedClientIPSettings().Headers
-	}
-	forwardedClientIPHeadersJSON, err := json.Marshal(forwardedClientIPHeaders)
-	if err != nil {
-		return fmt.Errorf("marshal default forwarded client IP headers: %w", err)
-	}
-
-	// 初始化默认设置
-	defaults := map[string]string{
-		SettingKeyRegistrationEnabled:                       "true",
-		SettingKeyEmailVerifyEnabled:                        "false",
-		SettingKeyRegistrationEmailSuffixWhitelist:          "[]",
-		SettingKeyRegistrationEmailDomainQuotaEnabled:       "false",
-		SettingKeyRegistrationEmailAliasBlockEnabled:        "false",
-		SettingKeyPromoCodeEnabled:                          "true", // 默认启用优惠码功能
-		SettingKeyLoginAgreementEnabled:                     "false",
-		SettingKeyLoginAgreementMode:                        defaultLoginAgreementMode,
-		SettingKeyLoginAgreementUpdatedAt:                   defaultLoginAgreementDate,
-		SettingKeyLoginAgreementDocuments:                   loginAgreementDocumentsJSON,
-		SettingKeyAPIKeyACLTrustForwardedIP:                 "true",
-		SettingKeyForwardedClientIPHeaders:                  string(forwardedClientIPHeadersJSON),
-		settingKeyForwardedClientIPModeV2:                   "true",
-		SettingKeySiteName:                                  "Sub2API",
-		SettingKeySiteLogo:                                  "",
-		SettingKeyPurchaseSubscriptionEnabled:               "false",
-		SettingKeyPurchaseSubscriptionURL:                   "",
-		SettingKeyTableDefaultPageSize:                      "20",
-		SettingKeyTablePageSizeOptions:                      "[10,20,50,100]",
-		SettingKeyCustomMenuItems:                           "[]",
-		SettingKeyCustomEndpoints:                           "[]",
-		SettingKeyWeChatConnectEnabled:                      "false",
-		SettingKeyWeChatConnectAppID:                        "",
-		SettingKeyWeChatConnectAppSecret:                    "",
-		SettingKeyWeChatConnectOpenAppID:                    "",
-		SettingKeyWeChatConnectOpenAppSecret:                "",
-		SettingKeyWeChatConnectMPAppID:                      "",
-		SettingKeyWeChatConnectMPAppSecret:                  "",
-		SettingKeyWeChatConnectMobileAppID:                  "",
-		SettingKeyWeChatConnectMobileAppSecret:              "",
-		SettingKeyWeChatConnectOpenEnabled:                  "false",
-		SettingKeyWeChatConnectMPEnabled:                    "false",
-		SettingKeyWeChatConnectMobileEnabled:                "false",
-		SettingKeyWeChatConnectMode:                         "open",
-		SettingKeyWeChatConnectScopes:                       "snsapi_login",
-		SettingKeyWeChatConnectRedirectURL:                  "",
-		SettingKeyWeChatConnectFrontendRedirectURL:          defaultWeChatConnectFrontend,
-		SettingKeyGitHubOAuthEnabled:                        "false",
-		SettingKeyGitHubOAuthClientID:                       "",
-		SettingKeyGitHubOAuthClientSecret:                   "",
-		SettingKeyGitHubOAuthRedirectURL:                    "",
-		SettingKeyGitHubOAuthFrontendRedirectURL:            defaultGitHubOAuthFrontend,
-		SettingKeyGoogleOAuthEnabled:                        "false",
-		SettingKeyGoogleOAuthClientID:                       "",
-		SettingKeyGoogleOAuthClientSecret:                   "",
-		SettingKeyGoogleOAuthRedirectURL:                    "",
-		SettingKeyGoogleOAuthFrontendRedirectURL:            defaultGoogleOAuthFrontend,
-		SettingKeyOIDCConnectEnabled:                        "false",
-		SettingKeyOIDCConnectProviderName:                   "OIDC",
-		SettingKeyOIDCConnectClientID:                       "",
-		SettingKeyOIDCConnectClientSecret:                   "",
-		SettingKeyOIDCConnectIssuerURL:                      "",
-		SettingKeyOIDCConnectDiscoveryURL:                   "",
-		SettingKeyOIDCConnectAuthorizeURL:                   "",
-		SettingKeyOIDCConnectTokenURL:                       "",
-		SettingKeyOIDCConnectUserInfoURL:                    "",
-		SettingKeyOIDCConnectJWKSURL:                        "",
-		SettingKeyOIDCConnectScopes:                         "openid email profile",
-		SettingKeyOIDCConnectRedirectURL:                    "",
-		SettingKeyOIDCConnectFrontendRedirectURL:            "/auth/oidc/callback",
-		SettingKeyOIDCConnectTokenAuthMethod:                "client_secret_post",
-		SettingKeyOIDCConnectUsePKCE:                        strconv.FormatBool(oidcUsePKCEDefault),
-		SettingKeyOIDCConnectValidateIDToken:                strconv.FormatBool(oidcValidateIDTokenDefault),
-		SettingKeyOIDCConnectAllowedSigningAlgs:             "RS256,ES256,PS256",
-		SettingKeyOIDCConnectClockSkewSeconds:               "120",
-		SettingKeyOIDCConnectRequireEmailVerified:           "false",
-		SettingKeyOIDCConnectUserInfoEmailPath:              "",
-		SettingKeyOIDCConnectUserInfoIDPath:                 "",
-		SettingKeyOIDCConnectUserInfoUsernamePath:           "",
-		SettingKeyDefaultConcurrency:                        strconv.Itoa(s.cfg.Default.UserConcurrency),
-		SettingKeyDefaultBalance:                            strconv.FormatFloat(s.cfg.Default.UserBalance, 'f', 8, 64),
-		SettingKeyAffiliateRebateRate:                       strconv.FormatFloat(AffiliateRebateRateDefault, 'f', 8, 64),
-		SettingKeyAffiliateRebateFreezeHours:                strconv.Itoa(AffiliateRebateFreezeHoursDefault),
-		SettingKeyAffiliateRebateDurationDays:               strconv.Itoa(AffiliateRebateDurationDaysDefault),
-		SettingKeyAffiliateRebatePerInviteeCap:              strconv.FormatFloat(AffiliateRebatePerInviteeCapDefault, 'f', 2, 64),
-		SettingKeyDefaultUserRPMLimit:                       "0",
-		SettingKeyDefaultSubscriptions:                      "[]",
-		SettingKeyAuthSourceDefaultEmailBalance:             "0",
-		SettingKeyAuthSourceDefaultEmailConcurrency:         "5",
-		SettingKeyAuthSourceDefaultEmailSubscriptions:       "[]",
-		SettingKeyAuthSourceDefaultEmailGrantOnSignup:       "false",
-		SettingKeyAuthSourceDefaultEmailGrantOnFirstBind:    "false",
-		SettingKeyAuthSourceDefaultLinuxDoBalance:           "0",
-		SettingKeyAuthSourceDefaultLinuxDoConcurrency:       "5",
-		SettingKeyAuthSourceDefaultLinuxDoSubscriptions:     "[]",
-		SettingKeyAuthSourceDefaultLinuxDoGrantOnSignup:     "false",
-		SettingKeyAuthSourceDefaultLinuxDoGrantOnFirstBind:  "false",
-		SettingKeyAuthSourceDefaultOIDCBalance:              "0",
-		SettingKeyAuthSourceDefaultOIDCConcurrency:          "5",
-		SettingKeyAuthSourceDefaultOIDCSubscriptions:        "[]",
-		SettingKeyAuthSourceDefaultOIDCGrantOnSignup:        "false",
-		SettingKeyAuthSourceDefaultOIDCGrantOnFirstBind:     "false",
-		SettingKeyAuthSourceDefaultWeChatBalance:            "0",
-		SettingKeyAuthSourceDefaultWeChatConcurrency:        "5",
-		SettingKeyAuthSourceDefaultWeChatSubscriptions:      "[]",
-		SettingKeyAuthSourceDefaultWeChatGrantOnSignup:      "false",
-		SettingKeyAuthSourceDefaultWeChatGrantOnFirstBind:   "false",
-		SettingKeyAuthSourceDefaultGitHubBalance:            "0",
-		SettingKeyAuthSourceDefaultGitHubConcurrency:        "5",
-		SettingKeyAuthSourceDefaultGitHubSubscriptions:      "[]",
-		SettingKeyAuthSourceDefaultGitHubGrantOnSignup:      "false",
-		SettingKeyAuthSourceDefaultGitHubGrantOnFirstBind:   "false",
-		SettingKeyAuthSourceDefaultGoogleBalance:            "0",
-		SettingKeyAuthSourceDefaultGoogleConcurrency:        "5",
-		SettingKeyAuthSourceDefaultGoogleSubscriptions:      "[]",
-		SettingKeyAuthSourceDefaultGoogleGrantOnSignup:      "false",
-		SettingKeyAuthSourceDefaultGoogleGrantOnFirstBind:   "false",
-		SettingKeyAuthSourceDefaultDingTalkBalance:          "0",
-		SettingKeyAuthSourceDefaultDingTalkConcurrency:      "5",
-		SettingKeyAuthSourceDefaultDingTalkSubscriptions:    "[]",
-		SettingKeyAuthSourceDefaultDingTalkGrantOnSignup:    "false",
-		SettingKeyAuthSourceDefaultDingTalkGrantOnFirstBind: "false",
-		SettingKeyForceEmailOnThirdPartySignup:              "false",
-		SettingKeySMTPPort:                                  "587",
-		SettingKeySMTPUseTLS:                                "false",
-		SettingKeySMTPRelays:                                "[]",
-		SettingKeySMTPDispatchStrategy:                      SMTPDispatchStrategyFailover,
-		// Model fallback defaults
-		SettingKeyEnableModelFallback:      "false",
-		SettingKeyFallbackModelAnthropic:   "claude-3-5-sonnet-20241022",
-		SettingKeyFallbackModelOpenAI:      "gpt-4o",
-		SettingKeyFallbackModelGemini:      "gemini-2.5-pro",
-		SettingKeyFallbackModelAntigravity: "gemini-2.5-pro",
-		// Identity patch defaults
-		SettingKeyEnableIdentityPatch: "true",
-		SettingKeyIdentityPatchPrompt: "",
-
-		// Ops monitoring defaults (vNext)
-		SettingKeyOpsMonitoringEnabled:         "true",
-		SettingKeyOpsRealtimeMonitoringEnabled: "true",
-		SettingKeyOpsQueryModeDefault:          "auto",
-		SettingKeyOpsMetricsIntervalSeconds:    "60",
-
-		// Channel monitor defaults (enabled, 60s)
-		SettingKeyChannelMonitorEnabled:                "true",
-		SettingKeyChannelMonitorMode:                   ChannelMonitorModeV1,
-		SettingKeyChannelMonitorDefaultIntervalSeconds: "60",
-		SettingKeyChannelMonitorHideThroughput:         "true",
-		SettingKeyChannelMonitorShowQuota:              "false",
-		SettingKeyChannelMonitorHideUserRanking:        "false",
-
-		// Grok compatibility defaults: cross-client mapping stays enabled unless
-		// operators explicitly disable it.
-		SettingKeyGrokDefaultTextModel:           "grok-4.6",
-		SettingKeyGrokCrossClientModelMapEnabled: "true",
-		SettingKeyGrokDefaultBaseURLMode:         GrokDefaultBaseURLModeCLI,
-
-		// Available channels feature (default disabled; opt-in)
-		SettingKeyAvailableChannelsEnabled: "false",
-
-		// Model plaza feature (default disabled; opt-in, public unless require_auth)
-		SettingKeyModelPlazaEnabled:       "false",
-		SettingKeyModelPlazaRequireAuth:   "false",
-		SettingKeyModelPlazaDescription:   "",
-		SettingKeyPluginManagementEnabled: "false",
-
-		// Affiliate (邀请返利) feature (default disabled; opt-in)
-		SettingKeyAffiliateEnabled:              "false",
-		SettingKeyAffiliateAdminRechargeEnabled: strconv.FormatBool(AdminRechargeRebateEnabledDefault),
-
-		// 风控中心功能（默认关闭，显式启用）
-		SettingKeyRiskControlEnabled: "false",
-
-		// cyber 会话屏蔽（默认关闭，TTL 默认 3600s）
-		SettingKeyCyberSessionBlockEnabled:    "false",
-		SettingKeyCyberSessionBlockTTLSeconds: "3600",
-
-		// Claude Code version check (default: empty = disabled)
-		SettingKeyMinClaudeCodeVersion: "",
-		SettingKeyMaxClaudeCodeVersion: "",
-
-		// codex_cli_only 加固（默认：版本不检查、名单空、默认种子指纹信号）
-		SettingKeyMinCodexVersion:                      "",
-		SettingKeyMaxCodexVersion:                      "",
-		SettingKeyCodexCLIOnlyBlacklist:                "",
-		SettingKeyCodexCLIOnlyWhitelist:                "",
-		SettingKeyCodexCLIOnlyAllowAppServerClients:    "false",
-		SettingKeyCodexCLIOnlyEngineFingerprintSignals: openai.DefaultEngineFingerprintSignalsJSON(),
-
-		// 分组隔离（默认不允许未分组 Key 调度）
-		SettingKeyAllowUngroupedKeyScheduling:          "false",
-		SettingKeyOpenAILowUpstreamRatePriorityEnabled: "false",
-		SettingKeyOpenAIOAuthSchedulingRateMultiplier:  "1",
-		// The detector is enabled by default for compatibility with the
-		// production rollout; deployment config remains the emergency master
-		// switch. Synthetic business-request injection stays explicitly off.
-		SettingKeyCodexQuotaOverdraftEnabled:                  "true",
-		SettingKeyCodexQuotaOverdraftBusinessInjectionEnabled: "false",
-		SettingKeyEnableAnthropicCacheTTL1hInjection:          "false",
-		// 两套预扣费系统默认都关；空串表示"未配置"，读取时回退部署配置。
-		SettingKeyBillingBalancePreauthorizationEnabled:              "",
-		SettingKeyBillingInflightReservationEnabled:                  "",
-		SettingKeyRewriteMessageCacheControl:                         strconv.FormatBool(s.defaultRewriteMessageCacheControl()),
-		SettingKeyEnableClientDatelineNormalization:                  "true",
-		SettingKeyAntigravityUserAgentVersion:                        "",
-		SettingKeyOpenAICodexUserAgent:                               "",
-		SettingKeyOpenAICodexClientVersion:                           "",
-		SettingKeyOpenAICodexClientVersionSynced:                     "",
-		SettingKeyOpenAICodexVersionAutoSyncEnabled:                  "true",
-		SettingPaymentVisibleMethodAlipaySource:                      "",
-		SettingPaymentVisibleMethodWxpaySource:                       "",
-		SettingPaymentVisibleMethodAlipayEnabled:                     "false",
-		SettingPaymentVisibleMethodWxpayEnabled:                      "false",
-		openAIAdvancedSchedulerSettingKey:                            "false",
-		SettingKeyOpenAIAdvancedSchedulerStickyWeightedEnabled:       "false",
-		SettingKeyOpenAIAdvancedSchedulerSubscriptionPriorityEnabled: "false",
-		SettingKeyOpenAIAdvancedSchedulerLBTopK:                      "",
-		SettingKeyOpenAIAdvancedSchedulerWeightPriority:              "",
-		SettingKeyOpenAIAdvancedSchedulerWeightLoad:                  "",
-		SettingKeyOpenAIAdvancedSchedulerWeightQueue:                 "",
-		SettingKeyOpenAIAdvancedSchedulerWeightErrorRate:             "",
-		SettingKeyOpenAIAdvancedSchedulerWeightTTFT:                  "",
-		SettingKeyOpenAIAdvancedSchedulerWeightReset:                 "",
-		SettingKeyOpenAIAdvancedSchedulerWeightQuotaHeadroom:         "",
-		SettingKeyOpenAIAdvancedSchedulerWeightUpstreamCost:          "",
-		SettingKeyOpenAIAdvancedSchedulerWeightPreviousResponse:      "",
-		SettingKeyOpenAIAdvancedSchedulerWeightSessionSticky:         "",
-
-		SettingKeyAllowUserViewErrorRequests:      "false",
-		SettingKeyUsageUserRankingEnabled:         "false",
-		SettingKeyTeamsEnabled:                    "true",
-		SettingKeySubsiteEnabled:                  "true",
-		SettingKeyAIToolsEnabled:                  "true",
-		SettingKeyPersonalAPIKeyEnabled:           "true",
-		SettingKeyAPIKeyCreateVerificationEnabled: "true",
-		SettingKeyBarkNotifyEnabled:               "true",
-	}
-
-	return s.settingRepo.SetMultiple(ctx, defaults)
-}
 
 func parseForwardedClientIPHeadersSetting(value string) ([]string, error) {
 	var headers []string
@@ -303,10 +35,10 @@ func parseForwardedClientIPHeadersSetting(value string) ([]string, error) {
 
 // parseSettings 解析设置到结构体
 func (s *SettingService) parseSettings(settings map[string]string) *SystemSettings {
-	return s.parseSettingsWithRelays(settings, ParseSMTPRelays(settings[SettingKeySMTPRelays]))
+	return s.parseSettingsWithRelays(settings, email.ParseSMTPRelays(settings[SettingKeySMTPRelays]))
 }
 
-func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smtpRelays []SMTPRelayConfig) *SystemSettings {
+func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smtpRelays []email.SMTPRelayConfig) *SystemSettings {
 	emailVerifyEnabled := settings[SettingKeyEmailVerifyEnabled] == "true"
 	loginAgreementDocuments := parseLoginAgreementDocuments(settings[SettingKeyLoginAgreementDocuments])
 	loginAgreementUpdatedAt := strings.TrimSpace(settings[SettingKeyLoginAgreementUpdatedAt])
@@ -359,7 +91,7 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 		SMTPFromName:                           settings[SettingKeySMTPFromName],
 		SMTPUseTLS:                             settings[SettingKeySMTPUseTLS] == "true",
 		SMTPPasswordConfigured:                 settings[SettingKeySMTPPassword] != "",
-		SMTPDispatchStrategy:                   NormalizeSMTPDispatchStrategy(settings[SettingKeySMTPDispatchStrategy]),
+		SMTPDispatchStrategy:                   email.NormalizeSMTPDispatchStrategy(settings[SettingKeySMTPDispatchStrategy]),
 		SMTPRelays:                             smtpRelays,
 		TurnstileEnabled:                       settings[SettingKeyTurnstileEnabled] == "true",
 		TurnstileSiteKey:                       settings[SettingKeyTurnstileSiteKey],
@@ -369,13 +101,13 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 		TencentCaptchaAppSecretKeyConfigured:   settings[SettingKeyTencentCaptchaAppSecretKey] != "",
 		TencentCaptchaCloudSecretIDConfigured:  settings[SettingKeyTencentCaptchaCloudSecretID] != "",
 		TencentCaptchaCloudSecretKeyConfigured: settings[SettingKeyTencentCaptchaCloudSecretKey] != "",
-		TencentCaptchaRegion:                   normalizeTencentCaptchaRegion(settings[SettingKeyTencentCaptchaRegion]),
+		TencentCaptchaRegion:                   captcha.NormalizeTencentCaptchaRegion(settings[SettingKeyTencentCaptchaRegion]),
 		AliyunCaptchaEnabled:                   settings[SettingKeyAliyunCaptchaEnabled] == "true",
 		AliyunCaptchaAccessKeyID:               settings[SettingKeyAliyunCaptchaAccessKeyID],
 		AliyunCaptchaAccessKeySecretConfigured: settings[SettingKeyAliyunCaptchaAccessKeySecret] != "",
 		AliyunCaptchaSceneID:                   settings[SettingKeyAliyunCaptchaSceneID],
 		AliyunCaptchaPrefix:                    settings[SettingKeyAliyunCaptchaPrefix],
-		AliyunCaptchaRegion:                    normalizeAliyunCaptchaRegion(settings[SettingKeyAliyunCaptchaRegion]),
+		AliyunCaptchaRegion:                    captcha.NormalizeAliyunCaptchaRegion(settings[SettingKeyAliyunCaptchaRegion]),
 		APIKeyACLTrustForwardedIP:              apiKeyACLTrustForwardedIP,
 		ForwardedClientIPHeaders:               forwardedClientIPHeaders,
 		SiteName:                               s.getStringOrDefault(settings, SettingKeySiteName, "Sub2API"),
@@ -820,18 +552,11 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 		}
 	}
 
-	// Channel monitor feature (default: enabled, 60s)
+	// Channel monitor feature (V2 passive aggregation)
 	result.ChannelMonitorEnabled = !isFalseSettingValue(settings[SettingKeyChannelMonitorEnabled])
-	result.ChannelMonitorMode = normalizeChannelMonitorMode(settings[SettingKeyChannelMonitorMode])
-	result.ChannelMonitorDefaultIntervalSeconds = parseChannelMonitorInterval(
-		settings[SettingKeyChannelMonitorDefaultIntervalSeconds],
-	)
 	// 默认隐藏吞吐（迁移 206 的隐私默认）：未配置时必须与 setting_public.go 的
 	// 公开读取路径给出同一个值，否则管理端看到“未隐藏”而用户端实际已隐藏。
 	result.ChannelMonitorHideThroughput = !isFalseSettingValue(settings[SettingKeyChannelMonitorHideThroughput])
-	// 配额展示默认关闭且 fail-closed：仅字面 "true" 视为开启
-	// （与 setting_public.go 公开读取路径保持一致）。
-	result.ChannelMonitorShowQuota = settings[SettingKeyChannelMonitorShowQuota] == "true"
 	result.ChannelMonitorHideUserRanking = isTrueSettingValue(settings[SettingKeyChannelMonitorHideUserRanking])
 
 	// Grok default mapping policy
@@ -851,7 +576,6 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 	result.ModelPlazaEnabled = settings[SettingKeyModelPlazaEnabled] == "true"
 	result.ModelPlazaRequireAuth = settings[SettingKeyModelPlazaRequireAuth] == "true"
 	result.ModelPlazaDescription = settings[SettingKeyModelPlazaDescription]
-	result.PluginManagementEnabled = settings[SettingKeyPluginManagementEnabled] == "true"
 
 	// Affiliate (邀请返利) feature (default: disabled; strict true)
 	result.AffiliateEnabled = settings[SettingKeyAffiliateEnabled] == "true"
@@ -966,8 +690,7 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 		result.CodexQuotaOverdraftBusinessInjectionEnabled = value == "true"
 	} else {
 		// Existing installations may not have the DB key yet. Preserve the
-		// legacy deployment setting until the key is materialized, while fresh
-		// databases receive the explicit safe default from InitializeDefaultSettings.
+		// legacy deployment setting until the key is materialized.
 		result.CodexQuotaOverdraftBusinessInjectionEnabled = s != nil && s.cfg != nil && s.cfg.Gateway.CodexQuotaOverdraftBusinessInjectionEnabled
 	}
 	// The deployment master switch is an emergency upper bound in the runtime
@@ -982,6 +705,7 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 	result.OpenAIAdvancedSchedulerEnabled = settings[openAIAdvancedSchedulerSettingKey] == "true"
 	result.OpenAIAdvancedSchedulerStickyWeightedEnabled = settings[SettingKeyOpenAIAdvancedSchedulerStickyWeightedEnabled] == "true"
 	result.OpenAIAdvancedSchedulerSubscriptionPriorityEnabled = settings[SettingKeyOpenAIAdvancedSchedulerSubscriptionPriorityEnabled] == "true"
+	result.OpenAICapabilityAutoDetectEnabled = !isFalseSettingValue(settings[SettingKeyOpenAICapabilityAutoDetectEnabled])
 	result.OpenAIAdvancedSchedulerLBTopK = strings.TrimSpace(settings[SettingKeyOpenAIAdvancedSchedulerLBTopK])
 	result.OpenAIAdvancedSchedulerWeightPriority = strings.TrimSpace(settings[SettingKeyOpenAIAdvancedSchedulerWeightPriority])
 	result.OpenAIAdvancedSchedulerWeightLoad = strings.TrimSpace(settings[SettingKeyOpenAIAdvancedSchedulerWeightLoad])
@@ -1049,6 +773,18 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 	result.PersonalAPIKeyEnabled = !isFalseSettingValue(settings[SettingKeyPersonalAPIKeyEnabled])                     // default true
 	result.APIKeyCreateVerificationEnabled = !isFalseSettingValue(settings[SettingKeyAPIKeyCreateVerificationEnabled]) // default true
 	result.BarkNotifyEnabled = !isFalseSettingValue(settings[SettingKeyBarkNotifyEnabled])                             // default true
+	result.FeishuNotifyEnabled = !isFalseSettingValue(settings[SettingKeyFeishuNotifyEnabled])                         // default true
+	result.WeComNotifyEnabled = !isFalseSettingValue(settings[SettingKeyWeComNotifyEnabled])                           // default true
+
+	zoBilling := parseZeroOutputBillingSettings(settings)
+	result.ZeroOutputClientCancelDefaultPolicy = string(zoBilling.DefaultPolicy)
+	result.ZeroOutputCancelGuardEnabled = zoBilling.CancelGuardEnabled
+	result.ZeroOutputCancelGuardHourlyThreshold = zoBilling.CancelGuardHourlyLimit
+	result.ZeroOutputCancelGuardRatioThreshold = zoBilling.CancelGuardRatio
+
+	maxOutCap := parseMaxOutputTokensCapSettings(settings)
+	result.MaxOutputTokensCapEnabled = maxOutCap.Enabled
+	result.MaxOutputTokensGlobalCap = maxOutCap.GlobalCap
 
 	// Publish Grok default model_mapping options for accounts with empty mapping.
 	xai.SetRuntimeModelMappingOptions(xai.ModelMappingOptions{

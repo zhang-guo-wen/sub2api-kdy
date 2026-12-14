@@ -110,6 +110,10 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sqlmock.AnyArg(), // subsite_id
 			sqlmock.AnyArg(), // subsite_funding_mode
 			sqlmock.AnyArg(), // subsite_bonus_deducted
+			sqlmock.AnyArg(), // diag_flags
+			sqlmock.AnyArg(), // upstream_status_code
+			sqlmock.AnyArg(), // failover_attempts
+			sqlmock.AnyArg(), // stop_reason
 			createdAt,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(99), createdAt))
@@ -213,6 +217,10 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(), // subsite_id
 			sqlmock.AnyArg(), // subsite_funding_mode
 			sqlmock.AnyArg(), // subsite_bonus_deducted
+			sqlmock.AnyArg(), // diag_flags
+			sqlmock.AnyArg(), // upstream_status_code
+			sqlmock.AnyArg(), // failover_attempts
+			sqlmock.AnyArg(), // stop_reason
 			createdAt,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(100), createdAt))
@@ -255,12 +263,13 @@ func TestExecUsageLogInsertNoResult_PersistsRequestedModel(t *testing.T) {
 		CreatedAt:      time.Date(2025, 1, 4, 12, 0, 0, 0, time.UTC),
 	})
 
-	mock.ExpectExec("INSERT INTO usage_logs").
+	mock.ExpectQuery("INSERT INTO usage_logs").
 		WithArgs(anySliceToDriverValues(prepared.args)...).
-		WillReturnResult(sqlmock.NewResult(0, 1))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(77)))
 
-	err := execUsageLogInsertNoResult(context.Background(), db, prepared)
+	id, err := execUsageLogInsertNoResult(context.Background(), db, prepared)
 	require.NoError(t, err)
+	require.Equal(t, int64(77), id)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -294,8 +303,8 @@ func TestPrepareUsageLogInsert_PersistsNativeCompactionV2WithoutChangingRequestT
 	prepared := prepareUsageLogInsert(log)
 
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
-	require.Equal(t, "boolean", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-6])
-	require.Equal(t, true, prepared.args[len(prepared.args)-6])
+	require.Equal(t, "boolean", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-10])
+	require.Equal(t, true, prepared.args[len(prepared.args)-10])
 	require.Equal(t, int16(service.RequestTypeStream), prepared.args[31])
 	require.Equal(t, service.RequestTypeStream, log.RequestType)
 	require.True(t, log.Stream)
@@ -324,6 +333,34 @@ func TestPrepareUsageLogInsert_ClaudeRefusalKeepsStreamFlag(t *testing.T) {
 		require.Equal(t, stream, prepared.args[32], "拒答不覆盖真实 stream 字段")
 		require.Equal(t, false, prepared.args[33])
 		require.Equal(t, service.RequestTypeClaudeRefusal, log.RequestType)
+	}
+}
+
+func TestPrepareUsageLogInsert_UpstreamZeroOutputKeepsStreamFlag(t *testing.T) {
+	upstreamID := "oneapi-zero-insert"
+	for _, stream := range []bool{true, false} {
+		log := &service.UsageLog{
+			UserID:            1,
+			APIKeyID:          2,
+			AccountID:         3,
+			RequestID:         "req-upstream-zero-output",
+			UpstreamRequestID: &upstreamID,
+			Model:             "claude-sonnet-4",
+			RequestedModel:    "claude-sonnet-4",
+			InputTokens:       500,
+			OutputTokens:      0,
+			RequestType:       service.RequestTypeUpstreamZeroOutput,
+			Stream:            stream,
+			CreatedAt:         time.Date(2025, 1, 5, 14, 0, 0, 0, time.UTC),
+		}
+
+		prepared := prepareUsageLogInsert(log)
+
+		require.Len(t, prepared.args, len(usageLogInsertArgTypes))
+		require.Equal(t, int16(service.RequestTypeUpstreamZeroOutput), prepared.args[31], "request_type 入库值是 7")
+		require.Equal(t, stream, prepared.args[32], "上游零输出不覆盖真实 stream 字段")
+		require.Equal(t, false, prepared.args[33])
+		require.Equal(t, service.RequestTypeUpstreamZeroOutput, log.RequestType)
 	}
 }
 
@@ -954,6 +991,13 @@ func TestBuildRequestTypeFilterConditionLegacyFallback(t *testing.T) {
 			wantArg:   int16(service.RequestTypeClaudeRefusal),
 		},
 		{
+			// 上游零输出是显式类型，没有 legacy 推导：只按 request_type 精确匹配，不能顺带命中 request_type=0 的旧行。
+			name:      "upstream_zero_output_exact_match",
+			request:   int16(service.RequestTypeUpstreamZeroOutput),
+			wantWhere: "request_type = $3",
+			wantArg:   int16(service.RequestTypeUpstreamZeroOutput),
+		},
+		{
 			name:      "invalid_request_type_normalized_to_unknown",
 			request:   int16(99),
 			wantWhere: "request_type = $3",
@@ -1050,6 +1094,10 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullInt64{},   // subsite_id
 			sql.NullString{},  // subsite_funding_mode
 			0.0,               // subsite_bonus_deducted
+			sql.NullInt16{},   // diag_flags
+			sql.NullInt16{},   // upstream_status_code
+			sql.NullInt16{},   // failover_attempts
+			sql.NullString{},  // stop_reason
 			now,
 		}})
 		require.NoError(t, err)
@@ -1144,6 +1192,10 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullInt64{},   // subsite_id
 			sql.NullString{},  // subsite_funding_mode
 			0.0,               // subsite_bonus_deducted
+			sql.NullInt16{},   // diag_flags
+			sql.NullInt16{},   // upstream_status_code
+			sql.NullInt16{},   // failover_attempts
+			sql.NullString{},  // stop_reason
 			now,
 		}})
 		require.NoError(t, err)
@@ -1215,6 +1267,10 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullInt64{},   // subsite_id
 			sql.NullString{},  // subsite_funding_mode
 			0.0,               // subsite_bonus_deducted
+			sql.NullInt16{},   // diag_flags
+			sql.NullInt16{},   // upstream_status_code
+			sql.NullInt16{},   // failover_attempts
+			sql.NullString{},  // stop_reason
 			now,
 		}})
 		require.NoError(t, err)
@@ -1287,6 +1343,10 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullInt64{},   // subsite_id
 			sql.NullString{},  // subsite_funding_mode
 			0.0,               // subsite_bonus_deducted
+			sql.NullInt16{},   // diag_flags
+			sql.NullInt16{},   // upstream_status_code
+			sql.NullInt16{},   // failover_attempts
+			sql.NullString{},  // stop_reason
 			now,
 		}})
 		require.NoError(t, err)

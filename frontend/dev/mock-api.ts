@@ -3,19 +3,17 @@ import type {
   DashboardStats,
   GroupStat,
   ModelStat,
-  PaginatedResponse,
   TrendDataPoint,
-  UsageLog,
   UserSpendingRankingResponse,
   UserUsageTrendPoint,
   ApiKey,
 } from '../src/types'
 import type { MonitorMatrixGroupBy, MonitorMatrixRow } from '../src/api/channelMonitorV2'
 import { VENDOR_STATUS_CATALOG, type VendorStatusSnapshot } from '../src/api/vendorStatusCatalog'
+import { parsePositiveSearchId } from '../src/utils/searchId'
 import type { DashboardStats as PaymentDashboardStats, PaymentOrder } from '../src/types/payment'
-import type { PluginInstallation } from '../src/api/admin/plugins'
 import type { TrafficDeliveryHealth, TrafficPeriod, TrafficReport } from '../src/api/traffic'
-import type { PenaltyConfig, PenaltyEvent, PenaltySummary } from '../src/api/securityPenalties'
+import type { PenaltyConfig, PenaltySummary } from '../src/api/securityPenalties'
 import type { PromptAuditConfig, PromptAuditRuntime } from '../src/features/prompt-audit/types'
 import type { IPRiskSnapshot } from '../src/features/ip-risk/api'
 import type { AuditPage } from '../src/features/ip-audit/api'
@@ -42,11 +40,32 @@ import type {
   ContentModerationRuntimeStatus,
 } from '../src/api/admin/riskControl'
 import type { UpstreamMonitorOverview } from '../src/api/admin/upstreamMonitor'
-import type { ExcelGrantRecord } from '../src/api/admin/excelGrants'
 import type { ConnectionTrace } from '../src/api/admin/usageConnections'
 import type { OpsErrorDetail } from '../src/api/admin/ops'
-import { readFileSync } from 'node:fs'
 import { operationsPreviewRead } from './operations-fixtures'
+import { createSubsiteMock } from './subsite-mock'
+import { createTeamsMock } from './teams-mock'
+import { createFixtures, makeKey, settings } from './fixtures'
+import { createUsageDraft, supportsCustomUsage, usagePayload, usageTemplate, validateUsageDraft } from '../src/utils/customUsage'
+import type { CustomUsageConfig, CustomUsageResult, CustomUsageTemplate } from '../src/api/admin/customUsage'
+import {
+  DAY_MS,
+  HOUR_MS,
+  MIN_MS,
+  PreviewError,
+  chartSummary,
+  clone as copy,
+  createClock,
+  dateLabel,
+  groupBuckets as buckets,
+  paginateStrict as page,
+  parseStrictPageInt as integer,
+  prioritizeExactId,
+  sortByQuery as sort,
+  summarizeUsage as summarize,
+} from './mock-kit'
+
+export { PreviewError } from './mock-kit'
 
 // Preview-only deposit address: a syntactically valid EVM address, not a real
 // wallet. One address serves every network because the channel derives one HD
@@ -54,9 +73,8 @@ import { operationsPreviewRead } from './operations-fixtures'
 const demoDepositAddress = '0x' + '12'.repeat(20)
 const demoSharedReceiveAddress = '0x' + 'ab'.repeat(20)
 
-// Local preview fixture: a real generated artwork so the hover player shows a
-// lifelike animation instead of a placeholder.
-const qualityDemoArtwork = readFileSync(new URL('./quality-demo-artwork.html', import.meta.url), 'utf8')
+// Minimal static preview fixture for quality artwork endpoints (replaces removed legacy animated HTML).
+const qualityDemoArtwork = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><text x="8" y="24">quality-preview</text></svg>'
 const qualityDemoEvents = [
   { id: 914, minutesAgo: 6, provider: 'chanshui' as const, model: 'gpt-6-astra', status: 'success' as const, score: 100, candidate: 'gpt-6-astra', errorMessage: '' },
   { id: 913, minutesAgo: 19, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'degraded' as const, score: 0, candidate: '', errorMessage: 'feet do not plausibly contact crank pedals; pedaling and wheel motion are not coordinated' },
@@ -91,115 +109,143 @@ const qualityDemoEvents = [
     : undefined,
   status: entry.status,
   error_message: entry.errorMessage,
-  created_at: new Date(Date.now() - entry.minutesAgo * 60_000).toISOString(),
+  created_at: new Date(Date.now() - entry.minutesAgo * MIN_MS).toISOString(),
 }))
-import { createSmallRetentionDemo } from './small-retention'
-import { createSubsiteMock } from './subsite-mock'
-import { createTeamsMock } from './teams-mock'
-import { createFixtures, makeKey, settings } from './fixtures'
-import { createUsageDraft, supportsCustomUsage, usagePayload, usageTemplate, validateUsageDraft } from '../src/utils/customUsage'
-import type { CustomUsageConfig, CustomUsageResult, CustomUsageTemplate } from '../src/api/admin/customUsage'
 
-export class PreviewError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-    public reason?: string,
-    public metadata?: Record<string, unknown>,
-  ) { super(message) }
-}
+const EMPTY_PAGE_ROUTES = new Set([
+  '/api/v1/admin/affiliates/users',
+  '/api/v1/admin/affiliates/invites',
+  '/api/v1/admin/affiliates/rebates',
+  '/api/v1/admin/affiliates/transfers',
+  '/api/v1/admin/security-penalties/events',
+  '/api/v1/admin/prompt-audit/events',
+  '/api/v1/admin/settings/ip-risk/events',
+  '/api/v1/admin/redeem-codes',
+  '/api/v1/admin/promo-codes',
+  '/api/v1/admin/audit-logs',
+  '/api/v1/admin/risk-control/logs',
+  '/api/v1/admin/upstream-monitor/accounts',
+  '/api/v1/admin/upstream-monitor/rate-changes',
+  '/api/v1/admin/upstream-monitor/alerts',
+  '/api/v1/admin/ops/system-logs',
+  '/api/v1/user/security/events',
+  '/api/v1/usage/errors',
+])
 
-function parsePositiveSearchId(raw: string | null | undefined): number | null {
-  const trimmed = (raw ?? '').trim()
-  const match = /^#?([1-9]\d*)$/.exec(trimmed)
-  if (!match) return null
-  const parsed = Number(match[1])
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
-}
+const EMPTY_ITEMS_ROUTES = new Set([
+  '/api/v1/admin/settings/admin-api-keys',
+  '/api/v1/admin/settings/ip-risk/bans',
+  '/api/v1/admin/settings/ip-risk/anonymous-bans',
+  '/api/v1/admin/excel-grants',
+  '/api/v1/admin/upstream-monitor/alert-rules',
+])
 
-function prioritizeExactId<T extends { id: number }>(items: T[], exactId: number | null): T[] {
-  if (exactId === null) return items
-  const idx = items.findIndex(item => item.id === exactId)
-  if (idx <= 0) return items
-  return [items[idx], ...items.slice(0, idx), ...items.slice(idx + 1)]
-}
+const EMPTY_DATA_ARRAY_ROUTES = new Set([
+  '/api/v1/admin/crypto/sweep/records',
+  '/api/v1/admin/crypto/sweep/blocked',
+  '/api/v1/admin/crypto/sweep/runs',
+  '/api/v1/admin/crypto/scan/runs',
+  '/api/v1/admin/crypto/hot-wallet',
+])
 
-function integer(value: string | null, fallback: number, max: number) {
-  if (value === null || value === '') return fallback
-  const n = Number(value)
-  if (!Number.isSafeInteger(n) || n < 1 || n > max) throw new PreviewError(400, '无效的分页参数')
-  return n
-}
-
-function page<T>(items: T[], query: URLSearchParams, maxPageSize = 100): PaginatedResponse<T> {
-  const current = integer(query.get('page'), 1, 1_000_000)
-  const size = integer(query.get('page_size'), 20, maxPageSize)
-  return { items: items.slice((current - 1) * size, current * size), total: items.length,
-    page: current, page_size: size, pages: Math.ceil(items.length / size) }
-}
-
-function sort<T extends object>(items: T[], query: URLSearchParams, allowed: string[], fallback: string): T[] {
-  const key = query.get('sort_by') || fallback
-  if (!allowed.includes(key)) throw new PreviewError(400, '演示不支持此排序字段')
-  const direction = query.get('sort_order') === 'asc' ? 1 : -1
-  return [...items].sort((a, b) => {
-    const left = a[key as keyof T] ?? ''
-    const right = b[key as keyof T] ?? ''
-    return (left < right ? -1 : left > right ? 1 : 0) * direction
-  })
-}
-
-function dateLabel(timestamp: string, timezone: string, hourly = false, seconds = false) {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
-    ...(hourly || seconds ? { hour: '2-digit', hourCycle: 'h23' as const } : {}),
-    ...(seconds ? { minute: '2-digit', second: '2-digit' } as const : {}),
-  }).formatToParts(new Date(timestamp))
-  const value = (type: string) => parts.find(part => part.type === type)?.value
-  const day = `${value('year')}-${value('month')}-${value('day')}`
-  return seconds ? `${day}T${value('hour')}:${value('minute')}:${value('second')}` : `${day}${hourly ? ` ${value('hour')}:00` : ''}`
-}
-
-function summarize(rows: UsageLog[]) {
-  const total = (field: 'input_tokens' | 'output_tokens' | 'cache_creation_tokens' | 'cache_read_tokens' | 'total_cost' | 'actual_cost') => rows.reduce((sum, row) => sum + row[field], 0)
-  const input = total('input_tokens'), output = total('output_tokens')
-  const creation = total('cache_creation_tokens'), read = total('cache_read_tokens')
-  return {
-    total_requests: rows.length, total_input_tokens: input, total_output_tokens: output,
-    total_cache_creation_tokens: creation, total_cache_read_tokens: read,
-    total_cache_tokens: creation + read, total_tokens: input + output + creation + read,
-    total_cost: total('total_cost'), total_actual_cost: total('actual_cost'),
-    average_duration_ms: rows.length ? rows.reduce((sum, row) => sum + (row.duration_ms ?? 0), 0) / rows.length : 0,
-  }
-}
-
-function chartSummary(rows: UsageLog[]) {
-  const s = summarize(rows)
-  return { requests: s.total_requests, input_tokens: s.total_input_tokens, output_tokens: s.total_output_tokens,
-    cache_creation_tokens: s.total_cache_creation_tokens, cache_read_tokens: s.total_cache_read_tokens,
-    total_tokens: s.total_tokens, cost: s.total_cost, actual_cost: s.total_actual_cost }
-}
-
-function buckets<T extends UsageLog>(rows: T[], key: (row: T) => string) {
-  const result = new Map<string, T[]>()
-  for (const row of rows) {
-    const label = key(row)
-    const bucket = result.get(label) ?? []
-    bucket.push(row)
-    result.set(label, bucket)
-  }
-  return [...result]
-}
+const EMPTY_ARRAY_ROUTES = new Set([
+  '/api/v1/announcements/popups',
+  '/api/v1/admin/payment/providers',
+  '/api/v1/admin/user-attributes',
+  '/api/v1/admin/ops/alert-events',
+  '/api/v1/admin/ops/alert-rules',
+  '/api/v1/announcements',
+  '/api/v1/user/custom-endpoints',
+  '/api/v1/user/passkeys',
+])
 
 export function createMockApi(now = new Date()) {
+  const clock = createClock(now)
   const data = createFixtures(now)
-  const smallRetention = createSmallRetentionDemo(now)
   const subsiteMock = createSubsiteMock(now, data.user, data.groups)
   const teamsMock = createTeamsMock(now, data.user, data.groups, data.adminUsers)
   const customUsageConfigs = new Map<number, CustomUsageConfig>()
   const customUsageCache = new Map<number, CustomUsageResult>()
   let demoModelWhitelistAutoSyncSettings = { enabled: true, default_interval_hours: 6 }
-  const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
+  const demoAdminAnnouncements: Array<{
+    id: number
+    title: string
+    content: string
+    status: 'draft' | 'active' | 'archived'
+    notify_mode: 'silent' | 'popup'
+    show_on_subsites: boolean
+    subsite_id?: number | null
+    subsite_name?: string
+    subsite_domain?: string
+    targeting: { any_of: unknown[] }
+    starts_at?: string
+    ends_at?: string
+    created_at: string
+    updated_at: string
+  }> = [
+    {
+      id: 101,
+      title: '主站 GPT / Claude 缓存节点升级完成',
+      content: '主站已完成新一轮上游路由优化，默认仅向主站用户展示，不会向分站透出。',
+      status: 'active',
+      notify_mode: 'popup',
+      show_on_subsites: false,
+      targeting: { any_of: [] },
+      created_at: new Date(now.getTime() - 2 * 3_600_000).toISOString(),
+      updated_at: new Date(now.getTime() - 2 * 3_600_000).toISOString(),
+    },
+    {
+      id: 100,
+      title: '主站维护计划（仅主站可见）',
+      content: '本周日凌晨 03:00 进行例行数据库索引巡检，期间网关零中断。',
+      status: 'active',
+      notify_mode: 'silent',
+      show_on_subsites: false,
+      targeting: { any_of: [] },
+      created_at: new Date(now.getTime() - 26 * 3_600_000).toISOString(),
+      updated_at: new Date(now.getTime() - 26 * 3_600_000).toISOString(),
+    },
+    {
+      id: 99,
+      title: '主站草稿：新模型限时特惠',
+      content: '内部草稿示例，用于本地演示主站公告列表筛选。',
+      status: 'draft',
+      notify_mode: 'silent',
+      show_on_subsites: false,
+      targeting: { any_of: [] },
+      created_at: new Date(now.getTime() - 50 * 3_600_000).toISOString(),
+      updated_at: new Date(now.getTime() - 50 * 3_600_000).toISOString(),
+    },
+    {
+      id: 73,
+      title: '客服通知 @DemoSupport',
+      content: '分站自定义公告示例 1：仅在该分站内展示。',
+      status: 'active',
+      notify_mode: 'silent',
+      show_on_subsites: false,
+      subsite_id: 101,
+      subsite_name: '星辰云演示站',
+      subsite_domain: 'star.demo.test',
+      targeting: { any_of: [] },
+      created_at: new Date(now.getTime() - 4 * 3_600_000).toISOString(),
+      updated_at: new Date(now.getTime() - 4 * 3_600_000).toISOString(),
+    },
+    {
+      id: 72,
+      title: '分站充值返利活动说明',
+      content: '分站自定义公告示例 2：归属 102 号分站。',
+      status: 'active',
+      notify_mode: 'popup',
+      show_on_subsites: false,
+      subsite_id: 102,
+      subsite_name: '极光节点演示站',
+      subsite_domain: 'aurora.demo.test',
+      targeting: { any_of: [] },
+      created_at: new Date(now.getTime() - 18 * 3_600_000).toISOString(),
+      updated_at: new Date(now.getTime() - 18 * 3_600_000).toISOString(),
+    },
+  ]
+  let nextAdminAnnouncementId = 102
   const sharedContracts: Record<string, Record<string, string>> = {
     bsc: { USDT: '0x55d398326f99059ff775485246999027b3197955', USDC: '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d' },
     ethereum: { USDT: '0xdac17f958d2ee523a2206206994597c13d831ec7', USDC: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' },
@@ -322,12 +368,24 @@ export function createMockApi(now = new Date()) {
     invoice_webhook_url: 'https://preview.example.com/api/v1/payment/webhook/invoice',
     invoice_webhook_secret_configured: true,
   }
+  const demoZeroOutputSettings = {
+    zero_output_client_cancel_default_policy: 'bill_after_accepted' as 'waive_always' | 'bill_after_accepted' | 'bill_always',
+    zero_output_cancel_guard_enabled: true,
+    zero_output_cancel_guard_hourly_threshold: 100,
+    zero_output_cancel_guard_ratio_threshold: 0.6,
+  }
+  const demoMaxOutputTokensCapSettings = {
+    max_output_tokens_cap_enabled: true,
+    max_output_tokens_global_cap: 1100000,
+  }
   const adminSettings = () => ({
     ...settings, ops_monitoring_enabled: true, ops_realtime_monitoring_enabled: false,
     ops_query_mode_default: 'auto', custom_menu_items: [],
     payment_recharge_center_enabled: data.checkoutInfo.recharge_center_enabled === true,
     payment_enabled_types: data.paymentConfig.enabled_payment_types,
     ...demoInvoiceConfig,
+    ...demoZeroOutputSettings,
+    ...demoMaxOutputTokensCapSettings,
   })
   const demoInvoiceRates: Record<string, number> = { EXEMPT: 3, '6%': 10, '13%': 17 }
   const demoInvoiceTaxRates: Record<string, string[]> = {
@@ -337,78 +395,48 @@ export function createMockApi(now = new Date()) {
     tech_special: ['6%', '13%'],
   }
   let nextDemoInvoiceId = 7103
+  const makeDemoInvoice = (
+    id: number,
+    invoiceNo: string,
+    createdAt: string,
+    updatedAt: string,
+    orderSpecs: Array<[number, number, string, number]>,
+    extra: Record<string, unknown>,
+  ): Record<string, unknown> => ({
+    id, invoice_no: invoiceNo, user_id: data.user.id, user_email: data.user.email,
+    upstream_invoice_id: '', upstream_status: '', red_flush_status: 'NONE', downloadable: false,
+    upstream_refunded: false, order_count: orderSpecs.length, surcharge_fee_rate: 1, cny_to_balance_rate: 1,
+    upstream_charge_cny: 0, fee_deducted: true, fee_refunded: false, seller: 'default', item_name: '技术服务费',
+    created_at: createdAt, updated_at: updatedAt,
+    orders: orderSpecs.map(([oid, payOrderId, tradeNo, amt]) => ({
+      id: oid, invoice_request_id: id, payment_order_id: payOrderId, user_id: data.user.id,
+      order_out_trade_no: tradeNo, order_type: 'balance', order_pay_amount_cny: amt,
+      order_credited_amount: amt, active: true, created_at: createdAt,
+    })),
+    ...extra,
+  })
   const demoInvoices: Array<Record<string, unknown>> = [
-    {
-      id: 7102,
-      invoice_no: 'INV202612040002DEMO',
-      user_id: data.user.id,
-      user_email: data.user.email,
-      status: 'PENDING_REVIEW',
-      upstream_invoice_id: '',
-      upstream_status: '',
-      red_flush_status: 'NONE',
-      downloadable: false,
-      upstream_refunded: false,
-      order_count: 1,
-      invoice_amount_cny: 128.0,
-      credited_amount_total: 128.0,
-      upstream_fee_rate: 3,
-      surcharge_fee_rate: 1,
-      user_fee_rate: 4,
-      cny_to_balance_rate: 1,
-      fee_amount_cny: 5.12,
-      fee_balance_amount: 5.12,
-      upstream_charge_cny: 0,
-      fee_deducted: true,
-      fee_refunded: false,
-      buyer_name: '示例智能科技有限公司',
-      buyer_tax_id: '91310000MA00000001',
-      category: 'normal',
-      seller: 'default',
-      tax_rate: 'EXEMPT',
-      item_name: '技术服务费',
-      created_at: new Date(now.getTime() - 2 * 3600_000).toISOString(),
-      updated_at: new Date(now.getTime() - 2 * 3600_000).toISOString(),
-      orders: [
-        { id: 1, invoice_request_id: 7102, payment_order_id: 50998, user_id: data.user.id, order_out_trade_no: 'LOCAL-DEMO-20260910-098', order_type: 'balance', order_pay_amount_cny: 128, order_credited_amount: 128, active: true, created_at: new Date(now.getTime() - 2 * 3600_000).toISOString() },
-      ],
-    },
-    {
-      id: 7101,
-      invoice_no: 'INV202612010001DEMO',
-      user_id: data.user.id,
-      user_email: data.user.email,
-      status: 'COMPLETED',
-      upstream_invoice_id: 'inv_demo_completed',
-      upstream_status: 'COMPLETED',
-      red_flush_status: 'NONE',
-      downloadable: true,
-      upstream_refunded: false,
-      order_count: 2,
-      invoice_amount_cny: 500.0,
-      credited_amount_total: 500.0,
-      upstream_fee_rate: 6,
-      surcharge_fee_rate: 1,
-      user_fee_rate: 7,
-      cny_to_balance_rate: 1,
-      fee_amount_cny: 35.0,
-      fee_balance_amount: 35.0,
-      upstream_charge_cny: 30.0,
-      fee_deducted: true,
-      fee_refunded: false,
-      buyer_name: '星河云计算有限公司',
-      buyer_tax_id: '91440300MA00000088',
-      category: 'special',
-      seller: 'default',
-      tax_rate: '6%',
-      item_name: '技术服务费',
-      created_at: new Date(now.getTime() - 4 * 86400_000).toISOString(),
-      updated_at: new Date(now.getTime() - 3 * 86400_000).toISOString(),
-      orders: [
-        { id: 2, invoice_request_id: 7101, payment_order_id: 50991, user_id: data.user.id, order_out_trade_no: 'LOCAL-DEMO-20260901-091', order_type: 'balance', order_pay_amount_cny: 200, order_credited_amount: 200, active: true, created_at: new Date(now.getTime() - 4 * 86400_000).toISOString() },
-        { id: 3, invoice_request_id: 7101, payment_order_id: 50992, user_id: data.user.id, order_out_trade_no: 'LOCAL-DEMO-20260902-092', order_type: 'balance', order_pay_amount_cny: 300, order_credited_amount: 300, active: true, created_at: new Date(now.getTime() - 4 * 86400_000).toISOString() },
-      ],
-    },
+    makeDemoInvoice(7103, 'INV202612140003SUB', clock.hoursAgo(1), clock.hoursAgo(1), [[4, 51002, 'LOCAL-DEMO-20261214-SUB', 360]], {
+      user_id: 2042, user_email: 'partner-member@example.test',
+      subsite_id: 12, subsite_name: '星辰代理云', subsite_domain: 'star-demo.example.test',
+      status: 'PENDING_REVIEW', invoice_amount_cny: 360.0, credited_amount_total: 360.0,
+      upstream_fee_rate: 3, user_fee_rate: 4, fee_amount_cny: 14.4, fee_balance_amount: 14.4,
+      buyer_name: '星辰数字科技有限公司', buyer_tax_id: '91330100MA00000012', category: 'normal', tax_rate: 'EXEMPT',
+    }),
+    makeDemoInvoice(7102, 'INV202612040002DEMO', clock.hoursAgo(2), clock.hoursAgo(2), [[1, 50998, 'LOCAL-DEMO-20260910-098', 128]], {
+      status: 'PENDING_REVIEW', invoice_amount_cny: 128.0, credited_amount_total: 128.0,
+      upstream_fee_rate: 3, user_fee_rate: 4, fee_amount_cny: 5.12, fee_balance_amount: 5.12,
+      buyer_name: '示例智能科技有限公司', buyer_tax_id: '91310000MA00000001', category: 'normal', tax_rate: 'EXEMPT',
+    }),
+    makeDemoInvoice(7101, 'INV202612010001DEMO', clock.daysAgo(4), clock.daysAgo(3), [
+      [2, 50991, 'LOCAL-DEMO-20260901-091', 200],
+      [3, 50992, 'LOCAL-DEMO-20260902-092', 300],
+    ], {
+      status: 'COMPLETED', upstream_invoice_id: 'inv_demo_completed', upstream_status: 'COMPLETED', downloadable: true,
+      invoice_amount_cny: 500.0, credited_amount_total: 500.0, upstream_fee_rate: 6, user_fee_rate: 7,
+      fee_amount_cny: 35.0, fee_balance_amount: 35.0, upstream_charge_cny: 30.0,
+      buyer_name: '星河云计算有限公司', buyer_tax_id: '91440300MA00000088', category: 'special', tax_rate: '6%',
+    }),
   ]
   const ALLOWED_REDEEM_HISTORY_TYPES = new Set([
     'balance',
@@ -424,8 +452,15 @@ export function createMockApi(now = new Date()) {
     'invoice_fee',
     'invoice_fee_refund',
   ])
-  const isCallerSubsite = () => Boolean(data.user.subsite_id && data.user.subsite_id > 0)
-  const isInvoiceActive = () => !isCallerSubsite() && demoInvoiceConfig.invoice_enabled === true
+  const callerSubsiteId = () => (data.user.subsite_id && data.user.subsite_id > 0 ? Number(data.user.subsite_id) : 0)
+  const isInvoiceActive = () => demoInvoiceConfig.invoice_enabled === true
+  const stripUserInvoiceSubsiteMeta = (item: Record<string, unknown>): Record<string, unknown> => {
+    const cloned = copy(item)
+    delete cloned.subsite_id
+    delete cloned.subsite_name
+    delete cloned.subsite_domain
+    return cloned
+  }
   const resolveDemoRedeemBalanceRate = (): { balancePerCNY: number; cnyPerBalance: number } => {
     if (Number.isFinite(demoInvoiceConfig.invoice_cny_to_balance_rate) && demoInvoiceConfig.invoice_cny_to_balance_rate > 0) {
       return { balancePerCNY: demoInvoiceConfig.invoice_cny_to_balance_rate, cnyPerBalance: 0 }
@@ -483,7 +518,8 @@ export function createMockApi(now = new Date()) {
     delete cloned.invoice_eligible
     delete cloned.invoice_amount_cny
     if (!isInvoiceActive()) return cloned
-    if (cloned.subsite_id != null && cloned.subsite_id > 0) return cloned
+    const itemSubsiteId = cloned.subsite_id != null && cloned.subsite_id > 0 ? Number(cloned.subsite_id) : 0
+    if (itemSubsiteId !== callerSubsiteId()) return cloned
     if (cloned.status !== 'used' || cloned.type !== 'balance') {
       return cloned
     }
@@ -529,7 +565,8 @@ export function createMockApi(now = new Date()) {
       const order = data.paymentOrders.find(o => o.id === id)
       if (!order) throw new PreviewError(404, '本地演示订单不存在', 'ORDER_NOT_FOUND')
       if (order.user_id !== data.user.id) throw new PreviewError(403, '订单不属于当前用户', 'ORDER_FORBIDDEN')
-      if (order.subsite_id) throw new PreviewError(403, '发票功能暂未开启', 'INVOICE_DISABLED')
+      const orderSubsiteId = Number(order.subsite_id || 0)
+      if (orderSubsiteId !== callerSubsiteId()) throw new PreviewError(403, '发票功能暂未开启', 'INVOICE_DISABLED')
       if (order.invoice) throw new PreviewError(409, '所选订单中存在已申请开票的订单', 'ORDER_ALREADY_INVOICED')
       if (order.status !== 'COMPLETED') throw new PreviewError(400, '仅已完成订单支持开票', 'ORDER_NOT_COMPLETED')
       if (Number(order.refund_amount || 0) > 0) throw new PreviewError(400, '已退款订单不支持开票', 'ORDER_REFUNDED')
@@ -544,7 +581,8 @@ export function createMockApi(now = new Date()) {
     const matchedRedeems = redeemIds.map((id) => {
       const item = data.redeemHistory.find(r => r.id === id) as ((typeof data.redeemHistory)[number] & { subsite_id?: number | null; source_ref?: string }) | undefined
       if (!item) throw new PreviewError(404, '本地演示充值记录不存在', 'REDEEM_NOT_FOUND')
-      if (item.subsite_id != null && item.subsite_id > 0) {
+      const itemSubsiteId = item.subsite_id != null && item.subsite_id > 0 ? Number(item.subsite_id) : 0
+      if (itemSubsiteId !== callerSubsiteId()) {
         throw new PreviewError(403, '发票功能暂未开启', 'INVOICE_DISABLED')
       }
       if (item.invoice) throw new PreviewError(409, '所选充值记录已关联有效开票申请', 'ORDER_ALREADY_INVOICED')
@@ -638,6 +676,10 @@ export function createMockApi(now = new Date()) {
   const usedDemoCodes = new Set<string>()
   let createVerificationMode: 'auto' | 'on' | 'off' = 'auto'
   const demoBarkSettings = { configured: false, enabled: false }
+  const demoNotifyChannels: Record<'feishu' | 'wecom', { channel_type: 'feishu' | 'wecom'; configured: boolean; secret_configured: boolean; enabled: boolean }> = {
+    feishu: { channel_type: 'feishu', configured: false, secret_configured: false, enabled: false },
+    wecom: { channel_type: 'wecom', configured: false, secret_configured: false, enabled: false },
+  }
   const demoGroupWatchSubscriptions = new Set<number>(
     data.groups.length > 0 ? [data.groups[0].id] : []
   )
@@ -1137,172 +1179,114 @@ export function createMockApi(now = new Date()) {
     s3_configured: true,
     github_configured: true,
   }
+  const backupDateStamp = now.toISOString().slice(0, 10).replaceAll('-', '')
+  const makeBackup = (
+    id: string,
+    stamp: string,
+    suffix: string,
+    startHoursAgo: number,
+    durMs: number,
+    extra: Record<string, unknown>,
+  ): Record<string, unknown> => ({
+    id, status: 'completed', backup_type: 'postgres', scope: 'critical', encrypted: true, storage_provider: 's3',
+    file_name: `sub2api_${backupDateStamp}_${stamp}${suffix}`,
+    s3_key: `backups/2026/12/01/sub2api_${backupDateStamp}_${stamp}${suffix}`,
+    size_bytes: 78_019_550, triggered_by: 'scheduled',
+    started_at: clock.at(-startHoursAgo * HOUR_MS),
+    finished_at: clock.at(-startHoursAgo * HOUR_MS + durMs),
+    expires_at: '',
+    ...extra,
+  })
   const demoBackups: Array<Record<string, unknown>> = [
-    {
-      id: 'bk-demo-gh',
-      status: 'completed',
-      backup_type: 'postgres',
-      scope: 'critical',
-      encrypted: true,
+    makeBackup('bk-demo-gh', '040200', '.critical.sql.gz.age', 2, 31_000, {
       storage_provider: 'github',
       storage_location: 'demo-ops/demo-preview-backups@sub2api-backup-2026-12',
       preserve_remote: true,
-      file_name: `sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_040200.critical.sql.gz.age`,
-      s3_key: `asset:9001/sub2api-backup-2026-12/sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_040200_bk-demo-gh.critical.sql.gz.age`,
-      size_bytes: 78_019_550,
-      triggered_by: 'scheduled',
-      started_at: new Date(now.getTime() - 2 * 3600_000).toISOString(),
-      finished_at: new Date(now.getTime() - 2 * 3600_000 + 31_000).toISOString(),
-      expires_at: '',
-    },
-    {
-      id: 'bk-demo-crit',
-      status: 'completed',
-      backup_type: 'postgres',
-      scope: 'critical',
-      encrypted: true,
-      storage_provider: 's3',
-      file_name: `sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_030200.critical.sql.gz.age`,
-      s3_key: `backups/2026/12/01/sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_030200.critical.sql.gz.age`,
-      size_bytes: 78_019_550,
-      triggered_by: 'scheduled',
-      started_at: new Date(now.getTime() - 6 * 3600_000).toISOString(),
-      finished_at: new Date(now.getTime() - 6 * 3600_000 + 24_000).toISOString(),
-      expires_at: new Date(now.getTime() + 7 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'bk-demo-full',
-      status: 'completed',
-      backup_type: 'postgres',
-      scope: '',
-      encrypted: false,
-      storage_provider: 's3',
-      file_name: `sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_010000.sql.gz`,
-      s3_key: `backups/2026/12/01/sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_010000.sql.gz`,
-      size_bytes: 642_180_096,
-      triggered_by: 'manual',
-      started_at: new Date(now.getTime() - 26 * 3600_000).toISOString(),
-      finished_at: new Date(now.getTime() - 26 * 3600_000 + 185_000).toISOString(),
-      expires_at: new Date(now.getTime() + 14 * 86_400_000).toISOString(),
-    },
+      s3_key: `asset:9001/sub2api-backup-2026-12/sub2api_${backupDateStamp}_040200_bk-demo-gh.critical.sql.gz.age`,
+    }),
+    makeBackup('bk-demo-crit', '030200', '.critical.sql.gz.age', 6, 24_000, { expires_at: clock.at(7 * DAY_MS) }),
+    makeBackup('bk-demo-full', '010000', '.sql.gz', 26, 185_000, {
+      scope: '', encrypted: false, size_bytes: 642_180_096, triggered_by: 'manual', expires_at: clock.at(14 * DAY_MS),
+    }),
   ]
   let nextBackupSeq = 1
-  const demoCleanupTasks: Array<Record<string, unknown>> = [
-    {
-      id: 401,
-      status: 'succeeded',
-      filters: {
-        start_time: new Date(now.getTime() - 48 * 3600_000).toISOString(),
-        end_time: new Date(now.getTime() - 24 * 3600_000).toISOString(),
-        model: 'claude-sonnet-4-5',
-        upstream_model_mismatch: true,
-      },
-      created_by: 1,
-      deleted_rows: 128,
-      started_at: new Date(now.getTime() - 2 * 3600_000).toISOString(),
-      finished_at: new Date(now.getTime() - 2 * 3600_000 + 4_200).toISOString(),
-      created_at: new Date(now.getTime() - 2 * 3600_000).toISOString(),
-      updated_at: new Date(now.getTime() - 2 * 3600_000 + 4_200).toISOString(),
-    },
-  ]
+  const demoCleanupTasks: Array<Record<string, unknown>> = [{
+    id: 401, status: 'succeeded',
+    filters: { start_time: clock.hoursAgo(48), end_time: clock.hoursAgo(24), model: 'claude-sonnet-4-5', upstream_model_mismatch: true },
+    created_by: 1, deleted_rows: 128,
+    started_at: clock.hoursAgo(2), finished_at: clock.at(-2 * HOUR_MS + 4_200),
+    created_at: clock.hoursAgo(2), updated_at: clock.at(-2 * HOUR_MS + 4_200),
+  }]
   let nextCleanupTaskId = 402
-  const demoTicketAttachmentMeta = new Map<number, Record<string, unknown>>([
-    [501, {
-      id: 501,
-      ticket_id: 1001,
-      message_id: 2002,
-      file_name: 'billing-receipt-preview.png',
-      content_type: 'image/png',
-      size_bytes: 4820,
-      width: 640,
-      height: 360,
-      created_at: new Date(now.getTime() - 18 * 60_000).toISOString(),
-    }],
-  ])
+  let nextUsageExportJobId = 903
+  const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  const makeExportJob = (id: number, scope: 'user' | 'admin', format: 'xlsx' | 'csv', extra: Record<string, unknown>): Record<string, unknown> => ({
+    id, scope, actor_user_id: scope === 'admin' ? 1 : data.user.id, format, locale: 'zh',
+    status: 'completed', total_rows: 0, processed_rows: 0, truncated: false,
+    content_type: format === 'xlsx' ? XLSX_MIME : 'text/csv; charset=utf-8', file_size_bytes: 0,
+    ...extra,
+  })
+  const demoUsageExportJobs: Array<Record<string, unknown>> = [
+    makeExportJob(902, 'user', 'xlsx', {
+      status: 'running', processed_rows: 3420, file_name: 'usage_2026-12-04_to_2026-12-11.xlsx',
+      started_at: clock.at(-12_000), created_at: clock.at(-15_000), updated_at: clock.at(-2_000),
+    }),
+    makeExportJob(901, 'user', 'csv', {
+      total_rows: 12800, processed_rows: 12800, file_name: 'usage_2026-12-01_to_2026-12-10.csv', file_size_bytes: 2_384_120,
+      started_at: clock.hoursAgo(1), finished_at: clock.at(-3592_000), expires_at: clock.at(23 * HOUR_MS),
+      created_at: clock.hoursAgo(1), updated_at: clock.at(-3592_000),
+    }),
+    makeExportJob(900, 'admin', 'xlsx', {
+      total_rows: 48620, processed_rows: 48620, file_name: 'usage_2026-12-04_to_2026-12-11.xlsx', file_size_bytes: 5_421_900,
+      started_at: clock.at(-1800_000), finished_at: clock.at(-1785_000), expires_at: clock.at(23.5 * HOUR_MS),
+      created_at: clock.at(-1800_000), updated_at: clock.at(-1785_000),
+    }),
+  ]
+  const demoTicketAttachmentMeta = new Map<number, Record<string, unknown>>([[501, {
+    id: 501, ticket_id: 1001, message_id: 2002, file_name: 'billing-receipt-preview.png',
+    content_type: 'image/png', size_bytes: 4820, width: 640, height: 360, created_at: clock.minsAgo(18),
+  }]])
   let nextTicketId = 1003
   let nextTicketMsgId = 2004
-  const demoTickets: Array<{
-    ticket: Record<string, unknown>
-    messages: Array<Record<string, unknown>>
-  }> = [
+  const makeTicketMsg = (
+    id: number, ticketId: number, isAdmin: boolean, content: string, createdAt: string, attachments: Array<Record<string, unknown>> = [],
+  ): Record<string, unknown> => ({
+    id, ticket_id: ticketId, author_id: isAdmin ? 1 : data.user.id, author_role: isAdmin ? 'admin' : 'user',
+    author_name: isAdmin ? '本地预览管理员' : data.user.username, content, kind: 'reply', attachments, created_at: createdAt,
+  })
+  const makeTicketRecord = (overrides: Record<string, unknown>): Record<string, unknown> => ({
+    user_id: data.user.id, contact: 'console-preview@example.test', category: 'other', priority: 'normal',
+    status: 'open', assignee_id: 1, assignee_name: '本地预览管理员', user_name: data.user.username, user_email: data.user.email,
+    unread_count: 0, ...overrides,
+  })
+  const demoTickets: Array<{ ticket: Record<string, unknown>; messages: Array<Record<string, unknown>> }> = [
     {
-      ticket: {
-        id: 1001,
-        user_id: data.user.id,
-        subject: '链上充值入账核对与截图凭证',
-        contact: 'console-preview@example.test',
-        category: 'billing',
-        priority: 'high',
-        status: 'waiting_user',
-        assignee_id: 1,
-        assignee_name: '本地预览管理员',
-        user_name: data.user.username,
-        user_email: data.user.email,
-        created_at: new Date(now.getTime() - 45 * 60_000).toISOString(),
-        updated_at: new Date(now.getTime() - 18 * 60_000).toISOString(),
-        last_message_at: new Date(now.getTime() - 18 * 60_000).toISOString(),
-        last_message_preview: '已核对这笔 TRC20 交易并附上对账截图，请查收。',
-        last_message_id: 2002,
-        unread_count: 1,
-      },
+      ticket: makeTicketRecord({
+        id: 1001, subject: '链上充值入账核对与截图凭证', category: 'billing', priority: 'high', status: 'waiting_user',
+        created_at: clock.minsAgo(45), updated_at: clock.minsAgo(18), last_message_at: clock.minsAgo(18),
+        last_message_preview: '已核查日志并定位到 **503 限流** 原因，建议切换分组立即恢复。', last_message_id: 2002, unread_count: 1,
+      }),
       messages: [
-        {
-          id: 2001,
-          ticket_id: 1001,
-          author_id: data.user.id,
-          author_role: 'user',
-          author_name: data.user.username,
-          content: '你好，刚才转了一笔 50 USDT，麻烦帮忙确认一下入账状态。',
-          kind: 'reply',
-          attachments: [],
-          created_at: new Date(now.getTime() - 45 * 60_000).toISOString(),
-        },
-        {
-          id: 2002,
-          ticket_id: 1001,
-          author_id: 1,
-          author_role: 'admin',
-          author_name: '本地预览管理员',
-          content: '已核对这笔 TRC20 交易并附上对账截图，请查收。',
-          kind: 'reply',
-          attachments: [demoTicketAttachmentMeta.get(501)!],
-          created_at: new Date(now.getTime() - 18 * 60_000).toISOString(),
-        },
+        makeTicketMsg(2001, 1001, false, '你好，刚才用手机客户端调 Claude 模型连续报 503，并且有一笔 50 USDT 充值麻烦帮忙一起核对一下。', clock.minsAgo(45)),
+        makeTicketMsg(2002, 1001, true, [
+          '您好，已核查您提供的截图与近两天日志，客户端配置没有问题，具体排查结果如下：', '',
+          '1. **连续 503 (`No available accounts`) 原因**：当前密钥绑定在**「Claude 混合号池」**分组，该分组上游触及 5 小时限流冷却（`429`），暂时无可用通道。',
+          '2. **充值核对**：该笔 `50 USDT` 链上记录已确认入账，**无需重复提交**。', '',
+          '**立即可用解决方法**（改完即生效，无需重配客户端）：',
+          '- 在控制台「API 密钥」页编辑当前密钥，将分组切换为高可用分组：',
+          '  - **Claude「特价」**（0.8x）— 当前号池充裕稳定',
+          '  - **Claude「特价蒸馏」**（0.8x）— 0 报错、低延迟', '',
+          '> 注：上述 429/503 失败请求均为 **0 扣费**，如切换后仍有异常请随时回复。',
+        ].join('\n'), clock.minsAgo(18), [demoTicketAttachmentMeta.get(501)!]),
       ],
     },
     {
-      ticket: {
-        id: 1002,
-        user_id: data.user.id,
-        subject: 'Claude Code 接入模型列表确认',
-        contact: 'console-preview@example.test',
-        category: 'api',
-        priority: 'normal',
-        status: 'closed',
-        assignee_id: 1,
-        assignee_name: '本地预览管理员',
-        user_name: data.user.username,
-        user_email: data.user.email,
-        created_at: new Date(now.getTime() - 3 * 86_400_000).toISOString(),
-        updated_at: new Date(now.getTime() - 2 * 86_400_000).toISOString(),
-        last_message_at: new Date(now.getTime() - 2 * 86_400_000).toISOString(),
-        last_message_preview: '问题已解决，感谢支持。',
-        last_message_id: 2003,
-        unread_count: 0,
-      },
-      messages: [
-        {
-          id: 2003,
-          ticket_id: 1002,
-          author_id: data.user.id,
-          author_role: 'user',
-          author_name: data.user.username,
-          content: '问题已解决，感谢支持。',
-          kind: 'reply',
-          attachments: [],
-          created_at: new Date(now.getTime() - 2 * 86_400_000).toISOString(),
-        },
-      ],
+      ticket: makeTicketRecord({
+        id: 1002, subject: 'Claude Code 接入模型列表确认', category: 'api', status: 'closed',
+        created_at: clock.daysAgo(3), updated_at: clock.daysAgo(2), last_message_at: clock.daysAgo(2),
+        last_message_preview: '问题已解决，感谢支持。', last_message_id: 2003,
+      }),
+      messages: [makeTicketMsg(2003, 1002, false, '问题已解决，感谢支持。', clock.daysAgo(2))],
     },
   ]
   const TICKET_MIN_CREATE_BALANCE = 20
@@ -1372,6 +1356,121 @@ export function createMockApi(now = new Date()) {
     })
     return { rows, start_time, end_time }
   }
+  const staticGetRoutes: Record<string, unknown> = {
+    '/setup/status': { needs_setup: false, step: 'complete' },
+    '/api/v1/announcements/summary': { total: 0, unread: 0 },
+    '/api/v1/admin/compliance': { required: false, version: 'local-preview', document_path_zh: '', document_path_en: '', document_url_zh: '', document_url_en: '', ack_phrase_zh: '', ack_phrase_en: '' },
+    '/api/v1/admin/quality-check/groups': {},
+    '/api/v1/admin/settings/admin-api-key': { exists: false, masked_key: '' },
+    '/api/v1/admin/settings/overload-cooldown': { enabled: false, cooldown_minutes: 10 },
+    '/api/v1/admin/settings/rate-limit-429-cooldown': { enabled: false, cooldown_minutes: 5 },
+    '/api/v1/admin/settings/registration-email-blacklist': { domains: [] },
+    '/api/v1/admin/settings/panel-rate-limit': { enabled: false, max_requests: 120, window_seconds: 60 },
+    '/api/v1/admin/settings/admin-auth-probe': { enabled: false, interval_minutes: 15 },
+    '/api/v1/admin/settings/stream-timeout': { enabled: true, first_token_timeout_seconds: 60, idle_timeout_seconds: 120 },
+    '/api/v1/admin/settings/rectifier': { enabled: false, rules: [] },
+    '/api/v1/admin/settings/beta-policy': { enabled: false, rules: [] },
+    '/api/v1/admin/settings/email-templates': { events: [], locales: ['zh', 'en'], placeholders: [] },
+    '/api/v1/admin/accounts/ollama-cloud-usage/settings': { enabled: false, interval_minutes: 30 },
+    '/api/v1/admin/access-keys': { items: [], permissions: [] },
+    '/api/v1/admin/settings/gateway-ip-notice': { enabled: false, ips: [], message: '', rpm: 0, auto_add_enabled: false, sharing_window_minutes: 60, sharing_threshold: 3, key_disable_enabled: false, auto_entries: [] },
+    '/api/v1/admin/settings/key-rotation-risk-ack': { enabled: false, hours: 24 },
+    '/api/v1/admin/backups/s3-config': { endpoint: 'https://demo.r2.cloudflarestorage.com', region: 'auto', bucket: 'demo-preview-backups', access_key_id: 'DEMOKEY', prefix: 'backups/', force_path_style: false },
+    '/api/v1/admin/backups/image-storage': { config: { enabled: false, reuse_backup_s3: false, bucket: '', prefix: '', public_base_url: '', presign_expiry_hours: 24, max_download_bytes: 10485760, endpoint: '', region: '', access_key_id: '', force_path_style: false }, secret_configured: false },
+    '/api/v1/admin/payment/config': { enabled: true },
+    '/api/v1/admin/security-penalties/config': { enabled: false, observe_only: true, policy: 'session_block', threshold: 5, window_hours: 24, duration_hours: 24, target_group_id: null, all_groups: true, group_ids: [], exempt_user_ids: [], version: 1, risk_control_enabled: true } satisfies PenaltyConfig,
+    '/api/v1/admin/prompt-audit/config': { enabled: false, blocking_enabled: false, blocking_latest_turn_only: false, store_pass_events: false, effective_mode: 'off', strategy: 'priority', worker_count: 2, queue_capacity: 256, scanners: ['prompt_injection', 'pii'], all_groups: true, group_ids: [], endpoints: [], config_version: 1, updated_at: data.now, updated_by: 1, change_summary: '' } satisfies PromptAuditConfig,
+    '/api/v1/admin/prompt-audit/runtime': { process_status: 'disabled', effective_mode: 'off', expected_config_version: 1, active_config_version: 1, worker_total: 2, worker_active: 0, queue_capacity: 256, queue: { staging: 0, queued: 0, processing: 0, retry: 0, done: 0, failed: 0, active: 0 }, processed_total: 0, failed_total: 0, enqueued_total: 0, dropped_total: 0, database_status: 'ok', redis_status: 'ok', endpoints: {}, guard_metrics: { total: 0, allowed: 0, flagged: 0, blocked: 0, unavailable: 0, invalid: 0, timeouts: 0, failovers: 0, bulkhead_full: 0, record_failed: 0 } } satisfies PromptAuditRuntime,
+    '/api/v1/admin/settings/ip-risk': { config: { anonymous_api: { enabled: false, threshold: 20, window_seconds: 60, ban_seconds: 600, max_tracked_ips: 10000, reset_on_success: true }, enabled: true, observe_only: true, whitelist: ['127.0.0.1'], blacklist: [], allowed_countries: [], blocked_countries: [], block_unknown_country: false, deny_user_agents: [], block_empty_ua: false, ipv6_prefix: 64, ban_seconds: 3600, login_attempts: { limit: 10, window_seconds: 60 }, login_failures: { limit: 5, window_seconds: 300 }, register_attempts: { limit: 5, window_seconds: 300 }, register_failures: { limit: 5, window_seconds: 300 }, verification_attempts: { limit: 5, window_seconds: 300 }, event_retention_hours: 72 }, health: { redis_available: true, emergency_disabled: false, config_error: '' }, current_ip: '127.0.0.1', trusted_proxies_configured: true } satisfies IPRiskSnapshot,
+    '/api/v1/admin/settings/ip-audit': { items: [], sources: [{ id: 'anonymous_api', scope: 'invalid_credentials', storage: 'redis', enumeration: 'indexed', can_release: true, manage_url: '/admin/ip-risk' }], has_more: false, next_cursor: 0, partial: false, unrestricted: false } satisfies AuditPage,
+    '/api/v1/admin/settings/web-search-emulation': { enabled: false, providers: [] },
+    '/api/v1/admin/system/check-updates': { current_version: 'local-preview', latest_version: 'local-preview', has_update: false, cached: true, build_type: 'source' },
+    '/api/v1/admin/risk-control/config': { engine: 'openai', enabled: false, mode: 'off', base_url: 'https://api.openai.com', model: 'omni-moderation-latest', proxy_id: null, api_key_configured: false, api_key_masked: '', api_key_count: 0, api_key_masks: [], api_key_statuses: [], timeout_ms: 3000, sample_rate: 100, all_groups: true, group_ids: [], record_non_hits: false, thresholds: {}, worker_count: 4, queue_size: 32768, block_status: 403, block_message: 'Content rejected by moderation policy', email_on_hit: false, auto_ban_enabled: false, ban_threshold: 10, violation_window_hours: 720, retry_count: 2, hit_retention_days: 180, non_hit_retention_days: 3, pre_hash_check_enabled: false, blocked_keywords: [], keyword_blocking_mode: 'keyword_and_api', model_filter: { type: 'all', models: [] }, cyber_policy_exclude_from_ban_count: true } satisfies ContentModerationConfig,
+    '/api/v1/admin/risk-control/status': { engine: 'openai', enabled: false, risk_control_enabled: true, mode: 'off', keyword_blocking_mode: 'keyword_and_api', worker_count: 4, max_workers: 8, active_workers: 0, idle_workers: 4, queue_size: 32768, queue_length: 0, queue_usage_percent: 0, enqueued: 0, dropped: 0, processed: 0, errors: 0, pre_block_active: 0, pre_block_checked: 0, pre_block_allowed: 0, pre_block_blocked: 0, pre_block_errors: 0, pre_block_avg_latency_ms: 0, pre_block_api_key_active: 0, pre_block_api_key_available_count: 0, pre_block_api_key_total_calls: 0, pre_block_api_key_loads: [], api_key_statuses: [], flagged_hash_count: 0, last_cleanup_deleted_hit: 0, last_cleanup_deleted_non_hit: 0 } satisfies ContentModerationRuntimeStatus,
+    '/api/v1/admin/upstream-monitor/overview': { generated_at: data.now, total_accounts: 0, with_balance: 0, healthy: 0, stale: 0, failed: 0, unsupported: 0, rate_known: 0, rate_changes_24h: 0, currencies: [], attention: [], last_sample_at: null, spend: [], open_alerts: 0 } satisfies UpstreamMonitorOverview,
+    '/api/v1/admin/crypto/security/status': { enabled: true, feature_enabled: true, can_setup: true, read_only: false },
+    '/api/v1/admin/crypto/wallet/status': { data: { ok: true, configured: true, ready: true, enabled: true, signer_locked: false } satisfies WalletStatus },
+    '/api/v1/admin/crypto/wallet/security': { enabled: true, initialized: true, locked: false, deposits_paused: false, alert_pending: false } satisfies WalletSecurityStatus,
+    '/api/v1/admin/crypto/signer/status': { configured: false, vault_version: 2, locked: false, auto_enabled: false } satisfies SignerShardStatus,
+    '/api/v1/admin/crypto/signer/risk-notice': { points: { zh: [], en: [] }, phrases: { zh: '', en: '' }, display_once: false, schemes: [] } satisfies SignerRiskNotice,
+    '/api/v1/admin/crypto/sweep/readiness': { data: { ready: true, reason: '', channel_enabled: true, wallet_ok: true, wallet_ready: true, signer_locked: false, security_locked: false, destination_configured: true, destination_locked: false } satisfies SweepGate },
+    '/api/v1/admin/crypto/deposits': { data: { items: [], summary: { total: 0, credited: 0, pending: 0, ignored: 0, amount: 0, provisional: 0, revoked: 0 } satisfies DepositSummary } },
+    '/api/v1/admin/crypto/pool': { data: { free: { evm: 20 }, low_watermark: 5 } satisfies PoolStatus },
+    '/api/v1/admin/crypto/hot-wallet/address': { data: { index: 0, evm: demoDepositAddress, solana: '' } satisfies HotWalletAddress },
+    '/api/v1/admin/dashboard/realtime': { active_requests: 7, requests_per_minute: 42, average_response_time: 1380, error_rate: 0.018 },
+    '/api/v1/admin/accounts/upstream-billing-probe/settings': { enabled: false, interval_minutes: 60 },
+    '/api/v1/admin/groups/live-capability': { supported: true },
+    '/api/v1/admin/usage/traffic/health': { status: 'ok', pending_events: 0, quarantined_events: 0, oldest_pending_at: null, oldest_pending_age_seconds: 0, delivered_events: 128, delivery_failures: 0, staging_failures: 0, persistence_failures: 0, last_delivery_at: data.now, checked_at: data.now, queued_events: 0, queue_capacity: 1024, processing_events: 0, dropped_events: 0, queue_dropped_events: 0, shutdown_dropped_events: 0, spool_limit_dropped_events: 0, invalid_dropped_events: 0, unavailable_dropped_events: 0, worker_panics: 0, worker_running: true, storage_available: true } satisfies TrafficDeliveryHealth,
+    '/api/v1/admin/ops/settings/metric-thresholds': { sla_percent_min: 99, ttft_p99_ms_max: 2500, request_error_rate_percent_max: 5, upstream_error_rate_percent_max: 5 },
+    '/api/v1/admin/ops/advanced-settings': { data_retention: { cleanup_enabled: true, cleanup_schedule: '0 3 * * *', error_log_retention_days: 30, minute_metrics_retention_days: 7, hourly_metrics_retention_days: 30 }, aggregation: { aggregation_enabled: true }, openai_account_quota_auto_pause: { default_threshold_5h: 0, default_threshold_7d: 0 }, ignore_count_tokens_errors: false, ignore_context_canceled: false, ignore_no_available_accounts: false, ignore_invalid_api_key_errors: false, ignore_insufficient_balance_errors: false, display_openai_token_stats: false, display_alert_events: true, auto_refresh_enabled: false, auto_refresh_interval_seconds: 30 },
+    '/api/v1/admin/ops/concurrency': { enabled: true, platform: {}, group: {}, account: {}, timestamp: data.now },
+    '/api/v1/admin/ops/user-concurrency': { enabled: true, user: {}, timestamp: data.now },
+    '/api/v1/admin/ops/account-availability': { enabled: true, platform: {}, group: {}, account: {}, timestamp: data.now },
+    '/api/v1/admin/ops/realtime-traffic': { enabled: false, summary: null, timestamp: data.now },
+    '/api/v1/admin/ops/system-logs/health': { queue_depth: 0, queue_capacity: 1024, dropped_count: 0, write_failed_count: 0, written_count: 128, avg_write_delay_ms: 1.2 },
+    '/api/v1/admin/ops/runtime/logging': { level: 'info', persist_access_logs: false, enable_sampling: false, sampling_initial: 100, sampling_thereafter: 100, caller: false, stacktrace_level: 'error', retention_days: 7 },
+    '/api/v1/admin/ops/runtime/alert': { evaluation_interval_seconds: 60, distributed_lock: { enabled: true, key: 'ops:alert:lock', ttl_seconds: 30 }, silencing: { enabled: false, global_until_rfc3339: '', global_reason: '', entries: [] }, thresholds: { sla_percent_min: 99 } },
+    '/api/v1/admin/ops/email-notification/config': { alert: { enabled: false, recipients: [], min_severity: 'critical', rate_limit_per_hour: 10, batching_window_seconds: 60, include_resolved_alerts: false }, report: { enabled: false, recipients: [], daily_summary_enabled: false, daily_summary_schedule: '0 9 * * *', weekly_summary_enabled: false, weekly_summary_schedule: '0 9 * * 1', error_digest_enabled: false, error_digest_schedule: '0 * * * *', error_digest_min_count: 5, account_health_enabled: false, account_health_schedule: '0 9 * * *', account_health_error_rate_threshold: 5 } },
+    '/api/v1/groups/rates': {},
+    '/api/v1/user/platform-quotas': { platform_quotas: [] },
+    '/api/v1/payment/orders/refund-eligible-providers': { provider_instance_ids: ['local-demo-alipay', 'local-demo-wxpay'] },
+    '/api/v1/user/totp/status': { enabled: false, enabled_at: null, feature_enabled: false },
+    '/api/v1/user/totp/verification-method': { method: 'password' },
+    '/api/v1/user/security/summary': { enabled: false, observe_only: true, policy: 'session_block', threshold: 5, restricted: false, states: [] } satisfies PenaltySummary,
+    '/api/v1/keys/concurrency': { queue_policy: { max_waiting: 8, timeout_seconds: 30 }, items: [] } satisfies KeyQueueSnapshot,
+  }
+  const makeOpsError = (overrides: Partial<OpsErrorDetail> & Pick<OpsErrorDetail, 'id' | 'created_at' | 'phase' | 'type' | 'error_owner' | 'error_source' | 'severity' | 'status_code' | 'platform' | 'model' | 'duration_ms' | 'message' | 'user_id' | 'user_email' | 'api_key_id' | 'api_key_name' | 'group_id' | 'group_name' | 'client_ip' | 'request_path' | 'user_agent'>): OpsErrorDetail => ({
+    upstream_status_code: null, requested_model: overrides.model, upstream_model: overrides.model, resolved: false,
+    client_request_id: '', request_id: '', upstream_request_id: '', provider_error_code: null, network_error_type: null,
+    error_body: '', upstream_error_message: '', upstream_error_detail: '', upstream_errors: '[]',
+    account_id: null, account_name: '', inbound_endpoint: overrides.request_path, upstream_endpoint: overrides.request_path,
+    stream: true, request_type: 2, is_business_limited: false, ...overrides,
+  })
+  const buildDemoOpsErrors = (): OpsErrorDetail[] => [
+    makeOpsError({
+      id: 8801, created_at: clock.minsAgo(2), phase: 'upstream', type: 'upstream_http', error_owner: 'provider', error_source: 'upstream_http',
+      severity: 'P1', status_code: 503, upstream_status_code: 529, platform: 'anthropic', model: 'claude-sonnet-4-5', upstream_model: 'claude-sonnet-4-5-20250929',
+      client_request_id: 'cli_20261204_session_8801_alpha', request_id: 'req_550e8400e29b41d4a716446655448801', upstream_request_id: '202612040343110636313488268d9d6hBPJEqUy',
+      duration_ms: 1840, provider_error_code: 'overloaded_error', message: 'Upstream provider returned 529 overloaded_error',
+      error_body: JSON.stringify({ error: { type: 'overloaded_error', message: 'Overloaded' } }), upstream_error_message: 'Overloaded',
+      upstream_error_detail: JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }),
+      user_id: 910002, user_email: 'member-02@example.test', api_key_id: 1, api_key_name: 'preview-key-01', api_key_prefix: 'demo-key-01',
+      account_id: 920001, account_name: '演示账号-Anthropic-01', group_id: 1, group_name: 'Claude 演示分组',
+      client_ip: '198.51.100.21', request_path: '/v1/messages', user_agent: 'demo-cli/2.1',
+      request_headers: { 'x-request-id': 'req_550e8400e29b41d4a716446655448801', 'content-type': 'application/json' },
+      upstream_request_headers: { 'x-request-id': 'gw_out_8801', 'anthropic-version': '2023-06-01' },
+      upstream_response_headers: { 'x-oneapi-request-id': '202612040343110636313488268d9d6hBPJEqUy', 'content-type': 'application/json' },
+    }),
+    makeOpsError({
+      id: 8802, created_at: clock.minsAgo(9), phase: 'upstream', type: 'rate_limit', error_owner: 'provider', error_source: 'upstream_http',
+      severity: 'P2', status_code: 429, upstream_status_code: 429, platform: 'openai', model: 'gpt-5',
+      request_id: 'req_demo_429_8802', upstream_request_id: 'demo-upstream-beta-8802', duration_ms: 465, provider_error_code: 'rate_limit_exceeded',
+      message: 'Rate limit reached for gpt-5 on tokens per min', error_body: JSON.stringify({ error: { type: 'rate_limit_error', message: 'Rate limit reached' } }),
+      upstream_error_message: 'Rate limit reached for gpt-5', user_id: 910003, user_email: 'member-03@example.test',
+      api_key_id: 2, api_key_name: 'preview-key-02', account_id: 920002, account_name: '演示账号-OpenAI-02',
+      group_id: 2, group_name: 'OpenAI 演示分组', client_ip: '198.51.100.34', request_path: '/v1/responses', user_agent: 'demo-sdk/1.4',
+      upstream_response_headers: { 'x-request-id': 'req_019a2f8c7b6d5e4f3a2b1c0d' },
+    }),
+    makeOpsError({
+      id: 8803, created_at: clock.minsAgo(18), phase: 'request', type: 'client_disconnected', error_owner: 'client', error_source: 'client_request',
+      severity: 'P3', status_code: 499, duration_ms: 14250, network_error_type: 'client_canceled', platform: 'gemini', model: 'gemini-2.5-pro',
+      client_request_id: 'cli_only_demo_8803_xyz', message: 'context canceled', user_id: 910004, user_email: 'member-04@example.test',
+      api_key_id: 3, api_key_name: 'preview-key-03', group_id: 3, group_name: 'Gemini 演示分组',
+      client_ip: '198.51.100.47', request_path: '/v1/chat/completions', upstream_endpoint: '', user_agent: 'demo-client/0.9',
+    }),
+  ]
+  const syncInvoiceLinkedRecords = (invoiceId: number, next?: Partial<NonNullable<PaymentOrder['invoice']>>) => {
+    for (const o of data.paymentOrders) {
+      if (o.invoice?.invoice_request_id === invoiceId) o.invoice = next ? { ...o.invoice, ...next } : undefined
+    }
+    for (const r of data.redeemHistory) {
+      if (r.invoice?.invoice_request_id === invoiceId) r.invoice = next ? { ...r.invoice, ...next } : undefined
+    }
+  }
+  const hasVerificationMethod = (body: Record<string, unknown>) => {
+    const v = body.verification as Record<string, unknown> | undefined
+    return Boolean(v && typeof v === 'object' && typeof v.method === 'string' && v.method.trim())
+  }
   return {
     user: data.user,
     registerTicketAttachment(meta: Record<string, unknown>) {
@@ -1382,6 +1481,27 @@ export function createMockApi(now = new Date()) {
     },
     exportSubsiteUsageCsv(query: URLSearchParams) {
       return subsiteMock.exportUsageCsv(query)
+    },
+    downloadUsageExport(id: number, admin = false) {
+      const scope = admin ? 'admin' : 'user'
+      const found = demoUsageExportJobs.find(item => Number(item.id) === id && item.scope === scope)
+      if (!found) {
+        throw new PreviewError(404, '演示导出任务不存在', 'USAGE_EXPORT_NOT_FOUND')
+      }
+      if (found.status !== 'completed') {
+        throw new PreviewError(409, '导出文件尚未生成', 'USAGE_EXPORT_NOT_READY')
+      }
+      const filename = String(found.file_name || `usage_export_${id}.csv`).replace(/[^A-Za-z0-9._-]/g, '_')
+      const contentType = String(found.content_type || 'text/csv; charset=utf-8')
+      const isXlsx = filename.toLowerCase().endsWith('.xlsx') || contentType.includes('spreadsheetml')
+      if (isXlsx) {
+        // Minimal valid OOXML XLSX workbook (1 sheet "Usage", 1 header row + 1 demo row).
+        const demoXlsxBase64 =
+          'UEsDBBQAAAAIAPiTi12Go3gT/QAAAB8CAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbKWRyU7DMBCGX8XytYqdckAIJe2B5QgcygMM9iSx4k0et6Rvj5MWDqjAgdPI/pdvZDfbyVl2wEQm+JavRc0ZehW08X3LX3eP1Q1nlMFrsMFjy49IfLtpdseIxErWU8uHnOOtlKQGdEAiRPRF6UJykMsx9TKCGqFHeVXX11IFn9HnKs8dfNPcYwd7m9nDVK5PeyS0xNndyTizWg4xWqMgF10evP5Gqc4EUZKLhwYTaVUMXF4kzMrPgHPuuTxMMhrZC6T8BK645GTle0jjWwij+L3kwpah64xCHdTelYigmBA0DYjZWbFM4cD41d/8xUxyGet/L/LV+EmWywdvPgBQSwMEFAAAAAgA+JOLXZja64uuAAAAJwEAAAsAAABfcmVscy8ucmVsc43PwQ6CMAwG4FdZepeBB2MMg4sx4WrwAeZWBgHWZZsKb++OYjx4bPr3+9OyXuaJPdGHgayAIsuBoVWkB2sE3NrL7ggsRGm1nMiigBUD1FV5xUnGdBL6wQWWDBsE9DG6E+dB9TjLkJFDmzYd+VnGNHrDnVSjNMj3eX7g/tOArckaLcA3ugDWrg7/sanrBoVnUo8ZbfxR8ZVIsvQGo4Bl4i/y451ozBIKvCr55sHqDVBLAwQUAAAACAD4k4tdRxHnG7oAAAAaAQAADwAAAHhsL3dvcmtib29rLnhtbI2PSW7DMAxFryJw38jJIigM29kUBbJPDsBatC3EIg1SmW5fNcO+K074j/83u1ua3YXUonAL61UFjriXEHls4Xj4/vgEZxk54CxMLdzJYNc1V9HTj8jJFTlbC1POS+299RMltJUsxOUyiCbMZdTR26KEwSainGa/qaqtTxgZnoRa/8OQYYg9fUl/TsT5CVGaMRfzNsXFoGseH+xVHWMqpo+GI5Ucf6t9KDHBaR1Lo/uwBt81/q3y72DdL1BLAwQUAAAACAD4k4tdWv2Ca7EAAAAoAQAAGgAAAHhsL19yZWxzL3dvcmtib29rLnhtbC5yZWxzjc/JCsJADAbgVxlyt2k9iEinXkToVeoDDNN0oZ2Fybj07R08iAUPnkLyky+kPD7NLO4UeHRWQpHlIMhq1462l3Btzps9CI7Ktmp2liQsxHCsygvNKqYVHkbPIhmWJQwx+gMi64GM4sx5sinpXDAqpjb06JWeVE+4zfMdhm8D1qaoWwmhbgsQzeLpH9t13ajp5PTNkI0/TuDDhYkHophQFXqKEj4jxncpsqQCViWuPqxeUEsDBBQAAAAIAPiTi13qVVrqIwEAAJUCAAAYAAAAeGwvd29ya3NoZWV0cy9zaGVldDEueG1sfZJNT8MwDIb/SpR7mzTABFOaiX0gcUAcKBduUWu2aGlSJd4G/55sQ9WYWqQc4td+LOd15OyrtWQPIRrvSlrknBJwtW+MW5f0vXrK7imJqF2jrXdQ0m+IdKbkwYdt3AAgSbyLJd0gdlPGYr2BVsfcd+BS5tOHVmMKw5rFLoBuTlBrmeB8wlptHFXypC01aiWDP5CQ5khqfbw8FpRgSY2zxsEbhqSbqCSqyrQgGSrJjjGrf+vnY/UvvgE7ACzGgGfX7ZBUfgsuDnDLMe51h/+CqzFwbqyFhix8xL8YS6b0zojeGTHSR3AxyQqRFUXFH6acp/Mx5NQYv+4wm+Qii37Qr+MAe1Wk/Um2vzTknLi9u9JXZ53nvBA3fer8JnaxedZ/KfUDUEsBAhQAFAAAAAgA+JOLXYajeBP9AAAAHwIAABMAAAAAAAAAAAAAAIABAAAAAFtDb250ZW50X1R5cGVzXS54bWxQSwECFAAUAAAACAD4k4tdmNrri64AAAAnAQAACwAAAAAAAAAAAAAAgAEuAQAAX3JlbHMvLnJlbHNQSwECFAAUAAAACAD4k4tdRxHnG7oAAAAaAQAADwAAAAAAAAAAAAAAgAEFAgAAeGwvd29ya2Jvb2sueG1sUEsBAhQAFAAAAAgA+JOLXVr9gmuxAAAAKAEAABoAAAAAAAAAAAAAAIAB7AIAAHhsL19yZWxzL3dvcmtib29rLnhtbC5yZWxzUEsBAhQAFAAAAAgA+JOLXepVWuojAQAAlQIAABgAAAAAAAAAAAAAAIAB1QMAAHhsL3dvcmtzaGVldHMvc2hlZXQxLnhtbFBLBQYAAAAABQAFAEUBAAAuBQAAAAA='
+        return { filename, contentType, data: Buffer.from(demoXlsxBase64, 'base64') }
+      }
+      const body = '\uFEFFTime,Model,Input Tokens,Output Tokens,Billed Cost\n2026-12-11T09:00:00Z,gpt-6.2-sol,1200,450,0.01230000\n'
+      return { filename, contentType, data: Buffer.from(body, 'utf8') }
     },
     uploadSubsitePayoutAlipayQR(input: {
       mime: string
@@ -1468,9 +1588,6 @@ export function createMockApi(now = new Date()) {
         'Idempotency-Key'?: string
       } = {},
     ): unknown {
-      if (path === '/api/v1/admin/request-captures/config' || path.startsWith('/api/v1/admin/request-captures/small') || path === '/api/v1/__preview/small-retention') {
-        return copy(smallRetention(method, path, query, body))
-      }
       if (path === '/api/v1/admin/accounts/schedulable-timers/batch-summary' && method === 'POST') {
         const rawIds = Array.isArray(body.account_ids) ? body.account_ids : []
         if (rawIds.length > 200) throw new PreviewError(400, '批量查询账号数量超限')
@@ -1632,6 +1749,97 @@ export function createMockApi(now = new Date()) {
         const ids = Array.isArray(body.account_ids) ? body.account_ids.map(Number).filter(id => Number.isInteger(id) && id > 0) : []
         return { results: ids.map(id => ({ account_id: id, applied: true, models: ['gpt-5', 'claude-sonnet-4-5'], model_count: 2 })) }
       }
+      if (method === 'GET' && path === '/api/v1/admin/announcements') {
+        const rawScope = (query.get('scope') || query.get('source') || '').trim().toLowerCase()
+        const rawSubsiteId = (query.get('subsite_id') || '').trim()
+        const subsiteId = rawSubsiteId ? Number(rawSubsiteId) : 0
+        if (rawSubsiteId && (!Number.isInteger(subsiteId) || subsiteId <= 0)) {
+          throw new PreviewError(400, 'Invalid subsite_id parameter')
+        }
+        if (rawScope && !['main', 'subsite', 'all'].includes(rawScope)) {
+          throw new PreviewError(400, 'Invalid scope parameter')
+        }
+        if (rawScope === 'main' && subsiteId > 0) {
+          throw new PreviewError(400, 'subsite_id cannot be combined with scope=main')
+        }
+        const statusFilter = (query.get('status') || '').trim()
+        const search = (query.get('search') || '').trim().toLowerCase()
+        const sortBy = (query.get('sort_by') || 'created_at').trim().toLowerCase()
+        const sortDir = (query.get('sort_order') || 'desc').trim().toLowerCase() === 'asc' ? 1 : -1
+        const filtered = demoAdminAnnouncements.filter((item) => {
+          const isSubsite = Boolean(item.subsite_id && item.subsite_id > 0)
+          if (subsiteId > 0) {
+            if (item.subsite_id !== subsiteId) return false
+          } else if (rawScope === 'subsite') {
+            if (!isSubsite) return false
+          } else if (rawScope === '' || rawScope === 'main') {
+            if (isSubsite) return false
+          }
+          if (statusFilter && item.status !== statusFilter) return false
+          if (search && !`${item.title} ${item.content}`.toLowerCase().includes(search)) return false
+          return true
+        }).sort((a, b) => {
+          const cmpStr = (x: string, y: string) => x.localeCompare(y) * sortDir
+          if (sortBy === 'title') return cmpStr(a.title, b.title) || (a.id - b.id) * sortDir
+          if (sortBy === 'status') return cmpStr(a.status, b.status) || (a.id - b.id) * sortDir
+          if (sortBy === 'notify_mode') return cmpStr(a.notify_mode, b.notify_mode) || (a.id - b.id) * sortDir
+          if (sortBy === 'id') return (a.id - b.id) * sortDir
+          return cmpStr(a.created_at, b.created_at) || (a.id - b.id) * sortDir
+        })
+        return page(copy(filtered), query)
+      }
+      if (method === 'POST' && path === '/api/v1/admin/announcements') {
+        const nowIso = new Date().toISOString()
+        const startsAtNum = Number(body.starts_at || 0)
+        const endsAtNum = Number(body.ends_at || 0)
+        const created = {
+          id: nextAdminAnnouncementId++,
+          title: String(body.title || '').trim(),
+          content: String(body.content || '').trim(),
+          status: (body.status === 'active' || body.status === 'archived' ? body.status : 'draft') as 'draft' | 'active' | 'archived',
+          notify_mode: (body.notify_mode === 'popup' ? 'popup' : 'silent') as 'silent' | 'popup',
+          show_on_subsites: false,
+          targeting: (body.targeting as { any_of: unknown[] }) || { any_of: [] },
+          starts_at: startsAtNum > 0 ? new Date(startsAtNum * 1000).toISOString() : undefined,
+          ends_at: endsAtNum > 0 ? new Date(endsAtNum * 1000).toISOString() : undefined,
+          created_at: nowIso,
+          updated_at: nowIso,
+        }
+        demoAdminAnnouncements.unshift(created)
+        return copy(created)
+      }
+      const adminAnnMatch = path.match(/^\/api\/v1\/admin\/announcements\/(\d+)$/)
+      if (adminAnnMatch && (method === 'PUT' || method === 'DELETE' || method === 'GET')) {
+        const id = Number(adminAnnMatch[1])
+        const idx = demoAdminAnnouncements.findIndex(item => item.id === id)
+        if (idx < 0) throw new PreviewError(404, 'Announcement not found')
+        if (method === 'GET') return copy(demoAdminAnnouncements[idx])
+        if (method === 'DELETE') {
+          demoAdminAnnouncements.splice(idx, 1)
+          return { message: 'Announcement deleted successfully' }
+        }
+        const cur = demoAdminAnnouncements[idx]
+        const nextStartsAt = body.starts_at === undefined
+          ? cur.starts_at
+          : (Number(body.starts_at) > 0 ? new Date(Number(body.starts_at) * 1000).toISOString() : undefined)
+        const nextEndsAt = body.ends_at === undefined
+          ? cur.ends_at
+          : (Number(body.ends_at) > 0 ? new Date(Number(body.ends_at) * 1000).toISOString() : undefined)
+        const updated = {
+          ...cur,
+          title: body.title !== undefined ? String(body.title) : cur.title,
+          content: body.content !== undefined ? String(body.content) : cur.content,
+          status: body.status !== undefined ? (body.status as 'draft' | 'active' | 'archived') : cur.status,
+          notify_mode: body.notify_mode !== undefined ? (body.notify_mode as 'silent' | 'popup') : cur.notify_mode,
+          targeting: body.targeting !== undefined ? (body.targeting as { any_of: unknown[] }) : cur.targeting,
+          starts_at: nextStartsAt,
+          ends_at: nextEndsAt,
+          show_on_subsites: false,
+          updated_at: new Date().toISOString(),
+        }
+        demoAdminAnnouncements[idx] = updated
+        return copy(updated)
+      }
       if (method === 'GET' && path === '/api/v1/user/bonus-wallet') {
         const bonusSummary = subsiteMock.handle('GET', '/api/v1/user/subsite-bonus', query, body, headers)
         if (bonusSummary !== undefined) return bonusSummary
@@ -1643,7 +1851,11 @@ export function createMockApi(now = new Date()) {
       if (method === 'GET') {
         const operations = operationsPreviewRead(path, query, now.toISOString())
         if (operations !== undefined) return operations
-        if (path === '/setup/status') return { needs_setup: false, step: 'complete' }
+        if (EMPTY_PAGE_ROUTES.has(path)) return page([], query)
+        if (EMPTY_ITEMS_ROUTES.has(path)) return { items: [] }
+        if (EMPTY_DATA_ARRAY_ROUTES.has(path)) return { data: [] }
+        if (EMPTY_ARRAY_ROUTES.has(path)) return []
+        if (path in staticGetRoutes) return copy(staticGetRoutes[path])
         if (path === '/api/v1/settings/public') {
           return {
             ...settings,
@@ -1652,8 +1864,6 @@ export function createMockApi(now = new Date()) {
             subsite_self_apply_enabled: subsiteMock.getSelfApplyEnabled(),
           }
         }
-        if (path === '/api/v1/announcements/summary') return { total: 0, unread: 0 }
-        if (path === '/api/v1/announcements/popups') return []
         if (path === '/api/v1/tickets/stats' || path === '/api/v1/admin/tickets/stats') {
           return ticketStatsSnapshot(path.startsWith('/api/v1/admin/'))
         }
@@ -1684,7 +1894,19 @@ export function createMockApi(now = new Date()) {
             messages: entry.messages,
             has_more: false,
             requester: path.startsWith('/api/v1/admin/')
-              ? { id: data.user.id, username: data.user.username, email: data.user.email, balance: data.user.balance, status: 'active', created_at: data.user.created_at }
+              ? {
+                  id: data.user.id,
+                  username: data.user.username,
+                  email: data.user.email,
+                  balance: data.user.balance,
+                  status: 'active',
+                  created_at: data.user.created_at,
+                  usage_stats_available: true,
+                  recharge_stats_available: true,
+                  today_tokens: 1820000,
+                  today_cost: 0.77,
+                  recharged_14d: 23.0,
+                }
               : undefined,
           })
         }
@@ -1695,35 +1917,9 @@ export function createMockApi(now = new Date()) {
             is_subsite_user: Boolean(data.user.subsite_id && data.user.subsite_id > 0),
           }
         }
-        if (path === '/api/v1/admin/compliance') return {
-          required: false, version: 'local-preview', document_path_zh: '', document_path_en: '',
-          document_url_zh: '', document_url_en: '', ack_phrase_zh: '', ack_phrase_en: '',
-        }
-        if (path === '/api/v1/admin/quality-check/groups') return {}
         if (path === '/api/v1/admin/channel-monitor-v2/config') return data.monitorConfig
         if (path === '/api/v1/admin/settings') return adminSettings()
-        if (path === '/api/v1/admin/settings/admin-api-key') return { exists: false, masked_key: '' }
-        if (path === '/api/v1/admin/settings/admin-api-keys') return { items: [] }
-        if (path === '/api/v1/admin/affiliates/users') return page([], query)
-        if (path === '/api/v1/admin/affiliates/invites') return page([], query)
-        if (path === '/api/v1/admin/affiliates/rebates') return page([], query)
-        if (path === '/api/v1/admin/affiliates/transfers') return page([], query)
-        if (path === '/api/v1/admin/settings/overload-cooldown') return { enabled: false, cooldown_minutes: 10 }
-        if (path === '/api/v1/admin/settings/rate-limit-429-cooldown') return { enabled: false, cooldown_minutes: 5 }
-        if (path === '/api/v1/admin/settings/registration-email-blacklist') return { domains: [] }
-        if (path === '/api/v1/admin/settings/panel-rate-limit') return { enabled: false, max_requests: 120, window_seconds: 60 }
-        if (path === '/api/v1/admin/settings/admin-auth-probe') return { enabled: false, interval_minutes: 15 }
-        if (path === '/api/v1/admin/settings/stream-timeout') return { enabled: true, first_token_timeout_seconds: 60, idle_timeout_seconds: 120 }
-        if (path === '/api/v1/admin/settings/rectifier') return { enabled: false, rules: [] }
-        if (path === '/api/v1/admin/settings/beta-policy') return { enabled: false, rules: [] }
-        if (path === '/api/v1/admin/settings/email-templates') return { events: [], locales: ['zh', 'en'], placeholders: [] }
-        if (path === '/api/v1/admin/accounts/ollama-cloud-usage/settings') return { enabled: false, interval_minutes: 30 }
-        if (path === '/api/v1/admin/access-keys') return { items: [], permissions: [] }
-        if (path === '/api/v1/admin/settings/gateway-ip-notice') return { enabled: false, ips: [], message: '', rpm: 0, auto_add_enabled: false, sharing_window_minutes: 60, sharing_threshold: 3, key_disable_enabled: false, auto_entries: [] }
-        if (path === '/api/v1/admin/settings/key-rotation-risk-ack') return { enabled: false, hours: 24 }
-        if (path === '/api/v1/admin/backups/s3-config') return { endpoint: 'https://demo.r2.cloudflarestorage.com', region: 'auto', bucket: 'demo-preview-backups', access_key_id: 'DEMOKEY', prefix: 'backups/', force_path_style: false }
         if (path === '/api/v1/admin/backups/github-config') return copy(demoBackupGitHubConfig)
-        if (path === '/api/v1/admin/backups/image-storage') return { config: { enabled: false, reuse_backup_s3: false, bucket: '', prefix: '', public_base_url: '', presign_expiry_hours: 24, max_download_bytes: 10485760, endpoint: '', region: '', access_key_id: '', force_path_style: false }, secret_configured: false }
         if (path === '/api/v1/admin/backups/schedule') return copy(demoBackupSchedule)
         if (path === '/api/v1/admin/backups') return { items: copy(demoBackups) }
         const getBackupMatch = path.match(/^\/api\/v1\/admin\/backups\/([^/]+)$/)
@@ -1732,7 +1928,6 @@ export function createMockApi(now = new Date()) {
           if (!found) throw new PreviewError(404, 'backup not found')
           return copy(found)
         }
-        if (path === '/api/v1/admin/payment/config') return { enabled: true }
         if (path === '/api/v1/admin/payment/dashboard') {
           const days = integer(query.get('days'), 30, 365)
           const seriesDays = Math.min(days, 7)
@@ -1805,14 +2000,19 @@ export function createMockApi(now = new Date()) {
           return { order, auditLogs }
         }
         if (path === '/api/v1/admin/payment/plans') return data.paymentPlans
-        if (path === '/api/v1/admin/payment/providers') return []
         if (path === '/api/v1/admin/payment/invoices') {
           const st = (query.get('status') || '').toUpperCase()
+          const src = (query.get('source') || '').trim().toLowerCase()
+          const subsiteFilter = integer(query.get('subsite_id'), 0, 1_000_000_000)
           const q = (query.get('search') || '').trim().toLowerCase()
           const filtered = demoInvoices.filter(item => {
             if (st && st !== 'PROCESSING' && String(item.status) !== st) return false
             if (st === 'PROCESSING' && !['SUBMITTING', 'QUEUED', 'UNKNOWN', 'PENDING'].includes(String(item.status))) return false
-            if (q && !`${item.invoice_no} ${item.buyer_name} ${item.user_email}`.toLowerCase().includes(q)) return false
+            const sid = Number(item.subsite_id || 0)
+            if (src === 'main' && sid > 0) return false
+            if (src === 'subsite' && sid <= 0) return false
+            if (subsiteFilter > 0 && sid !== subsiteFilter) return false
+            if (q && !`${item.invoice_no} ${item.buyer_name} ${item.user_email} ${item.subsite_name || ''} ${item.subsite_domain || ''}`.toLowerCase().includes(q)) return false
             return true
           })
           return page(copy(filtered), query)
@@ -1836,423 +2036,36 @@ export function createMockApi(now = new Date()) {
           if (!found) throw new PreviewError(404, '本地演示发票记录不存在')
           return copy(found)
         }
-        if (path === '/api/v1/admin/plugins') {
-          const plugins: PluginInstallation[] = [
-            {
-              id: 1,
-              plugin_key: 'demo.openai.outbound',
-              name: 'OpenAI Outbound Preview Transport',
-              version: '1.0.0',
-              description: '本地预览占位插件（未启用，仅用于展示插件列表与兼容性结构）',
-              author: 'sub2api-preview',
-              manifest: {
-                schema_version: 1,
-                id: 'demo.openai.outbound',
-                name: 'OpenAI Outbound Preview Transport',
-                version: '1.0.0',
-                requires: {
-                  sub2api: '>=2.0.0',
-                  recommended_sub2api_version: '2.3.0',
-                  plugin_protocol: 1,
-                  transport_api: 1,
-                  ui_bridge: 1,
-                },
-                capabilities: [
-                  { id: 'openai.oauth.outbound_transport.v1', platform: 'openai', account_type: 'oauth' },
-                ],
-                ui: { entrypoint: 'ui/index.html' },
-              },
-              binary_sha256: '0'.repeat(64),
-              signature_status: 'trusted',
-              state: 'disabled',
-              last_error: '',
-              installed_at: data.now,
-              updated_at: data.now,
-              bindings: [
-                {
-                  id: 1,
-                  plugin_id: 1,
-                  capability: 'openai.oauth.outbound_transport.v1',
-                  platform: 'openai',
-                  account_type: 'oauth',
-                  enabled: false,
-                  rollout_percent: 100,
-                },
-              ],
-              compatibility: {
-                compatible: true,
-                tested: true,
-                status: 'compatible',
-                message: '',
-                current_sub2api_version: '2.3.0',
-                required_sub2api_version: '>=2.0.0',
-                recommended_sub2api_version: '2.3.0',
-                plugin_protocol: 1,
-                transport_api: 1,
-                ui_bridge: 1,
-              },
-              runtime_healthy: false,
-              runtime_message: '',
-            },
-          ]
-          return plugins
-        }
-        if (path === '/api/v1/admin/security-penalties/config') {
-          const cfg: PenaltyConfig = {
-            enabled: false,
-            observe_only: true,
-            policy: 'session_block',
-            threshold: 5,
-            window_hours: 24,
-            duration_hours: 24,
-            target_group_id: null,
-            all_groups: true,
-            group_ids: [],
-            exempt_user_ids: [],
-            version: 1,
-            risk_control_enabled: true,
-          }
-          return cfg
-        }
-        if (path === '/api/v1/admin/security-penalties/events') {
-          const events: PenaltyEvent[] = []
-          return page(events, query)
-        }
-        if (path === '/api/v1/admin/prompt-audit/config') {
-          const cfg: PromptAuditConfig = {
-            enabled: false,
-            blocking_enabled: false,
-            blocking_latest_turn_only: false,
-            store_pass_events: false,
-            effective_mode: 'off',
-            strategy: 'priority',
-            worker_count: 2,
-            queue_capacity: 256,
-            scanners: ['prompt_injection', 'pii'],
-            all_groups: true,
-            group_ids: [],
-            endpoints: [],
-            config_version: 1,
-            updated_at: data.now,
-            updated_by: 1,
-            change_summary: '',
-          }
-          return cfg
-        }
-        if (path === '/api/v1/admin/prompt-audit/runtime') {
-          const runtime: PromptAuditRuntime = {
-            process_status: 'disabled',
-            effective_mode: 'off',
-            expected_config_version: 1,
-            active_config_version: 1,
-            worker_total: 2,
-            worker_active: 0,
-            queue_capacity: 256,
-            queue: { staging: 0, queued: 0, processing: 0, retry: 0, done: 0, failed: 0, active: 0 },
-            processed_total: 0,
-            failed_total: 0,
-            enqueued_total: 0,
-            dropped_total: 0,
-            database_status: 'ok',
-            redis_status: 'ok',
-            endpoints: {},
-            guard_metrics: {
-              total: 0, allowed: 0, flagged: 0, blocked: 0, unavailable: 0,
-              invalid: 0, timeouts: 0, failovers: 0, bulkhead_full: 0, record_failed: 0,
-            },
-          }
-          return runtime
-        }
-        if (path === '/api/v1/admin/prompt-audit/events') {
-          return page([], query)
-        }
-        if (path === '/api/v1/admin/settings/ip-risk') {
-          const snapshot: IPRiskSnapshot = {
-            config: {
-              anonymous_api: { enabled: false, threshold: 20, window_seconds: 60, ban_seconds: 600, max_tracked_ips: 10000, reset_on_success: true },
-              enabled: true,
-              observe_only: true,
-              whitelist: ['127.0.0.1'],
-              blacklist: [],
-              allowed_countries: [],
-              blocked_countries: [],
-              block_unknown_country: false,
-              deny_user_agents: [],
-              block_empty_ua: false,
-              ipv6_prefix: 64,
-              ban_seconds: 3600,
-              login_attempts: { limit: 10, window_seconds: 60 },
-              login_failures: { limit: 5, window_seconds: 300 },
-              register_attempts: { limit: 5, window_seconds: 300 },
-              register_failures: { limit: 5, window_seconds: 300 },
-              verification_attempts: { limit: 5, window_seconds: 300 },
-              event_retention_hours: 72,
-            },
-            health: { redis_available: true, emergency_disabled: false, config_error: '' },
-            current_ip: '127.0.0.1',
-            trusted_proxies_configured: true,
-          }
-          return snapshot
-        }
-        if (path === '/api/v1/admin/settings/ip-risk/events') return page([], query)
-        if (path === '/api/v1/admin/settings/ip-risk/bans') return { items: [] }
-        if (path === '/api/v1/admin/settings/ip-risk/anonymous-bans') return { items: [] }
-        if (path === '/api/v1/admin/settings/ip-audit') {
-          const auditPage: AuditPage = {
-            items: [],
-            sources: [
-              { id: 'anonymous_api', scope: 'invalid_credentials', storage: 'redis', enumeration: 'indexed', can_release: true, manage_url: '/admin/ip-risk' },
-            ],
-            has_more: false,
-            next_cursor: 0,
-            partial: false,
-            unrestricted: false,
-          }
-          return auditPage
-        }
         if (path === '/api/v1/admin/subscriptions') return page(data.subscriptions, query)
         if (path === '/api/v1/admin/proxies') return page(data.adminProxies, query)
-        if (path === '/api/v1/admin/redeem-codes') return page([], query)
-        if (path === '/api/v1/admin/promo-codes') return page([], query)
-        if (path === '/api/v1/admin/announcements') return page([], query)
-        if (path === '/api/v1/admin/audit-logs') return page([], query)
-        if (path === '/api/v1/admin/settings/web-search-emulation') return { enabled: false, providers: [] }
-        if (path === '/api/v1/admin/system/check-updates') return {
-          current_version: 'local-preview', latest_version: 'local-preview', has_update: false,
-          cached: true, build_type: 'source',
-        }
-        if (path === '/api/v1/admin/system/mihomo') return {
-          installed: false,
-          running: false,
-          busy: false,
-          supported: false,
-          phase: 'idle',
-          nodes: 0,
-          subscriptions: 0,
-          subscription_items: [],
-          dynamic_proxies: 0,
-          endpoint: '',
-          node_states: [],
-          country_codes: [],
-        }
-        if (path === '/api/v1/admin/excel-grants') return { items: [] as ExcelGrantRecord[] }
-        if (path === '/api/v1/admin/channel-monitors') return page([], query)
         if (path === '/api/v1/admin/usage/connections') {
-          return {
-            items: [] as ConnectionTrace[],
-            has_more: false,
-            page: integer(query.get('page'), 1, 1_000_000),
-            page_size: integer(query.get('page_size'), 20, 100),
-            retention_days: 7,
-          }
+          return { items: [] as ConnectionTrace[], has_more: false, page: integer(query.get('page'), 1, 1_000_000), page_size: integer(query.get('page_size'), 20, 100), retention_days: 7 }
         }
-        if (path === '/api/v1/admin/risk-control/config') {
-          const cfg: ContentModerationConfig = {
-            engine: 'openai',
-            enabled: false,
-            mode: 'off',
-            base_url: 'https://api.openai.com',
-            model: 'omni-moderation-latest',
-            proxy_id: null,
-            api_key_configured: false,
-            api_key_masked: '',
-            api_key_count: 0,
-            api_key_masks: [],
-            api_key_statuses: [],
-            timeout_ms: 3000,
-            sample_rate: 100,
-            all_groups: true,
-            group_ids: [],
-            record_non_hits: false,
-            thresholds: {},
-            worker_count: 4,
-            queue_size: 32768,
-            block_status: 403,
-            block_message: 'Content rejected by moderation policy',
-            email_on_hit: false,
-            auto_ban_enabled: false,
-            ban_threshold: 10,
-            violation_window_hours: 720,
-            retry_count: 2,
-            hit_retention_days: 180,
-            non_hit_retention_days: 3,
-            pre_hash_check_enabled: false,
-            blocked_keywords: [],
-            keyword_blocking_mode: 'keyword_and_api',
-            model_filter: { type: 'all', models: [] },
-            cyber_policy_exclude_from_ban_count: true,
-          }
-          return cfg
-        }
-        if (path === '/api/v1/admin/risk-control/status') {
-          const status: ContentModerationRuntimeStatus = {
-            engine: 'openai',
-            enabled: false,
-            risk_control_enabled: true,
-            mode: 'off',
-            keyword_blocking_mode: 'keyword_and_api',
-            worker_count: 4,
-            max_workers: 8,
-            active_workers: 0,
-            idle_workers: 4,
-            queue_size: 32768,
-            queue_length: 0,
-            queue_usage_percent: 0,
-            enqueued: 0,
-            dropped: 0,
-            processed: 0,
-            errors: 0,
-            pre_block_active: 0,
-            pre_block_checked: 0,
-            pre_block_allowed: 0,
-            pre_block_blocked: 0,
-            pre_block_errors: 0,
-            pre_block_avg_latency_ms: 0,
-            pre_block_api_key_active: 0,
-            pre_block_api_key_available_count: 0,
-            pre_block_api_key_total_calls: 0,
-            pre_block_api_key_loads: [],
-            api_key_statuses: [],
-            flagged_hash_count: 0,
-            last_cleanup_deleted_hit: 0,
-            last_cleanup_deleted_non_hit: 0,
-          }
-          return status
-        }
-        if (path === '/api/v1/admin/risk-control/logs') return page([], query)
-        if (path === '/api/v1/admin/upstream-monitor/overview') {
-          const overview: UpstreamMonitorOverview = {
-            generated_at: data.now,
-            total_accounts: 0,
-            with_balance: 0,
-            healthy: 0,
-            stale: 0,
-            failed: 0,
-            unsupported: 0,
-            rate_known: 0,
-            rate_changes_24h: 0,
-            currencies: [],
-            attention: [],
-            last_sample_at: null,
-            spend: [],
-            open_alerts: 0,
-          }
-          return overview
-        }
-        if (path === '/api/v1/admin/upstream-monitor/accounts') return page([], query)
-        if (path === '/api/v1/admin/upstream-monitor/rate-changes') return page([], query)
         if (path === '/api/v1/admin/upstream-monitor/trend') {
           return { days: integer(query.get('days'), 7, 90), points: [] }
         }
-        if (path === '/api/v1/admin/upstream-monitor/alerts') return page([], query)
-        if (path === '/api/v1/admin/upstream-monitor/alert-rules') return { items: [] }
         // Admin crypto endpoints: security + signer endpoints use the standard envelope,
         // while legacy crypto endpoints return `{ data: ... }` because `admin/crypto.ts` reads `data.data`.
         if (path === '/api/v1/admin/crypto/chains/status') {
+          const specs = [
+            { chain: 'ethereum', state: 'synced' as const, conf: 12, scanRange: 500, head: 21_480_120, cursor: 21_480_108, unscanned: 0, pct: 100, scanBpm: 18, headBpm: 5, eta: 0, stalled: 4, pending: 0, label: 'eth-primary#1', host: 'rpc-eth.example.test', latency: 42 },
+            { chain: 'bsc', state: 'synced' as const, conf: 3, scanRange: 1000, head: 49_812_010, cursor: 49_812_007, unscanned: 0, pct: 100, scanBpm: 45, headBpm: 20, eta: 0, stalled: 2, pending: 1, label: 'bsc-primary#1', host: 'rpc-bsc.example.test', latency: 28 },
+            { chain: 'polygon', state: 'catching_up' as const, conf: 30, scanRange: 1000, head: 64_120_500, cursor: 64_120_350, unscanned: 120, pct: 99.2, scanBpm: 60, headBpm: 30, eta: 180, stalled: 6, pending: 0, label: 'polygon-primary#1', host: 'rpc-polygon.example.test', latency: 65 },
+          ]
           const report: ChainStatusReport = {
             generated_at: data.now,
             summary: { enabled: 3, lagging: 0, stalled: 0, error: 0 },
-            chains: [
-              {
-                chain: 'ethereum',
-                enabled: true,
-                state: 'synced',
-                confirmations: 12,
-                scan_range: 500,
-                head: 21_480_120,
-                confirmed_head: 21_480_108,
-                cursor: 21_480_108,
-                unscanned: 0,
-                progress_pct: 100,
-                scan_speed_bpm: 18,
-                head_speed_bpm: 5,
-                eta_seconds: 0,
-                cursor_updated_at: data.now,
-                stalled_seconds: 4,
-                pending_deposits: 0,
-                last_error: null,
-                nodes: [
-                  {
-                    label: 'eth-primary#1',
-                    host: 'rpc-eth.example.test',
-                    status: 'ok',
-                    latency_ms: 42,
-                    head: 21_480_120,
-                    behind: 0,
-                    error_kind: null,
-                  },
-                ],
-              },
-              {
-                chain: 'bsc',
-                enabled: true,
-                state: 'synced',
-                confirmations: 3,
-                scan_range: 1000,
-                head: 49_812_010,
-                confirmed_head: 49_812_007,
-                cursor: 49_812_007,
-                unscanned: 0,
-                progress_pct: 100,
-                scan_speed_bpm: 45,
-                head_speed_bpm: 20,
-                eta_seconds: 0,
-                cursor_updated_at: data.now,
-                stalled_seconds: 2,
-                pending_deposits: 1,
-                last_error: null,
-                nodes: [
-                  {
-                    label: 'bsc-primary#1',
-                    host: 'rpc-bsc.example.test',
-                    status: 'ok',
-                    latency_ms: 28,
-                    head: 49_812_010,
-                    behind: 0,
-                    error_kind: null,
-                  },
-                ],
-              },
-              {
-                chain: 'polygon',
-                enabled: true,
-                state: 'catching_up',
-                confirmations: 30,
-                scan_range: 1000,
-                head: 64_120_500,
-                confirmed_head: 64_120_470,
-                cursor: 64_120_350,
-                unscanned: 120,
-                progress_pct: 99.2,
-                scan_speed_bpm: 60,
-                head_speed_bpm: 30,
-                eta_seconds: 180,
-                cursor_updated_at: data.now,
-                stalled_seconds: 6,
-                pending_deposits: 0,
-                last_error: null,
-                nodes: [
-                  {
-                    label: 'polygon-primary#1',
-                    host: 'rpc-polygon.example.test',
-                    status: 'ok',
-                    latency_ms: 65,
-                    head: 64_120_500,
-                    behind: 0,
-                    error_kind: null,
-                  },
-                ],
-              },
-            ],
+            chains: specs.map((s) => ({
+              chain: s.chain, enabled: true, state: s.state, confirmations: s.conf, scan_range: s.scanRange,
+              head: s.head, confirmed_head: s.head - s.conf, cursor: s.cursor, unscanned: s.unscanned,
+              progress_pct: s.pct, scan_speed_bpm: s.scanBpm, head_speed_bpm: s.headBpm, eta_seconds: s.eta,
+              cursor_updated_at: data.now, stalled_seconds: s.stalled, pending_deposits: s.pending, last_error: null,
+              nodes: [{ label: s.label, host: s.host, status: 'ok' as const, latency_ms: s.latency, head: s.head, behind: 0, error_kind: null }],
+            })),
           }
           return { data: report }
         }
-        if (path === '/api/v1/admin/crypto/config') {
-          return { data: copy(demoCryptoConfig) }
-        }
-        if (path === '/api/v1/admin/crypto/security/status') {
-          return { enabled: true, feature_enabled: true, can_setup: true, read_only: false }
-        }
+        if (path === '/api/v1/admin/crypto/config') return { data: copy(demoCryptoConfig) }
         if (path === '/api/v1/admin/crypto/shared-orders') {
           expireDemoSharedOrders()
           const st = (query.get('status') || '').trim(), ch = (query.get('chain') || '').trim(), q = (query.get('search') || '').trim().toLowerCase()
@@ -2304,97 +2117,12 @@ export function createMockApi(now = new Date()) {
         }
         if (path === '/api/v1/admin/crypto/addresses') {
           if (query.has('user_id') && !query.has('page')) return { data: [] }
-          const summary: AdminAddressSummary = {
-            address_count: 0,
-            deposit_count: 0,
-            credited_total: 0,
-            swept_total: 0,
-          }
+          const summary: AdminAddressSummary = { address_count: 0, deposit_count: 0, credited_total: 0, swept_total: 0 }
           return { data: { items: [], total: 0, summary } }
         }
-        if (path === '/api/v1/admin/crypto/wallet/status') {
-          const status: WalletStatus = {
-            ok: true,
-            configured: true,
-            ready: true,
-            enabled: true,
-            signer_locked: false,
-          }
-          return { data: status }
-        }
-        if (path === '/api/v1/admin/crypto/wallet/security') {
-          const status: WalletSecurityStatus = {
-            enabled: true,
-            initialized: true,
-            locked: false,
-            deposits_paused: false,
-            alert_pending: false,
-          }
-          return status
-        }
-        if (path === '/api/v1/admin/crypto/signer/status') {
-          const status: SignerShardStatus = {
-            configured: false,
-            vault_version: 2,
-            locked: false,
-            auto_enabled: false,
-          }
-          return status
-        }
-        if (path === '/api/v1/admin/crypto/signer/risk-notice') {
-          const notice: SignerRiskNotice = {
-            points: { zh: [], en: [] },
-            phrases: { zh: '', en: '' },
-            display_once: false,
-            schemes: [],
-          }
-          return notice
-        }
-        if (path === '/api/v1/admin/crypto/sweep/readiness') {
-          const gate: SweepGate = {
-            ready: true,
-            reason: '',
-            channel_enabled: true,
-            wallet_ok: true,
-            wallet_ready: true,
-            signer_locked: false,
-            security_locked: false,
-            destination_configured: true,
-            destination_locked: false,
-          }
-          return { data: gate }
-        }
-        if (path === '/api/v1/admin/crypto/sweep/records') return { data: [] }
-        if (path === '/api/v1/admin/crypto/sweep/blocked') return { data: [] }
-        if (path === '/api/v1/admin/crypto/sweep/runs') return { data: [] }
-        if (path === '/api/v1/admin/crypto/deposits') {
-          const summary: DepositSummary = {
-            total: 0,
-            credited: 0,
-            pending: 0,
-            ignored: 0,
-            amount: 0,
-            provisional: 0,
-            revoked: 0,
-          }
-          return { data: { items: [], summary } }
-        }
-        if (path === '/api/v1/admin/crypto/scan/runs') return { data: [] }
-        if (path === '/api/v1/admin/crypto/pool') {
-          const pool: PoolStatus = { free: { evm: 20 }, low_watermark: 5 }
-          return { data: pool }
-        }
-        if (path === '/api/v1/admin/crypto/hot-wallet/address') {
-          const addr: HotWalletAddress = { index: 0, evm: demoDepositAddress, solana: '' }
-          return { data: addr }
-        }
-        if (path === '/api/v1/admin/crypto/hot-wallet') return { data: [] }
         if (path === '/api/v1/admin/dashboard/stats') {
           maybeRecordManualDashboardRefresh(query)
           return adminDashboardStats()
-        }
-        if (path === '/api/v1/admin/dashboard/realtime') return {
-          active_requests: 7, requests_per_minute: 42, average_response_time: 1380, error_rate: 0.018,
         }
         if (path === '/api/v1/admin/dashboard/snapshot-v2') {
           if (query.get('include_stats') !== 'false') {
@@ -2450,12 +2178,173 @@ export function createMockApi(now = new Date()) {
           return page(prioritizeExactId(sorted, searchId), query)
         }
         if (path === '/api/v1/admin/accounts/upstream-billing-rates') {
-          const result = page(data.adminAccounts.map(account => ({
+          return page(data.adminAccounts.map(account => ({
             account_id: account.id, enabled: false, rate: account.rate_multiplier ?? 1, observed_at: data.now,
           })), query)
-          return result
         }
-        if (path === '/api/v1/admin/accounts/upstream-billing-probe/settings') return { enabled: false, interval_minutes: 60 }
+        const accountZeroOutputProfile = path.match(/^\/api\/v1\/admin\/accounts\/(\d+)\/zero-output-profile$/)
+        if (accountZeroOutputProfile) {
+          const accountId = Number(accountZeroOutputProfile[1])
+          const account = data.adminAccounts.find(item => item.id === accountId)
+          if (!account) throw new PreviewError(404, '本地演示账号不存在')
+          const extra = (account.extra || {}) as Record<string, unknown>
+          const configuredRaw = typeof extra.zero_output_client_cancel_policy === 'string'
+            ? extra.zero_output_client_cancel_policy
+            : ''
+          const configuredPolicy = (
+            configuredRaw === 'waive_always' || configuredRaw === 'bill_after_accepted' || configuredRaw === 'bill_always'
+              ? configuredRaw
+              : ''
+          ) as '' | 'waive_always' | 'bill_after_accepted' | 'bill_always'
+          const defaultPolicy = demoZeroOutputSettings.zero_output_client_cancel_default_policy
+          const effectivePolicy = configuredPolicy || defaultPolicy
+          const vendorFingerprint = typeof extra.upstream_vendor_fingerprint === 'string' && extra.upstream_vendor_fingerprint.trim()
+            ? extra.upstream_vendor_fingerprint.trim()
+            : accountId % 2 === 0 ? 'new-api' : 'sub2api'
+          const relayKeepaliveEvents = Array.isArray(extra.relay_keepalive_events)
+            ? extra.relay_keepalive_events.filter((item): item is string => typeof item === 'string')
+            : ['response.relay_ready']
+          const recommendation = vendorFingerprint === 'new-api' ? 'waive_always' : 'bill_after_accepted'
+          return {
+            account_id: accountId,
+            effective_policy: effectivePolicy,
+            configured_policy: configuredPolicy,
+            default_policy: defaultPolicy,
+            vendor_fingerprint: vendorFingerprint,
+            relay_keepalive_events: relayKeepaliveEvents,
+            buckets: [
+              {
+                progress: 'none',
+                phase: 'pre_header_client_cancel',
+                count: 14,
+                total_pre_waive_cost: 0.084215,
+                sample_upstream_request_ids: ['demo-upstream-alpha-001', 'demo-upstream-alpha-002'],
+              },
+              {
+                progress: 'accepted',
+                phase: 'post_header_client_cancel',
+                count: 5,
+                total_pre_waive_cost: 0.06194,
+                sample_upstream_request_ids: ['demo-upstream-beta-003', 'demo-upstream-beta-004'],
+              },
+              {
+                progress: 'delivered',
+                phase: 'stream_truncated',
+                count: 1,
+                total_pre_waive_cost: 0.0195,
+                sample_upstream_request_ids: ['demo-upstream-beta-005'],
+              },
+            ],
+            recommendation,
+            recommendation_reason: recommendation === 'waive_always'
+              ? 'Demo profile: upstream fingerprint new-api returned 0-output responses without upstream billing on pre-delivery cancels.'
+              : 'Demo profile: upstream accepted lifecycle events before client cancel; recommend bill_after_accepted to protect margin.',
+            recommendation_reason_code: recommendation === 'waive_always'
+              ? 'vendor_new_api'
+              : 'observed_accepted_cancels',
+          }
+        }
+        if (path === '/api/v1/admin/accounts/group-cache-summary') {
+          const groupId = Number(query.get('group_id') ?? 0)
+          const rawWindow = Number(query.get('window_minutes') ?? 5)
+          const windowMinutes = rawWindow === 15 || rawWindow === 60 ? rawWindow : 5
+          const group = data.adminGroups.find(item => item.id === groupId)
+          if (!group) throw new PreviewError(404, '本地演示分组不存在')
+          const scale = windowMinutes === 60 ? 10 : windowMinutes === 15 ? 3 : 1
+          const members = data.adminAccounts.filter(acc => acc.group_ids?.includes(groupId))
+          const profiles: Array<{ reqs: number; hitRatio: number; cacheRate: number; inTok: number; ccTok: number }> = [
+            { reqs: 514, hitRatio: 0.81, cacheRate: 0.742, inTok: 15_300_000, ccTok: 0 },
+            { reqs: 244, hitRatio: 0.64, cacheRate: 0.465, inTok: 9_550_000, ccTok: 0 },
+            { reqs: 102, hitRatio: 0.56, cacheRate: 0.268, inTok: 5_880_000, ccTok: 0 },
+            { reqs: 38, hitRatio: 0.87, cacheRate: 0.796, inTok: 924_000, ccTok: 120_000 },
+            { reqs: 3, hitRatio: 0.33, cacheRate: 0.18, inTok: 112_000, ccTok: 0 },
+            { reqs: 0, hitRatio: 0, cacheRate: 0, inTok: 0, ccTok: 0 },
+          ]
+          let totalReqs = 0
+          let totalHitReqs = 0
+          let totalIn = 0
+          let totalCr = 0
+          let totalCc = 0
+          let activeAccounts = 0
+          let lowCacheAccounts = 0
+          let idleAccounts = 0
+          const accounts = members.map((acc, idx) => {
+            const p = profiles[idx % profiles.length]
+            const requests = p.reqs * scale
+            if (requests === 0) {
+              idleAccounts += 1
+              return {
+                account_id: acc.id,
+                name: acc.name,
+                platform: acc.platform,
+                type: acc.type,
+                status: acc.status,
+                schedulable: acc.schedulable,
+                priority: acc.priority,
+                requests: 0,
+                cache_hit_requests: 0,
+                input_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cache_rate: null,
+                request_hit_rate: null,
+                low_cache: false,
+              }
+            }
+            activeAccounts += 1
+            const cacheHitRequests = Math.round(requests * p.hitRatio)
+            const inputTokens = p.inTok * scale
+            const cacheCreationTokens = p.ccTok * scale
+            const cacheReadTokens = Math.round(((inputTokens + cacheCreationTokens) * p.cacheRate) / Math.max(0.01, 1 - p.cacheRate))
+            const denom = inputTokens + cacheCreationTokens + cacheReadTokens
+            const cacheRate = denom > 0 ? cacheReadTokens / denom : null
+            const requestHitRate = requests > 0 ? cacheHitRequests / requests : null
+            const lowCache = requests >= 5 && cacheRate !== null && cacheRate < 0.30
+            if (lowCache) lowCacheAccounts += 1
+            totalReqs += requests
+            totalHitReqs += cacheHitRequests
+            totalIn += inputTokens
+            totalCr += cacheReadTokens
+            totalCc += cacheCreationTokens
+            return {
+              account_id: acc.id,
+              name: acc.name,
+              platform: acc.platform,
+              type: acc.type,
+              status: acc.status,
+              schedulable: acc.schedulable,
+              priority: acc.priority,
+              requests,
+              cache_hit_requests: cacheHitRequests,
+              input_tokens: inputTokens,
+              cache_read_tokens: cacheReadTokens,
+              cache_creation_tokens: cacheCreationTokens,
+              cache_rate: cacheRate,
+              request_hit_rate: requestHitRate,
+              low_cache: lowCache,
+            }
+          })
+          const sumDenom = totalIn + totalCc + totalCr
+          return {
+            window_minutes: windowMinutes,
+            group: { id: group.id, name: group.name, platform: group.platform },
+            summary: {
+              total_accounts: members.length,
+              active_accounts: activeAccounts,
+              low_cache_accounts: lowCacheAccounts,
+              idle_accounts: idleAccounts,
+              requests: totalReqs,
+              cache_hit_requests: totalHitReqs,
+              input_tokens: totalIn,
+              cache_read_tokens: totalCr,
+              cache_creation_tokens: totalCc,
+              cache_rate: sumDenom > 0 ? totalCr / sumDenom : null,
+              request_hit_rate: totalReqs > 0 ? totalHitReqs / totalReqs : null,
+            },
+            accounts,
+            computed_at: data.now,
+          }
+        }
         const adminAccount = path.match(/^\/api\/v1\/admin\/accounts\/(\d+)$/)
         if (adminAccount) {
           const account = data.adminAccounts.find(item => item.id === Number(adminAccount[1]))
@@ -2534,7 +2423,6 @@ export function createMockApi(now = new Date()) {
         if (path === '/api/v1/admin/groups/all') return data.adminGroups.filter(group =>
           (query.get('include_inactive') === 'true' || group.status === 'active') &&
           (!query.get('platform') || group.platform === query.get('platform')))
-        if (path === '/api/v1/admin/groups/live-capability') return { supported: true }
         if (path === '/api/v1/admin/groups/usage-summary') return data.adminGroups.map((group, index) => ({
           group_id: group.id, today_cost: 3.4 + index * 1.7, yesterday_cost: 4.1 + index * 1.5, total_cost: 420 + index * 187,
         }))
@@ -2606,7 +2494,6 @@ export function createMockApi(now = new Date()) {
           if (!user) throw new PreviewError(404, '本地演示用户不存在')
           return user
         }
-        if (path === '/api/v1/admin/user-attributes') return []
         if (path === '/api/v1/admin/proxies/all') return data.adminProxies
         if (path === '/api/v1/admin/keys' || path === '/api/v1/admin/api-keys') {
           const search = query.get('search')?.toLowerCase()
@@ -2615,6 +2502,59 @@ export function createMockApi(now = new Date()) {
             (!query.get('status') || key.status === query.get('status')) &&
             (!query.get('user_id') || key.user_id === Number(query.get('user_id'))) &&
             (!query.get('group_id') || key.group_ids?.includes(Number(query.get('group_id'))))), query)
+        }
+        const usageZeroOutputDiag = path.match(/^\/api\/v1\/admin\/usage\/(\d+)\/zero-output-diagnostic$/)
+        if (usageZeroOutputDiag) {
+          const usageId = Number(usageZeroOutputDiag[1])
+          const matchedRow = data.adminUsage.find(row => row.id === usageId)
+          if (!matchedRow) return { found: false, diagnostic: null }
+          const waived = (matchedRow.actual_cost ?? 0) === 0
+          return {
+            found: true,
+            diagnostic: {
+              id: 70000 + (usageId % 1000),
+              usage_log_id: matchedRow.id,
+              request_id: matchedRow.request_id,
+              client_request_id: matchedRow.client_request_id || 'cli_20261204_session_8801_alpha',
+              account_id: matchedRow.account_id ?? 920001,
+              group_id: matchedRow.group_id ?? 1,
+              model: matchedRow.model,
+              platform: 'openai',
+              phase: waived ? 'pre_header_client_cancel' : 'post_header_client_cancel',
+              request_written: true,
+              upstream_status: 200,
+              upstream_request_id: matchedRow.upstream_request_id || 'demo-upstream-alpha-req-01',
+              upstream_headers: {
+                'x-request-id': matchedRow.upstream_request_id || 'demo-upstream-alpha-req-01',
+                'content-type': 'text/event-stream',
+                authorization: '[redacted]',
+              },
+              upstream_body_snippet: waived
+                ? ': keepalive\nevent: response.relay_ready\ndata: {"type":"response.relay_ready"}\n'
+                : 'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_demo_001"}}\n',
+              body_bytes_total: waived ? 78 : 112,
+              body_truncated: false,
+              sse_event_count: waived ? 1 : 2,
+              last_sse_event_type: waived ? 'response.relay_ready' : 'response.created',
+              response_bytes: waived ? 78 : 112,
+              downstream_bytes: 64,
+              duration_ms: 4280,
+              error_summary: 'context canceled',
+              upstream_progress: waived ? 'none' : 'accepted',
+              vendor_fingerprint: waived ? 'new-api' : 'sub2api',
+              waive_reason: waived ? 'client_cancel_before_accepted' : '',
+              pre_waive_cost: waived ? 0.01482 : matchedRow.total_cost,
+              stop_reason: matchedRow.stop_reason || 'client_disconnect',
+              delivered_content_bytes: 0,
+              raw_usage_json: {
+                input_tokens: matchedRow.input_tokens,
+                output_tokens: 0,
+                cache_read_input_tokens: matchedRow.cache_read_tokens,
+                upstream_relay: waived ? 'demo-upstream-alpha' : 'demo-upstream-beta',
+              },
+              created_at: matchedRow.created_at,
+            },
+          }
         }
         if (path === '/api/v1/admin/usage') return page(sort(filteredAdminUsage(query), query,
           ['id', 'created_at', 'model', 'input_tokens', 'output_tokens', 'actual_cost', 'total_cost', 'duration_ms', 'first_token_ms'], 'created_at'), query)
@@ -2648,33 +2588,8 @@ export function createMockApi(now = new Date()) {
             .map(key => ({ id: key.id, name: key.name, user_id: key.user_id }))
         }
         if (path === '/api/v1/admin/usage/cleanup-tasks') return page(copy(demoCleanupTasks), query)
-        if (path === '/api/v1/admin/usage/traffic/health') {
-          const health: TrafficDeliveryHealth = {
-            status: 'ok',
-            pending_events: 0,
-            quarantined_events: 0,
-            oldest_pending_at: null,
-            oldest_pending_age_seconds: 0,
-            delivered_events: 128,
-            delivery_failures: 0,
-            staging_failures: 0,
-            persistence_failures: 0,
-            last_delivery_at: data.now,
-            checked_at: data.now,
-            queued_events: 0,
-            queue_capacity: 1024,
-            processing_events: 0,
-            dropped_events: 0,
-            queue_dropped_events: 0,
-            shutdown_dropped_events: 0,
-            spool_limit_dropped_events: 0,
-            invalid_dropped_events: 0,
-            unavailable_dropped_events: 0,
-            worker_panics: 0,
-            worker_running: true,
-            storage_available: true,
-          }
-          return health
+        if (path === '/api/v1/admin/usage/exports') {
+          return { items: copy(demoUsageExportJobs.filter(item => item.scope === 'admin')) }
         }
         if (path === '/api/v1/usage/traffic/keys' || path === '/api/v1/admin/usage/traffic/keys') {
           const isAdminTraffic = path.startsWith('/api/v1/admin/')
@@ -2764,220 +2679,29 @@ export function createMockApi(now = new Date()) {
           }
           return report
         }
-        const buildDemoOpsErrors = (): OpsErrorDetail[] => [
-          {
-            id: 8801,
-            created_at: new Date(now.getTime() - 2 * 60_000).toISOString(),
-            phase: 'upstream',
-            type: 'upstream_http',
-            error_owner: 'provider',
-            error_source: 'upstream_http',
-            severity: 'P1',
-            status_code: 503,
-            upstream_status_code: 529,
-            platform: 'anthropic',
-            model: 'claude-sonnet-4-5',
-            requested_model: 'claude-sonnet-4-5',
-            upstream_model: 'claude-sonnet-4-5-20250929',
-            resolved: false,
-            client_request_id: 'cli_20261204_session_8801_alpha',
-            request_id: 'req_550e8400e29b41d4a716446655448801',
-            upstream_request_id: '202612040343110636313488268d9d6hBPJEqUy',
-            message: 'Upstream provider returned 529 overloaded_error',
-            error_body: JSON.stringify({ error: { type: 'overloaded_error', message: 'Overloaded' } }),
-            upstream_error_message: 'Overloaded',
-            upstream_error_detail: JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }),
-            upstream_errors: '[]',
-            user_id: 910002,
-            user_email: 'member-02@example.test',
-            api_key_id: 1,
-            api_key_name: 'preview-key-01',
-            api_key_prefix: 'demo-key-01',
-            account_id: 920001,
-            account_name: '演示账号-Anthropic-01',
-            group_id: 1,
-            group_name: 'Claude 演示分组',
-            client_ip: '198.51.100.21',
-            request_path: '/v1/messages',
-            inbound_endpoint: '/v1/messages',
-            upstream_endpoint: '/v1/messages',
-            stream: true,
-            request_type: 2,
-            user_agent: 'demo-cli/2.1',
-            is_business_limited: false,
-            request_headers: { 'x-request-id': 'req_550e8400e29b41d4a716446655448801', 'content-type': 'application/json' },
-            upstream_request_headers: { 'x-request-id': 'gw_out_8801', 'anthropic-version': '2023-06-01' },
-            upstream_response_headers: { 'x-oneapi-request-id': '202612040343110636313488268d9d6hBPJEqUy', 'content-type': 'application/json' },
-          },
-          {
-            id: 8802,
-            created_at: new Date(now.getTime() - 9 * 60_000).toISOString(),
-            phase: 'upstream',
-            type: 'rate_limit',
-            error_owner: 'provider',
-            error_source: 'upstream_http',
-            severity: 'P2',
-            status_code: 429,
-            upstream_status_code: 429,
-            platform: 'openai',
-            model: 'gpt-5',
-            requested_model: 'gpt-5',
-            upstream_model: 'gpt-5',
-            resolved: false,
-            client_request_id: '',
-            request_id: 'req_demo_429_8802',
-            upstream_request_id: 'req_019a2f8c7b6d5e4f3a2b1c0d',
-            message: 'Rate limit reached for gpt-5 on tokens per min',
-            error_body: JSON.stringify({ error: { type: 'rate_limit_error', message: 'Rate limit reached' } }),
-            upstream_error_message: 'Rate limit reached for gpt-5',
-            upstream_error_detail: '',
-            upstream_errors: '[]',
-            user_id: 910003,
-            user_email: 'member-03@example.test',
-            api_key_id: 2,
-            api_key_name: 'preview-key-02',
-            account_id: 920002,
-            account_name: '演示账号-OpenAI-02',
-            group_id: 2,
-            group_name: 'OpenAI 演示分组',
-            client_ip: '198.51.100.34',
-            request_path: '/v1/responses',
-            inbound_endpoint: '/v1/responses',
-            upstream_endpoint: '/v1/responses',
-            stream: true,
-            request_type: 2,
-            user_agent: 'demo-sdk/1.4',
-            is_business_limited: false,
-            upstream_response_headers: { 'x-request-id': 'req_019a2f8c7b6d5e4f3a2b1c0d' },
-          },
-          {
-            id: 8803,
-            created_at: new Date(now.getTime() - 18 * 60_000).toISOString(),
-            phase: 'request',
-            type: 'client_disconnected',
-            error_owner: 'client',
-            error_source: 'client_request',
-            severity: 'P3',
-            status_code: 499,
-            upstream_status_code: null,
-            platform: 'gemini',
-            model: 'gemini-2.5-pro',
-            requested_model: 'gemini-2.5-pro',
-            upstream_model: 'gemini-2.5-pro',
-            resolved: false,
-            client_request_id: 'cli_only_demo_8803_xyz',
-            request_id: '',
-            upstream_request_id: '',
-            message: 'context canceled',
-            error_body: '',
-            upstream_error_message: '',
-            upstream_error_detail: '',
-            upstream_errors: '[]',
-            user_id: 910004,
-            user_email: 'member-04@example.test',
-            api_key_id: 3,
-            api_key_name: 'preview-key-03',
-            account_id: null,
-            account_name: '',
-            group_id: 3,
-            group_name: 'Gemini 演示分组',
-            client_ip: '198.51.100.47',
-            request_path: '/v1/chat/completions',
-            inbound_endpoint: '/v1/chat/completions',
-            upstream_endpoint: '',
-            stream: true,
-            request_type: 2,
-            user_agent: 'demo-client/0.9',
-            is_business_limited: false,
-          },
-        ]
-        if (path === '/api/v1/admin/ops/settings/metric-thresholds') {
-          return {
-            sla_percent_min: 99,
-            ttft_p99_ms_max: 2500,
-            request_error_rate_percent_max: 5,
-            upstream_error_rate_percent_max: 5,
-          }
-        }
-        if (path === '/api/v1/admin/ops/advanced-settings') {
-          return {
-            data_retention: {
-              cleanup_enabled: true,
-              cleanup_schedule: '0 3 * * *',
-              error_log_retention_days: 30,
-              minute_metrics_retention_days: 7,
-              hourly_metrics_retention_days: 30,
-            },
-            aggregation: { aggregation_enabled: true },
-            openai_account_quota_auto_pause: { default_threshold_5h: 0, default_threshold_7d: 0 },
-            ignore_count_tokens_errors: false,
-            ignore_context_canceled: false,
-            ignore_no_available_accounts: false,
-            ignore_invalid_api_key_errors: false,
-            ignore_insufficient_balance_errors: false,
-            display_openai_token_stats: false,
-            display_alert_events: true,
-            auto_refresh_enabled: false,
-            auto_refresh_interval_seconds: 30,
-          }
-        }
         if (path.startsWith('/api/v1/admin/ops/dashboard/')) {
-          const endIso = now.toISOString()
-          const startIso = new Date(now.getTime() - 3600_000).toISOString()
+          const endIso = data.now
+          const startIso = clock.hoursAgo(1)
           const overview = {
-            start_time: startIso,
-            end_time: endIso,
-            platform: query.get('platform') || '',
-            group_id: query.get('group_id') ? Number(query.get('group_id')) : null,
-            health_score: 99.2,
+            start_time: startIso, end_time: endIso, platform: query.get('platform') || '',
+            group_id: query.get('group_id') ? Number(query.get('group_id')) : null, health_score: 99.2,
             system_metrics: {
-              id: 1,
-              created_at: endIso,
-              window_minutes: 5,
-              cpu_usage_percent: 18.4,
-              memory_used_mb: 640,
-              memory_total_mb: 4096,
-              memory_usage_percent: 15.6,
-              db_ok: true,
-              redis_ok: true,
-              db_max_open_conns: 50,
-              redis_pool_size: 64,
-              redis_conn_total: 12,
-              redis_conn_idle: 10,
-              db_conn_active: 3,
-              db_conn_idle: 8,
-              db_conn_waiting: 0,
-              goroutine_count: 142,
-              concurrency_queue_depth: 0,
-              account_switch_count: 2,
+              id: 1, created_at: endIso, window_minutes: 5, cpu_usage_percent: 18.4, memory_used_mb: 640, memory_total_mb: 4096,
+              memory_usage_percent: 15.6, db_ok: true, redis_ok: true, db_max_open_conns: 50, redis_pool_size: 64, redis_conn_total: 12,
+              redis_conn_idle: 10, db_conn_active: 3, db_conn_idle: 8, db_conn_waiting: 0, goroutine_count: 142, concurrency_queue_depth: 0, account_switch_count: 2,
             },
-            job_heartbeats: [],
-            success_count: 1420,
-            error_count_total: 3,
-            business_limited_count: 1,
-            error_count_sla: 2,
-            request_count_total: 1423,
-            request_count_sla: 1422,
-            token_consumed: 284600,
-            sla: 99.86,
-            error_rate: 0.21,
-            upstream_error_rate: 0.14,
-            upstream_error_count_excl_429_529: 2,
-            upstream_429_count: 1,
-            upstream_529_count: 0,
-            qps: { current: 1.8, peak: 4.2, avg: 1.5 },
-            tps: { current: 820, peak: 1940, avg: 680 },
+            job_heartbeats: [], success_count: 1420, error_count_total: 3, business_limited_count: 1, error_count_sla: 2,
+            request_count_total: 1423, request_count_sla: 1422, token_consumed: 284600, sla: 99.86, error_rate: 0.21,
+            upstream_error_rate: 0.14, upstream_error_count_excl_429_529: 2, upstream_429_count: 1, upstream_529_count: 0,
+            qps: { current: 1.8, peak: 4.2, avg: 1.5 }, tps: { current: 820, peak: 1940, avg: 680 },
             duration: { p50_ms: 420, p90_ms: 980, p95_ms: 1240, p99_ms: 1850, avg_ms: 510, max_ms: 2300 },
             ttft: { p50_ms: 210, p90_ms: 480, p95_ms: 620, p99_ms: 910, avg_ms: 260, max_ms: 1120 },
           }
           const throughputTrend = {
             bucket: '15m',
             points: [
-              { bucket_start: new Date(now.getTime() - 45 * 60_000).toISOString(), request_count: 340, token_consumed: 68000, switch_count: 0, qps: 1.4, tps: 620 },
-              { bucket_start: new Date(now.getTime() - 30 * 60_000).toISOString(), request_count: 375, token_consumed: 75400, switch_count: 1, qps: 1.6, tps: 710 },
-              { bucket_start: new Date(now.getTime() - 15 * 60_000).toISOString(), request_count: 360, token_consumed: 71200, switch_count: 1, qps: 1.7, tps: 760 },
-              { bucket_start: endIso, request_count: 348, token_consumed: 70000, switch_count: 0, qps: 1.8, tps: 820 },
-            ],
+              [45, 340, 68000, 0, 1.4, 620], [30, 375, 75400, 1, 1.6, 710], [15, 360, 71200, 1, 1.7, 760], [0, 348, 70000, 0, 1.8, 820],
+            ].map(([m, request_count, token_consumed, switch_count, qps, tps]) => ({ bucket_start: m ? clock.minsAgo(m) : endIso, request_count, token_consumed, switch_count, qps, tps })),
             by_platform: [
               { platform: 'anthropic', request_count: 820, token_consumed: 164000 },
               { platform: 'openai', request_count: 450, token_consumed: 91600 },
@@ -2991,75 +2715,28 @@ export function createMockApi(now = new Date()) {
           const errorTrend = {
             bucket: '15m',
             points: [
-              { bucket_start: new Date(now.getTime() - 45 * 60_000).toISOString(), error_count_total: 1, business_limited_count: 0, error_count_sla: 1, upstream_error_count_excl_429_529: 1, upstream_429_count: 0, upstream_529_count: 0 },
-              { bucket_start: new Date(now.getTime() - 30 * 60_000).toISOString(), error_count_total: 1, business_limited_count: 1, error_count_sla: 0, upstream_error_count_excl_429_529: 0, upstream_429_count: 1, upstream_529_count: 0 },
-              { bucket_start: new Date(now.getTime() - 15 * 60_000).toISOString(), error_count_total: 0, business_limited_count: 0, error_count_sla: 0, upstream_error_count_excl_429_529: 0, upstream_429_count: 0, upstream_529_count: 0 },
-              { bucket_start: endIso, error_count_total: 1, business_limited_count: 0, error_count_sla: 1, upstream_error_count_excl_429_529: 1, upstream_429_count: 0, upstream_529_count: 0 },
-            ],
+              [45, 1, 0, 1, 1, 0], [30, 1, 1, 0, 0, 1], [15, 0, 0, 0, 0, 0], [0, 1, 0, 1, 1, 0],
+            ].map(([m, error_count_total, business_limited_count, error_count_sla, upstream_error_count_excl_429_529, upstream_429_count]) => ({
+              bucket_start: m ? clock.minsAgo(m) : endIso, error_count_total, business_limited_count, error_count_sla, upstream_error_count_excl_429_529, upstream_429_count, upstream_529_count: 0,
+            })),
           }
-          if (path === '/api/v1/admin/ops/dashboard/overview') return overview
-          if (path === '/api/v1/admin/ops/dashboard/throughput-trend') return throughputTrend
-          if (path === '/api/v1/admin/ops/dashboard/error-trend') return errorTrend
-          if (path === '/api/v1/admin/ops/dashboard/snapshot-v2') {
-            return { generated_at: endIso, overview, throughput_trend: throughputTrend, error_trend: errorTrend }
-          }
-          if (path === '/api/v1/admin/ops/dashboard/latency-histogram') {
+          const sub = path.slice('/api/v1/admin/ops/dashboard/'.length)
+          if (sub === 'overview') return overview
+          if (sub === 'throughput-trend') return throughputTrend
+          if (sub === 'error-trend') return errorTrend
+          if (sub === 'snapshot-v2') return { generated_at: endIso, overview, throughput_trend: throughputTrend, error_trend: errorTrend }
+          if (sub === 'latency-histogram') {
             return {
-              start_time: startIso,
-              end_time: endIso,
-              platform: query.get('platform') || '',
-              group_id: query.get('group_id') ? Number(query.get('group_id')) : null,
-              total_requests: 1423,
-              buckets: [
-                { range: '0-200ms', count: 310 },
-                { range: '200-500ms', count: 680 },
-                { range: '500-1000ms', count: 320 },
-                { range: '1000-2000ms', count: 95 },
-                { range: '2000ms+', count: 18 },
-              ],
+              start_time: startIso, end_time: endIso, platform: query.get('platform') || '',
+              group_id: query.get('group_id') ? Number(query.get('group_id')) : null, total_requests: 1423,
+              buckets: [['0-200ms', 310], ['200-500ms', 680], ['500-1000ms', 320], ['1000-2000ms', 95], ['2000ms+', 18]].map(([range, count]) => ({ range, count })),
             }
           }
-          if (path === '/api/v1/admin/ops/dashboard/error-distribution') {
-            return {
-              total: 3,
-              items: [
-                { status_code: 502, total: 2, sla: 2, business_limited: 0 },
-                { status_code: 429, total: 1, sla: 0, business_limited: 1 },
-              ],
-            }
+          if (sub === 'error-distribution') {
+            return { total: 3, items: [{ status_code: 502, total: 2, sla: 2, business_limited: 0 }, { status_code: 429, total: 1, sla: 0, business_limited: 1 }] }
           }
-          if (path === '/api/v1/admin/ops/dashboard/openai-token-stats') {
+          if (sub === 'openai-token-stats') {
             return { time_range: '1h', start_time: startIso, end_time: endIso, items: [], total: 0, page: 1, page_size: 10 }
-          }
-        }
-        if (path === '/api/v1/admin/ops/concurrency') {
-          return { enabled: true, platform: {}, group: {}, account: {}, timestamp: now.toISOString() }
-        }
-        if (path === '/api/v1/admin/ops/user-concurrency') {
-          return { enabled: true, user: {}, timestamp: now.toISOString() }
-        }
-        if (path === '/api/v1/admin/ops/account-availability') {
-          return { enabled: true, platform: {}, group: {}, account: {}, timestamp: now.toISOString() }
-        }
-        if (path === '/api/v1/admin/ops/realtime-traffic') {
-          return { enabled: false, summary: null, timestamp: now.toISOString() }
-        }
-        if (path === '/api/v1/admin/ops/alert-events') return []
-        if (path === '/api/v1/admin/ops/alert-rules') return []
-        if (path === '/api/v1/admin/ops/system-logs') return page([], query)
-        if (path === '/api/v1/admin/ops/system-logs/health') {
-          return { queue_depth: 0, queue_capacity: 1024, dropped_count: 0, write_failed_count: 0, written_count: 128, avg_write_delay_ms: 1.2 }
-        }
-        if (path === '/api/v1/admin/ops/runtime/logging') {
-          return { level: 'info', persist_access_logs: false, enable_sampling: false, sampling_initial: 100, sampling_thereafter: 100, caller: false, stacktrace_level: 'error', retention_days: 7 }
-        }
-        if (path === '/api/v1/admin/ops/runtime/alert') {
-          return { evaluation_interval_seconds: 60, distributed_lock: { enabled: true, key: 'ops:alert:lock', ttl_seconds: 30 }, silencing: { enabled: false, global_until_rfc3339: '', global_reason: '', entries: [] }, thresholds: { sla_percent_min: 99 } }
-        }
-        if (path === '/api/v1/admin/ops/email-notification/config') {
-          return {
-            alert: { enabled: false, recipients: [], min_severity: 'critical', rate_limit_per_hour: 10, batching_window_seconds: 60, include_resolved_alerts: false },
-            report: { enabled: false, recipients: [], daily_summary_enabled: false, daily_summary_schedule: '0 9 * * *', weekly_summary_enabled: false, weekly_summary_schedule: '0 9 * * 1', error_digest_enabled: false, error_digest_schedule: '0 * * * *', error_digest_min_count: 5, account_health_enabled: false, account_health_schedule: '0 9 * * *', account_health_error_rate_threshold: 5 },
           }
         }
         if (path === '/api/v1/admin/ops/requests') {
@@ -3090,12 +2767,21 @@ export function createMockApi(now = new Date()) {
         if (path === '/api/v1/admin/ops/errors' || path === '/api/v1/admin/ops/request-errors' || path === '/api/v1/admin/ops/upstream-errors') {
           const allErrors = buildDemoOpsErrors()
           const qText = (query.get('q') || '').trim().toLowerCase()
-          const filtered = qText
-            ? allErrors.filter((row) =>
-                [row.request_id, row.client_request_id, row.upstream_request_id, row.message, row.model]
-                  .some((field) => String(field || '').toLowerCase().includes(qText))
-              )
-            : allErrors
+          const clientReqFilter = (query.get('client_request_id') || '').trim().toLowerCase()
+          const upstreamReqFilter = (query.get('upstream_request_id') || '').trim().toLowerCase()
+          const filtered = allErrors.filter((row) => {
+            if (clientReqFilter && !String(row.client_request_id || '').toLowerCase().includes(clientReqFilter)) {
+              return false
+            }
+            if (upstreamReqFilter && !String(row.upstream_request_id || '').toLowerCase().includes(upstreamReqFilter)) {
+              return false
+            }
+            if (qText) {
+              return [row.request_id, row.client_request_id, row.upstream_request_id, row.message, row.model]
+                .some((field) => String(field || '').toLowerCase().includes(qText))
+            }
+            return true
+          })
           return page(filtered, query)
         }
         const opsErrorUpstreamMatch = path.match(/^\/api\/v1\/admin\/ops\/request-errors\/(\d+)\/upstream-errors$/)
@@ -3123,10 +2809,6 @@ export function createMockApi(now = new Date()) {
           return matched
         }
         if (path === '/api/v1/groups/available') return data.groups
-        if (path === '/api/v1/groups/rates') return {}
-        if (path === '/api/v1/user/platform-quotas') return { platform_quotas: [] }
-        if (['/api/v1/announcements', '/api/v1/user/custom-endpoints'].includes(path)) return []
-        if (path === '/api/v1/channel-monitors') return { items: data.monitorViews }
         if (path === '/api/v1/vendor-status') {
           const checkedAt = now.toISOString()
           const vendors = VENDOR_STATUS_CATALOG.map((item) => {
@@ -3162,12 +2844,6 @@ export function createMockApi(now = new Date()) {
             vendors,
           }
           return snapshot
-        }
-        const monitorDetail = path.match(/^\/api\/v1\/channel-monitors\/(\d+)\/status$/)
-        if (monitorDetail) {
-          const detail = data.monitorDetails[Number(monitorDetail[1])]
-          if (!detail) throw new PreviewError(404, '本地演示监控项不存在')
-          return detail
         }
         if (path === '/api/v1/channel-monitor-v2/dimensions') return data.monitorDimensions
         if (path === '/api/v1/channel-monitor-v2/snapshot') {
@@ -3276,37 +2952,13 @@ export function createMockApi(now = new Date()) {
         }
         if (path === '/api/v1/crypto/deposit-network-status') {
           const baseMs = Math.max(now.getTime(), Date.now())
-          const observedAt = new Date(baseMs - 30_000).toISOString()
-          const expiresAt = new Date(baseMs + 5 * 60_000).toISOString()
-          const networks: DepositNetworkStatus[] = [
-            {
-              chain: 'ethereum',
-              status: 'available',
-              observed_at: observedAt,
-              expires_at: expiresAt,
-              eta_seconds: 90,
-              backlog_seconds: 12,
-              required_confirmations: 12,
-            },
-            {
-              chain: 'bsc',
-              status: 'available',
-              observed_at: observedAt,
-              expires_at: expiresAt,
-              eta_seconds: 35,
-              backlog_seconds: 3,
-              required_confirmations: 3,
-            },
-            {
-              chain: 'polygon',
-              status: 'slow',
-              observed_at: observedAt,
-              expires_at: expiresAt,
-              eta_seconds: 180,
-              backlog_seconds: 48,
-              required_confirmations: 30,
-            },
-          ]
+          const observed_at = new Date(baseMs - 30_000).toISOString()
+          const expires_at = new Date(baseMs + 5 * MIN_MS).toISOString()
+          const networks: DepositNetworkStatus[] = (
+            [['ethereum', 'available', 90, 12, 12], ['bsc', 'available', 35, 3, 3], ['polygon', 'slow', 180, 48, 30]] as const
+          ).map(([chain, status, eta_seconds, backlog_seconds, required_confirmations]) => ({
+            chain, status, observed_at, expires_at, eta_seconds, backlog_seconds, required_confirmations,
+          }))
           return { data: { networks } }
         }
         if (path === '/api/v1/payment/orders/my') {
@@ -3316,7 +2968,6 @@ export function createMockApi(now = new Date()) {
             .sort((a, b) => b.id - a.id)
           return page(orders, query)
         }
-        if (path === '/api/v1/payment/orders/refund-eligible-providers') return { provider_instance_ids: ['local-demo-alipay', 'local-demo-wxpay'] }
         if (path === '/api/v1/payment/invoices/options') {
           const userRates: Record<string, number> = {}
           for (const [k, v] of Object.entries(demoInvoiceRates)) {
@@ -3339,14 +2990,16 @@ export function createMockApi(now = new Date()) {
         }
         if (path === '/api/v1/payment/invoices') {
           const st = (query.get('status') || '').toUpperCase()
-          const mine = demoInvoices.filter(item => Number(item.user_id) === data.user.id && (!st || (st === 'PROCESSING' ? ['SUBMITTING', 'QUEUED', 'UNKNOWN', 'PENDING'].includes(String(item.status)) : String(item.status) === st)))
-          return page(copy(mine), query)
+          const mine = demoInvoices
+            .filter(item => Number(item.user_id) === data.user.id && (!st || (st === 'PROCESSING' ? ['SUBMITTING', 'QUEUED', 'UNKNOWN', 'PENDING'].includes(String(item.status)) : String(item.status) === st)))
+            .map(stripUserInvoiceSubsiteMeta)
+          return page(mine, query)
         }
         const myInvDetail = path.match(/^\/api\/v1\/payment\/invoices\/(\d+)$/)
         if (myInvDetail) {
           const found = demoInvoices.find(i => Number(i.id) === Number(myInvDetail[1]) && Number(i.user_id) === data.user.id)
           if (!found) throw new PreviewError(404, '本地演示发票记录不存在')
-          return copy(found)
+          return stripUserInvoiceSubsiteMeta(found)
         }
         const paymentOrder = path.match(/^\/api\/v1\/payment\/orders\/(\d+)$/)
         if (paymentOrder) return findUserOrder(Number(paymentOrder[1]))
@@ -3385,10 +3038,13 @@ export function createMockApi(now = new Date()) {
             effective_rebate_rate_percent: subsiteMock.getEffectiveAffiliateRate(),
           }
         }
-        if (path === '/api/v1/user/totp/status') return { enabled: false, enabled_at: null, feature_enabled: false }
-        if (path === '/api/v1/user/totp/verification-method') return { method: 'password' }
-        if (path === '/api/v1/user/passkeys') return []
         if (path === '/api/v1/user/bark') return { data: { ...demoBarkSettings } }
+        if (path === '/api/v1/user/notify-channels') {
+          const channels = []
+          if (settings.feishu_notify_enabled !== false) channels.push({ ...demoNotifyChannels.feishu })
+          if (settings.wecom_notify_enabled !== false) channels.push({ ...demoNotifyChannels.wecom })
+          return { data: { channels } }
+        }
         if (path === '/api/v1/group-watch/subscriptions') {
           return { group_ids: [...demoGroupWatchSubscriptions].sort((a, b) => a - b) }
         }
@@ -3407,31 +3063,12 @@ export function createMockApi(now = new Date()) {
         if (path === '/api/v1/user/key-rotation-gate') {
           const activeCount = data.keys.filter(key => key.status === 'active').length
           const gate: KeyRotationGateStatus = {
-            enabled: false,
-            required: false,
-            cutoff: '2026-01-01T00:00:00Z',
-            active_key_count: activeCount,
-            compliant_key_count: activeCount,
-            pending_key_count: 0,
-            reason: '',
-            remediation_path: '/keys',
-            risk_ack_enabled: false,
-            risk_ack_hours: 24,
+            enabled: false, required: false, cutoff: '2026-01-01T00:00:00Z',
+            active_key_count: activeCount, compliant_key_count: activeCount, pending_key_count: 0,
+            reason: '', remediation_path: '/keys', risk_ack_enabled: false, risk_ack_hours: 24,
           }
           return gate
         }
-        if (path === '/api/v1/user/security/summary') {
-          const summary: PenaltySummary = {
-            enabled: false,
-            observe_only: true,
-            policy: 'session_block',
-            threshold: 5,
-            restricted: false,
-            states: [],
-          }
-          return summary
-        }
-        if (path === '/api/v1/user/security/events') return page([], query)
         if (path === '/api/v1/user/personal-api-key') return copy(demoPersonalApiKey)
         if (path === '/v1/models') {
           const ids = modelsForBearer(headers.authorization)
@@ -3472,13 +3109,6 @@ export function createMockApi(now = new Date()) {
             }),
           }
         }
-        if (path === '/api/v1/keys/concurrency') {
-          const snapshot: KeyQueueSnapshot = {
-            queue_policy: { max_waiting: 8, timeout_seconds: 30 },
-            items: [],
-          }
-          return snapshot
-        }
         if (path === '/api/v1/keys') {
           const items = data.keys.filter(key => {
             const search = query.get('search')?.toLowerCase()
@@ -3493,7 +3123,9 @@ export function createMockApi(now = new Date()) {
           if (!key) throw new PreviewError(404, '演示密钥不存在')
           return key
         }
-        if (path === '/api/v1/usage/errors') return page([], query)
+        if (path === '/api/v1/usage/exports') {
+          return { items: copy(demoUsageExportJobs.filter(item => item.scope === 'user')) }
+        }
         if (path === '/api/v1/usage') {
           const sorted = sort(filteredUsage(query), query,
             ['id', 'created_at', 'model', 'input_tokens', 'output_tokens', 'actual_cost', 'total_cost', 'duration_ms', 'first_token_ms'], 'created_at')
@@ -3639,6 +3271,51 @@ export function createMockApi(now = new Date()) {
       if (method === 'POST' && path === '/api/v1/admin/accounts/today-stats/batch') {
         if (!Array.isArray(body.account_ids) || body.account_ids.some(id => !Number.isSafeInteger(id))) throw new PreviewError(422, '无效的账号列表')
         return { stats: Object.fromEntries(body.account_ids.map(id => [String(id), data.todayStatsByAccount[String(id)] ?? { requests: 0, tokens: 0, cost: 0 }])) }
+      }
+      if (method === 'POST' && path === '/api/v1/admin/accounts/cache-stats/batch') {
+        if (!Array.isArray(body.account_ids) || body.account_ids.some(id => !Number.isSafeInteger(id))) throw new PreviewError(422, '无效的账号列表')
+        const rawWindow = Number(body.window_minutes ?? 5)
+        const windowMinutes = rawWindow === 15 || rawWindow === 60 ? rawWindow : 5
+        const groupId = Number(body.group_id ?? 0) > 0 ? Number(body.group_id) : 0
+        const scale = windowMinutes === 60 ? 10 : windowMinutes === 15 ? 3 : 1
+        const profiles: Array<{ reqs: number; hitRatio: number; cacheRate: number; inTok: number; ccTok: number }> = [
+          { reqs: 514, hitRatio: 0.81, cacheRate: 0.742, inTok: 15_300_000, ccTok: 0 },
+          { reqs: 244, hitRatio: 0.64, cacheRate: 0.465, inTok: 9_550_000, ccTok: 0 },
+          { reqs: 102, hitRatio: 0.56, cacheRate: 0.268, inTok: 5_880_000, ccTok: 0 },
+          { reqs: 38, hitRatio: 0.87, cacheRate: 0.796, inTok: 924_000, ccTok: 120_000 },
+          { reqs: 3, hitRatio: 0.33, cacheRate: 0.18, inTok: 112_000, ccTok: 0 },
+          { reqs: 0, hitRatio: 0, cacheRate: 0, inTok: 0, ccTok: 0 },
+        ]
+        const stats = Object.fromEntries(body.account_ids.map((id, idx) => {
+          const p = profiles[(Number(id) + idx) % profiles.length]
+          const requests = p.reqs * scale
+          if (requests === 0) {
+            return [String(id), {
+              requests: 0,
+              cache_hit_requests: 0,
+              input_tokens: 0,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              cache_rate: null,
+              request_hit_rate: null,
+            }]
+          }
+          const cacheHitRequests = Math.round(requests * p.hitRatio)
+          const inputTokens = p.inTok * scale
+          const cacheCreationTokens = p.ccTok * scale
+          const cacheReadTokens = Math.round(((inputTokens + cacheCreationTokens) * p.cacheRate) / Math.max(0.01, 1 - p.cacheRate))
+          const denom = inputTokens + cacheCreationTokens + cacheReadTokens
+          return [String(id), {
+            requests,
+            cache_hit_requests: cacheHitRequests,
+            input_tokens: inputTokens,
+            cache_read_tokens: cacheReadTokens,
+            cache_creation_tokens: cacheCreationTokens,
+            cache_rate: denom > 0 ? cacheReadTokens / denom : null,
+            request_hit_rate: requests > 0 ? cacheHitRequests / requests : null,
+          }]
+        }))
+        return { window_minutes: windowMinutes, group_id: groupId, stats, computed_at: data.now }
       }
       if (method === 'POST' && path === '/api/v1/admin/accounts/upstream-request-id-header/detect-preview') {
         const baseUrl = typeof body.base_url === 'string' ? body.base_url.trim().toLowerCase() : ''
@@ -3876,7 +3553,7 @@ export function createMockApi(now = new Date()) {
           entry.item.invoice = { ...summary }
         }
         demoInvoices.unshift(created)
-        return { invoice: copy(created), idempotent_replay: false }
+        return { invoice: stripUserInvoiceSubsiteMeta(created), idempotent_replay: false }
       }
       const userInvSync = path.match(/^\/api\/v1\/payment\/invoices\/(\d+)\/sync$/)
       if (method === 'POST' && userInvSync) {
@@ -3888,18 +3565,9 @@ export function createMockApi(now = new Date()) {
           found.upstream_status = 'COMPLETED'
           found.downloadable = true
           found.updated_at = new Date().toISOString()
-          for (const o of data.paymentOrders) {
-            if (o.invoice?.invoice_request_id === Number(found.id)) {
-              o.invoice = { ...o.invoice, status: 'COMPLETED', downloadable: true }
-            }
-          }
-          for (const r of data.redeemHistory) {
-            if (r.invoice?.invoice_request_id === Number(found.id)) {
-              r.invoice = { ...r.invoice, status: 'COMPLETED', downloadable: true }
-            }
-          }
+          syncInvoiceLinkedRecords(Number(found.id), { status: 'COMPLETED', downloadable: true })
         }
-        return copy(found)
+        return stripUserInvoiceSubsiteMeta(found)
       }
       const adminInvAction = path.match(/^\/api\/v1\/admin\/payment\/invoices\/(\d+)\/(approve|reject|sync|cancel)$/)
       if (method === 'POST' && adminInvAction) {
@@ -3907,76 +3575,40 @@ export function createMockApi(now = new Date()) {
         if (!found) throw new PreviewError(404, '本地演示发票记录不存在')
         const action = adminInvAction[2]
         const invoiceId = Number(found.id)
-        const releaseItems = () => {
-          for (const o of data.paymentOrders) {
-            if (o.invoice?.invoice_request_id === invoiceId) {
-              o.invoice = undefined
-            }
+        const refundAndRelease = () => {
+          const refundAmt = Number(found.fee_balance_amount || 0)
+          if (found.fee_deducted && !found.fee_refunded && refundAmt > 0) {
+            data.user.balance = Number((data.user.balance + refundAmt).toFixed(4))
+            found.fee_refunded = true
           }
-          for (const r of data.redeemHistory) {
-            if (r.invoice?.invoice_request_id === invoiceId) {
-              r.invoice = undefined
-            }
-          }
-          if (Array.isArray(found.orders)) {
-            for (const o of found.orders as Array<{ active?: boolean }>) o.active = false
-          }
-          if (Array.isArray(found.redeem_items)) {
-            for (const r of found.redeem_items as Array<{ active?: boolean }>) r.active = false
+          syncInvoiceLinkedRecords(invoiceId)
+          for (const key of ['orders', 'redeem_items'] as const) {
+            if (Array.isArray(found[key])) for (const item of found[key] as Array<{ active?: boolean }>) item.active = false
           }
         }
         if (action === 'approve') {
           found.status = 'QUEUED'
           found.upstream_invoice_id = `inv_demo_${found.id}`
           found.upstream_status = 'QUEUED'
-          for (const o of data.paymentOrders) {
-            if (o.invoice?.invoice_request_id === invoiceId) {
-              o.invoice = { ...o.invoice, status: 'QUEUED' }
-            }
-          }
-          for (const r of data.redeemHistory) {
-            if (r.invoice?.invoice_request_id === invoiceId) {
-              r.invoice = { ...r.invoice, status: 'QUEUED' }
-            }
-          }
+          syncInvoiceLinkedRecords(invoiceId, { status: 'QUEUED' })
         } else if (action === 'sync') {
           if (['QUEUED', 'PENDING', 'SUBMITTING', 'UNKNOWN'].includes(String(found.status))) {
             found.status = 'COMPLETED'
             found.upstream_invoice_id = found.upstream_invoice_id || `inv_demo_${found.id}`
             found.upstream_status = 'COMPLETED'
             found.downloadable = true
-            for (const o of data.paymentOrders) {
-              if (o.invoice?.invoice_request_id === invoiceId) {
-                o.invoice = { ...o.invoice, status: 'COMPLETED', downloadable: true }
-              }
-            }
-            for (const r of data.redeemHistory) {
-              if (r.invoice?.invoice_request_id === invoiceId) {
-                r.invoice = { ...r.invoice, status: 'COMPLETED', downloadable: true }
-              }
-            }
+            syncInvoiceLinkedRecords(invoiceId, { status: 'COMPLETED', downloadable: true })
           }
         } else if (action === 'reject') {
           found.status = 'REJECTED'
           found.reject_reason = String(body.reason || '管理员拒绝')
-          const refundAmt = Number(found.fee_balance_amount || 0)
-          if (found.fee_deducted && !found.fee_refunded && refundAmt > 0) {
-            data.user.balance = Number((data.user.balance + refundAmt).toFixed(4))
-            found.fee_refunded = true
-          }
-          releaseItems()
+          refundAndRelease()
         } else if (action === 'cancel') {
-          const cancellableStatuses = ['PENDING_REVIEW', 'QUEUED', 'PENDING', 'SUBMITTING', 'UNKNOWN']
-          if (!cancellableStatuses.includes(String(found.status))) {
+          if (!['PENDING_REVIEW', 'QUEUED', 'PENDING', 'SUBMITTING', 'UNKNOWN'].includes(String(found.status))) {
             throw new PreviewError(409, 'invoice request cannot be cancelled in its current state', 'INVOICE_CANNOT_CANCEL')
           }
           found.status = 'CANCELLED'
-          const refundAmt = Number(found.fee_balance_amount || 0)
-          if (found.fee_deducted && !found.fee_refunded && refundAmt > 0) {
-            data.user.balance = Number((data.user.balance + refundAmt).toFixed(4))
-            found.fee_refunded = true
-          }
-          releaseItems()
+          refundAndRelease()
         }
         found.updated_at = new Date().toISOString()
         return copy(found)
@@ -4203,6 +3835,45 @@ export function createMockApi(now = new Date()) {
         task.status = 'canceled'
         return { id: Number(task.id), status: 'canceled' }
       }
+      if (method === 'POST' && (path === '/api/v1/usage/exports' || path === '/api/v1/admin/usage/exports')) {
+        const isAdminRoute = path.startsWith('/api/v1/admin/')
+        const format = body.format === 'xlsx' ? 'xlsx' : 'csv'
+        const start = typeof body.start_date === 'string' && body.start_date ? body.start_date : '2026-12-04'
+        const end = typeof body.end_date === 'string' && body.end_date ? body.end_date : '2026-12-11'
+        const ts = new Date().toISOString()
+        const job = {
+          id: nextUsageExportJobId++,
+          scope: isAdminRoute ? 'admin' : 'user',
+          actor_user_id: isAdminRoute ? 1 : data.user.id,
+          format,
+          locale: typeof body.locale === 'string' ? body.locale : 'zh',
+          status: 'completed',
+          total_rows: isAdminRoute ? 1240 : 128,
+          processed_rows: isAdminRoute ? 1240 : 128,
+          truncated: false,
+          file_name: `usage_${start}_to_${end}.${format}`.replace(/:/g, '-'),
+          content_type: format === 'xlsx'
+            ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            : 'text/csv; charset=utf-8',
+          file_size_bytes: isAdminRoute ? 184_320 : 24_576,
+          started_at: ts,
+          finished_at: ts,
+          expires_at: new Date(Date.now() + 24 * 3600_000).toISOString(),
+          created_at: ts,
+          updated_at: ts,
+        }
+        demoUsageExportJobs.unshift(job)
+        return copy(job)
+      }
+      const cancelExportPath = path.match(/^\/api\/v1\/(admin\/)?usage\/exports\/(\d+)\/cancel$/)
+      if (method === 'POST' && cancelExportPath) {
+        const scope = cancelExportPath[1] ? 'admin' : 'user'
+        const job = demoUsageExportJobs.find(item => Number(item.id) === Number(cancelExportPath[2]) && item.scope === scope)
+        if (!job) throw new PreviewError(404, '演示导出任务不存在', 'USAGE_EXPORT_NOT_FOUND')
+        job.status = 'canceled'
+        job.updated_at = new Date().toISOString()
+        return copy(job)
+      }
       if (method === 'POST' && (path === '/api/v1/tickets' || path === '/api/v1/admin/tickets')) {
         const isAdminRoute = path.startsWith('/api/v1/admin/')
         if (!isAdminRoute && data.user.role !== 'admin') {
@@ -4226,36 +3897,17 @@ export function createMockApi(now = new Date()) {
         const attachments = attachmentIds.map(id => demoTicketAttachmentMeta.get(id)).filter((item): item is Record<string, unknown> => Boolean(item))
         const ts = new Date().toISOString()
         const entry = {
-          ticket: {
-            id: ticketId,
-            user_id: isAdminRoute ? Number(body.user_id || data.user.id) : data.user.id,
+          ticket: makeTicketRecord({
+            id: ticketId, user_id: isAdminRoute ? Number(body.user_id || data.user.id) : data.user.id,
             subject: typeof body.subject === 'string' && body.subject.trim() ? body.subject.trim() : '新工单',
             contact: typeof body.contact === 'string' ? body.contact.trim() : data.user.email,
             category: typeof body.category === 'string' && body.category ? body.category : 'other',
             priority: typeof body.priority === 'string' && body.priority ? body.priority : 'normal',
-            status: isAdminRoute ? 'waiting_user' : 'open',
-            assignee_id: isAdminRoute ? 1 : null,
+            status: isAdminRoute ? 'waiting_user' : 'open', assignee_id: isAdminRoute ? 1 : null,
             assignee_name: isAdminRoute ? '本地预览管理员' : '',
-            user_name: data.user.username,
-            user_email: data.user.email,
-            created_at: ts,
-            updated_at: ts,
-            last_message_at: ts,
-            last_message_preview: content,
-            last_message_id: msgId,
-            unread_count: 0,
-          },
-          messages: [{
-            id: msgId,
-            ticket_id: ticketId,
-            author_id: isAdminRoute ? 1 : data.user.id,
-            author_role: isAdminRoute ? 'admin' : 'user',
-            author_name: isAdminRoute ? '本地预览管理员' : data.user.username,
-            content,
-            kind: 'reply',
-            attachments,
-            created_at: ts,
-          }],
+            created_at: ts, updated_at: ts, last_message_at: ts, last_message_preview: content, last_message_id: msgId,
+          }),
+          messages: [makeTicketMsg(msgId, ticketId, isAdminRoute, content, ts, attachments)],
         }
         demoTickets.unshift(entry)
         return copy({ ticket: entry.ticket, messages: entry.messages, has_more: false })
@@ -4276,21 +3928,8 @@ export function createMockApi(now = new Date()) {
         const msgId = nextTicketMsgId++
         const attachments = attachmentIds.map(id => demoTicketAttachmentMeta.get(id)).filter((item): item is Record<string, unknown> => Boolean(item))
         const ts = new Date().toISOString()
-        entry.messages.push({
-          id: msgId,
-          ticket_id: Number(entry.ticket.id),
-          author_id: isAdminRoute ? 1 : data.user.id,
-          author_role: isAdminRoute ? 'admin' : 'user',
-          author_name: isAdminRoute ? '本地预览管理员' : data.user.username,
-          content,
-          kind: 'reply',
-          attachments,
-          created_at: ts,
-        })
-        entry.ticket.last_message_id = msgId
-        entry.ticket.last_message_at = ts
-        entry.ticket.updated_at = ts
-        entry.ticket.last_message_preview = content
+        entry.messages.push(makeTicketMsg(msgId, Number(entry.ticket.id), isAdminRoute, content, ts, attachments))
+        Object.assign(entry.ticket, { last_message_id: msgId, last_message_at: ts, updated_at: ts, last_message_preview: content })
         if (typeof body.status === 'string' && body.status) entry.ticket.status = body.status
         return copy({ ticket: entry.ticket, messages: entry.messages, has_more: false })
       }
@@ -4311,9 +3950,34 @@ export function createMockApi(now = new Date()) {
           'personal_api_key_enabled',
           'api_key_create_verification_enabled',
           'bark_notify_enabled',
+          'feishu_notify_enabled',
+          'wecom_notify_enabled',
         ] as const
         const hasFeatureTogglePatch = featureToggleKeys.some(k => k in body)
-        if (!('payment_recharge_center_enabled' in body) && !hasInvoicePatch && !hasFeatureTogglePatch) throw new PreviewError(405, '演示不支持修改其他系统设置')
+        const hasZeroOutputPatch = Object.keys(body).some(k => k.startsWith('zero_output_'))
+        const hasMaxOutputCapPatch = Object.keys(body).some(k => k.startsWith('max_output_tokens_'))
+        if (!('payment_recharge_center_enabled' in body) && !hasInvoicePatch && !hasFeatureTogglePatch && !hasZeroOutputPatch && !hasMaxOutputCapPatch) throw new PreviewError(405, '演示不支持修改其他系统设置')
+        if (typeof body.max_output_tokens_cap_enabled === 'boolean') {
+          demoMaxOutputTokensCapSettings.max_output_tokens_cap_enabled = body.max_output_tokens_cap_enabled
+        }
+        if (typeof body.max_output_tokens_global_cap === 'number' && Number.isFinite(body.max_output_tokens_global_cap)) {
+          demoMaxOutputTokensCapSettings.max_output_tokens_global_cap = Math.min(10000000, Math.max(1024, Math.trunc(body.max_output_tokens_global_cap)))
+        }
+        if (typeof body.zero_output_client_cancel_default_policy === 'string') {
+          const nextPolicy = body.zero_output_client_cancel_default_policy.trim().toLowerCase()
+          if (nextPolicy === 'waive_always' || nextPolicy === 'bill_after_accepted' || nextPolicy === 'bill_always') {
+            demoZeroOutputSettings.zero_output_client_cancel_default_policy = nextPolicy
+          }
+        }
+        if (typeof body.zero_output_cancel_guard_enabled === 'boolean') {
+          demoZeroOutputSettings.zero_output_cancel_guard_enabled = body.zero_output_cancel_guard_enabled
+        }
+        if (typeof body.zero_output_cancel_guard_hourly_threshold === 'number' && Number.isFinite(body.zero_output_cancel_guard_hourly_threshold)) {
+          demoZeroOutputSettings.zero_output_cancel_guard_hourly_threshold = Math.max(1, Math.trunc(body.zero_output_cancel_guard_hourly_threshold))
+        }
+        if (typeof body.zero_output_cancel_guard_ratio_threshold === 'number' && Number.isFinite(body.zero_output_cancel_guard_ratio_threshold)) {
+          demoZeroOutputSettings.zero_output_cancel_guard_ratio_threshold = Math.min(1, Math.max(0, body.zero_output_cancel_guard_ratio_threshold))
+        }
         if ('payment_recharge_center_enabled' in body) {
           if (typeof body.payment_recharge_center_enabled !== 'boolean') throw new PreviewError(422, '页面开关必须是布尔值')
           data.checkoutInfo.recharge_center_enabled = body.payment_recharge_center_enabled
@@ -4351,11 +4015,6 @@ export function createMockApi(now = new Date()) {
         }
         if (method === 'DELETE') { scheduledPlanOverrides.set(Number(planWrite[1]), { id: Number(planWrite[1]), deleted: true }); return { message: 'deleted' } }
       }
-      if (method === 'PUT' && path === '/api/v1/settings/public') {
-        if (body.channel_monitor_mode !== 'v1' && body.channel_monitor_mode !== 'v2') throw new PreviewError(422, '本地预览仅支持 v1 或 v2 监控模式')
-        settings.channel_monitor_mode = body.channel_monitor_mode
-        return settings
-      }
       if (method === 'PUT' && path === '/api/v1/user') {
         if ('username' in body) {
           if (typeof body.username !== 'string' || !body.username.trim() || body.username.length > 100) throw new PreviewError(422, '演示用户名须为 1 至 100 个字符')
@@ -4383,6 +4042,36 @@ export function createMockApi(now = new Date()) {
           demoBarkSettings.enabled = demoBarkSettings.configured && body.enabled
         }
         return { data: { ...demoBarkSettings } }
+      }
+      const notifyChannelMatch = path.match(/^\/api\/v1\/user\/notify-channels\/(feishu|wecom)(\/test)?$/)
+      if (notifyChannelMatch) {
+        const ch = notifyChannelMatch[1] as 'feishu' | 'wecom'
+        const isTest = Boolean(notifyChannelMatch[2])
+        if (isTest && method === 'POST') {
+          if (!demoNotifyChannels[ch].configured) throw new PreviewError(400, '请先保存 Webhook 地址再发送测试通知')
+          return { data: { sent: true } }
+        }
+        if (!isTest && method === 'PUT') {
+          if (typeof body.enabled !== 'boolean') throw new PreviewError(422, '无效的通知开关')
+          if (typeof body.webhook_url === 'string') {
+            const trimmed = body.webhook_url.trim()
+            if (!trimmed) {
+              demoNotifyChannels[ch] = { channel_type: ch, configured: false, secret_configured: false, enabled: false }
+              return { data: { ...demoNotifyChannels[ch] } }
+            }
+            demoNotifyChannels[ch].configured = true
+          }
+          if (ch === 'feishu') {
+            if (body.clear_secret === true) demoNotifyChannels[ch].secret_configured = false
+            else if (typeof body.secret === 'string' && body.secret.trim()) demoNotifyChannels[ch].secret_configured = true
+          }
+          demoNotifyChannels[ch].enabled = demoNotifyChannels[ch].configured && body.enabled
+          return { data: { ...demoNotifyChannels[ch] } }
+        }
+        if (!isTest && method === 'DELETE') {
+          demoNotifyChannels[ch] = { channel_type: ch, configured: false, secret_configured: false, enabled: false }
+          return { data: { ...demoNotifyChannels[ch] } }
+        }
       }
       const groupWatchSubPath = path.match(/^\/api\/v1\/group-watch\/subscriptions\/(\d+)$/)
       if (groupWatchSubPath) {
@@ -4412,36 +4101,16 @@ export function createMockApi(now = new Date()) {
       }
       if (method === 'PUT' && path === '/api/v1/user/security/api-key-create-verification') {
         const mode = body.mode
-        if (mode !== 'auto' && mode !== 'on' && mode !== 'off') {
-          throw new PreviewError(422, '无效的身份验证模式')
-        }
+        if (mode !== 'auto' && mode !== 'on' && mode !== 'off') throw new PreviewError(422, '无效的身份验证模式')
         const rank: Record<'off' | 'auto' | 'on', number> = { off: 0, auto: 1, on: 2 }
-        if (rank[mode] < rank[createVerificationMode]) {
-          const verification = body.verification as Record<string, unknown> | undefined
-          const hasVerification = Boolean(
-            verification &&
-              typeof verification === 'object' &&
-              typeof verification.method === 'string' &&
-              verification.method.trim(),
-          )
-          if (!hasVerification) {
-            throw new PreviewError(400, '请先完成身份验证')
-          }
+        if (rank[mode] < rank[createVerificationMode] && !hasVerificationMethod(body)) {
+          throw new PreviewError(400, '请先完成身份验证')
         }
         createVerificationMode = mode
         return verificationFactors()
       }
       if (method === 'POST' && path === '/api/v1/user/personal-api-key') {
-        const verification = body.verification as Record<string, unknown> | undefined
-        const hasVerification = Boolean(
-          verification &&
-            typeof verification === 'object' &&
-            typeof verification.method === 'string' &&
-            verification.method.trim(),
-        )
-        if (!hasVerification) {
-          throw new PreviewError(400, '请先完成身份验证', 'VERIFY_REQUIRED')
-        }
+        if (!hasVerificationMethod(body)) throw new PreviewError(400, '请先完成身份验证', 'VERIFY_REQUIRED')
         const allowWrite = body.allow_api_key_write === true
         const regenerated = demoPersonalApiKey.exists
         const suffix = String(demoPersonalKeySeq++).padStart(8, '0')
@@ -4449,47 +4118,20 @@ export function createMockApi(now = new Date()) {
         const plaintext = `uak_${hexBody}`
         const nowIso = new Date().toISOString()
         demoPersonalApiKey = {
-          exists: true,
-          key_prefix: `${plaintext.slice(0, 12)}...${plaintext.slice(-4)}`,
-          allow_api_key_write: allowWrite,
-          created_at: nowIso,
-          updated_at: nowIso,
-          last_used_at: null,
-          last_used_ip: '',
-          rate_limit_rpm: 240,
-          write_rate_limit_rpm: 60,
+          exists: true, key_prefix: `${plaintext.slice(0, 12)}...${plaintext.slice(-4)}`,
+          allow_api_key_write: allowWrite, created_at: nowIso, updated_at: nowIso,
+          last_used_at: null, last_used_ip: '', rate_limit_rpm: 240, write_rate_limit_rpm: 60,
         }
-        return {
-          key: plaintext,
-          regenerated,
-          status: copy(demoPersonalApiKey),
-        }
+        return { key: plaintext, regenerated, status: copy(demoPersonalApiKey) }
       }
       if (method === 'PUT' && path === '/api/v1/user/personal-api-key') {
-        if (typeof body.allow_api_key_write !== 'boolean') {
-          throw new PreviewError(400, 'Invalid request')
-        }
-        if (!demoPersonalApiKey.exists) {
-          throw new PreviewError(404, 'Personal API key not found', 'PERSONAL_API_KEY_NOT_FOUND')
-        }
+        if (typeof body.allow_api_key_write !== 'boolean') throw new PreviewError(400, 'Invalid request')
+        if (!demoPersonalApiKey.exists) throw new PreviewError(404, 'Personal API key not found', 'PERSONAL_API_KEY_NOT_FOUND')
         const desired = body.allow_api_key_write
-        if (desired && !demoPersonalApiKey.allow_api_key_write) {
-          const verification = body.verification as Record<string, unknown> | undefined
-          const hasVerification = Boolean(
-            verification &&
-              typeof verification === 'object' &&
-              typeof verification.method === 'string' &&
-              verification.method.trim(),
-          )
-          if (!hasVerification) {
-            throw new PreviewError(400, '请先完成身份验证', 'VERIFY_REQUIRED')
-          }
+        if (desired && !demoPersonalApiKey.allow_api_key_write && !hasVerificationMethod(body)) {
+          throw new PreviewError(400, '请先完成身份验证', 'VERIFY_REQUIRED')
         }
-        demoPersonalApiKey = {
-          ...demoPersonalApiKey,
-          allow_api_key_write: desired,
-          updated_at: new Date().toISOString(),
-        }
+        demoPersonalApiKey = { ...demoPersonalApiKey, allow_api_key_write: desired, updated_at: new Date().toISOString() }
         return copy(demoPersonalApiKey)
       }
       if (method === 'DELETE' && path === '/api/v1/user/personal-api-key') {

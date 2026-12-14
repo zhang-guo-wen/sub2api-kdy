@@ -6,6 +6,7 @@
 import { apiClient } from '../client'
 import type { AdminUsageLog, UsageQueryParams, PaginatedResponse, UsageRequestType } from '@/types'
 import type { EndpointStat } from '@/types'
+import type { UsageExportFormat, UsageExportJob } from '../usage'
 
 // ==================== Types ====================
 
@@ -110,6 +111,52 @@ export interface AdminUsageQueryParams extends UsageQueryParams {
   error_phase?: string | null
   error_category?: string | null
   status_code?: number | null
+}
+
+export type ZeroOutputDiagnosticPhase =
+  | 'pre_header_client_cancel'
+  | 'post_header_client_cancel'
+  | 'upstream_zero_output'
+  | 'stream_truncated'
+  | 'policy_refusal'
+  | string
+
+export interface UsageZeroOutputDiagnostic {
+  id: number
+  usage_log_id: number
+  request_id: string
+  client_request_id: string
+  account_id: number
+  group_id: number
+  model: string
+  platform: string
+  phase: ZeroOutputDiagnosticPhase
+  request_written: boolean
+  upstream_status: number
+  upstream_request_id: string
+  upstream_headers?: Record<string, string> | null
+  upstream_body_snippet: string
+  body_bytes_total: number
+  body_truncated: boolean
+  sse_event_count: number
+  last_sse_event_type: string
+  response_bytes: number
+  downstream_bytes: number
+  duration_ms: number
+  error_summary: string
+  upstream_progress?: 'none' | 'accepted' | 'delivered' | string
+  vendor_fingerprint?: string
+  waive_reason?: string
+  pre_waive_cost?: number | null
+  stop_reason?: string
+  delivered_content_bytes?: number
+  raw_usage_json?: Record<string, unknown> | string | null
+  created_at: string
+}
+
+export interface UsageZeroOutputDiagnosticResponse {
+  found: boolean
+  diagnostic: UsageZeroOutputDiagnostic | null
 }
 
 // ==================== API Functions ====================
@@ -249,6 +296,66 @@ export async function cancelCleanupTask(taskId: number): Promise<{ id: number; s
   return data
 }
 
+/**
+ * Fetch bounded, redacted raw upstream response diagnostic for a billed
+ * zero-output LLM usage log row (super-admin step-up only).
+ */
+export async function getZeroOutputDiagnostic(
+  usageLogId: number
+): Promise<UsageZeroOutputDiagnosticResponse> {
+  const { data } = await apiClient.get<UsageZeroOutputDiagnosticResponse>(
+    `/admin/usage/${usageLogId}/zero-output-diagnostic`
+  )
+  return data
+}
+
+export interface CreateAdminUsageExportRequest {
+  format: UsageExportFormat
+  locale?: string
+  user_id?: number
+  team_id?: number
+  api_key_id?: number
+  account_id?: number
+  group_id?: number
+  model?: string
+  request_id?: string
+  request_type?: UsageRequestType
+  stream?: boolean
+  native_compaction_v2?: boolean
+  billing_type?: number
+  billing_mode?: string
+  upstream_model_mismatch?: boolean
+  start_date?: string
+  end_date?: string
+  timezone?: string
+  sort_by?: string
+  sort_order?: 'asc' | 'desc'
+}
+
+export async function createExportJob(payload: CreateAdminUsageExportRequest): Promise<UsageExportJob> {
+  const { data } = await apiClient.post<UsageExportJob>('/admin/usage/exports', payload)
+  return data
+}
+
+export async function listExportJobs(limit: number = 20): Promise<UsageExportJob[]> {
+  const { data } = await apiClient.get<{ items: UsageExportJob[] }>('/admin/usage/exports', {
+    params: { limit }
+  })
+  return Array.isArray(data?.items) ? data.items : []
+}
+
+export async function cancelExportJob(jobId: number): Promise<UsageExportJob> {
+  const { data } = await apiClient.post<UsageExportJob>(`/admin/usage/exports/${jobId}/cancel`)
+  return data
+}
+
+export async function downloadExportJob(jobId: number): Promise<Blob> {
+  const { data } = await apiClient.get<Blob>(`/admin/usage/exports/${jobId}/download`, {
+    responseType: 'blob'
+  })
+  return data
+}
+
 export const adminUsageAPI = {
   list,
   getStats,
@@ -257,7 +364,12 @@ export const adminUsageAPI = {
   listCleanupTasks,
   previewCleanupTask,
   createCleanupTask,
-  cancelCleanupTask
+  cancelCleanupTask,
+  getZeroOutputDiagnostic,
+  createExportJob,
+  listExportJobs,
+  cancelExportJob,
+  downloadExportJob
 }
 
 export default adminUsageAPI

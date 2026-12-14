@@ -56,7 +56,7 @@
               <button v-for="item in items" :key="item.id" type="button" class="ticket-list-item" :class="{ selected: selectedID === item.id, unread: item.unread_count > 0 }" :aria-current="selectedID === item.id ? 'true' : undefined" @click="select(item.id)">
                 <span class="ticket-item-top"><span class="ticket-number">#{{ item.id }}</span><time :datetime="item.last_message_at" :title="formatDate(item.last_message_at)">{{ shortDate(item.last_message_at) }}</time></span>
                 <span class="ticket-item-subject"><strong>{{ item.subject }}</strong><span v-if="item.unread_count" class="ticket-unread" :aria-label="t('tickets.unread')">{{ item.unread_count > 99 ? '99+' : item.unread_count }}</span></span>
-                <span class="ticket-item-preview">{{ item.last_message_preview }}</span>
+                <span class="ticket-item-preview">{{ formatMessagePreview(item.last_message_preview) }}</span>
                 <span class="ticket-item-bottom"><TicketStatusBadge :status="item.status" /><span class="ticket-item-category">{{ admin ? item.user_name || item.user_email : t(`tickets.categories.${item.category}`) }}</span></span>
               </button>
             </template>
@@ -82,6 +82,35 @@
               </div>
               <div class="ticket-detail-meta"><span>{{ t(`tickets.categories.${detail.ticket.category}`) }}</span><time :datetime="detail.ticket.created_at">{{ formatDate(detail.ticket.created_at) }}</time></div>
               <template v-if="admin && detail.requester">
+              <button
+                type="button"
+                class="ticket-requester-summary-toggle"
+                :aria-expanded="requesterExpanded"
+                data-testid="ticket-requester-toggle"
+                @click="requesterExpanded = !requesterExpanded"
+              >
+                <span class="ticket-requester-summary-main">
+                  <strong>{{ detail.requester.username || detail.ticket.user_name || '#' + detail.requester.id }}</strong>
+                  <span class="ticket-requester-id ticket-requester-summary-extra">#{{ detail.requester.id }}</span>
+                  <span class="ticket-requester-summary-sep" aria-hidden="true">·</span>
+                  <span class="ticket-user-balance">{{ formatCurrency(detail.requester.balance) }}</span>
+                  <template v-if="detail.requester.usage_stats_available">
+                    <span class="ticket-requester-summary-sep ticket-requester-summary-extra" aria-hidden="true">·</span>
+                    <span class="ticket-requester-summary-extra">{{ t('tickets.todayCost') }} <strong class="ticket-user-balance">{{ formatCurrency(detail.requester.today_cost ?? 0) }}</strong></span>
+                  </template>
+                  <template v-if="detail.requester.recharge_stats_available">
+                    <span class="ticket-requester-summary-sep ticket-requester-summary-extra" aria-hidden="true">·</span>
+                    <span class="ticket-requester-summary-extra">{{ t('tickets.recharged14d') }} <strong class="ticket-user-balance">{{ formatCurrency(detail.requester.recharged_14d ?? 0) }}</strong></span>
+                  </template>
+                  <span class="ticket-requester-summary-sep" aria-hidden="true">·</span>
+                  <span>{{ detail.requester.status === 'active' ? t('tickets.active') : detail.requester.status === 'disabled' ? t('tickets.disabled') : detail.requester.status }}</span>
+                </span>
+                <span class="ticket-requester-summary-action">
+                  <span>{{ t(requesterExpanded ? 'tickets.hideDetails' : 'tickets.requesterDetails') }}</span>
+                  <Icon :name="requesterExpanded ? 'chevronUp' : 'chevronDown'" size="xs" />
+                </span>
+              </button>
+              <div class="ticket-requester-panel" :class="{ 'is-expanded': requesterExpanded }">
               <dl class="ticket-requester-stats">
                 <div><dt>{{ t('tickets.todayTokens') }}</dt><dd :title="detail.requester.usage_stats_available ? undefined : t('tickets.statsUnavailable')">{{ detail.requester.usage_stats_available ? formatTokensK(detail.requester.today_tokens ?? 0) : '—' }}</dd></div>
                 <div><dt>{{ t('tickets.todayCost') }}</dt><dd class="ticket-user-balance" :title="detail.requester.usage_stats_available ? undefined : t('tickets.statsUnavailable')">{{ detail.requester.usage_stats_available ? formatCurrency(detail.requester.today_cost ?? 0) : '—' }}</dd></div>
@@ -95,6 +124,7 @@
                 <div class="ticket-requester-email"><dt>{{ t('common.email') }}</dt><dd>{{ detail.requester.email }}</dd></div>
                 <div class="ticket-requester-registered"><dt>{{ t('tickets.registered') }}</dt><dd>{{ shortDate(detail.requester.created_at) }}</dd></div>
               </dl>
+              </div>
               </template>
               <div v-else-if="!admin && detail.ticket.contact" class="ticket-user-contact"><Icon name="userCircle" size="sm" /><span>{{ t('tickets.contact') }}: {{ detail.ticket.contact }}</span></div>
             </header>
@@ -107,15 +137,15 @@
             <form
               v-else
               class="ticket-composer"
-              :class="{ 'drag-over': composerDragging }"
+              :class="{ 'drag-over': composerDrop.dragging.value }"
               @submit.prevent="sendReply"
               @keydown="handleComposeKey"
-              @dragenter="onComposerDragEnter"
-              @dragover="onComposerDragOver"
-              @dragleave="onComposerDragLeave"
-              @drop="onComposerDrop"
+              @dragenter="composerDrop.onDragEnter"
+              @dragover="composerDrop.onDragOver"
+              @dragleave="composerDrop.onDragLeave"
+              @drop="composerDrop.onDrop"
             >
-              <div v-if="composerDragging" class="ticket-composer-drop-hint">{{ t('tickets.imageDropHint') }}</div>
+              <div v-if="composerDrop.dragging.value" class="ticket-composer-drop-hint">{{ t('tickets.imageDropHint') }}</div>
               <TicketImagePicker
                 ref="replyImagePicker"
                 :items="draftAttachments"
@@ -125,7 +155,7 @@
                 @remove="removeDraftImage"
               />
               <label class="sr-only" for="ticket-reply">{{ t('tickets.reply') }}</label>
-              <textarea id="ticket-reply" ref="replyInput" v-model="draft" maxlength="10000" :disabled="mutating" :placeholder="t('tickets.replyPlaceholder')" rows="3" @paste="onReplyPaste"></textarea>
+              <textarea id="ticket-reply" ref="replyInput" v-model="draft" maxlength="10000" :disabled="mutating" :placeholder="t('tickets.replyPlaceholder')" rows="2" @paste="composerDrop.onPaste"></textarea>
               <div class="ticket-composer-actions">
                 <div class="ticket-composer-tools">
                   <button
@@ -154,14 +184,14 @@
       <form
         id="new-ticket-form"
         class="ticket-create-form"
-        :class="{ 'drag-over': newTicketDragging }"
+        :class="{ 'drag-over': newTicketUpload.dragging.value }"
         @submit.prevent="submitTicket"
-        @dragenter="onNewTicketDragEnter"
-        @dragover="onNewTicketDragOver"
-        @dragleave="onNewTicketDragLeave"
-        @drop="onNewTicketDrop"
+        @dragenter="newTicketUpload.onDragEnter"
+        @dragover="newTicketUpload.onDragOver"
+        @dragleave="newTicketUpload.onDragLeave"
+        @drop="newTicketUpload.onDrop"
       >
-        <div v-if="newTicketDragging" class="ticket-composer-drop-hint">{{ t('tickets.imageDropHint') }}</div>
+        <div v-if="newTicketUpload.dragging.value" class="ticket-composer-drop-hint">{{ t('tickets.imageDropHint') }}</div>
         <div
           v-if="!admin"
           class="relative flex flex-col gap-2 overflow-hidden rounded-xl border px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between"
@@ -232,10 +262,10 @@
         <label for="ticket-subject">{{ t('tickets.subject') }}<input id="ticket-subject" v-model="newTicket.subject" class="input" maxlength="160" required :placeholder="t('tickets.subjectPlaceholder')" :disabled="mutating" /></label>
         <label for="ticket-category">{{ t('tickets.category') }}<Select id="ticket-category" v-model="newTicket.category" :options="newTicketCategoryOptions" :disabled="mutating" /></label>
         <label for="ticket-contact">{{ t('tickets.contact') }}<input id="ticket-contact" v-model="newTicket.contact" class="input" maxlength="200" :placeholder="t('tickets.contactPlaceholder')" :disabled="mutating" autocomplete="off" /></label>
-        <label for="ticket-content">{{ t('tickets.content') }}<textarea id="ticket-content" v-model="newTicket.content" class="input" rows="6" maxlength="10000" :required="newTicketImages.length === 0" :placeholder="t('tickets.contentPlaceholder')" :disabled="mutating" @paste="onNewTicketPaste"></textarea></label>
+        <label for="ticket-content">{{ t('tickets.content') }}<textarea id="ticket-content" v-model="newTicket.content" class="input" rows="6" maxlength="10000" :required="newTicketUpload.images.length === 0" :placeholder="t('tickets.contentPlaceholder')" :disabled="mutating" @paste="newTicketUpload.onPaste"></textarea></label>
         <div class="ticket-modal-attachments">
           <span class="ticket-modal-attachments-label">{{ t('tickets.imagesLabel', { max: TICKET_IMAGE_MAX_COUNT }) }}</span>
-          <TicketImagePicker :items="newTicketImages" :disabled="mutating" :upload-disabled="!canCreateTicket" @select="files => uploadModalImages(newTicketImages, files)" @remove="id => removeModalImage(newTicketImages, id)" />
+          <TicketImagePicker :items="newTicketUpload.images" :disabled="mutating" :upload-disabled="!canCreateTicket" @select="newTicketUpload.uploadFiles" @remove="newTicketUpload.removeImage" />
         </div>
         <span class="ticket-character-count">{{ newTicket.content.length }} / 10000</span>
       </form>
@@ -245,14 +275,14 @@
       <form
         id="proactive-ticket-form"
         class="ticket-create-form"
-        :class="{ 'drag-over': proactiveDragging }"
+        :class="{ 'drag-over': proactiveUpload.dragging.value }"
         @submit.prevent="submitProactiveTicket"
-        @dragenter="onProactiveDragEnter"
-        @dragover="onProactiveDragOver"
-        @dragleave="onProactiveDragLeave"
-        @drop="onProactiveDrop"
+        @dragenter="proactiveUpload.onDragEnter"
+        @dragover="proactiveUpload.onDragOver"
+        @dragleave="proactiveUpload.onDragLeave"
+        @drop="proactiveUpload.onDrop"
       >
-        <div v-if="proactiveDragging" class="ticket-composer-drop-hint">{{ t('tickets.imageDropHint') }}</div>
+        <div v-if="proactiveUpload.dragging.value" class="ticket-composer-drop-hint">{{ t('tickets.imageDropHint') }}</div>
         <div class="ticket-create-note"><Icon name="infoCircle" size="sm" />{{ t('tickets.proactiveHint') }}</div>
         <label for="proactive-user">{{ t('tickets.proactiveUser') }}<input id="proactive-user" v-model="proactiveUserSearch" class="input" maxlength="120" :placeholder="t('tickets.proactiveUserPlaceholder')" :disabled="proactiveSending" autocomplete="off" @input="onProactiveSearchInput" /></label>
         <div v-if="proactiveSearching" class="px-3 py-2 text-sm text-muted">{{ t('tickets.proactiveSearching') }}</div>
@@ -265,10 +295,10 @@
         <p v-else-if="proactiveSearched && proactiveUserSearch.trim()" class="px-3 text-sm text-muted">{{ t('tickets.proactiveNoUsers') }}</p>
         <p v-if="proactiveUser" class="text-sm text-success">{{ t('tickets.proactiveSelected', { user: proactiveUser.username || '#' + proactiveUser.id, email: proactiveUser.email }) }}</p>
         <label for="proactive-subject">{{ t('tickets.proactiveSubject') }}<input id="proactive-subject" v-model="proactiveSubject" class="input" maxlength="160" :placeholder="t('tickets.proactiveSubjectPlaceholder')" :disabled="proactiveSending" /></label>
-        <label for="proactive-content">{{ t('tickets.proactiveContent') }}<textarea id="proactive-content" v-model="proactiveContent" class="input" rows="6" maxlength="10000" :required="proactiveImages.length === 0" :placeholder="t('tickets.proactiveContentPlaceholder')" :disabled="proactiveSending" @paste="onProactivePaste"></textarea></label>
+        <label for="proactive-content">{{ t('tickets.proactiveContent') }}<textarea id="proactive-content" v-model="proactiveContent" class="input" rows="6" maxlength="10000" :required="proactiveUpload.images.length === 0" :placeholder="t('tickets.proactiveContentPlaceholder')" :disabled="proactiveSending" @paste="proactiveUpload.onPaste"></textarea></label>
         <div class="ticket-modal-attachments">
           <span class="ticket-modal-attachments-label">{{ t('tickets.imagesLabel', { max: TICKET_IMAGE_MAX_COUNT }) }}</span>
-          <TicketImagePicker :items="proactiveImages" :disabled="proactiveSending" @select="files => uploadModalImages(proactiveImages, files)" @remove="id => removeModalImage(proactiveImages, id)" />
+          <TicketImagePicker :items="proactiveUpload.images" :disabled="proactiveSending" @select="proactiveUpload.uploadFiles" @remove="proactiveUpload.removeImage" />
         </div>
         <span class="ticket-character-count">{{ proactiveContent.length }} / 10000</span>
       </form>
@@ -294,25 +324,12 @@ import TicketStatusBadge from '@/components/tickets/TicketStatusBadge.vue'
 import TicketTimeline from '@/components/tickets/TicketTimeline.vue'
 import VendorStatusDrawer from '@/components/user/monitor/VendorStatusDrawer.vue'
 import { useVendorStatus } from '@/composables/useVendorStatus'
-import {
-  TICKET_IMAGE_MAX_COUNT,
-  clearPendingImages,
-  createObjectURLSafe,
-  extractClipboardImages,
-  hasDraggedFiles,
-  hasErroredImages,
-  hasUploadingImages,
-  isTicketAbortError,
-  readyAttachmentIDs,
-  revokeObjectURLSafe,
-  validateTicketImageFile,
-  type PendingTicketImage
-} from '@/components/tickets/ticketImages'
+import { TICKET_IMAGE_MAX_COUNT } from '@/components/tickets/ticketImages'
+import { useTicketImageDropZone, useTicketImageUpload } from '@/composables/useTicketImageUpload'
 import { useTicketWorkspace } from '@/composables/useTicketWorkspace'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import {
   getViewCache,
-  getViewCacheGeneration,
   invalidateViewCache,
   isViewCacheGenerationCurrent,
   setViewCache,
@@ -329,6 +346,7 @@ import {
 import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
 import { formatCurrency, formatTokensK } from '@/utils/format'
 import { isComposerSendKey } from '@/utils/ticketComposer'
+import { stripTicketMarkdownPreview } from '@/utils/ticketMarkdown'
 import '@/styles/tickets.css'
 
 const props = defineProps<{ admin: boolean }>()
@@ -343,7 +361,7 @@ function tryUseAuthStore() {
 }
 const auth = tryUseAuthStore()
 const { filters, items, total, pages, stats, detail, selectedID, loading, detailLoading, loadingOlder, refreshing, mutating,
-  listError, detailError, syncFailed, revision, draft, draftAttachments, uploadingImages, canSend,
+  listError, lastLoadedListMeta, detailError, syncFailed, revision, draft, draftAttachments, uploadingImages, canSend,
   refresh, older, markRead, addDraftImages, removeDraftImage, send, update, create, resetFilters, select, back, changePage,
   syncBalanceGateFromError } = useTicketWorkspace(toRef(props, 'admin'))
 
@@ -372,32 +390,27 @@ const showDetailLoading = useDelayedLoading(detailLoading, {
   hasData: () => detail.value !== null && detail.value.ticket.id === selectedID.value,
 })
 
-let listCacheGen = getViewCacheGeneration()
-watch(loading, (next) => {
-  if (next) {
-    listCacheGen = getViewCacheGeneration()
-    return
-  }
-  if (!listError.value && isViewCacheGenerationCurrent(listCacheGen)) {
-    hasLoadedTicketsOnce.value = true
-    if (
-      !props.admin &&
-      filters.page === 1 &&
-      !filters.search &&
-      !filters.status &&
-      !filters.category
-    ) {
-      setViewCache(
-        USER_TICKETS_CACHE_KEY,
-        {
-          items: items.value,
-          total: total.value,
-          page_size: filters.page_size,
-          stats: stats.value,
-        },
-        { generation: listCacheGen },
-      )
-    }
+watch(lastLoadedListMeta, (meta) => {
+  if (!meta || listError.value || !isViewCacheGenerationCurrent(meta.cacheGen)) return
+  hasLoadedTicketsOnce.value = true
+  if (
+    !meta.admin &&
+    meta.page === 1 &&
+    !meta.search &&
+    !meta.status &&
+    !meta.category &&
+    !meta.priority
+  ) {
+    setViewCache(
+      USER_TICKETS_CACHE_KEY,
+      {
+        items: items.value,
+        total: total.value,
+        page_size: meta.page_size,
+        stats: stats.value,
+      },
+      { generation: meta.cacheGen },
+    )
   }
 }, { flush: 'sync' })
 
@@ -506,39 +519,73 @@ const proactiveUser = ref<AdminUser | null>(null)
 const proactiveSubject = ref('')
 const proactiveContent = ref('')
 const proactiveSending = ref(false)
-const proactiveImages = reactive<PendingTicketImage[]>([])
 let proactiveSearchTimer: number | undefined
 const closeDialogOpen = ref(false)
+const requesterExpanded = ref(false)
+const formatMessagePreview = (preview: string) => stripTicketMarkdownPreview(preview)
 const replyInput = ref<HTMLTextAreaElement | null>(null)
 const replyImagePicker = ref<InstanceType<typeof TicketImagePicker> | null>(null)
-const composerDragging = ref(false)
-let composerDragDepth = 0
-const newTicketDragging = ref(false)
-let newTicketDragDepth = 0
-const proactiveDragging = ref(false)
-let proactiveDragDepth = 0
-const modalUploadControllers = new Map<string, AbortController>()
-let mounted = true
 const timeline = ref<InstanceType<typeof TicketTimeline> | null>(null)
 const atBottom = ref(true)
 const hasNewMessages = ref(false)
 const newTicket = reactive<CreateTicket>({ subject: '', content: '', contact: '', category: 'api', priority: 'normal', client_id: newClientID() })
-const newTicketImages = reactive<PendingTicketImage[]>([])
 let lastTicketID = 0
 let lastMessageID = 0
 let createFingerprint = ''
 
+const composerDrop = useTicketImageDropZone({
+  isDisabled: () => mutating.value,
+  onFiles: (files) => addDraftImages(files),
+})
+
+const modalUploadAdapterBase = {
+  upload: (file: File, signal: AbortSignal) => ticketAPI.value.uploadAttachment(file, signal),
+  deletePending: (id: number) => ticketAPI.value.deletePendingAttachment?.(id) ?? Promise.resolve(),
+  t: (key: string, params?: Record<string, unknown>) => (params ? t(key, params) : t(key)),
+  onError: (message: string) => app.showError(message),
+  formatError: (error: unknown, fallback: string) => extractI18nErrorMessage(error, t, 'tickets.errors', fallback),
+  onUploadError: (error: unknown, pending: { error?: string }, batchState: { notified: boolean }) => {
+    const isMinBalanceErr = !props.admin && extractApiErrorCode(error) === TICKET_MIN_BALANCE_REQUIRED
+    if (isMinBalanceErr) {
+      if (!batchState.notified) {
+        batchState.notified = true
+        syncBalanceGateFromError(error)
+        if (pending.error) app.showError(pending.error)
+      }
+      return true
+    }
+    return false
+  },
+}
+
+const newTicketUpload = useTicketImageUpload({
+  ...modalUploadAdapterBase,
+  isDisabled: () => mutating.value || !canCreateTicket.value,
+  beforeUpload: () => {
+    if (!canCreateTicket.value) {
+      if (isBalanceInsufficient.value) app.showError(balanceInsufficientMessage.value)
+      return false
+    }
+    return true
+  },
+})
+
+const proactiveUpload = useTicketImageUpload({
+  ...modalUploadAdapterBase,
+  isDisabled: () => proactiveSending.value,
+})
+
 const canSubmitNewTicket = computed(() =>
-  !hasUploadingImages(newTicketImages) &&
-  !hasErroredImages(newTicketImages) &&
+  !newTicketUpload.hasUploading.value &&
+  !newTicketUpload.hasErrored.value &&
   Boolean(newTicket.subject.trim()) &&
-  (Boolean(newTicket.content.trim()) || readyAttachmentIDs(newTicketImages).length > 0)
+  (Boolean(newTicket.content.trim()) || newTicketUpload.readyIds.value.length > 0)
 )
 const canSubmitProactive = computed(() =>
-  !hasUploadingImages(proactiveImages) &&
-  !hasErroredImages(proactiveImages) &&
+  !proactiveUpload.hasUploading.value &&
+  !proactiveUpload.hasErrored.value &&
   Boolean(proactiveUser.value) &&
-  (Boolean(proactiveContent.value.trim()) || readyAttachmentIDs(proactiveImages).length > 0)
+  (Boolean(proactiveContent.value.trim()) || proactiveUpload.readyIds.value.length > 0)
 )
 
 const dateLocale = computed(() => locale.value === 'zh' ? 'zh-CN' : 'en-GB')
@@ -567,7 +614,7 @@ watch(revision, async () => {
   await nextTick()
   if (shouldScroll) { await timeline.value?.scrollToBottom(); void markRead() }
 })
-watch(selectedID, () => { closeDialogOpen.value = false; atBottom.value = true; hasNewMessages.value = false; composerDragging.value = false; composerDragDepth = 0 })
+watch(selectedID, () => { closeDialogOpen.value = false; requesterExpanded.value = false; atBottom.value = true; hasNewMessages.value = false; composerDrop.resetDrag() })
 
 function onBottom(bottom: boolean) {
   atBottom.value = bottom
@@ -593,37 +640,6 @@ function handleComposeKey(event: KeyboardEvent) {
   if (!canSend.value) return
   void sendReply()
 }
-function onReplyPaste(event: ClipboardEvent) {
-  if (mutating.value) return
-  const images = extractClipboardImages(event)
-  if (!images.length) return
-  event.preventDefault()
-  void addDraftImages(images)
-}
-function onComposerDragEnter(event: DragEvent) {
-  if (mutating.value || !hasDraggedFiles(event)) return
-  event.preventDefault()
-  composerDragDepth += 1
-  composerDragging.value = true
-}
-function onComposerDragOver(event: DragEvent) {
-  if (mutating.value || !hasDraggedFiles(event)) return
-  event.preventDefault()
-}
-function onComposerDragLeave(event: DragEvent) {
-  if (!hasDraggedFiles(event)) return
-  composerDragDepth = Math.max(0, composerDragDepth - 1)
-  if (composerDragDepth === 0) composerDragging.value = false
-}
-function onComposerDrop(event: DragEvent) {
-  if (!hasDraggedFiles(event)) return
-  event.preventDefault()
-  composerDragDepth = 0
-  composerDragging.value = false
-  if (mutating.value) return
-  const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : []
-  if (files.length) void addDraftImages(files)
-}
 function openNewTicket() {
   if (!canCreateTicket.value || loading.value) return
   newTicketOpen.value = true
@@ -632,151 +648,7 @@ function openNewTicket() {
 function closeNewTicket() {
   if (mutating.value) return
   newTicketOpen.value = false
-  newTicketDragging.value = false
-  newTicketDragDepth = 0
-}
-function onNewTicketDragEnter(event: DragEvent) {
-  if (mutating.value || !canCreateTicket.value || !hasDraggedFiles(event)) return
-  event.preventDefault()
-  newTicketDragDepth += 1
-  newTicketDragging.value = true
-}
-function onNewTicketDragOver(event: DragEvent) {
-  if (mutating.value || !canCreateTicket.value || !hasDraggedFiles(event)) return
-  event.preventDefault()
-}
-function onNewTicketDragLeave(event: DragEvent) {
-  if (!hasDraggedFiles(event)) return
-  newTicketDragDepth = Math.max(0, newTicketDragDepth - 1)
-  if (newTicketDragDepth === 0) newTicketDragging.value = false
-}
-function onNewTicketDrop(event: DragEvent) {
-  if (!hasDraggedFiles(event)) return
-  event.preventDefault()
-  newTicketDragDepth = 0
-  newTicketDragging.value = false
-  if (mutating.value || !canCreateTicket.value) return
-  const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : []
-  if (files.length) void uploadModalImages(newTicketImages, files)
-}
-function onProactiveDragEnter(event: DragEvent) {
-  if (proactiveSending.value || !hasDraggedFiles(event)) return
-  event.preventDefault()
-  proactiveDragDepth += 1
-  proactiveDragging.value = true
-}
-function onProactiveDragOver(event: DragEvent) {
-  if (proactiveSending.value || !hasDraggedFiles(event)) return
-  event.preventDefault()
-}
-function onProactiveDragLeave(event: DragEvent) {
-  if (!hasDraggedFiles(event)) return
-  proactiveDragDepth = Math.max(0, proactiveDragDepth - 1)
-  if (proactiveDragDepth === 0) proactiveDragging.value = false
-}
-function onProactiveDrop(event: DragEvent) {
-  if (!hasDraggedFiles(event)) return
-  event.preventDefault()
-  proactiveDragDepth = 0
-  proactiveDragging.value = false
-  if (proactiveSending.value) return
-  const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : []
-  if (files.length) void uploadModalImages(proactiveImages, files)
-}
-async function uploadModalImages(target: PendingTicketImage[], files: File[]) {
-  if (target === newTicketImages && !canCreateTicket.value) {
-    if (isBalanceInsufficient.value) {
-      app.showError(balanceInsufficientMessage.value)
-    }
-    return
-  }
-  const currentAPI = ticketAPI.value
-  const remaining = TICKET_IMAGE_MAX_COUNT - target.length
-  if (remaining <= 0) {
-    app.showError(t('tickets.imageMaxCount', { max: TICKET_IMAGE_MAX_COUNT }))
-    return
-  }
-  const validFiles: File[] = []
-  for (const file of files) {
-    const invalid = validateTicketImageFile(file)
-    if (invalid === 'type') {
-      app.showError(t('tickets.imageUnsupportedType'))
-      continue
-    }
-    if (invalid === 'size') {
-      app.showError(t('tickets.imageTooLarge'))
-      continue
-    }
-    validFiles.push(file)
-  }
-  if (validFiles.length === 0) return
-  if (validFiles.length > remaining) {
-    app.showError(t('tickets.imageMaxCount', { max: TICKET_IMAGE_MAX_COUNT }))
-  }
-  const candidates = validFiles.slice(0, remaining)
-  let balanceGateNotified = false
-  await Promise.all(candidates.map(async (file) => {
-    const localID = newClientID()
-    const controller = new AbortController()
-    modalUploadControllers.set(localID, controller)
-    const pending: PendingTicketImage = reactive({
-      localID,
-      fileName: file.name || 'image.png',
-      previewURL: createObjectURLSafe(file),
-      status: 'uploading'
-    })
-    target.push(pending)
-    try {
-      const uploaded = await currentAPI.uploadAttachment(file, controller.signal)
-      if (!mounted || controller.signal.aborted || !target.includes(pending)) {
-        if (uploaded?.id) void currentAPI.deletePendingAttachment?.(uploaded.id)?.catch(() => {})
-        return
-      }
-      pending.attachment = uploaded
-      pending.status = 'ready'
-    } catch (error) {
-      if (!mounted || controller.signal.aborted || !target.includes(pending) || isTicketAbortError(error)) return
-      const isMinBalanceErr = !props.admin && extractApiErrorCode(error) === TICKET_MIN_BALANCE_REQUIRED
-      pending.status = 'error'
-      pending.error = extractI18nErrorMessage(error, t, 'tickets.errors', t('tickets.imageUploadFailed'))
-      if (isMinBalanceErr) {
-        if (!balanceGateNotified) {
-          balanceGateNotified = true
-          syncBalanceGateFromError(error)
-          app.showError(pending.error)
-        }
-      } else {
-        app.showError(pending.error)
-      }
-    } finally {
-      if (modalUploadControllers.get(localID) === controller) modalUploadControllers.delete(localID)
-    }
-  }))
-}
-function removeModalImage(target: PendingTicketImage[], localID: string) {
-  modalUploadControllers.get(localID)?.abort()
-  modalUploadControllers.delete(localID)
-  const index = target.findIndex((item) => item.localID === localID)
-  if (index === -1) return
-  const [removed] = target.splice(index, 1)
-  revokeObjectURLSafe(removed.previewURL)
-  if (removed.status === 'ready' && removed.attachment?.id) {
-    void ticketAPI.value.deletePendingAttachment?.(removed.attachment.id)?.catch(() => {})
-  }
-}
-function onNewTicketPaste(event: ClipboardEvent) {
-  if (mutating.value || !canCreateTicket.value) return
-  const images = extractClipboardImages(event)
-  if (!images.length) return
-  event.preventDefault()
-  void uploadModalImages(newTicketImages, images)
-}
-function onProactivePaste(event: ClipboardEvent) {
-  if (proactiveSending.value) return
-  const images = extractClipboardImages(event)
-  if (!images.length) return
-  event.preventDefault()
-  void uploadModalImages(proactiveImages, images)
+  newTicketUpload.resetDrag()
 }
 function openProactive() {
   proactiveOpen.value = true
@@ -786,8 +658,7 @@ function openProactive() {
 function closeProactive() {
   if (!proactiveSending.value) {
     proactiveOpen.value = false
-    proactiveDragging.value = false
-    proactiveDragDepth = 0
+    proactiveUpload.resetDrag()
   }
 }
 function onProactiveSearchInput() {
@@ -824,15 +695,15 @@ async function submitProactiveTicket() {
     app.showError(t('tickets.proactiveSelectUser'))
     return
   }
-  if (hasUploadingImages(proactiveImages)) {
+  if (proactiveUpload.hasUploading.value) {
     app.showError(t('tickets.imageUploadingWait'))
     return
   }
-  if (hasErroredImages(proactiveImages)) {
+  if (proactiveUpload.hasErrored.value) {
     app.showError(t('tickets.imageRemoveFailedFirst'))
     return
   }
-  const attachmentIDs = readyAttachmentIDs(proactiveImages)
+  const attachmentIDs = proactiveUpload.readyIds.value
   if (!proactiveContent.value.trim() && attachmentIDs.length === 0) {
     app.showError(t('tickets.proactiveContentRequired'))
     return
@@ -851,7 +722,7 @@ async function submitProactiveTicket() {
     proactiveUsers.value = []
     proactiveSubject.value = ''
     proactiveContent.value = ''
-    clearPendingImages(proactiveImages)
+    proactiveUpload.discardAll(false)
     await refresh(true)
     if (created?.ticket?.id) select(created.ticket.id)
     app.showSuccess(t('tickets.proactiveCreated'))
@@ -879,15 +750,15 @@ async function submitTicket() {
     }
     return
   }
-  if (hasUploadingImages(newTicketImages)) {
+  if (newTicketUpload.hasUploading.value) {
     app.showError(t('tickets.imageUploadingWait'))
     return
   }
-  if (hasErroredImages(newTicketImages)) {
+  if (newTicketUpload.hasErrored.value) {
     app.showError(t('tickets.imageRemoveFailedFirst'))
     return
   }
-  const attachmentIDs = readyAttachmentIDs(newTicketImages)
+  const attachmentIDs = newTicketUpload.readyIds.value
   if (!newTicket.subject.trim() || (!newTicket.content.trim() && attachmentIDs.length === 0)) {
     app.showError(t('tickets.required'))
     return
@@ -905,17 +776,12 @@ async function submitTicket() {
     invalidateViewCache('user:tickets')
     newTicketOpen.value = false
     Object.assign(newTicket, { subject: '', content: '', contact: '', category: 'api', priority: 'normal', client_id: newClientID() })
-    clearPendingImages(newTicketImages)
+    newTicketUpload.discardAll(false)
     createFingerprint = ''
   }
 }
 onBeforeUnmount(() => {
-  mounted = false
   window.clearTimeout(proactiveSearchTimer)
-  modalUploadControllers.forEach((controller) => controller.abort())
-  modalUploadControllers.clear()
-  clearPendingImages(newTicketImages)
-  clearPendingImages(proactiveImages)
 })
 </script>
 

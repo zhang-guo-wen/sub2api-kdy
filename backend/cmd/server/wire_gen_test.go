@@ -95,6 +95,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		proxyExpirySvc,
 		subscriptionExpirySvc,
 		&service.UsageCleanupService{},
+		&service.UsageExportService{},
 		idempotencyCleanupSvc,
 		&service.BatchImageCleanupService{},
 		nil, // batchImageWorker
@@ -116,7 +117,6 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // backupSvc
 		nil, // paymentOrderExpiry
 		nil, // cryptoService
-		nil, // channelMonitorRunner
 		nil, // channelMonitorV2Aggregator
 		nil, // vendorStatusService
 		nil, // quotaFlusher
@@ -128,7 +128,6 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // openAIAutoReset
 		nil, // promptAudit
 		nil, // contentModeration
-		nil, // pluginManager
 		nil, // subsiteService
 		nil, // subsiteThawWorker
 	)

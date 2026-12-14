@@ -373,7 +373,14 @@ function resolveLegacyCompatibleWeChatSettings(
   }
 }
 
+const isMainHostSubsiteUser = computed(
+  () => !appStore.isSubsite && Boolean(authStore.isSubsiteUser),
+)
+
 const wechatOAuthSettings = computed<WeChatOAuthPublicSettings | null>(() => {
+  if (isMainHostSubsiteUser.value) {
+    return null
+  }
   const cachedSettings = resolveLegacyCompatibleWeChatSettings(appStore.cachedPublicSettings)
   if (cachedSettings) {
     return cachedSettings
@@ -445,6 +452,9 @@ function getDisplayableEmail(user: User | null | undefined): string {
 }
 
 function isProviderEnabledForBinding(provider: BindableProvider): boolean {
+  if (isMainHostSubsiteUser.value) {
+    return false
+  }
   if (provider === 'github') {
     return props.githubEnabled
   }
@@ -628,6 +638,10 @@ async function startBinding(provider: UserAuthProvider): Promise<void> {
   if (provider === 'email' || bindingProvider.value) {
     return
   }
+  if (isMainHostSubsiteUser.value) {
+    appStore.showWarning(t('profile.authBindings.bindUnsupported'))
+    return
+  }
   const brokerOrigin = appStore.oauthBrokerOrigin
   let currentOrigin = typeof window !== 'undefined' ? window.location?.origin || '' : ''
   if (!currentOrigin && typeof window !== 'undefined' && window.location?.href) {
@@ -649,7 +663,7 @@ async function startBinding(provider: UserAuthProvider): Promise<void> {
     Boolean(brokerOrigin) &&
     (!currentOrigin || brokerOrigin !== currentOrigin)
   if (isCrossOriginSubsite) {
-    appStore.showWarning(t('profile.authBindings.subsiteBindUnsupported'))
+    appStore.showWarning(t('profile.authBindings.bindUnsupported'))
     return
   }
   bindingProvider.value = provider
@@ -716,7 +730,7 @@ function validateEmailBindingForm(requireCode: boolean): boolean {
     appStore.showError(t('auth.passwordRequired'))
     return false
   }
-  if (requireCode && !emailBound.value && emailBindingForm.password.length < 6) {
+  if (requireCode && !emailBound.value && Array.from(emailBindingForm.password).length < 8) {
     appStore.showError(t('auth.passwordMinLength'))
     return false
   }

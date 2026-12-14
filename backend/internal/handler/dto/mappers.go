@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/service/invoice"
 )
 
 func UserFromServiceShallow(u *service.User) *User {
@@ -269,6 +270,7 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 	}
 	out := &AdminGroup{
 		Group:                           groupFromServiceBase(g),
+		SubsiteOnly:                     g.SubsiteOnly,
 		FallbackGroupID:                 g.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: g.FallbackGroupIDOnInvalidRequest,
 		RequireOAuthOnly:                g.RequireOAuthOnly,
@@ -771,7 +773,7 @@ func RedeemCodeFromService(rc *service.RedeemCode) *RedeemCode {
 
 // ApplyRedeemInvoiceEnrichment attaches main-site invoice eligibility, CNY face value,
 // and active invoice summary onto a user-facing RedeemCode DTO.
-func ApplyRedeemInvoiceEnrichment(out *RedeemCode, enrichment service.RedeemInvoiceEnrichment) {
+func ApplyRedeemInvoiceEnrichment(out *RedeemCode, enrichment invoice.RedeemInvoiceEnrichment) {
 	if out == nil {
 		return
 	}
@@ -1082,6 +1084,10 @@ func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {
 		BillingTier:             l.BillingTier,
 		AccountRateMultiplier:   l.AccountRateMultiplier,
 		AccountStatsCost:        l.AccountStatsCost,
+		DiagFlags:               l.DiagFlags,
+		UpstreamStatusCode:      l.UpstreamStatusCode,
+		FailoverAttempts:        l.FailoverAttempts,
+		StopReason:              l.StopReason,
 		IPAddress:               l.IPAddress,
 		Account:                 AccountSummaryFromService(l.Account),
 	}

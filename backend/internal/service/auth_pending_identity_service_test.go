@@ -11,11 +11,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
-	"github.com/Wei-Shaw/sub2api/ent/identityadoptiondecision"
 	"github.com/stretchr/testify/require"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	_ "modernc.org/sqlite"
 )
 
@@ -29,9 +25,10 @@ func newAuthPendingIdentityServiceTestClient(t *testing.T) (*AuthPendingIdentity
 	_, err = db.Exec("PRAGMA foreign_keys = ON")
 	require.NoError(t, err)
 
-	drv := entsql.OpenDB(dialect.SQLite, db)
+	drv := dbent.OpenDB(dbent.DialectSQLite, db)
 	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
 	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, EnsureAuthIdentitySQLiteTables(context.Background(), db))
 
 	return NewAuthPendingIdentityService(client), client
 }
@@ -40,12 +37,7 @@ func TestAuthPendingIdentityService_CreatePendingSessionStoresSeparatedState(t *
 	svc, client := newAuthPendingIdentityServiceTestClient(t)
 	ctx := context.Background()
 
-	targetUser, err := client.User.Create().
-		SetEmail("pending-target@example.com").
-		SetPasswordHash("hash").
-		SetRole(RoleUser).
-		SetStatus(StatusActive).
-		Save(ctx)
+	targetUser, err := CreateUserSQL(ctx, client, &User{Email: "pending-target@example.com", PasswordHash: "hash", Role: RoleUser, Status: StatusActive})
 	require.NoError(t, err)
 
 	session, err := svc.CreatePendingSession(ctx, CreatePendingAuthSessionInput{
@@ -131,9 +123,10 @@ func TestAuthPendingIdentityService_CompletionCodeExpires(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = client.PendingAuthSession.UpdateOneID(session.ID).
-		SetCompletionCodeExpiresAt(time.Now().UTC().Add(-time.Minute)).
-		Save(ctx)
+	_, err = client.ExecContext(ctx,
+		`UPDATE pending_auth_sessions SET completion_code_expires_at = $1 WHERE id = $2`,
+		time.Now().UTC().Add(-time.Minute), session.ID,
+	)
 	require.NoError(t, err)
 
 	_, err = svc.ConsumeCompletionCode(ctx, issued.Code, "browser-expired")
@@ -144,21 +137,16 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision(t *testing.T) {
 	svc, client := newAuthPendingIdentityServiceTestClient(t)
 	ctx := context.Background()
 
-	user, err := client.User.Create().
-		SetEmail("adoption@example.com").
-		SetPasswordHash("hash").
-		SetRole(RoleUser).
-		SetStatus(StatusActive).
-		Save(ctx)
+	user, err := CreateUserSQL(ctx, client, &User{Email: "adoption@example.com", PasswordHash: "hash", Role: RoleUser, Status: StatusActive})
 	require.NoError(t, err)
 
-	identity, err := client.AuthIdentity.Create().
-		SetUserID(user.ID).
-		SetProviderType("wechat").
-		SetProviderKey("wechat-open").
-		SetProviderSubject("union-adoption").
-		SetMetadata(map[string]any{}).
-		Save(ctx)
+	identity, err := CreateAuthIdentity(ctx, client, &AuthIdentity{
+		UserID:          user.ID,
+		ProviderType:    "wechat",
+		ProviderKey:     "wechat-open",
+		ProviderSubject: testPtr("union-adoption"),
+		Metadata:        map[string]any{},
+	})
 	require.NoError(t, err)
 
 	session, err := svc.CreatePendingSession(ctx, CreatePendingAuthSessionInput{
@@ -198,21 +186,16 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision_ReassignsExistingIden
 	svc, client := newAuthPendingIdentityServiceTestClient(t)
 	ctx := context.Background()
 
-	user, err := client.User.Create().
-		SetEmail("adoption-reassign@example.com").
-		SetPasswordHash("hash").
-		SetRole(RoleUser).
-		SetStatus(StatusActive).
-		Save(ctx)
+	user, err := CreateUserSQL(ctx, client, &User{Email: "adoption-reassign@example.com", PasswordHash: "hash", Role: RoleUser, Status: StatusActive})
 	require.NoError(t, err)
 
-	identity, err := client.AuthIdentity.Create().
-		SetUserID(user.ID).
-		SetProviderType("wechat").
-		SetProviderKey("wechat-open").
-		SetProviderSubject("union-reassign").
-		SetMetadata(map[string]any{}).
-		Save(ctx)
+	identity, err := CreateAuthIdentity(ctx, client, &AuthIdentity{
+		UserID:          user.ID,
+		ProviderType:    "wechat",
+		ProviderKey:     "wechat-open",
+		ProviderSubject: testPtr("union-reassign"),
+		Metadata:        map[string]any{},
+	})
 	require.NoError(t, err)
 
 	firstSession, err := svc.CreatePendingSession(ctx, CreatePendingAuthSessionInput{
@@ -255,7 +238,7 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision_ReassignsExistingIden
 	require.NotNil(t, secondDecision.IdentityID)
 	require.Equal(t, identity.ID, *secondDecision.IdentityID)
 
-	reloadedFirst, err := client.IdentityAdoptionDecision.Get(ctx, firstDecision.ID)
+	reloadedFirst, err := GetIdentityAdoptionDecisionByID(ctx, client, firstDecision.ID)
 	require.NoError(t, err)
 	require.Nil(t, reloadedFirst.IdentityID)
 }
@@ -264,21 +247,16 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision_IsIdempotentUnderConc
 	svc, client := newAuthPendingIdentityServiceTestClient(t)
 	ctx := context.Background()
 
-	user, err := client.User.Create().
-		SetEmail("adoption-concurrent@example.com").
-		SetPasswordHash("hash").
-		SetRole(RoleUser).
-		SetStatus(StatusActive).
-		Save(ctx)
+	user, err := CreateUserSQL(ctx, client, &User{Email: "adoption-concurrent@example.com", PasswordHash: "hash", Role: RoleUser, Status: StatusActive})
 	require.NoError(t, err)
 
-	identity, err := client.AuthIdentity.Create().
-		SetUserID(user.ID).
-		SetProviderType("wechat").
-		SetProviderKey("wechat-main").
-		SetProviderSubject("union-concurrent").
-		SetMetadata(map[string]any{}).
-		Save(ctx)
+	identity, err := CreateAuthIdentity(ctx, client, &AuthIdentity{
+		UserID:          user.ID,
+		ProviderType:    "wechat",
+		ProviderKey:     "wechat-main",
+		ProviderSubject: testPtr("union-concurrent"),
+		Metadata:        map[string]any{},
+	})
 	require.NoError(t, err)
 
 	session, err := svc.CreatePendingSession(ctx, CreatePendingAuthSessionInput{
@@ -294,24 +272,20 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision_IsIdempotentUnderConc
 	firstCreateStarted := make(chan struct{})
 	releaseFirstCreate := make(chan struct{})
 	var firstCreate sync.Once
-	client.IdentityAdoptionDecision.Use(func(next dbent.Mutator) dbent.Mutator {
-		return dbent.MutateFunc(func(ctx context.Context, m dbent.Mutation) (dbent.Value, error) {
-			blocked := false
-			if m.Op().Is(dbent.OpCreate) {
-				firstCreate.Do(func() {
-					blocked = true
-					close(firstCreateStarted)
-				})
-			}
-			if blocked {
-				<-releaseFirstCreate
-			}
-			return next.Mutate(ctx, m)
+	authPendingAdoptionUpsertHook = func(context.Context) {
+		blocked := false
+		firstCreate.Do(func() {
+			blocked = true
+			close(firstCreateStarted)
 		})
-	})
+		if blocked {
+			<-releaseFirstCreate
+		}
+	}
+	t.Cleanup(func() { authPendingAdoptionUpsertHook = nil })
 
 	type adoptionResult struct {
-		decision *dbent.IdentityAdoptionDecision
+		decision *IdentityAdoptionDecision
 		err      error
 	}
 
@@ -347,15 +321,11 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision_IsIdempotentUnderConc
 	require.NotNil(t, second.decision)
 	require.Equal(t, first.decision.ID, second.decision.ID)
 
-	count, err := client.IdentityAdoptionDecision.Query().
-		Where(identityadoptiondecision.PendingAuthSessionIDEQ(session.ID)).
-		Count(ctx)
+	count, err := CountIdentityAdoptionDecisionsBySessionID(ctx, client, session.ID)
 	require.NoError(t, err)
 	require.Equal(t, 1, count)
 
-	loaded, err := client.IdentityAdoptionDecision.Query().
-		Where(identityadoptiondecision.PendingAuthSessionIDEQ(session.ID)).
-		Only(ctx)
+	loaded, err := GetIdentityAdoptionDecisionBySessionID(ctx, client, session.ID)
 	require.NoError(t, err)
 	require.NotNil(t, loaded.IdentityID)
 	require.Equal(t, identity.ID, *loaded.IdentityID)
@@ -367,21 +337,16 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision_ClearsLegacyNullSessi
 	svc, client := newAuthPendingIdentityServiceTestClient(t)
 	ctx := context.Background()
 
-	user, err := client.User.Create().
-		SetEmail("legacy-null-session@example.com").
-		SetPasswordHash("hash").
-		SetRole(RoleUser).
-		SetStatus(StatusActive).
-		Save(ctx)
+	user, err := CreateUserSQL(ctx, client, &User{Email: "legacy-null-session@example.com", PasswordHash: "hash", Role: RoleUser, Status: StatusActive})
 	require.NoError(t, err)
 
-	identity, err := client.AuthIdentity.Create().
-		SetUserID(user.ID).
-		SetProviderType("wechat").
-		SetProviderKey("wechat-main").
-		SetProviderSubject("legacy-null-session").
-		SetMetadata(map[string]any{}).
-		Save(ctx)
+	identity, err := CreateAuthIdentity(ctx, client, &AuthIdentity{
+		UserID:          user.ID,
+		ProviderType:    "wechat",
+		ProviderKey:     "wechat-main",
+		ProviderSubject: testPtr("legacy-null-session"),
+		Metadata:        map[string]any{},
+	})
 	require.NoError(t, err)
 
 	_, err = client.ExecContext(
@@ -397,9 +362,7 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision_ClearsLegacyNullSessi
 		time.Now().UTC(),
 	)
 	require.NoError(t, err)
-	legacyDecision, err := client.IdentityAdoptionDecision.Query().
-		Where(identityadoptiondecision.IdentityIDEQ(identity.ID)).
-		Only(ctx)
+	legacyDecision, err := GetIdentityAdoptionDecisionByIdentityID(ctx, client, identity.ID)
 	require.NoError(t, err)
 	require.NotNil(t, legacyDecision.IdentityID)
 
@@ -423,7 +386,7 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision_ClearsLegacyNullSessi
 	require.NotNil(t, decision.IdentityID)
 	require.Equal(t, identity.ID, *decision.IdentityID)
 
-	reloadedLegacy, err := client.IdentityAdoptionDecision.Get(ctx, legacyDecision.ID)
+	reloadedLegacy, err := GetIdentityAdoptionDecisionByID(ctx, client, legacyDecision.ID)
 	require.NoError(t, err)
 	require.Nil(t, reloadedLegacy.IdentityID)
 }
@@ -513,7 +476,7 @@ func TestAuthPendingIdentityService_ConsumeBrowserSessionScrubsLegacyCompletionT
 	require.NoError(t, err)
 	require.NotNil(t, consumed.ConsumedAt)
 
-	stored, err := client.PendingAuthSession.Get(ctx, session.ID)
+	stored, err := GetPendingAuthSessionByID(ctx, client, session.ID)
 	require.NoError(t, err)
 
 	completion, ok := stored.LocalFlowState["completion_response"].(map[string]any)
@@ -523,4 +486,39 @@ func TestAuthPendingIdentityService_ConsumeBrowserSessionScrubsLegacyCompletionT
 	require.NotContains(t, completion, "expires_in")
 	require.NotContains(t, completion, "token_type")
 	require.Equal(t, "/dashboard", completion["redirect"])
+}
+
+func TestAuthPendingIdentityService_UpsertAdoptionDecisionReusesTxFromContext(t *testing.T) {
+	svc, client := newAuthPendingIdentityServiceTestClient(t)
+	ctx := context.Background()
+
+	session, err := svc.CreatePendingSession(ctx, CreatePendingAuthSessionInput{
+		Intent: "login",
+		Identity: PendingAuthIdentityKey{
+			ProviderType:    "linuxdo",
+			ProviderKey:     "linuxdo",
+			ProviderSubject: "nested-tx-adoption-subject",
+		},
+		BrowserSessionKey: "browser-nested-tx",
+	})
+	require.NoError(t, err)
+
+	tx, err := client.Tx(ctx)
+	require.NoError(t, err)
+	txCtx := dbent.NewTxContext(ctx, tx)
+
+	decision, err := svc.UpsertAdoptionDecision(txCtx, PendingIdentityAdoptionDecisionInput{
+		PendingAuthSessionID: session.ID,
+		AdoptDisplayName:     true,
+		AdoptAvatar:          false,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, decision)
+	require.True(t, decision.AdoptDisplayName)
+
+	// Rolling back the outer transaction MUST revert the adoption decision row.
+	require.NoError(t, tx.Rollback())
+
+	_, err = GetIdentityAdoptionDecisionBySessionID(ctx, client, session.ID)
+	require.Error(t, err, "UpsertAdoptionDecision must participate in outer tx and roll back")
 }

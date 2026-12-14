@@ -13,20 +13,25 @@
       content: 'console-sidebar-drawer w-[80vw] max-w-[18.5rem] sm:w-80 sm:max-w-80'
     }"
   >
-    <!-- Header (TeamsMenu in the template): logo, site name and version. -->
+    <!-- Header: site name and version (no top-left console logo). -->
     <template #header="{ collapsed }">
       <div class="sidebar-brand" :class="{ 'sidebar-brand--collapsed': collapsed }">
-        <router-link :to="homePath" class="sidebar-brand-link" :title="siteName" @click="closeMobile">
-          <span class="sidebar-logo">
-            <img v-if="settingsLoaded" :src="siteLogo || '/logo.svg'" alt="Logo" class="size-full object-contain" />
-          </span>
-        </router-link>
         <div v-if="!collapsed" class="sidebar-brand-meta">
-          <router-link :to="homePath" class="sidebar-brand-title-link" :title="siteName" @click="closeMobile">
+          <router-link :to="homePath" class="sidebar-brand-link sidebar-brand-title-link" :title="siteName" @click="closeMobile">
             <span class="sidebar-brand-title">{{ siteName }}</span>
           </router-link>
           <VersionBadge v-if="showVersionBadge" class="sidebar-version" :version="siteVersion" />
         </div>
+        <router-link
+          v-else
+          :to="homePath"
+          class="sidebar-brand-link sidebar-brand-home-link"
+          :title="siteName"
+          :aria-label="siteName"
+          @click="closeMobile"
+        >
+          <UIcon name="i-lucide-home" class="size-5" aria-hidden="true" />
+        </router-link>
       </div>
     </template>
 
@@ -140,11 +145,18 @@
           <!-- Leading icon: custom admin SVG, real monochrome brand SVG, or lucide icon. -->
           <template #item-leading="{ item, active, ui }">
             <span
-              v-if="item.iconSvg"
+              v-if="item.iconSvg && svgSanitizer"
               data-slot="linkLeadingIcon"
               class="sidebar-svg-icon"
               :class="ui.linkLeadingIcon({ active })"
-              v-html="sanitizeSvg(String(item.iconSvg))"
+              v-html="renderSanitizedSvg(item.iconSvg)"
+            ></span>
+            <span
+              v-else-if="item.iconSvg"
+              data-slot="linkLeadingIcon"
+              class="sidebar-svg-icon"
+              :class="ui.linkLeadingIcon({ active })"
+              aria-hidden="true"
             ></span>
             <AgentBrandIcon
               v-else-if="item.brandIcon"
@@ -178,11 +190,18 @@
                     @click="onFlyoutSelect(row.path, close)"
                   >
                     <span
-                      v-if="row.iconSvg"
+                      v-if="row.iconSvg && svgSanitizer"
                       data-slot="childLinkIcon"
                       class="sidebar-svg-icon"
                       :class="ui.childLinkIcon({ active: row.active })"
-                      v-html="sanitizeSvg(row.iconSvg)"
+                      v-html="renderSanitizedSvg(row.iconSvg)"
+                    ></span>
+                    <span
+                      v-else-if="row.iconSvg"
+                      data-slot="childLinkIcon"
+                      class="sidebar-svg-icon"
+                      :class="ui.childLinkIcon({ active: row.active })"
+                      aria-hidden="true"
                     ></span>
                     <AgentBrandIcon
                       v-else-if="row.brandIcon"
@@ -245,7 +264,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import type { NavigationMenuItem } from '@nuxt/ui'
@@ -254,8 +273,6 @@ import { useAdminSettingsStore } from '@/stores/adminSettings'
 import { useTicketNotificationStore, type TicketScope } from '@/stores/ticketNotifications'
 import SubscriptionProgressMini from '@/components/common/SubscriptionProgressMini.vue'
 import AgentBrandIcon from '@/components/docs/AgentBrandIcon.vue'
-import { sanitizeSvg } from '@/utils/sanitize'
-import { sanitizeUrl } from '@/utils/url'
 import { isExternalDocsUrl, INTERNAL_DOCS_URL, resolveDocsUrl } from '@/utils/docsUrl'
 import { resolveSiteDisplayName } from '@/utils/siteBrand'
 import { LEGACY_RECHARGE_CENTER_MENU_ID } from '@/utils/rechargeCenter'
@@ -336,16 +353,25 @@ const homePath = computed(() => authStore.isAdminObserver ? '/admin/usage' : isA
 
 // Site settings from appStore (cached, no flicker)
 const isSubsite = computed(() => Boolean(appStore.isSubsite || (appStore.subsiteId ?? 0) > 0))
-const siteName = computed(() =>
-  resolveSiteDisplayName(appStore.cachedPublicSettings?.site_name || appStore.siteName, {
-    isSubsite: isSubsite.value,
-    subsiteDomain: appStore.subsiteDomain
-  })
-)
-const siteLogo = computed(() => sanitizeUrl(appStore.siteLogo || '', { allowRelative: true, allowDataUrl: true }))
+const isTenantIsolated = computed(() => isSubsite.value || authStore.isSubsiteUser)
+const siteName = computed(() => {
+  if (!isSubsite.value && authStore.isSubsiteUser) {
+    return resolveSiteDisplayName(
+      authStore.user?.tenant_profile?.site_name || appStore.effectiveSiteName || '',
+      { isSubsite: true },
+    )
+  }
+  return resolveSiteDisplayName(
+    appStore.effectiveSiteName || appStore.cachedPublicSettings?.site_name || appStore.siteName,
+    {
+      isSubsite: isSubsite.value,
+      subsiteDomain: appStore.subsiteDomain,
+    },
+  )
+})
 const siteVersion = computed(() => appStore.siteVersion)
 const settingsLoaded = computed(() => appStore.publicSettingsLoaded)
-const showVersionBadge = computed(() => settingsLoaded.value && !isSubsite.value)
+const showVersionBadge = computed(() => settingsLoaded.value && !isTenantIsolated.value)
 const canProbeSubsiteAccess = computed(
   () =>
     settingsLoaded.value &&
@@ -361,17 +387,22 @@ const showSubscriptions = computed(() => !!authStore.user && subscriptionStore.h
 const flagChannelMonitor = makeSidebarFlag(FeatureFlags.channelMonitor)
 const flagPayment = makeSidebarFlag(FeatureFlags.payment)
 const flagCrypto = makeSidebarFlag(FeatureFlags.crypto)
-const flagAvailableChannels = makeSidebarFlag(FeatureFlags.availableChannels)
-const flagAffiliate = makeSidebarFlag(FeatureFlags.affiliate)
+const flagAvailableChannels = () =>
+  !isTenantIsolated.value && isFeatureFlagEnabled(FeatureFlags.availableChannels)
+const flagAffiliate = () => {
+  if (!isSubsite.value && authStore.isSubsiteUser) {
+    return authStore.user?.tenant_profile?.affiliate_enabled === true
+  }
+  return isFeatureFlagEnabled(FeatureFlags.affiliate)
+}
 const flagTeams = makeSidebarFlag(FeatureFlags.teams)
 const flagSubsite = makeSidebarFlag(FeatureFlags.subsite)
 const flagAITools = makeSidebarFlag(FeatureFlags.aiTools)
 const flagRiskControl = makeSidebarFlag(FeatureFlags.riskControl)
-const flagPluginManagement = makeSidebarFlag(FeatureFlags.pluginManagement)
 const operationsNavigation = useOperationsNavigation()
 const flagAdminPayment = () => adminSettingsStore.paymentEnabled
-const flagInvoice = makeSidebarFlag(FeatureFlags.invoice)
-const flagAdminInvoice = () => flagAdminPayment() && flagInvoice()
+const flagInvoice = () => isFeatureFlagEnabled(FeatureFlags.invoice)
+const flagAdminInvoice = () => !isTenantIsolated.value && flagAdminPayment() && flagInvoice()
 const flagBatchImageAccess = () => flagAITools() && canUseBatchImage.value
 const flagCcsImportVisible = () => appStore.cachedPublicSettings?.hide_ccs_import_button !== true
 const flagSubsiteOwner = () =>
@@ -411,7 +442,8 @@ const hasAlternativeSpendWallet = computed(
 
 // Custom menu items filtered by visibility (keep legacy embedded recharge-center slot hidden from sidebar)
 const customMenuItemsForUser = computed(() => {
-  const items = appStore.cachedPublicSettings?.custom_menu_items ?? []
+  if (isTenantIsolated.value) return []
+  const items = appStore.effectiveCustomMenuItems ?? appStore.cachedPublicSettings?.custom_menu_items ?? []
   return items
     .filter((item) => item.visibility === 'user' && item.id !== LEGACY_RECHARGE_CENTER_MENU_ID)
     .sort((a, b) => a.sort_order - b.sort_order)
@@ -422,7 +454,7 @@ const customUserNavItems = computed<NavItem[]>(() =>
     path: `/custom/${item.id}`,
     label: item.label,
     icon: 'i-lucide-file-text',
-    iconSvg: item.icon_svg,
+    iconSvg: item.icon_svg?.trim() || undefined,
   })),
 )
 
@@ -618,9 +650,44 @@ const customAdminNavItems = computed<NavItem[]>(() =>
     path: `/custom/${cm.id}`,
     label: cm.label,
     icon: 'i-lucide-file-text',
-    iconSvg: cm.icon_svg,
+    iconSvg: cm.icon_svg?.trim() || undefined,
   })),
 )
+
+// Lazy-load DOMPurify SVG sanitizer only when at least one visible custom menu item actually
+// carries a non-empty icon_svg; v-html stays strictly gated until the sanitizer finishes loading.
+const svgSanitizer = shallowRef<((svg: string) => string) | null>(null)
+let svgSanitizerLoadPromise: Promise<void> | null = null
+
+function ensureSvgSanitizer() {
+  if (svgSanitizer.value || svgSanitizerLoadPromise) return
+  svgSanitizerLoadPromise = import('@/utils/sanitize')
+    .then(({ sanitizeSvg }) => {
+      svgSanitizer.value = sanitizeSvg
+    })
+    .catch(() => {
+      svgSanitizerLoadPromise = null
+    })
+}
+
+const hasCustomSvgIcon = computed(() =>
+  customUserNavItems.value.some((item) => Boolean(item.iconSvg)) ||
+  (isAdmin.value && customAdminNavItems.value.some((item) => Boolean(item.iconSvg))),
+)
+
+watch(
+  hasCustomSvgIcon,
+  (needed) => {
+    if (needed) ensureSvgSanitizer()
+  },
+  { immediate: true },
+)
+
+function renderSanitizedSvg(rawSvg: unknown): string {
+  const sanitizer = svgSanitizer.value
+  if (!sanitizer || typeof rawSvg !== 'string' || !rawSvg.trim()) return ''
+  return sanitizer(rawSvg)
+}
 
 function flattenNavSections(sections: NavSection[]): NavItem[] {
   return sections.flatMap((section) => {
@@ -658,7 +725,6 @@ const adminOpsSubPanelItems = computed<NavItem[]>(() => {
   }
   const infra = finalizeNav([
     { path: '/admin/proxies', label: t('nav.proxies'), icon: 'i-lucide-server' },
-    { path: '/admin/plugins', label: t('nav.plugins'), icon: 'i-lucide-box', featureFlag: flagPluginManagement },
   ])
   if (infra.length > 0) {
     items.push({ path: '#ops-infra', label: t('nav.adminSubPanelOpsInfra'), section: true }, ...infra)
@@ -742,7 +808,6 @@ function buildSimpleAdminNavItems(): NavItem[] {
     },
     { path: '/admin/groups', label: t('nav.groups'), icon: 'i-lucide-folder' },
     { path: '/admin/accounts', label: t('nav.accounts'), icon: 'i-lucide-globe' },
-    { path: '/admin/plugins', label: t('nav.plugins'), icon: 'i-lucide-box', featureFlag: flagPluginManagement },
     { path: '/admin/announcements', label: t('nav.announcements'), icon: 'i-lucide-megaphone' },
     { path: '/admin/tickets', label: t('tickets.adminTitle'), icon: 'i-lucide-message-circle' },
     { path: '/admin/proxies', label: t('nav.proxies'), icon: 'i-lucide-server' },
@@ -1010,7 +1075,11 @@ function onFlyoutSelect(path: string, close?: () => void) {
 }
 
 // Bottom group, like the template's Feedback / Help links: docs and the model plaza.
-const docUrl = computed(() => (isSubsite.value ? INTERNAL_DOCS_URL : resolveDocsUrl(appStore.docUrl)))
+const docUrl = computed(() =>
+  isTenantIsolated.value
+    ? INTERNAL_DOCS_URL
+    : resolveDocsUrl(appStore.effectiveDocUrl ?? appStore.docUrl),
+)
 const modelPlazaEnabled = computed(() => isFeatureFlagEnabled(FeatureFlags.modelPlaza))
 const ownsSubsiteResolved = computed(() => ownsSubsite.value || subsiteAppOwns.value)
 const showSubsiteSecondaryEntry = computed(() => {
@@ -1182,45 +1251,17 @@ onBeforeUnmount(() => {
 </script>
 
 <style>
-/* Brand lockup in the sidebar header: fixed logo on the left, stacked brand title + compact
-   version metadata on the right so long version labels never squeeze or clip the site name. */
+/* Brand lockup in the sidebar header: stacked site title + quiet version metadata
+   (no top-left logo box), keeping overflow visible so the VersionBadge popover never clips. */
 .sidebar-brand {
   display: flex;
   min-width: 0;
   flex: 1 1 auto;
   align-items: center;
-  gap: 10px;
 }
 
 .sidebar-brand--collapsed {
   justify-content: center;
-}
-
-.sidebar-brand-link {
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-  padding: 2px;
-  border-radius: calc(var(--ui-radius) * 1.5);
-  color: var(--ui-text-highlighted);
-  transition: transform 140ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), background-color 150ms ease;
-}
-
-.sidebar-brand-link:active {
-  transform: scale(0.96);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .sidebar-brand-link:hover {
-    background: color-mix(in oklab, var(--ui-bg-elevated) 55%, transparent);
-  }
-}
-
-.sidebar-brand-link:focus-visible,
-.sidebar-brand-title-link:focus-visible {
-  outline: 2px solid var(--ui-border-inverted);
-  outline-offset: 1px;
 }
 
 .sidebar-brand-meta {
@@ -1232,27 +1273,51 @@ onBeforeUnmount(() => {
   gap: 1px;
 }
 
-.sidebar-brand-title-link {
-  display: block;
+.sidebar-brand-link {
+  display: inline-flex;
+  min-width: 0;
   max-width: 100%;
-  border-radius: 4px;
+  align-items: center;
+  border-radius: calc(var(--ui-radius) * 1.5);
   color: var(--ui-text-highlighted);
-  transition: color 150ms ease;
+  transition: transform 140ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), background-color 150ms ease, color 150ms ease;
 }
 
-.sidebar-logo {
-  display: flex;
-  width: 28px;
-  height: 28px;
-  flex: 0 0 28px;
-  overflow: hidden;
-  border-radius: calc(var(--ui-radius) * 1.5);
-  border: 1px solid var(--ui-border-muted);
-  background: var(--ui-bg);
+.sidebar-brand-link:active {
+  transform: scale(0.96);
+}
+
+.sidebar-brand-link:focus-visible {
+  outline: 2px solid var(--ui-border-inverted);
+  outline-offset: 2px;
+}
+
+.sidebar-brand-title-link {
+  border-radius: 4px;
+}
+
+.sidebar-brand-home-link {
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  color: var(--ui-text-muted);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sidebar-brand-title-link:hover {
+    color: var(--ui-text);
+  }
+
+  .sidebar-brand-home-link:hover {
+    background: color-mix(in oklab, var(--ui-bg-elevated) 70%, transparent);
+    color: var(--ui-text-highlighted);
+  }
 }
 
 .sidebar-brand-title {
   display: block;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

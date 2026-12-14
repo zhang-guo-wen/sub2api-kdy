@@ -30,14 +30,14 @@ func (u *gaps3StreamUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*ht
 // Exercise the handler as well as settlement so an already-written failure
 // cannot grow a second error during generic handler cleanup.
 func TestOpenAIGaps3StreamHandlerBilling(t *testing.T) {
-	logger.Init(logger.InitOptions{Level: "error", Output: logger.OutputOptions{ToStdout: true}})
+	_ = logger.Init(logger.InitOptions{Level: "error", Output: logger.OutputOptions{ToStdout: true}})
 	gin.SetMode(gin.TestMode)
 	for _, protocol := range []string{service.APIProtocolResponses, service.APIProtocolChatCompletions, service.APIProtocolAnthropic} {
 		for _, route := range []string{"responses", "chat", "messages"} {
 			for _, mode := range []string{"failure", "empty_success", "answer_success", "disconnect"} {
 				t.Run(fmt.Sprintf("%s/%s/%s", protocol, route, mode), func(t *testing.T) {
 					groupID := int64(4001)
-					account := service.Account{ID: 9910, Name: "synthetic-stream", Platform: service.PlatformDeepseek, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, GroupIDs: []int64{groupID}, Credentials: map[string]any{"api_key": "synthetic", "base_url": "https://example.invalid", "api_protocol": protocol}}
+					account := service.Account{ID: 9910, Name: "synthetic-stream", Platform: service.PlatformDeepseek, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, GroupIDs: []int64{groupID}, Credentials: map[string]any{"api_key": "test-key-must-not-leak", "base_url": "https://example.invalid", "api_protocol": protocol}}
 					cfg := &config.Config{RunMode: config.RunModeStandard}
 					cfg.Default.RateMultiplier = 1
 					cfg.Gateway.MaxAccountSwitches = 1

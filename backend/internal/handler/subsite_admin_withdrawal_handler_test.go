@@ -19,6 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -34,18 +35,18 @@ func (r *withdrawalHandlerTestUserRepo) GetByID(_ context.Context, _ int64) (*se
 }
 
 type withdrawalHandlerTestEmailCache struct {
-	codes map[string]*service.VerificationCodeData
+	codes map[string]*email.VerificationCodeData
 }
 
-func (c *withdrawalHandlerTestEmailCache) GetVerificationCode(_ context.Context, key string) (*service.VerificationCodeData, error) {
+func (c *withdrawalHandlerTestEmailCache) GetVerificationCode(_ context.Context, key string) (*email.VerificationCodeData, error) {
 	d, ok := c.codes[key]
 	if !ok {
-		return nil, service.ErrInvalidVerifyCode
+		return nil, email.ErrInvalidVerifyCode
 	}
 	cp := *d
 	return &cp, nil
 }
-func (c *withdrawalHandlerTestEmailCache) SetVerificationCode(_ context.Context, key string, data *service.VerificationCodeData, _ time.Duration) error {
+func (c *withdrawalHandlerTestEmailCache) SetVerificationCode(_ context.Context, key string, data *email.VerificationCodeData, _ time.Duration) error {
 	cp := *data
 	c.codes[key] = &cp
 	return nil
@@ -54,19 +55,19 @@ func (c *withdrawalHandlerTestEmailCache) DeleteVerificationCode(_ context.Conte
 	delete(c.codes, key)
 	return nil
 }
-func (c *withdrawalHandlerTestEmailCache) GetNotifyVerifyCode(context.Context, string) (*service.VerificationCodeData, error) {
-	return nil, service.ErrInvalidVerifyCode
+func (c *withdrawalHandlerTestEmailCache) GetNotifyVerifyCode(context.Context, string) (*email.VerificationCodeData, error) {
+	return nil, email.ErrInvalidVerifyCode
 }
-func (c *withdrawalHandlerTestEmailCache) SetNotifyVerifyCode(context.Context, string, *service.VerificationCodeData, time.Duration) error {
+func (c *withdrawalHandlerTestEmailCache) SetNotifyVerifyCode(context.Context, string, *email.VerificationCodeData, time.Duration) error {
 	return nil
 }
 func (c *withdrawalHandlerTestEmailCache) DeleteNotifyVerifyCode(context.Context, string) error {
 	return nil
 }
-func (c *withdrawalHandlerTestEmailCache) GetPasswordResetToken(context.Context, string) (*service.PasswordResetTokenData, error) {
-	return nil, service.ErrInvalidResetToken
+func (c *withdrawalHandlerTestEmailCache) GetPasswordResetToken(context.Context, string) (*email.PasswordResetTokenData, error) {
+	return nil, email.ErrInvalidResetToken
 }
-func (c *withdrawalHandlerTestEmailCache) SetPasswordResetToken(context.Context, string, *service.PasswordResetTokenData, time.Duration) error {
+func (c *withdrawalHandlerTestEmailCache) SetPasswordResetToken(context.Context, string, *email.PasswordResetTokenData, time.Duration) error {
 	return nil
 }
 func (c *withdrawalHandlerTestEmailCache) DeletePasswordResetToken(context.Context, string) error {
@@ -157,19 +158,27 @@ func (r *withdrawalHandlerTestRepo) CreateWithdrawalRequestAtomic(_ context.Cont
 	r.lastExpectedVersion = input.ExpectedPayoutVersion
 	amt, _ := input.Amount.Float64()
 	now := time.Now().UTC()
+	reviewerID := int64(1)
+	payerID := int64(2)
 	return &service.CreateSubsiteWithdrawalAtomicResult{
 		Withdrawal: &service.SubsiteWithdrawalRequest{
-			ID:           55,
-			RequestNo:    input.RequestNo,
-			SubsiteID:    input.SubsiteID,
-			SubsiteName:  "My Site",
-			OwnerUserID:  input.OwnerUserID,
-			Amount:       amt,
-			PayoutMethod: input.PayoutMethod,
-			Status:       service.SubsiteWithdrawalStatusPending,
-			AdminNote:    "secret admin memo must never leak to owner",
-			CreatedAt:    now,
-			UpdatedAt:    now,
+			ID:              55,
+			RequestNo:       input.RequestNo,
+			SubsiteID:       input.SubsiteID,
+			SubsiteName:     "My Site",
+			OwnerUserID:     input.OwnerUserID,
+			Amount:          amt,
+			PayoutMethod:    input.PayoutMethod,
+			Status:          service.SubsiteWithdrawalStatusPending,
+			ReviewedBy:      &reviewerID,
+			ReviewedByEmail: "superadmin@platform.internal",
+			ReviewedAt:      &now,
+			PaidBy:          &payerID,
+			PaidByEmail:     "finance-admin@platform.internal",
+			PaidAt:          &now,
+			AdminNote:       "secret admin memo must never leak to owner",
+			CreatedAt:       now,
+			UpdatedAt:       now,
 		},
 		Wallet: &service.SubsiteWallet{
 			SubsiteID:           input.SubsiteID,
@@ -181,9 +190,23 @@ func (r *withdrawalHandlerTestRepo) CreateWithdrawalRequestAtomic(_ context.Cont
 }
 func (r *withdrawalHandlerTestRepo) CancelWithdrawalRequestAtomic(_ context.Context, subsiteID, ownerUserID, withdrawalID int64) (*service.CancelSubsiteWithdrawalAtomicResult, error) {
 	now := time.Now().UTC()
+	reviewerID := int64(1)
+	payerID := int64(2)
 	return &service.CancelSubsiteWithdrawalAtomicResult{
-		Withdrawal: &service.SubsiteWithdrawalRequest{ID: withdrawalID, SubsiteID: subsiteID, OwnerUserID: ownerUserID, Status: service.SubsiteWithdrawalStatusCancelled, CreatedAt: now, UpdatedAt: now},
-		Wallet:     &service.SubsiteWallet{SubsiteID: subsiteID, AvailableCommission: 120, PendingWithdrawal: 0, TotalWithdrawn: 80},
+		Withdrawal: &service.SubsiteWithdrawalRequest{
+			ID:              withdrawalID,
+			SubsiteID:       subsiteID,
+			OwnerUserID:     ownerUserID,
+			Status:          service.SubsiteWithdrawalStatusCancelled,
+			ReviewedBy:      &reviewerID,
+			ReviewedByEmail: "superadmin@platform.internal",
+			PaidBy:          &payerID,
+			PaidByEmail:     "finance-admin@platform.internal",
+			AdminNote:       "secret admin memo must never leak on cancel",
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		},
+		Wallet: &service.SubsiteWallet{SubsiteID: subsiteID, AvailableCommission: 120, PendingWithdrawal: 0, TotalWithdrawn: 80},
 	}, nil
 }
 func (r *withdrawalHandlerTestRepo) ApproveWithdrawalRequestAtomic(context.Context, int64, int64, bool, string, string) (*service.SubsiteWithdrawalRequest, error) {
@@ -204,17 +227,25 @@ func (r *withdrawalHandlerTestRepo) ListWithdrawalRequests(_ context.Context, _ 
 	if effectiveSize > 100 {
 		effectiveSize = 100
 	}
+	reviewerID := int64(1)
+	payerID := int64(2)
 	return []service.SubsiteWithdrawalRequest{{
-		ID:           55,
-		RequestNo:    "SW-55",
-		SubsiteID:    10,
-		OwnerUserID:  7,
-		Amount:       20,
-		PayoutMethod: service.SubsitePayoutMethodAlipay,
-		Status:       service.SubsiteWithdrawalStatusPending,
-		AdminNote:    "secret admin memo must never leak in list",
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ID:              55,
+		RequestNo:       "SW-55",
+		SubsiteID:       10,
+		OwnerUserID:     7,
+		Amount:          20,
+		PayoutMethod:    service.SubsitePayoutMethodAlipay,
+		Status:          service.SubsiteWithdrawalStatusPending,
+		ReviewedBy:      &reviewerID,
+		ReviewedByEmail: "superadmin@platform.internal",
+		ReviewedAt:      &now,
+		PaidBy:          &payerID,
+		PaidByEmail:     "finance-admin@platform.internal",
+		PaidAt:          &now,
+		AdminNote:       "secret admin memo must never leak in list",
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}}, &pagination.PaginationResult{Total: 1, Page: filter.Page, PageSize: effectiveSize, Pages: 1}, nil
 }
 func (r *withdrawalHandlerTestRepo) GetWithdrawalAlipayQRBlob(_ context.Context, _ int64, expectedSubsiteID *int64) (*service.SubsitePayoutQRBlob, error) {
@@ -245,7 +276,7 @@ func makeHandlerPNG(t *testing.T) []byte {
 
 func TestSubsiteAdminWithdrawalHandler_QRHeadersAndIdempotencyHeader(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	emailCache := &withdrawalHandlerTestEmailCache{codes: map[string]*service.VerificationCodeData{
+	emailCache := &withdrawalHandlerTestEmailCache{codes: map[string]*email.VerificationCodeData{
 		"subsite_payout:7:owner@example.test": {
 			Code:      "123456",
 			CreatedAt: time.Now(),
@@ -271,6 +302,7 @@ func TestSubsiteAdminWithdrawalHandler_QRHeadersAndIdempotencyHeader(t *testing.
 	r.GET("/payout-account/alipay-qr", h.GetPayoutAlipayQR)
 	r.GET("/withdrawals/:id/alipay-qr", h.GetWithdrawalAlipayQR)
 	r.POST("/withdrawals", h.CreateWithdrawal)
+	r.POST("/withdrawals/:id/cancel", h.CancelWithdrawal)
 	r.GET("/withdrawals", h.ListWithdrawals)
 
 	// 1. Upload Alipay QR via multipart with email_code
@@ -327,9 +359,14 @@ func TestSubsiteAdminWithdrawalHandler_QRHeadersAndIdempotencyHeader(t *testing.
 	require.Equal(t, float64(20), env.Data.Wallet["pending_withdrawal"])
 	require.Equal(t, float64(80), env.Data.Wallet["total_withdrawn"])
 
-	// CWE-200: admin_note MUST NOT be exposed in owner responses
-	_, hasAdminNote := env.Data.Withdrawal["admin_note"]
-	require.False(t, hasAdminNote, "owner withdrawal response must omit internal admin_note")
+	// CWE-200: internal admin_note and platform super-admin actor fields MUST NOT be exposed in owner responses
+	forbiddenKeys := []string{"admin_note", "reviewed_by", "reviewed_by_email", "paid_by", "paid_by_email"}
+	for _, key := range forbiddenKeys {
+		_, exists := env.Data.Withdrawal[key]
+		require.False(t, exists, "owner withdrawal response must omit %q", key)
+	}
+	require.NotContains(t, cw.Body.String(), "superadmin@platform.internal")
+	require.NotContains(t, cw.Body.String(), "finance-admin@platform.internal")
 
 	// Verify locked owner-safe SubsiteWithdrawalItem fields exist on response JSON
 	for _, key := range []string{
@@ -338,15 +375,15 @@ func TestSubsiteAdminWithdrawalHandler_QRHeadersAndIdempotencyHeader(t *testing.
 		"snapshot_usdt_network", "snapshot_usdt_address", "snapshot_usdt_label",
 		"snapshot_alipay_account_name", "has_snapshot_alipay_qr",
 		"snapshot_alipay_qr_mime", "snapshot_alipay_qr_sha256",
-		"owner_note", "status", "reviewed_by", "reviewed_by_email", "reviewed_at",
-		"paid_by", "paid_by_email", "paid_at", "payout_reference",
+		"owner_note", "status", "reviewed_at",
+		"paid_at", "payout_reference",
 		"reject_reason", "created_at", "updated_at",
 	} {
 		_, exists := env.Data.Withdrawal[key]
 		require.True(t, exists, "missing owner withdrawal JSON field %q", key)
 	}
 
-	// 4. GET /withdrawals omits admin_note and returns effective clamped page_size
+	// 4. GET /withdrawals omits admin_note and super-admin identity fields, and returns effective clamped page_size
 	lw := httptest.NewRecorder()
 	r.ServeHTTP(lw, httptest.NewRequest(http.MethodGet, "/withdrawals?page=1&page_size=500", nil))
 	require.Equal(t, http.StatusOK, lw.Code)
@@ -359,6 +396,27 @@ func TestSubsiteAdminWithdrawalHandler_QRHeadersAndIdempotencyHeader(t *testing.
 	require.NoError(t, json.Unmarshal(lw.Body.Bytes(), &listEnv))
 	require.Equal(t, 100, listEnv.Data.PageSize)
 	require.Len(t, listEnv.Data.Items, 1)
-	_, listHasAdminNote := listEnv.Data.Items[0]["admin_note"]
-	require.False(t, listHasAdminNote, "owner withdrawal list must omit internal admin_note")
+	for _, key := range forbiddenKeys {
+		_, exists := listEnv.Data.Items[0][key]
+		require.False(t, exists, "owner withdrawal list must omit %q", key)
+	}
+	require.NotContains(t, lw.Body.String(), "superadmin@platform.internal")
+	require.NotContains(t, lw.Body.String(), "finance-admin@platform.internal")
+
+	// 5. POST /withdrawals/:id/cancel also omits admin_note and super-admin identity fields
+	cancelW := httptest.NewRecorder()
+	r.ServeHTTP(cancelW, httptest.NewRequest(http.MethodPost, "/withdrawals/55/cancel", nil))
+	require.Equal(t, http.StatusOK, cancelW.Code)
+	var cancelEnv struct {
+		Data struct {
+			Withdrawal map[string]any `json:"withdrawal"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(cancelW.Body.Bytes(), &cancelEnv))
+	for _, key := range forbiddenKeys {
+		_, exists := cancelEnv.Data.Withdrawal[key]
+		require.False(t, exists, "owner withdrawal cancel response must omit %q", key)
+	}
+	require.NotContains(t, cancelW.Body.String(), "superadmin@platform.internal")
+	require.NotContains(t, cancelW.Body.String(), "finance-admin@platform.internal")
 }

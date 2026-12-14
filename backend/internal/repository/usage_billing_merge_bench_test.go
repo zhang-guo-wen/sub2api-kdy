@@ -21,20 +21,16 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	_ "github.com/lib/pq"
 	"os"
 	"sort"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
-	dbent "github.com/Wei-Shaw/sub2api/ent"
-	_ "github.com/Wei-Shaw/sub2api/ent/runtime"
-	"github.com/Wei-Shaw/sub2api/internal/config"
-	"github.com/Wei-Shaw/sub2api/internal/service"
-	_ "github.com/lib/pq"
 )
 
 const benchWarmupRequests = 100
@@ -66,7 +62,7 @@ func TestBillingMergeSettlementBenchmark(t *testing.T) {
 	db.SetMaxOpenConns(240)
 	db.SetMaxIdleConns(240)
 
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	defer client.Close()
 
 	workerRepo := NewUsageBalanceSettlementRepository(db)
@@ -214,32 +210,27 @@ func benchBillingCommand(requestID string, userID, keyID int64, amount float64, 
 func createBenchBillingFixtures(t *testing.T, ctx context.Context, client *dbent.Client, balance float64, quota bool) (userID, keyID int64) {
 	t.Helper()
 	suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
-	user, err := client.User.Create().
-		SetEmail("bench-merge-" + suffix + "@example.com").
-		SetPasswordHash("bench").
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		SetBalance(balance).
-		SetConcurrency(1000).
-		Save(ctx)
+	user, err := service.CreateUserSQL(ctx, client, &service.User{Email: "bench-merge-" + suffix + "@example.com", PasswordHash: "bench", Role: service.RoleUser, Status: service.StatusActive, Balance: balance, Concurrency: 1000})
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}
-	create := client.APIKey.Create().
-		SetUserID(user.ID).
-		SetKey("sk-bench-merge-" + suffix).
-		SetName("bench").
-		SetStatus(service.StatusActive)
+	quotaVal := 0.0
 	if quota {
 		// Large quota so the key never becomes exhausted during the load test; the
 		// point is the api_keys row update contention, not the exhaustion transition.
-		create.SetQuota(1e9)
+		quotaVal = 1e9
 	}
-	key, err := create.Save(ctx)
-	if err != nil {
+	var keyID int64
+	if err := scanSingleRow(
+		ctx,
+		client,
+		`INSERT INTO api_keys (user_id, key, name, status, quota, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, NOW(), NOW()) RETURNING id`,
+		[]any{user.ID, "sk-bench-merge-" + suffix, "bench", service.StatusActive, quotaVal},
+		&keyID,
+	); err != nil {
 		t.Fatalf("create api key: %v", err)
 	}
-	return user.ID, key.ID
+	return user.ID, keyID
 }
 
 func readBalance(t *testing.T, ctx context.Context, db *sql.DB, userID int64) (float64, string) {

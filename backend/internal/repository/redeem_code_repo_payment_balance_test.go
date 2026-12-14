@@ -4,19 +4,42 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"testing"
-	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
-	"github.com/Wei-Shaw/sub2api/ent/redeemcode"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
+	"testing"
+	"time"
 )
+
+const slice2RedeemCodesTestDDL = `
+CREATE TABLE IF NOT EXISTS redeem_codes (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	code TEXT NULL UNIQUE,
+	code_hash TEXT NULL UNIQUE,
+	code_prefix TEXT NULL,
+	type TEXT NOT NULL DEFAULT 'balance',
+	value REAL NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'unused',
+	used_by INTEGER NULL,
+	used_at TIMESTAMP NULL,
+	notes TEXT NULL,
+	source_ref TEXT NULL,
+	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	expires_at TIMESTAMP NULL,
+	group_id INTEGER NULL,
+	validity_days INTEGER NOT NULL DEFAULT 30,
+	subsite_id INTEGER NULL
+);
+CREATE TABLE IF NOT EXISTS redeem_code_hashes (
+	redeem_code_id INTEGER PRIMARY KEY REFERENCES redeem_codes(id) ON DELETE CASCADE,
+	code_hash      TEXT NOT NULL UNIQUE,
+	code_prefix    TEXT NOT NULL,
+	created_at     TIMESTAMP NOT NULL,
+	updated_at     TIMESTAMP NOT NULL
+);`
 
 func newRedeemCodePaymentBalanceRepo(t *testing.T) (*redeemCodeRepository, *dbent.Client) {
 	t.Helper()
@@ -26,19 +49,12 @@ func newRedeemCodePaymentBalanceRepo(t *testing.T) (*redeemCodeRepository, *dben
 	t.Cleanup(func() { _ = db.Close() })
 	db.SetMaxOpenConns(4)
 
-	drv := entsql.OpenDB(dialect.SQLite, db)
+	drv := dbent.OpenDB(dbent.DialectSQLite, db)
 	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
 	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, service.EnsureCoreHubSQLiteTables(context.Background(), db))
 
-	// redeem_code_hashes 是迁移 328 新增的原生 DDL 表，enttest 只建 schema 里的表，
-	// 这里用 SQLite 兼容的列类型补一份，保证创建/删除的双写路径可测。
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS redeem_code_hashes (
-		redeem_code_id INTEGER PRIMARY KEY REFERENCES redeem_codes(id) ON DELETE CASCADE,
-		code_hash      TEXT NOT NULL UNIQUE,
-		code_prefix    TEXT NOT NULL,
-		created_at     TIMESTAMP NOT NULL,
-		updated_at     TIMESTAMP NOT NULL
-	)`)
+	_, err = db.Exec(slice2RedeemCodesTestDDL)
 	require.NoError(t, err)
 
 	repo, ok := NewRedeemCodeRepository(client).(*redeemCodeRepository)
@@ -49,7 +65,7 @@ func newRedeemCodePaymentBalanceRepo(t *testing.T) (*redeemCodeRepository, *dben
 func TestRedeemCodeRepositoryCreateUsesTransactionFromContext(t *testing.T) {
 	repo, client := newRedeemCodePaymentBalanceRepo(t)
 	ctx := context.Background()
-	u, err := client.User.Create().SetEmail("transactional-source@example.com").SetPasswordHash("test-hash").Save(ctx)
+	u, err := service.CreateUserSQL(ctx, client, &service.User{Email: "transactional-source@example.com", PasswordHash: "test-hash"})
 	require.NoError(t, err)
 
 	tx, err := client.Tx(ctx)
@@ -69,16 +85,12 @@ func TestRedeemCodeRepositoryCreateUsesTransactionFromContext(t *testing.T) {
 	require.NoError(t, tx.Rollback())
 
 	// 凭据本体是 code_hash；code 明文列必须保持 NULL（只落哈希）。
-	count, err := client.RedeemCode.Query().Where(redeemcode.CodeHashEQ(code.CodeHash)).Count(ctx)
-	require.NoError(t, err)
+	var count int
+	require.NoError(t, scanSingleRow(ctx, client, `SELECT COUNT(*) FROM redeem_codes WHERE code_hash = $1`, []any{code.CodeHash}, &count))
 	require.Zero(t, count, "source record must roll back with its balance transaction")
 
-	ledgerCount, err := client.QueryContext(ctx, `SELECT COUNT(*) FROM redeem_code_hashes WHERE code_hash = $1`, code.CodeHash)
-	require.NoError(t, err)
-	require.True(t, ledgerCount.Next())
 	var ledgerRows int
-	require.NoError(t, ledgerCount.Scan(&ledgerRows))
-	require.NoError(t, ledgerCount.Close())
+	require.NoError(t, scanSingleRow(ctx, client, `SELECT COUNT(*) FROM redeem_code_hashes WHERE code_hash = $1`, []any{code.CodeHash}, &ledgerRows))
 	require.Zero(t, ledgerRows, "hash ledger row must roll back with the source record")
 }
 
@@ -86,9 +98,9 @@ func TestRedeemCodeRepositorySumPositiveBalanceByUserIncludesPaymentBalance(t *t
 	repo, client := newRedeemCodePaymentBalanceRepo(t)
 	ctx := context.Background()
 
-	u, err := client.User.Create().SetEmail("payment-balance@example.com").SetPasswordHash("test-hash").Save(ctx)
+	u, err := service.CreateUserSQL(ctx, client, &service.User{Email: "payment-balance@example.com", PasswordHash: "test-hash"})
 	require.NoError(t, err)
-	other, err := client.User.Create().SetEmail("other-payment-balance@example.com").SetPasswordHash("test-hash").Save(ctx)
+	other, err := service.CreateUserSQL(ctx, client, &service.User{Email: "other-payment-balance@example.com", PasswordHash: "test-hash"})
 	require.NoError(t, err)
 
 	for _, code := range []struct {
@@ -104,13 +116,11 @@ func TestRedeemCodeRepositorySumPositiveBalanceByUserIncludesPaymentBalance(t *t
 		{name: "other-type", typ: service.RedeemTypeConcurrency, value: 100, userID: u.ID},
 		{name: "other-user-pay", typ: service.RedeemTypePaymentBalance, value: 200, userID: other.ID},
 	} {
-		_, err := client.RedeemCode.Create().
-			SetCode(code.name).
-			SetType(code.typ).
-			SetStatus(service.StatusUsed).
-			SetValue(code.value).
-			SetUsedBy(code.userID).
-			Save(ctx)
+		_, err := client.ExecContext(
+			ctx,
+			`INSERT INTO redeem_codes (code, type, status, value, used_by, created_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+			code.name, code.typ, service.StatusUsed, code.value, code.userID, time.Now().UTC(),
+		)
 		require.NoError(t, err)
 	}
 
@@ -123,7 +133,7 @@ func TestRedeemCodeRepositoryListByUserPaginatedPaymentBalanceFilter(t *testing.
 	repo, client := newRedeemCodePaymentBalanceRepo(t)
 	ctx := context.Background()
 
-	u, err := client.User.Create().SetEmail("payment-filter@example.com").SetPasswordHash("test-hash").Save(ctx)
+	u, err := service.CreateUserSQL(ctx, client, &service.User{Email: "payment-filter@example.com", PasswordHash: "test-hash"})
 	require.NoError(t, err)
 
 	for _, code := range []struct {
@@ -134,13 +144,11 @@ func TestRedeemCodeRepositoryListByUserPaginatedPaymentBalanceFilter(t *testing.
 		{name: "legacy-balance", typ: service.RedeemTypeBalance},
 		{name: "legacy-admin", typ: "admin_balance"},
 	} {
-		_, err := client.RedeemCode.Create().
-			SetCode(code.name).
-			SetType(code.typ).
-			SetStatus(service.StatusUsed).
-			SetValue(1).
-			SetUsedBy(u.ID).
-			Save(ctx)
+		_, err := client.ExecContext(
+			ctx,
+			`INSERT INTO redeem_codes (code, type, status, value, used_by, created_at) VALUES ($1, $2, $3, 1, $4, $5)`,
+			code.name, code.typ, service.StatusUsed, u.ID, time.Now().UTC(),
+		)
 		require.NoError(t, err)
 	}
 

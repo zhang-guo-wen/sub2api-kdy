@@ -70,7 +70,6 @@
  */
 import { useAppStore } from '@/stores/app'
 import type { PublicSettings } from '@/types'
-import { DEFAULT_INTERVAL_SECONDS } from '@/constants/channelMonitor'
 
 export type FeatureFlagMode = 'opt-in' | 'opt-out'
 
@@ -108,11 +107,6 @@ export const FeatureFlags = {
     key: 'model_plaza_enabled',
     mode: 'opt-in',
     label: 'Model Plaza',
-  }),
-  pluginManagement: defineFlag({
-    key: 'plugin_management_enabled',
-    mode: 'opt-in',
-    label: 'Plugin Management',
   }),
   payment: defineFlag({
     key: 'payment_enabled',
@@ -169,6 +163,16 @@ export const FeatureFlags = {
     mode: 'opt-out',
     label: 'Bark Push Notifications',
   }),
+  feishuNotify: defineFlag({
+    key: 'feishu_notify_enabled',
+    mode: 'opt-out',
+    label: 'Feishu Bot Notifications',
+  }),
+  wecomNotify: defineFlag({
+    key: 'wecom_notify_enabled',
+    mode: 'opt-out',
+    label: 'WeCom Bot Notifications',
+  }),
   invoice: defineFlag({
     key: 'invoice_enabled',
     mode: 'opt-in',
@@ -185,6 +189,15 @@ export type RegisteredFeatureFlag = keyof typeof FeatureFlags
  */
 export function isFeatureFlagEnabled(flag: FeatureFlagDefinition): boolean {
   const appStore = useAppStore()
+  if (flag.key === 'affiliate_enabled' && typeof appStore.effectiveAffiliateEnabled === 'boolean') {
+    return appStore.effectiveAffiliateEnabled
+  }
+  if (flag.key === 'invoice_enabled' && typeof appStore.effectiveInvoiceEnabled === 'boolean') {
+    return appStore.effectiveInvoiceEnabled
+  }
+  if (flag.key === 'available_channels_enabled' && typeof appStore.effectiveAvailableChannelsEnabled === 'boolean') {
+    return appStore.effectiveAvailableChannelsEnabled
+  }
   const raw = appStore.cachedPublicSettings?.[flag.key] as
     | boolean
     | undefined
@@ -208,44 +221,14 @@ export function isChannelMonitorRouteEnabled(): boolean {
   return isFeatureFlagEnabled(FeatureFlags.channelMonitor)
 }
 
-export type ChannelMonitorMode = 'v1' | 'v2'
-
-/** Exclusive channel-monitor implementation. Invalid/missing → v1 (opt-in to v2). */
-export function getChannelMonitorMode(): ChannelMonitorMode {
-  const appStore = useAppStore()
-  const mode = appStore.cachedPublicSettings?.channel_monitor_mode
-  return mode === 'v2' ? 'v2' : 'v1'
-}
-
-export function isChannelMonitorV1Mode(): boolean {
-  return isChannelMonitorRouteEnabled() && getChannelMonitorMode() === 'v1'
-}
-
 export function isChannelMonitorV2Mode(): boolean {
-  return isChannelMonitorRouteEnabled() && getChannelMonitorMode() === 'v2'
-}
-
-export function getChannelMonitorRefreshIntervalSeconds(): number {
-  const appStore = useAppStore()
-  const configured = appStore.cachedPublicSettings?.channel_monitor_default_interval_seconds
-  return configured && configured > 0 ? configured : DEFAULT_INTERVAL_SECONDS
+  return isChannelMonitorRouteEnabled()
 }
 
 /** Hide RPM/TPM on user-facing monitor (scale privacy). Admin always shows full metrics. */
 export function isChannelMonitorThroughputHidden(): boolean {
   const appStore = useAppStore()
   return Boolean(appStore.cachedPublicSettings?.channel_monitor_hide_throughput)
-}
-
-/**
- * Show quota/balance snapshots on the user-facing monitor page
- * (channel_monitor_show_quota, default off). The backend strips
- * latest_quota server-side when the switch is off; this flag is
- * defense-in-depth only. Admin views always show quota.
- */
-export function isChannelMonitorQuotaVisible(): boolean {
-  const appStore = useAppStore()
-  return appStore.cachedPublicSettings?.channel_monitor_show_quota === true
 }
 
 /** Hide the user ranking tab on user-facing monitor v2. Admin always keeps it. */

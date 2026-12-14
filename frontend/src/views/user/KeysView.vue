@@ -2,40 +2,8 @@
   <AppLayout>
     <TablePageLayout class="signal-keys">
       <template #filters>
-        <div class="flex flex-col gap-3">
+        <div class="flex flex-col gap-2.5">
           <TwoFactorSuggestionBanner storage-key="keys" />
-          <div
-            v-if="teamsEnabled && teamsStore && teamsStore.myTeams.length > 0"
-            class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-default bg-default px-3.5 py-2.5"
-            data-test="keys-team-scope-strip"
-          >
-            <div class="flex flex-wrap items-center gap-2">
-              <UIcon name="i-lucide-layers" class="size-4 shrink-0 text-muted" aria-hidden="true" />
-              <span class="text-xs font-medium text-muted">{{ t('teams.adapters.scopeLabel') }}</span>
-              <div class="min-w-44 w-auto sm:w-56">
-                <Select
-                  v-model="keyScopeTeamId"
-                  :options="keyScopeOptions"
-                  data-test="keys-team-scope-select"
-                  @change="onKeyScopeChange"
-                />
-              </div>
-              <span v-if="keyScopeTeamId !== null" class="text-xs text-muted">
-                {{ t('teams.adapters.teamKeysReadOnlyHint') }}
-              </span>
-            </div>
-            <UButton
-              v-if="keyScopeTeamId !== null"
-              :to="`/teams/${keyScopeTeamId}?tab=keys`"
-              size="xs"
-              color="primary"
-              variant="soft"
-              trailing-icon="i-lucide-arrow-up-right"
-              data-test="keys-open-team-workspace"
-            >
-              {{ t('teams.adapters.openTeamKeys') }}
-            </UButton>
-          </div>
           <!-- 一键处理：直接把待整改的 Key 收拢成一屏，逐把轮换或加白名单 -->
           <div
             v-if="showRotationOnly && !isTeamScope"
@@ -56,25 +24,65 @@
               {{ t('keys.rotationShowAll') }}
             </UButton>
           </div>
-          <div class="grid grid-cols-2 items-center gap-2 sm:flex sm:flex-wrap">
+          <div class="grid grid-cols-12 items-center gap-2 sm:flex sm:flex-wrap sm:items-center">
+            <div
+              v-if="teamsEnabled && teamsStore && teamsStore.myTeams.length > 0"
+              class="col-span-4 min-w-0 sm:w-44"
+              data-test="keys-team-scope-strip"
+            >
+              <Select
+                v-model="keyScopeTeamId"
+                :options="keyScopeOptions"
+                :aria-label="t('teams.adapters.scopeLabel')"
+                data-test="keys-team-scope-select"
+                @change="onKeyScopeChange"
+              />
+            </div>
             <SearchInput
               v-model="filterSearch"
+              control-size="lg"
               :placeholder="t('keys.searchPlaceholder')"
-              class="col-span-2 w-full sm:w-64"
+              :class="[
+                'min-w-0 sm:w-56',
+                teamsEnabled && teamsStore && teamsStore.myTeams.length > 0 ? 'col-span-8' : 'col-span-12'
+              ]"
               @search="onFilterChange"
             />
             <Select
               :model-value="filterGroupId"
-              class="w-full sm:w-40"
+              class="col-span-6 w-full sm:w-36"
               :options="groupFilterOptions"
               @update:model-value="onGroupFilterChange"
             />
             <Select
               :model-value="filterStatus"
-              class="w-full sm:w-40"
+              class="col-span-6 w-full sm:w-36"
               :options="statusFilterOptions"
               @update:model-value="onStatusFilterChange"
             />
+            <div
+              v-if="teamsEnabled && teamsStore && teamsStore.myTeams.length > 0 && keyScopeTeamId !== null"
+              class="col-span-12 flex min-w-0 flex-wrap items-center justify-between gap-2 sm:ml-auto sm:w-auto sm:justify-end"
+            >
+              <span
+                class="inline-flex h-10 min-w-0 max-w-full items-center gap-1.5 rounded-xl bg-elevated/70 px-2.5 text-xs text-muted ring-1 ring-inset ring-default sm:max-w-48 2xl:max-w-xs"
+                :title="t('teams.adapters.teamKeysReadOnlyHint')"
+              >
+                <UIcon name="i-lucide-eye" class="size-3.5 shrink-0 text-dimmed" aria-hidden="true" />
+                <span class="truncate">{{ t('teams.adapters.teamKeysReadOnlyHint') }}</span>
+              </span>
+              <UButton
+                :to="`/teams/${keyScopeTeamId}?tab=keys`"
+                size="sm"
+                color="primary"
+                variant="soft"
+                trailing-icon="i-lucide-arrow-up-right"
+                class="h-10 shrink-0 rounded-xl px-3"
+                data-test="keys-open-team-workspace"
+              >
+                {{ t('teams.adapters.openTeamKeys') }}
+              </UButton>
+            </div>
           </div>
           <EndpointPopover
             class="signal-key-endpoints"
@@ -82,6 +90,51 @@
             :api-base-url="effectiveApiBaseUrl"
             :custom-endpoints="visibleCustomEndpoints"
           />
+          <div
+            v-if="!isTeamScope && selectedKeyCount > 0"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-default bg-default px-3.5 py-2 shadow-xs dark:shadow-none"
+            data-test="keys-bulk-bar"
+          >
+            <span class="text-sm font-medium text-highlighted tabular-nums">
+              {{ t('common.selectedCount', { count: selectedKeyCount }) }}
+            </span>
+            <div class="flex flex-wrap items-center gap-2">
+              <UButton
+                color="primary"
+                variant="outline"
+                size="sm"
+                icon="i-lucide-pencil"
+                data-test="keys-bulk-edit"
+                @click="showBulkEditDialog = true"
+              >
+                {{ t('keys.bulkEdit.entry') }}
+                <span class="ml-1 tabular-nums opacity-70">{{ selectedKeyCount }}</span>
+              </UButton>
+              <UButton
+                color="warning"
+                variant="outline"
+                size="sm"
+                icon="i-lucide-refresh-cw"
+                :loading="batchRotateRunning"
+                data-test="keys-bulk-rotate"
+                @click="openBatchRotate"
+              >
+                {{ t('keys.batchRotate.entry') }}
+                <span class="ml-1 tabular-nums opacity-70">{{ selectedKeyCount }}</span>
+              </UButton>
+              <UButton
+                color="error"
+                variant="outline"
+                size="sm"
+                icon="i-lucide-trash-2"
+                data-test="keys-bulk-delete"
+                @click="openBulkDelete"
+              >
+                {{ t('common.delete') }}
+                <span class="ml-1 tabular-nums opacity-70">{{ selectedKeyCount }}</span>
+              </UButton>
+            </div>
+          </div>
         </div>
       </template>
 
@@ -108,48 +161,17 @@
               color="warning"
               variant="outline"
               icon="i-lucide-list-checks"
+              class="max-sm:h-9 max-sm:min-h-9"
               data-test="keys-rotation-process"
               @click="startRotationRemediation"
             >
               {{ t('keys.rotationPendingAction') }}
             </UButton>
             <UButton
-              v-if="!isTeamScope && selectedKeyCount > 0"
-              color="error"
-              variant="outline"
-              icon="i-lucide-trash-2"
-              data-test="keys-bulk-delete"
-              @click="openBulkDelete"
-            >
-              {{ t('common.delete') }}
-              <span class="ml-1 tabular-nums opacity-70">{{ selectedKeyCount }}</span>
-            </UButton>
-            <UButton
-              v-if="!isTeamScope && selectedKeyCount > 0"
-              color="primary"
-              variant="outline"
-              icon="i-lucide-pencil"
-              data-test="keys-bulk-edit"
-              @click="showBulkEditDialog = true"
-            >
-              {{ t('keys.bulkEdit.entry') }}
-              <span class="ml-1 tabular-nums opacity-70">{{ selectedKeyCount }}</span>
-            </UButton>
-            <UButton
-              v-if="!isTeamScope && selectedKeyCount > 0"
-              color="warning"
-              variant="outline"
-              icon="i-lucide-refresh-cw"
-              :loading="batchRotateRunning"
-              data-test="keys-bulk-rotate"
-              @click="openBatchRotate"
-            >
-              {{ t('keys.batchRotate.entry') }}
-              <span class="ml-1 tabular-nums opacity-70">{{ selectedKeyCount }}</span>
-            </UButton>
-            <UButton
               color="neutral"
               variant="outline"
+              square
+              class="max-sm:h-9 max-sm:w-9 max-sm:justify-center"
               icon="i-lucide-refresh-cw"
               :ui="{ leadingIcon: loading ? 'animate-spin motion-reduce:animate-none' : '' }"
               :disabled="loading"
@@ -161,6 +183,8 @@
               <UButton
                 color="neutral"
                 variant="outline"
+                square
+                class="max-sm:h-9 max-sm:w-9 max-sm:justify-center"
                 icon="i-lucide-columns-3"
                 :title="t('keys.columnSettings')"
                 :aria-label="t('keys.columnSettings')"
@@ -202,7 +226,20 @@
             >
               {{ t('keys.agentGuide') }}
             </UButton>
-            <UButton v-if="!isTeamScope" icon="i-lucide-plus" data-tour="keys-create-btn" class="min-h-11 lg:min-h-8" @click="openCreateModal">
+            <AgentSetupPillButton
+              v-if="personalApiKeyEnabled"
+              variant="compact"
+              :site-name="effectiveSiteName"
+              :origin="agentSetupOrigin"
+              :label="t('profile.personalApiKey.agentPillLabel')"
+              :copied-label="t('profile.personalApiKey.agentPillCopied')"
+              :tooltip="t('profile.personalApiKey.agentPillTooltip')"
+              tooltip-placement="bottom"
+              tooltip-align="end"
+              class="shrink-0 max-sm:order-last max-sm:w-full"
+              data-test="keys-agent-setup-pill"
+            />
+            <UButton v-if="!isTeamScope" icon="i-lucide-plus" data-tour="keys-create-btn" data-ignore-tap-target class="max-sm:ml-auto max-sm:h-9 max-sm:min-h-9 lg:min-h-8" @click="openCreateModal">
               {{ t('keys.createKey') }}
             </UButton>
           </template>
@@ -223,6 +260,395 @@
           default-sort-order="desc"
           @sort="handleSort"
         >
+          <template #mobile-card="{ row, selected, setSelected, ariaLabel }">
+            <div class="space-y-2.5" data-test="key-mobile-card">
+              <!-- Header: checkbox + name + status badge on one clean row -->
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex min-w-0 flex-1 items-center gap-2">
+                  <UCheckbox
+                    v-if="!isTeamScope"
+                    :model-value="selected"
+                    :aria-label="ariaLabel"
+                    data-test="select-row"
+                    @click.stop
+                    @update:model-value="setSelected(!!$event)"
+                  />
+                  <span class="truncate text-[15px] font-semibold leading-snug text-highlighted" :title="row.name">{{ row.name }}</span>
+                  <span v-if="isColumnVisible('id')" class="shrink-0 font-mono text-[11px] tabular-nums text-dimmed">#{{ row.id }}</span>
+                  <Icon
+                    v-if="row.ip_whitelist?.length > 0 || row.ip_blacklist?.length > 0"
+                    name="shield"
+                    size="sm"
+                    class="shrink-0 text-primary"
+                    :title="t('keys.ipRestrictionEnabled')"
+                  />
+                </div>
+                <span
+                  v-if="isColumnVisible('status')"
+                  :class="[
+                    'badge shrink-0 whitespace-nowrap',
+                    row.status === 'active' ? 'badge-success' :
+                    row.status === 'quota_exhausted' ? 'badge-warning' :
+                    row.status === 'expired' || row.status === 'disabled' ? 'badge-danger' :
+                    'badge-gray'
+                  ]"
+                >
+                  {{ t('keys.status.' + row.status) }}
+                </span>
+              </div>
+
+              <!-- Optional rotation / risk alert strip -->
+              <div v-if="row.needs_rotation" class="flex flex-wrap items-center gap-1.5 rounded-lg bg-amber-50/90 px-2.5 py-1.5 ring-1 ring-inset ring-amber-200 dark:bg-amber-400/10 dark:ring-amber-400/30">
+                <span
+                  class="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800 dark:text-amber-200"
+                  data-test="key-needs-rotation-badge"
+                >
+                  <UIcon name="i-lucide-shield-alert" class="size-3.5 shrink-0" aria-hidden="true" />
+                  {{ t('keys.rotationBadge') }}
+                </span>
+                <span v-if="rotationReasonText(row)" class="text-[11px] text-amber-700 dark:text-amber-300" data-test="key-needs-rotation-reason">
+                  {{ rotationReasonText(row) }}
+                </span>
+                <button
+                  v-if="!isTeamScope"
+                  type="button"
+                  class="key-risk-rotate"
+                  :disabled="rotatingKeyId === row.id || row.status === 'disabled'"
+                  data-test="key-needs-rotation-rotate"
+                  @click="rotateKeyValue(row)"
+                >
+                  <UIcon name="i-lucide-refresh-cw" :class="['size-3.5', rotatingKeyId === row.id ? 'animate-spin motion-reduce:animate-none' : '']" />
+                  <span>{{ t('keys.rotationFixByRotate') }}</span>
+                </button>
+                <button
+                  v-if="!isTeamScope"
+                  type="button"
+                  class="key-risk-rotate"
+                  data-test="key-needs-rotation-whitelist"
+                  @click="editKey(row)"
+                >
+                  <UIcon name="i-lucide-network" class="size-3.5" />
+                  <span>{{ t('keys.rotationFixByWhitelist') }}</span>
+                </button>
+              </div>
+              <div v-if="row.risk_disabled" class="flex flex-wrap items-center gap-1.5">
+                <span class="inline-flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                  <UIcon name="i-lucide-shield-alert" class="size-3.5 shrink-0" />
+                  {{ t('keys.riskWarning') }}
+                </span>
+                <button
+                  v-if="!isTeamScope"
+                  type="button"
+                  class="key-risk-rotate"
+                  :disabled="rotatingKeyId === row.id || row.status === 'disabled'"
+                  @click="rotateKeyValue(row)"
+                >
+                  <UIcon name="i-lucide-refresh-cw" :class="['size-3.5', rotatingKeyId === row.id ? 'animate-spin motion-reduce:animate-none' : '']" />
+                  <span>{{ t('keys.riskRotateAction') }}</span>
+                </button>
+              </div>
+
+              <!-- Masked API key inset strip -->
+              <div
+                v-if="isColumnVisible('key')"
+                class="flex items-center justify-between gap-2 rounded-lg bg-elevated/75 px-2.5 py-1.5 ring-1 ring-inset ring-default/70"
+                data-test="key-cell-content"
+              >
+                <code
+                  class="key-mask min-w-0 truncate font-mono text-xs text-default"
+                  :title="keyCellHint(row)"
+                  data-test="key-value"
+                >{{ keyDisplayValue(row) }}</code>
+                <UButton
+                  v-if="!isTeamScope || ephemeralKeys.has(row.id)"
+                  color="neutral"
+                  variant="ghost"
+                  size="xs"
+                  square
+                  :icon="copiedKeyId === row.id ? 'i-lucide-check' : 'i-lucide-copy'"
+                  :aria-label="t('keys.copyKey')"
+                  :title="t('keys.copyKey')"
+                  class="h-7 w-7 shrink-0 justify-center"
+                  data-test="key-copy"
+                  @click.stop="copyRowKey(row)"
+                />
+              </div>
+
+              <!-- Group badge & rate signals inline row -->
+              <div v-if="isColumnVisible('group')" class="flex flex-wrap items-center gap-1.5">
+                <div v-if="isTeamScope" data-group-cell class="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <GroupBadge
+                    v-if="groupForKey(row, primaryGroupId(row))"
+                    :name="groupForKey(row, primaryGroupId(row))!.name"
+                    :platform="groupForKey(row, primaryGroupId(row))!.platform"
+                    :subscription-type="groupForKey(row, primaryGroupId(row))!.subscription_type"
+                    :rate-multiplier="groupForKey(row, primaryGroupId(row))!.rate_multiplier"
+                    :user-rate-multiplier="userGroupRates[primaryGroupId(row)!]"
+                    :peak-rate-enabled="groupForKey(row, primaryGroupId(row))!.peak_rate_enabled"
+                    :peak-start="groupForKey(row, primaryGroupId(row))!.peak_start"
+                    :peak-end="groupForKey(row, primaryGroupId(row))!.peak_end"
+                    :peak-rate-multiplier="groupForKey(row, primaryGroupId(row))!.peak_rate_multiplier"
+                    data-test="key-bound-group"
+                    :data-group-id="primaryGroupId(row)"
+                  />
+                  <UBadge v-else-if="primaryGroupId(row) != null" color="neutral" variant="subtle" size="sm" data-test="key-bound-group" :data-group-id="primaryGroupId(row)">#{{ primaryGroupId(row) }}</UBadge>
+                  <span v-else class="text-xs text-dimmed">{{ t('keys.noGroup') }}</span>
+                  <UBadge
+                    v-if="(groupForKey(row, primaryGroupId(row))?.wallet_mode ?? groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode) === 'bonus_only'"
+                    color="success"
+                    variant="subtle"
+                    size="xs"
+                    data-test="key-funding-mode-badge"
+                  >
+                    {{ t('keys.fundingModeBonusOnly') }}
+                  </UBadge>
+                  <UBadge v-if="isSmartRoutingKey(row)" color="primary" variant="subtle" size="sm" data-test="key-smart-routing-count">
+                    {{ t('keys.smartRouting') }}
+                    {{ t('keys.smartRoutingMore', { count: keyGroupIds(row).length - 1 }) }}
+                  </UBadge>
+                </div>
+                <div
+                  v-else
+                  :ref="(el) => setGroupButtonRef(row.id, el)"
+                  data-group-cell
+                  class="group/dropdown relative -mx-1.5 flex max-w-full cursor-pointer flex-wrap items-center gap-1.5 rounded-lg px-1.5 py-0.5 transition-colors"
+                  @click="onGroupCellClick($event, row)"
+                >
+                  <button
+                    type="button"
+                    class="flex items-center gap-1.5 text-left"
+                    :title="isSmartRoutingKey(row) ? t('keys.smartRoutingChangeInEditor') : t('keys.clickToChangeGroup')"
+                  >
+                    <GroupBadge
+                      v-if="groupForKey(row, primaryGroupId(row))"
+                      :name="groupForKey(row, primaryGroupId(row))!.name"
+                      :platform="groupForKey(row, primaryGroupId(row))!.platform"
+                      :subscription-type="groupForKey(row, primaryGroupId(row))!.subscription_type"
+                      :rate-multiplier="groupForKey(row, primaryGroupId(row))!.rate_multiplier"
+                      :user-rate-multiplier="userGroupRates[primaryGroupId(row)!]"
+                      :peak-rate-enabled="groupForKey(row, primaryGroupId(row))!.peak_rate_enabled"
+                      :peak-start="groupForKey(row, primaryGroupId(row))!.peak_start"
+                      :peak-end="groupForKey(row, primaryGroupId(row))!.peak_end"
+                      :peak-rate-multiplier="groupForKey(row, primaryGroupId(row))!.peak_rate_multiplier"
+                      data-test="key-bound-group"
+                      :data-group-id="primaryGroupId(row)"
+                    />
+                    <UBadge v-else-if="primaryGroupId(row) != null" color="neutral" variant="subtle" size="sm" data-test="key-bound-group" :data-group-id="primaryGroupId(row)">#{{ primaryGroupId(row) }}</UBadge>
+                    <span v-else class="text-xs text-dimmed">{{ t('keys.noGroup') }}</span>
+                  </button>
+                  <GroupRateSignals
+                    :signals="availableGroupsById.get(primaryGroupId(row) ?? -1)"
+                    :show-rate-change="showRateChangeFor(groupForKey(row, primaryGroupId(row)))"
+                  />
+                  <UBadge
+                    v-if="(groupForKey(row, primaryGroupId(row))?.wallet_mode ?? groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode) === 'bonus_only'"
+                    color="success"
+                    variant="subtle"
+                    size="xs"
+                    data-test="key-funding-mode-badge"
+                  >
+                    {{ t('keys.fundingModeBonusOnly') }}
+                  </UBadge>
+                  <UBadge v-if="isSmartRoutingKey(row)" color="primary" variant="subtle" size="sm" data-test="key-smart-routing-count">
+                    {{ t('keys.smartRouting') }}
+                    {{ t('keys.smartRoutingMore', { count: keyGroupIds(row).length - 1 }) }}
+                  </UBadge>
+                  <svg
+                    class="h-3.5 w-3.5 shrink-0 text-dimmed opacity-70"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                    stroke-width="2"
+                    aria-hidden="true"
+                  >
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M8.25 15L12 18.75 15.75 15m-7.5-6L12 5.25 15.75 9" />
+                  </svg>
+                </div>
+              </div>
+
+              <!-- Compact 2-col metrics grid respecting column visibility -->
+              <div
+                v-if="
+                  isColumnVisible('usage') ||
+                  isColumnVisible('overview') ||
+                  isColumnVisible('current_concurrency') ||
+                  isColumnVisible('expires_at') ||
+                  isColumnVisible('last_used_at') ||
+                  isColumnVisible('last_used_ip') ||
+                  isColumnVisible('created_at') ||
+                  (isColumnVisible('rate_limit') && rateLimitWindows(row).length > 0)
+                "
+                class="grid grid-cols-2 gap-x-3 gap-y-2 rounded-lg bg-elevated/45 px-2.5 py-2 text-xs ring-1 ring-inset ring-default/60"
+              >
+                <template v-if="isColumnVisible('usage')">
+                  <div class="min-w-0">
+                    <div class="text-[11px] text-dimmed">{{ t('keys.today') }}</div>
+                    <div class="mt-0.5 font-mono font-semibold tabular-nums text-highlighted break-words" data-test="key-usage-today">
+                      {{ isTeamScope && usageStats[row.id] === undefined ? '—' : `$${(usageStats[row.id]?.today_actual_cost ?? 0).toFixed(4)}` }}
+                    </div>
+                  </div>
+                  <div class="min-w-0">
+                    <div class="flex items-center justify-between gap-1">
+                      <span class="text-[11px] text-dimmed">{{ t('keys.total') }}</span>
+                      <button
+                        v-if="!isTeamScope"
+                        type="button"
+                        class="inline-flex items-center gap-0.5 text-[11px] font-medium text-primary"
+                        data-test="key-usage-details"
+                        @click.stop="openUsageDialog(row)"
+                      >
+                        {{ t('keys.usageDialog.open') }}
+                      </button>
+                    </div>
+                    <div class="mt-0.5 font-mono font-semibold tabular-nums text-highlighted break-words" data-test="key-usage-total">
+                      {{ isTeamScope && usageStats[row.id] === undefined ? '—' : `$${(usageStats[row.id]?.total_actual_cost ?? 0).toFixed(4)}` }}
+                    </div>
+                  </div>
+                  <div v-if="row.quota > 0" class="col-span-2">
+                    <div class="flex items-center justify-between text-[11px]">
+                      <span class="text-dimmed">{{ t('keys.quota') }}</span>
+                      <span :class="[
+                        'font-mono font-medium tabular-nums',
+                        row.quota_used >= row.quota ? 'text-error' :
+                        row.quota_used >= row.quota * 0.8 ? 'text-warning' :
+                        'text-highlighted'
+                      ]">
+                        ${{ row.quota_used?.toFixed(2) || '0.00' }} / ${{ row.quota?.toFixed(2) }}
+                      </span>
+                    </div>
+                    <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-accented">
+                      <div
+                        :class="[
+                          'h-full w-full origin-left rounded-full',
+                          row.quota_used >= row.quota ? 'bg-error' :
+                          row.quota_used >= row.quota * 0.8 ? 'bg-warning' :
+                          'bg-primary'
+                        ]"
+                        :style="{ transform: `scaleX(${Math.min(Math.max(row.quota_used / row.quota, 0), 1)})` }"
+                      />
+                    </div>
+                  </div>
+                </template>
+
+                <div v-if="isColumnVisible('overview')" class="col-span-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-default/50 pt-2 first:border-t-0 first:pt-0" data-test="key-overview">
+                  <span class="text-muted">
+                    {{ t('keys.overview.calls24h') }}:
+                    <strong class="font-mono font-medium tabular-nums text-highlighted" data-test="key-overview-calls">
+                      {{ isTeamScope && keyOverview[row.id] === undefined ? '—' : overviewFor(row).requests_24h.toLocaleString() }}
+                    </strong>
+                    <span class="mx-1 text-dimmed">/</span>
+                    <strong class="font-mono font-medium tabular-nums text-highlighted" data-test="key-overview-cost">
+                      {{ isTeamScope && keyOverview[row.id] === undefined ? '—' : `$${overviewFor(row).cost_24h.toFixed(4)}` }}
+                    </strong>
+                  </span>
+                  <span class="text-[11px]" :class="overviewIPStatus(row).tone" data-test="key-overview-ip">
+                    {{ overviewIPStatus(row).text }}
+                  </span>
+                </div>
+
+                <div v-if="isColumnVisible('current_concurrency')" class="min-w-0">
+                  <div class="text-[11px] text-dimmed">{{ t('keys.currentConcurrency') }}</div>
+                  <div class="mt-0.5 font-mono font-medium tabular-nums text-highlighted">
+                    {{ row.current_concurrency ?? 0 }}<span v-if="row.concurrency_limit" class="text-dimmed"> / {{ row.concurrency_limit }}</span>
+                  </div>
+                  <div v-if="row.concurrency_limit" class="mt-0.5 text-[11px] tabular-nums text-muted">
+                    {{ t('keys.queueWaiting') }}: {{ queueWaiting[row.id] ?? '—' }}
+                  </div>
+                </div>
+
+                <div v-if="isColumnVisible('expires_at')" class="min-w-0">
+                  <div class="text-[11px] text-dimmed">{{ t('keys.expiresAt') }}</div>
+                  <div
+                    class="mt-0.5 truncate tabular-nums"
+                    :class="row.expires_at && new Date(row.expires_at) < new Date() ? 'text-error' : 'text-muted'"
+                  >
+                    {{ row.expires_at ? formatDateTime(row.expires_at) : t('keys.noExpiration') }}
+                  </div>
+                </div>
+
+                <div v-if="isColumnVisible('last_used_at')" class="min-w-0">
+                  <div class="text-[11px] text-dimmed">{{ t('keys.lastUsedAt') }}</div>
+                  <div class="mt-0.5 truncate tabular-nums text-muted">{{ row.last_used_at ? formatDateTime(row.last_used_at) : '-' }}</div>
+                </div>
+
+                <div v-if="isColumnVisible('last_used_ip')" class="min-w-0">
+                  <div class="text-[11px] text-dimmed">{{ t('keys.lastUsedIP') }}</div>
+                  <div class="mt-0.5 truncate font-mono tabular-nums text-muted">{{ row.last_used_ip || '-' }}</div>
+                </div>
+
+                <div v-if="isColumnVisible('created_at')" class="min-w-0">
+                  <div class="text-[11px] text-dimmed">{{ t('keys.created') }}</div>
+                  <div class="mt-0.5 truncate tabular-nums text-muted">{{ formatDateTime(row.created_at) }}</div>
+                </div>
+
+                <div v-if="isColumnVisible('rate_limit') && rateLimitWindows(row).length" class="col-span-2 space-y-1.5 border-t border-default/50 pt-1.5">
+                  <div v-for="w in rateLimitWindows(row)" :key="w.label">
+                    <div class="flex items-center justify-between text-[11px]">
+                      <span class="text-muted">{{ w.label }}</span>
+                      <span :class="['font-mono font-medium tabular-nums', RATE_LIMIT_TEXT_CLASS[w.tone]]">
+                        ${{ w.used.toFixed(2) }}/${{ w.limit.toFixed(2) }}
+                      </span>
+                    </div>
+                    <div class="mt-0.5 h-1 w-full overflow-hidden rounded-full bg-accented">
+                      <div
+                        :class="['h-full w-full origin-left rounded-full', RATE_LIMIT_BAR_CLASS[w.tone]]"
+                        :style="{ transform: `scaleX(${Math.min(Math.max(w.percent / 100, 0), 1)})` }"
+                      />
+                    </div>
+                    <div v-if="w.resetAt && formatResetTime(w.resetAt)" class="mt-0.5 text-[10px] tabular-nums text-dimmed">
+                      ⟳ {{ formatResetTime(w.resetAt) }}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Footer actions: clean horizontal row -->
+              <div class="flex items-center justify-end gap-1 border-t border-default/70 pt-2">
+                <UButton
+                  v-if="isTeamScope"
+                  :to="`/teams/${keyScopeTeamId}?tab=keys`"
+                  color="neutral"
+                  variant="ghost"
+                  size="xs"
+                  trailing-icon="i-lucide-arrow-up-right"
+                  data-test="team-key-open-workspace"
+                >
+                  {{ t('teams.actions.openWorkspace') }}
+                </UButton>
+                <template v-else>
+                  <UButton
+                    color="neutral"
+                    variant="ghost"
+                    size="xs"
+                    :icon="row.status === 'active' ? 'i-lucide-ban' : 'i-lucide-circle-check'"
+                    :disabled="row.status === 'disabled'"
+                    @click.stop="toggleKeyStatus(row)"
+                  >
+                    {{ row.status === 'active' ? t('keys.disable') : t('keys.enable') }}
+                  </UButton>
+                  <UButton
+                    color="neutral"
+                    variant="ghost"
+                    size="xs"
+                    icon="i-lucide-pencil"
+                    @click.stop="editKey(row)"
+                  >
+                    {{ t('common.edit') }}
+                  </UButton>
+                  <UButton
+                    color="error"
+                    variant="ghost"
+                    size="xs"
+                    icon="i-lucide-trash-2"
+                    @click.stop="confirmDelete(row)"
+                  >
+                    {{ t('common.delete') }}
+                  </UButton>
+                </template>
+              </div>
+            </div>
+          </template>
+
           <template #cell-id="{ value }">
             <span class="font-mono text-xs tabular-nums text-muted">#{{ value }}</span>
           </template>
@@ -683,736 +1109,52 @@
     </TablePageLayout>
 
     <!-- Create/Edit Modal -->
-    <BaseDialog
-      :show="showCreateModal || showEditModal"
-      :title="showEditModal ? t('keys.editKey') : t('keys.createKey')"
-      :description="createDialogDescription"
-      width="normal"
+    <KeyCreateEditModal
+      ref="createEditModalRef"
+      :show-create-modal="showCreateModal"
+      :show-edit-modal="showEditModal"
+      v-model:form-data="formData"
+      :selected-key="selectedKey"
+      :create-dialog-description="createDialogDescription"
+      :show-create-flow="showCreateFlow"
+      :requires-create-verification="requiresCreateVerification"
+      :create-step="createStep"
+      :is-create-verification-step="isCreateVerificationStep"
+      :verification-factors="verificationFactors"
+      :verification-factors-loading="verificationFactorsLoading"
+      :submitting="submitting"
+      :name-error="nameError"
+      :group-error="groupError"
+      :custom-key-error="customKeyError"
+      :nudge="nudge"
+      :key-providers="keyProviders"
+      :active-key-provider="activeKeyProvider"
+      :available-key-providers="availableKeyProviders"
+      :group-is-required="groupIsRequired"
+      :smart-routes-open="smartRoutesOpen"
+      :smart-routing-add-options="smartRoutingAddOptions"
+      :provider-group-options="providerGroupOptions"
+      :groups-loaded="groupsLoaded"
+      :has-available-groups="hasAvailableGroups"
+      :create-advanced-open="createAdvancedOpen"
+      :status-options="statusOptions"
+      :show-deep-seek-tool-injection="showDeepSeekToolInjection"
+      :smart-route-badge-props="smartRouteBadgeProps"
+      :group-option-row-props="groupOptionRowProps"
       @close="closeModals"
-    >
-      <form id="key-form" @submit.prevent="handleSubmit" class="space-y-5">
-        <!-- 创建：开了 TOTP / Passkey 的账号分两步（填信息 → 身份校验），其余账号只有一步，直接创建；
-             编辑保持原有单页流程。Quiet 步骤头（和注册页同一套）两步都显示；原来的文字面包屑放在第一步容器里，
-             第二步就看不到了。步骤头只在确认需要校验之后才出现：绝大多数账号不需要，不能让它每次先闪一下再消失。 -->
-        <QuietStepHead
-          v-if="showCreateFlow && requiresCreateVerification"
-          :current="createStep"
-          :total="2"
-          :label="t('auth.stepProgress', { current: createStep, total: 2 })"
-          data-test="key-create-steps"
-        />
-        <div
-          v-show="showEditModal || createStep === 1"
-          :class="['space-y-5', showCreateFlow ? 'key-step-pane' : '']"
-        >
-        <UFormField
-          :label="t('keys.nameLabel')"
-          required
-          size="lg"
-          :error="nameError"
-          :class="{ 'key-field-nudge': nudge && nameError }"
-          data-test="key-field-name"
-        >
-          <UInput
-            ref="nameInputRef"
-            v-model="formData.name"
-            type="text"
-            name="api-key-name"
-            autocomplete="off"
-            data-lpignore="true"
-            data-1p-ignore="true"
-            required
-            :color="nameError ? 'error' : undefined"
-            :highlight="!!nameError"
-            size="lg" :ui="{ base: 'py-[11px]' }"
-            class="w-full"
-            :placeholder="t('keys.namePlaceholder')"
-            data-tour="key-form-name"
-          />
-        </UFormField>
-
-        <fieldset>
-          <legend class="mb-1.5 text-sm font-medium text-default">{{ t('keys.providerLabel') }}</legend>
-          <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
-            <label
-              v-for="provider in keyProviders"
-              :key="provider.value"
-              class="relative min-w-0"
-            >
-              <input
-                type="radio"
-                name="key-provider"
-                :value="provider.value"
-                :checked="activeKeyProvider === provider.value"
-                :disabled="!availableKeyProviders.has(provider.value)"
-                class="peer sr-only"
-                @change="selectKeyProvider(provider.value)"
-              />
-              <span class="flex min-h-24 flex-col items-center justify-center gap-2 rounded-lg border border-accented bg-default px-2 py-3 text-sm font-semibold text-highlighted transition-colors peer-enabled:cursor-pointer [@media(hover:hover)_and_(pointer:fine)]:hover:peer-enabled:border-primary/60 peer-checked:border-primary peer-checked:bg-primary/10 peer-checked:ring-1 peer-checked:ring-primary peer-focus-visible:outline-solid peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-primary peer-disabled:cursor-not-allowed peer-disabled:opacity-40">
-                <span class="flex h-8 items-center justify-center gap-1" aria-hidden="true">
-                  <span
-                    v-for="platform in provider.icons"
-                    :key="platform"
-                    :class="['flex h-8 w-8 items-center justify-center rounded-lg', platformBadgeLightClass(platform)]"
-                  >
-                    <PlatformIcon :platform="platform" size="lg" />
-                  </span>
-                </span>
-                <span class="max-w-full wrap-break-word text-center">{{ provider.label }}</span>
-              </span>
-              <span
-                v-if="activeKeyProvider === provider.value"
-                class="pointer-events-none absolute right-1.5 top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-primary text-inverted"
-                aria-hidden="true"
-              >
-                <UIcon name="i-lucide-check" class="size-3" />
-              </span>
-            </label>
-          </div>
-        </fieldset>
-
-        <UFormField
-          :label="t('keys.groupLabel')"
-          :required="groupIsRequired"
-          size="lg"
-          :error="groupError"
-          :class="{ 'key-field-nudge': nudge && groupError }"
-          data-test="key-field-group"
-        >
-          <template #hint>
-            <USwitch
-              v-model="formData.smart_routing"
-              :label="t('keys.smartRouting')"
-              size="sm"
-              data-test="key-smart-routing"
-            />
-          </template>
-          <p v-if="formData.smart_routing" class="mb-3 text-xs text-muted">
-            {{ t('keys.smartRoutingHint') }}
-          </p>
-          <div v-if="formData.smart_routing" class="space-y-3" data-test="smart-routing-editor">
-            <!-- 主路由始终可见，其余路由收进下面的 Disclosure，避免一开表单就铺满整屏。 -->
-            <div
-              v-if="formData.group_ids.length > 0"
-              class="flex items-center gap-2 rounded-lg bg-elevated/40 px-3 py-2 ring ring-default"
-              data-test="smart-route-primary"
-            >
-              <span class="shrink-0 text-xs font-medium text-muted">
-                {{ t('keys.smartRoutingPrimaryRoute') }}
-              </span>
-              <div class="min-w-0 flex-1">
-                <GroupBadge
-                  v-if="smartRouteBadgeProps(formData.group_ids[0])"
-                  v-bind="smartRouteBadgeProps(formData.group_ids[0])!"
-                />
-                <span v-else class="text-sm text-muted">#{{ formData.group_ids[0] }}</span>
-              </div>
-              <UButton
-                icon="i-lucide-arrow-down"
-                type="button"
-                color="neutral"
-                variant="ghost"
-                size="xs"
-                square
-                :disabled="formData.group_ids.length < 2"
-                :aria-label="t('keys.smartRoutingMoveDown')"
-                data-test="smart-route-primary-down"
-                @click="moveSmartRoute(0, 1)"
-              />
-              <UButton
-                icon="i-lucide-x"
-                type="button"
-                color="error"
-                variant="ghost"
-                size="xs"
-                square
-                :aria-label="t('keys.smartRoutingRemove')"
-                data-test="smart-route-primary-remove"
-                @click="removeSmartRoute(0)"
-              />
-            </div>
-
-            <!-- 其余分组：默认折叠，展开后按顺序显示完整候选路由。 -->
-            <UCollapsible
-              v-if="formData.group_ids.length > 1"
-              v-model:open="smartRoutesOpen"
-              data-test="smart-routes-collapsible"
-            >
-              <UButton
-                type="button"
-                color="neutral"
-                variant="outline"
-                block
-                trailing-icon="i-lucide-chevron-down"
-                :label="t('keys.smartRoutingOtherRoutes', { count: formData.group_ids.length - 1 })"
-                :ui="{ trailingIcon: 'transition-transform duration-200 ease-out motion-reduce:transition-none group-data-[state=open]:rotate-180' }"
-                data-test="smart-routes-toggle"
-              />
-              <template #content>
-                <div class="mt-2 space-y-2" data-test="smart-routes-list">
-                  <div
-                    v-for="(groupId, offset) in formData.group_ids.slice(1)"
-                    :key="`${groupId}-${offset + 1}`"
-                    class="flex items-center gap-2 rounded-lg px-3 py-2 ring ring-default"
-                    data-test="smart-route-item"
-                  >
-                    <span class="shrink-0 text-xs text-muted">{{ t('keys.smartRoutingRoute') }} {{ offset + 2 }}</span>
-                    <div class="min-w-0 flex-1">
-                      <GroupBadge
-                        v-if="smartRouteBadgeProps(groupId)"
-                        v-bind="smartRouteBadgeProps(groupId)!"
-                      />
-                      <span v-else class="text-sm text-muted">#{{ groupId }}</span>
-                    </div>
-                    <UButton
-                      icon="i-lucide-arrow-up"
-                      type="button"
-                      color="neutral"
-                      variant="ghost"
-                      size="xs"
-                      square
-                      :aria-label="t('keys.smartRoutingMoveUp')"
-                      data-test="smart-route-up"
-                      @click="moveSmartRoute(offset + 1, -1)"
-                    />
-                    <UButton
-                      icon="i-lucide-arrow-down"
-                      type="button"
-                      color="neutral"
-                      variant="ghost"
-                      size="xs"
-                      square
-                      :aria-label="t('keys.smartRoutingMoveDown')"
-                      data-test="smart-route-down"
-                      @click="moveSmartRoute(offset + 1, 1)"
-                    />
-                    <UButton
-                      icon="i-lucide-x"
-                      type="button"
-                      color="error"
-                      variant="ghost"
-                      size="xs"
-                      square
-                      :aria-label="t('keys.smartRoutingRemove')"
-                      data-test="smart-route-remove"
-                      @click="removeSmartRoute(offset + 1)"
-                    />
-                  </div>
-                </div>
-              </template>
-            </UCollapsible>
-
-            <Select
-              :model-value="null"
-              :options="smartRoutingAddOptions"
-              :placeholder="t('keys.smartRoutingAdd')"
-              :error="!!groupError"
-              :searchable="true"
-              :search-placeholder="t('keys.searchGroup')"
-              data-test="smart-route-add"
-              @update:model-value="addSmartRoute"
-            >
-              <!-- 候选分组与普通分组下拉共用同一套富样式行：平台图标 + 分组名 + 倍率徽标 + 描述。 -->
-              <template #option="{ option, selected }">
-                <GroupOptionItem v-bind="groupOptionRowProps(option as unknown as GroupOption, selected)" />
-              </template>
-            </Select>
-            <p v-if="formData.group_ids.length === 0" class="text-xs text-muted">{{ t('keys.smartRoutingEmpty') }}</p>
-          </div>
-          <Select
-            v-else
-            v-model="formData.group_id"
-            :options="providerGroupOptions"
-            :placeholder="t('keys.selectGroup')"
-            :error="!!groupError"
-            :searchable="true"
-            :search-placeholder="t('keys.searchGroup')"
-            data-tour="key-form-group"
-          >
-            <template #selected="{ option }">
-              <div v-if="option" class="flex min-w-0 flex-wrap items-center gap-1.5">
-                <GroupBadge
-                  :name="(option as unknown as GroupOption).label"
-                  :platform="(option as unknown as GroupOption).platform"
-                  :subscription-type="(option as unknown as GroupOption).subscriptionType"
-                  :rate-multiplier="(option as unknown as GroupOption).rate"
-                  :user-rate-multiplier="(option as unknown as GroupOption).userRate"
-                  :peak-rate-enabled="(option as unknown as GroupOption).peakRateEnabled"
-                  :peak-start="(option as unknown as GroupOption).peakStart"
-                  :peak-end="(option as unknown as GroupOption).peakEnd"
-                  :peak-rate-multiplier="(option as unknown as GroupOption).peakRateMultiplier"
-                />
-                <UBadge
-                  v-if="(option as unknown as GroupOption).selfOperatedFundingMode === 'bonus_only'"
-                  color="success"
-                  variant="subtle"
-                  size="xs"
-                >
-                  {{ t('keys.fundingModeBonusOnly') }}
-                </UBadge>
-              </div>
-              <span v-else class="text-dimmed">{{ t('keys.selectGroup') }}</span>
-            </template>
-            <template #option="{ option, selected }">
-              <GroupOptionItem v-bind="groupOptionRowProps(option as unknown as GroupOption, selected)" />
-            </template>
-          </Select>
-          <p
-            v-if="!showEditModal && groupsLoaded && !hasAvailableGroups"
-            class="mt-2 text-xs text-warning"
-            data-test="key-no-available-groups-hint"
-          >
-            {{ t('keys.createWithoutGroupHint') }}
-          </p>
-        </UFormField>
-
-        <!-- 创建时只露出名称 / 提供商 / 分组，其余设置收进「更多设置」；编辑保持原样全部展开。
-             内容用 v-show 保持挂载：字段状态、校验和现有选择器都不受折叠影响。 -->
-        <button
-          v-if="!showEditModal"
-          type="button"
-          class="key-more-toggle rounded-lg"
-          :aria-expanded="createAdvancedOpen"
-          aria-controls="key-advanced-settings"
-          data-test="key-advanced-toggle"
-          @click="createAdvancedOpen = !createAdvancedOpen"
-        >
-          <UIcon
-            name="i-lucide-chevron-down"
-            class="key-more-chevron size-4 shrink-0"
-            :class="createAdvancedOpen ? 'rotate-180' : ''"
-          />
-          <span class="shrink-0 whitespace-nowrap font-medium text-highlighted">{{ t('keys.createStep.moreSettings') }}</span>
-          <span class="min-w-0 truncate text-muted">{{ t('keys.createStep.moreSettingsHint') }}</span>
-        </button>
-        <Transition
-          :css="false"
-          @enter="onAdvancedEnter"
-          @leave="onAdvancedLeave"
-          @enter-cancelled="cancelCollapseMotion"
-          @leave-cancelled="cancelCollapseMotion"
-        >
-        <div
-          id="key-advanced-settings"
-          v-show="showEditModal || createAdvancedOpen"
-          class="space-y-5"
-          data-test="key-advanced-settings"
-        >
-        <!-- Custom Key Section (only for create) -->
-        <div v-if="!showEditModal" class="space-y-3">
-          <div class="flex items-center justify-between gap-4">
-            <span id="key-custom-key-label" class="text-sm font-medium text-default">{{ t('keys.customKeyLabel') }}</span>
-            <Toggle v-model="formData.use_custom_key" aria-labelledby="key-custom-key-label" />
-          </div>
-          <UFormField
-            v-if="formData.use_custom_key"
-            size="lg"
-            :error="customKeyError || undefined"
-            :help="customKeyError ? undefined : t('keys.customKeyHint')"
-          >
-            <UInput
-              v-model="formData.custom_key"
-              type="text"
-              size="lg"
-              class="w-full"
-              :ui="{ base: 'font-mono py-[11px]' }"
-              :placeholder="t('keys.customKeyPlaceholder')"
-            />
-          </UFormField>
-        </div>
-
-        <UFormField
-          v-if="showEditModal"
-          :label="t('keys.statusLabel')"
-          :help="selectedKey?.status === 'disabled' ? t('keys.disabledByAdminHint') : undefined"
-          size="lg"
-        >
-          <Select
-            v-model="formData.status"
-            :options="statusOptions"
-            :disabled="selectedKey?.status === 'disabled'"
-            :placeholder="t('keys.selectStatus')"
-          />
-        </UFormField>
-
-        <!-- IP Restriction Section -->
-        <div class="space-y-3">
-          <div class="flex items-center justify-between gap-4">
-            <span id="key-ip-restriction-label" class="text-sm font-medium text-default">{{ t('keys.ipRestriction') }}</span>
-            <Toggle v-model="formData.enable_ip_restriction" aria-labelledby="key-ip-restriction-label" />
-          </div>
-
-          <div v-if="formData.enable_ip_restriction" class="space-y-4 pt-1">
-            <UFormField :label="t('keys.ipWhitelist')" :help="t('keys.ipWhitelistHint')" size="lg">
-              <UTextarea
-                v-model="formData.ip_whitelist"
-                :rows="3"
-                size="lg"
-                class="w-full"
-                :ui="{ base: 'font-mono text-sm' }"
-                :placeholder="t('keys.ipWhitelistPlaceholder')"
-              />
-              <IpWhitelistAssist v-model="formData.ip_whitelist" class="mt-2" />
-            </UFormField>
-            <UFormField :label="t('keys.ipBlacklist')" :help="t('keys.ipBlacklistHint')" size="lg">
-              <UTextarea
-                v-model="formData.ip_blacklist"
-                :rows="3"
-                size="lg"
-                class="w-full"
-                :ui="{ base: 'font-mono text-sm' }"
-                :placeholder="t('keys.ipBlacklistPlaceholder')"
-              />
-              <div class="mt-3 space-y-2">
-                <div class="flex items-center justify-between gap-4">
-                  <span id="key-auto-block-datacenter-ips-label" class="text-sm font-medium text-default">
-                    {{ t('keys.autoBlockDatacenterIPs') }}
-                  </span>
-                  <USwitch
-                    v-model="formData.auto_block_datacenter_ips"
-                    aria-labelledby="key-auto-block-datacenter-ips-label"
-                    aria-describedby="key-auto-block-datacenter-ips-hint"
-                    data-test="key-auto-block-datacenter-ips"
-                  />
-                </div>
-                <p id="key-auto-block-datacenter-ips-hint" class="text-xs text-muted">
-                  {{ t('keys.autoBlockDatacenterIPsHint') }}
-                </p>
-              </div>
-            </UFormField>
-          </div>
-        </div>
-
-        <!-- Quota Limit Section -->
-        <div class="space-y-4">
-          <UFormField :label="t('keys.quotaLimit')" :help="t('keys.quotaAmountHint')" size="lg">
-            <UInput
-              v-model.number="formData.quota"
-              type="number"
-              step="0.01"
-              min="0"
-              size="lg" :ui="{ base: 'py-[11px]' }"
-              class="w-full"
-              :placeholder="t('keys.quotaAmountPlaceholder')"
-            >
-              <template #leading><span class="text-sm text-muted">$</span></template>
-            </UInput>
-          </UFormField>
-
-          <!-- Quota used display (only in edit mode) -->
-          <UFormField v-if="showEditModal && selectedKey && selectedKey.quota > 0" :label="t('keys.quotaUsed')" size="lg">
-            <div class="flex items-center gap-2">
-              <div class="flex-1 rounded-md bg-elevated px-3 py-2 text-sm tabular-nums">
-                <span class="font-medium text-highlighted">
-                  ${{ selectedKey.quota_used?.toFixed(4) || '0.0000' }}
-                </span>
-                <span class="mx-2 text-dimmed">/</span>
-                <span class="text-muted">
-                  ${{ selectedKey.quota?.toFixed(2) || '0.00' }}
-                </span>
-              </div>
-              <UButton
-                color="neutral"
-                variant="outline"
-                size="lg"
-                :title="t('keys.resetQuotaUsed')"
-                @click="confirmResetQuota"
-              >
-                {{ t('keys.reset') }}
-              </UButton>
-            </div>
-          </UFormField>
-        </div>
-
-        <!-- Rate Limit Section -->
-        <div class="space-y-3">
-          <div class="flex items-center justify-between gap-4">
-            <span id="key-rate-limit-label" class="text-sm font-medium text-default">{{ t('keys.rateLimitSection') }}</span>
-            <Toggle v-model="formData.enable_rate_limit" aria-labelledby="key-rate-limit-label" />
-          </div>
-
-          <div v-if="formData.enable_rate_limit" class="space-y-4">
-            <p class="text-xs text-muted">{{ t('keys.rateLimitHint') }}</p>
-            <!-- 5-Hour Limit -->
-            <UFormField :label="t('keys.rateLimit5h')" size="lg">
-              <UInput v-model.number="formData.rate_limit_5h" type="number" step="0.01" min="0" size="lg" :ui="{ base: 'py-[11px]' }" class="w-full" :placeholder="'0'">
-                <template #leading><span class="text-sm text-muted">$</span></template>
-              </UInput>
-              <!-- Usage info (edit mode only) -->
-              <div v-if="showEditModal && selectedKey && selectedKey.rate_limit_5h > 0" class="mt-2">
-                <div class="rounded-md bg-elevated px-3 py-2 text-sm tabular-nums">
-                  <span :class="[
-                    'font-medium',
-                    selectedKey.usage_5h >= selectedKey.rate_limit_5h ? 'text-error' :
-                    selectedKey.usage_5h >= selectedKey.rate_limit_5h * 0.8 ? 'text-warning' :
-                    'text-highlighted'
-                  ]">
-                    ${{ selectedKey.usage_5h?.toFixed(4) || '0.0000' }}
-                  </span>
-                  <span class="mx-2 text-dimmed">/</span>
-                  <span class="text-muted">
-                    ${{ selectedKey.rate_limit_5h?.toFixed(2) || '0.00' }}
-                  </span>
-                </div>
-                <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-accented">
-                  <div
-                    :class="[
-                      'h-full w-full origin-left rounded-full transition-[transform,background-color] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none',
-                      selectedKey.usage_5h >= selectedKey.rate_limit_5h ? 'bg-error' :
-                      selectedKey.usage_5h >= selectedKey.rate_limit_5h * 0.8 ? 'bg-warning' :
-                      'bg-success'
-                    ]"
-                    :style="{ transform: `scaleX(${Math.min(Math.max(selectedKey.usage_5h / selectedKey.rate_limit_5h, 0), 1)})` }"
-                  />
-                </div>
-              </div>
-            </UFormField>
-
-            <!-- Daily Limit -->
-            <UFormField :label="t('keys.rateLimit1d')" size="lg">
-              <UInput v-model.number="formData.rate_limit_1d" type="number" step="0.01" min="0" size="lg" :ui="{ base: 'py-[11px]' }" class="w-full" :placeholder="'0'">
-                <template #leading><span class="text-sm text-muted">$</span></template>
-              </UInput>
-              <!-- Usage info (edit mode only) -->
-              <div v-if="showEditModal && selectedKey && selectedKey.rate_limit_1d > 0" class="mt-2">
-                <div class="rounded-md bg-elevated px-3 py-2 text-sm tabular-nums">
-                  <span :class="[
-                    'font-medium',
-                    selectedKey.usage_1d >= selectedKey.rate_limit_1d ? 'text-error' :
-                    selectedKey.usage_1d >= selectedKey.rate_limit_1d * 0.8 ? 'text-warning' :
-                    'text-highlighted'
-                  ]">
-                    ${{ selectedKey.usage_1d?.toFixed(4) || '0.0000' }}
-                  </span>
-                  <span class="mx-2 text-dimmed">/</span>
-                  <span class="text-muted">
-                    ${{ selectedKey.rate_limit_1d?.toFixed(2) || '0.00' }}
-                  </span>
-                </div>
-                <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-accented">
-                  <div
-                    :class="[
-                      'h-full w-full origin-left rounded-full transition-[transform,background-color] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none',
-                      selectedKey.usage_1d >= selectedKey.rate_limit_1d ? 'bg-error' :
-                      selectedKey.usage_1d >= selectedKey.rate_limit_1d * 0.8 ? 'bg-warning' :
-                      'bg-success'
-                    ]"
-                    :style="{ transform: `scaleX(${Math.min(Math.max(selectedKey.usage_1d / selectedKey.rate_limit_1d, 0), 1)})` }"
-                  />
-                </div>
-              </div>
-            </UFormField>
-
-            <!-- 7-Day Limit -->
-            <UFormField :label="t('keys.rateLimit7d')" size="lg">
-              <UInput v-model.number="formData.rate_limit_7d" type="number" step="0.01" min="0" size="lg" :ui="{ base: 'py-[11px]' }" class="w-full" :placeholder="'0'">
-                <template #leading><span class="text-sm text-muted">$</span></template>
-              </UInput>
-              <!-- Usage info (edit mode only) -->
-              <div v-if="showEditModal && selectedKey && selectedKey.rate_limit_7d > 0" class="mt-2">
-                <div class="rounded-md bg-elevated px-3 py-2 text-sm tabular-nums">
-                  <span :class="[
-                    'font-medium',
-                    selectedKey.usage_7d >= selectedKey.rate_limit_7d ? 'text-error' :
-                    selectedKey.usage_7d >= selectedKey.rate_limit_7d * 0.8 ? 'text-warning' :
-                    'text-highlighted'
-                  ]">
-                    ${{ selectedKey.usage_7d?.toFixed(4) || '0.0000' }}
-                  </span>
-                  <span class="mx-2 text-dimmed">/</span>
-                  <span class="text-muted">
-                    ${{ selectedKey.rate_limit_7d?.toFixed(2) || '0.00' }}
-                  </span>
-                </div>
-                <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-accented">
-                  <div
-                    :class="[
-                      'h-full w-full origin-left rounded-full transition-[transform,background-color] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none',
-                      selectedKey.usage_7d >= selectedKey.rate_limit_7d ? 'bg-error' :
-                      selectedKey.usage_7d >= selectedKey.rate_limit_7d * 0.8 ? 'bg-warning' :
-                      'bg-success'
-                    ]"
-                    :style="{ transform: `scaleX(${Math.min(Math.max(selectedKey.usage_7d / selectedKey.rate_limit_7d, 0), 1)})` }"
-                  />
-                </div>
-              </div>
-            </UFormField>
-
-            <!-- Reset Rate Limit button (edit mode only) -->
-            <div v-if="showEditModal && selectedKey && (selectedKey.rate_limit_5h > 0 || selectedKey.rate_limit_1d > 0 || selectedKey.rate_limit_7d > 0)">
-              <UButton color="neutral" variant="outline" icon="i-lucide-rotate-ccw" @click="confirmResetRateLimit">
-                {{ t('keys.resetRateLimitUsage') }}
-              </UButton>
-            </div>
-          </div>
-        </div>
-
-        <UFormField :label="t('keys.concurrencyLimit')" :help="t('keys.concurrencyLimitHint')" size="lg">
-          <UInput v-model.number="formData.concurrency_limit" type="number" min="0" max="100000" step="1" size="lg" :ui="{ base: 'py-[11px]' }" class="w-full" />
-        </UFormField>
-
-        <!-- DeepSeek automatic tools -->
-        <div v-if="showDeepSeekToolInjection" class="space-y-2">
-          <div class="flex items-center justify-between gap-4">
-            <span id="key-deepseek-tool-injection-label" class="text-sm font-medium text-default">
-              {{ t('keys.deepseekToolInjection') }}
-            </span>
-            <Toggle
-              v-model="formData.deepseek_tool_injection_enabled"
-              aria-labelledby="key-deepseek-tool-injection-label"
-              aria-describedby="key-deepseek-tool-injection-hint"
-            />
-          </div>
-          <p id="key-deepseek-tool-injection-hint" class="text-xs text-muted">
-            {{ t('keys.deepseekToolInjectionHint') }}
-          </p>
-        </div>
-
-        <!-- Anthropic Cache TTL Override -->
-        <UFormField :label="t('keys.anthropicCacheTtlMode')" :help="t('keys.anthropicCacheTtlModeHint')" size="lg">
-          <Select
-            v-model="formData.anthropic_cache_ttl_mode"
-            :options="[
-              { value: 'inherit', label: t('keys.anthropicCacheTtlInherit'), icon: 'i-lucide-sparkles' },
-              { value: 'off', label: t('keys.anthropicCacheTtlOff'), icon: 'i-lucide-circle-slash' },
-              { value: '1h', label: t('keys.anthropicCacheTtl1h'), icon: 'i-lucide-clock', iconClass: 'text-primary' },
-              { value: '5m', label: t('keys.anthropicCacheTtl5m'), icon: 'i-lucide-timer' },
-            ]"
-          />
-        </UFormField>
-
-        <!-- Expiration Section -->
-        <div class="space-y-3">
-          <div class="flex items-center justify-between gap-4">
-            <span id="key-expiration-label" class="text-sm font-medium text-default">{{ t('keys.expiration') }}</span>
-            <Toggle v-model="formData.enable_expiration" aria-labelledby="key-expiration-label" />
-          </div>
-
-          <div v-if="formData.enable_expiration" class="space-y-4 pt-1">
-            <!-- Quick select buttons (for both create and edit mode) -->
-            <div class="flex flex-wrap gap-2">
-              <UButton
-                v-for="days in ['7', '30', '90']"
-                :key="days"
-                :color="formData.expiration_preset === days ? 'primary' : 'neutral'"
-                :variant="formData.expiration_preset === days ? 'soft' : 'outline'"
-                @click="setExpirationDays(parseInt(days))"
-              >
-                {{ showEditModal ? t('keys.extendDays', { days }) : t('keys.expiresInDays', { days }) }}
-              </UButton>
-              <UButton
-                :color="formData.expiration_preset === 'custom' ? 'primary' : 'neutral'"
-                :variant="formData.expiration_preset === 'custom' ? 'soft' : 'outline'"
-                @click="formData.expiration_preset = 'custom'"
-              >
-                {{ t('keys.customDate') }}
-              </UButton>
-            </div>
-
-            <!-- Date picker (always show for precise adjustment) -->
-            <UFormField :label="t('keys.expirationDate')" :help="t('keys.expirationDateHint')" size="lg">
-              <UInput v-model="formData.expiration_date" type="datetime-local" size="lg" class="w-full" :ui="{ base: 'dark:[color-scheme:dark] py-[11px]' }" />
-            </UFormField>
-
-            <!-- Current expiration display (only in edit mode) -->
-            <div v-if="showEditModal && selectedKey?.expires_at" class="text-sm">
-              <span class="text-muted">{{ t('keys.currentExpiration') }}: </span>
-              <span class="font-medium text-highlighted">
-                {{ formatDateTime(selectedKey.expires_at) }}
-              </span>
-            </div>
-          </div>
-        </div>
-        </div>
-        </Transition>
-        </div>
-
-        <!-- 第二步：按服务端返回的可用因子渲染密码 / TOTP / Passkey，
-             只显示该账号真实可用的选项；一个都没有时直接跳过本步。
-             说明文字在对话框标题栏（createDialogDescription），这里不再重复一遍。 -->
-        <div v-if="isCreateVerificationStep" class="key-step-pane space-y-3" data-test="key-create-verification">
-          <div
-            v-if="verificationFactorsLoading"
-            class="rounded-lg bg-muted p-3 text-xs text-muted ring ring-inset ring-default"
-            data-test="key-create-factors-loading"
-          >
-            {{ t('keys.reveal.factorsLoading') }}
-          </div>
-          <KeyFactorVerification
-            v-else
-            ref="createVerificationRef"
-            :factors="verificationFactors"
-            mode="create"
-            hide-description
-            :loading="submitting"
-          />
-        </div>
-      </form>
-      <template #footer>
-        <!-- 创建：Quiet 页脚——左边是安静的文字按钮（第一步取消 / 第二步返回），右边是主按钮。 -->
-        <div v-if="showCreateFlow" class="flex items-center justify-between gap-3" data-test="key-create-footer">
-          <button
-            v-if="isCreateVerificationStep"
-            type="button"
-            class="auth-step-back"
-            :disabled="submitting"
-            data-test="key-create-back"
-            @click="backToCreateDetails"
-          >
-            {{ t('keys.createStep.back') }}
-          </button>
-          <button
-            v-else
-            type="button"
-            class="auth-step-back"
-            data-test="key-create-cancel"
-            @click="closeModals"
-          >
-            {{ t('common.cancel') }}
-          </button>
-
-          <UButton
-            v-if="createStep === 1 && requiresCreateVerification"
-            type="button"
-            size="lg"
-            :ui="quietPrimaryUi"
-            :disabled="submitting || verificationFactorsLoading"
-            data-test="key-create-next"
-            @click="goToCreateVerification"
-          >
-            {{ t('keys.createStep.next') }}
-          </UButton>
-          <UButton
-            v-else
-            form="key-form"
-            type="submit"
-            size="lg"
-            :ui="quietPrimaryUi"
-            :loading="submitting"
-            :disabled="submitting || verificationFactorsLoading || (isCreateVerificationStep && !requiresCreateVerification)"
-            data-tour="key-form-submit"
-          >
-            {{ submitting ? t('keys.saving') : t('common.create') }}
-          </UButton>
-        </div>
-        <!-- 编辑：保持原有页脚 -->
-        <div v-else class="flex justify-end gap-2">
-          <UButton color="neutral" variant="outline" size="lg" @click="closeModals">
-            {{ t('common.cancel') }}
-          </UButton>
-          <UButton
-            form="key-form"
-            type="submit"
-            size="lg"
-            :loading="submitting"
-            :disabled="submitting || verificationFactorsLoading"
-            data-tour="key-form-submit"
-          >
-            {{ submitting ? t('keys.saving') : t('common.update') }}
-          </UButton>
-        </div>
-      </template>
-    </BaseDialog>
+      @submit="handleSubmit"
+      @select-provider="selectKeyProvider"
+      @move-smart-route="moveSmartRoute"
+      @remove-smart-route="removeSmartRoute"
+      @add-smart-route="addSmartRoute"
+      @update:smart-routes-open="smartRoutesOpen = $event"
+      @update:create-advanced-open="createAdvancedOpen = $event"
+      @confirm-reset-quota="confirmResetQuota"
+      @confirm-reset-rate-limit="confirmResetRateLimit"
+      @set-expiration-days="setExpirationDays"
+      @go-to-verification="goToCreateVerification"
+      @back-to-details="backToCreateDetails"
+    />
 
     <!-- Delete Confirmation Dialog -->
     <ConfirmDialog
@@ -1460,235 +1202,43 @@
       @cancel="showBatchRotateDialog = false"
     />
 
-    <!-- Bulk Rotate 身份校验：批量轮换会下发每把 Key 的新明文，与创建同级，
-         必须先完成三选一校验；一个可用因子都没有时直接跳过本步。 -->
-    <BaseDialog
-      :show="showBatchRotateVerifyDialog"
-      :title="t('keys.batchRotate.verifyTitle')"
-      @close="cancelBatchRotateVerification"
-    >
-      <div class="space-y-3" data-test="batch-rotate-verification">
-        <p class="text-sm text-muted">{{ t('keys.batchRotate.verifyHint', { count: selectedKeyCount }) }}</p>
-        <div
-          v-if="batchRotateFactorsLoading"
-          class="rounded-lg bg-muted p-3 text-xs text-muted ring ring-inset ring-default"
-          data-test="batch-rotate-factors-loading"
-        >
-          {{ t('keys.reveal.factorsLoading') }}
-        </div>
-        <KeyFactorVerification
-          v-else
-          ref="batchRotateVerificationRef"
-          :factors="batchRotateFactors"
-          mode="create"
-          :loading="batchRotateRunning"
-        />
-      </div>
-      <template #footer>
-        <div class="flex justify-end gap-2">
-          <UButton
-            color="neutral"
-            variant="outline"
-            size="lg"
-            :disabled="batchRotateRunning"
-            data-test="batch-rotate-verify-cancel"
-            @click="cancelBatchRotateVerification"
-          >
-            {{ t('common.cancel') }}
-          </UButton>
-          <UButton
-            color="primary"
-            size="lg"
-            :loading="batchRotateRunning"
-            :disabled="batchRotateRunning || batchRotateFactorsLoading"
-            data-test="batch-rotate-verify-submit"
-            @click="confirmBatchRotateWithVerification"
-          >
-            {{ t('keys.batchRotate.confirmAction') }}
-          </UButton>
-        </div>
-      </template>
-    </BaseDialog>
-
-    <!-- 单条轮换身份校验：轮换会下发新明文，与创建同级必须先完成三选一校验。 -->
-    <BaseDialog
-      :show="showRotateVerifyDialog"
-      :title="t('keys.rotateVerify.title')"
-      @close="cancelRotateVerification"
-    >
-      <div class="space-y-3" data-test="rotate-verification">
-        <p class="text-sm text-muted">
-          {{ t('keys.rotateVerify.hint', { name: rotateVerifyTarget?.name ?? '' }) }}
-        </p>
-        <div
-          v-if="rotateVerifyLoading"
-          class="rounded-lg bg-muted p-3 text-xs text-muted ring ring-inset ring-default"
-          data-test="rotate-factors-loading"
-        >
-          {{ t('keys.reveal.factorsLoading') }}
-        </div>
-        <KeyFactorVerification
-          v-else
-          ref="rotateVerificationRef"
-          :factors="verificationFactors"
-          mode="create"
-        />
-      </div>
-      <template #footer>
-        <div class="flex justify-end gap-2">
-          <UButton color="neutral" variant="outline" size="lg" @click="cancelRotateVerification">
-            {{ t('common.cancel') }}
-          </UButton>
-          <UButton
-            color="primary"
-            size="lg"
-            :disabled="rotateVerifyLoading"
-            data-test="rotate-verify-submit"
-            @click="confirmRotateVerification"
-          >
-            {{ t('keys.rotateVerify.confirm') }}
-          </UButton>
-        </div>
-      </template>
-    </BaseDialog>
-
-    <!-- Bulk Rotate result: 逐条状态 + 一键全部复制 + 逐条重新封存。 -->
-    <BaseDialog
-      :show="showBatchRotateResult"
-      :title="t('keys.batchRotate.resultTitle')"
-      width="wide"
-      @close="closeBatchRotateResult"
-    >
-      <div v-if="batchRotateResult" class="space-y-4" data-test="batch-rotate-result">
-        <div class="flex flex-wrap items-center gap-2 text-sm">
-          <span class="font-medium">{{ t('keys.batchRotate.summary', {
-            succeeded: batchRotateResult.succeeded_count,
-            failed: batchRotateResult.failed_count
-          }) }}</span>
-          <UButton
-            v-if="batchRotateOkItems.length > 0"
-            color="primary"
-            size="xs"
-            :icon="batchRotateCopiedAll ? 'i-lucide-check' : 'i-lucide-copy'"
-            :label="batchRotateCopiedAll ? t('common.copied') : t('keys.batchRotate.copyAll')"
-            data-test="batch-rotate-copy-all"
-            @click="copyAllRotatedKeys"
-          />
-        </div>
-
-        <div class="max-h-72 space-y-2 overflow-y-auto">
-          <div
-            v-for="item in batchRotateResult.results"
-            :key="item.id"
-            class="rounded-lg border border-default p-2.5 text-sm"
-            :data-test="`batch-rotate-result-${item.id}`"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <span class="font-medium">{{ batchRotateNames[item.id] ?? `#${item.id}` }}</span>
-              <span
-                :class="['text-xs font-semibold', item.status === 'ok' ? 'text-success' : 'text-error']"
-              >
-                {{ item.status === 'ok' ? t('keys.batchRotate.itemOk') : t('keys.batchRotate.itemFailed') }}
-              </span>
-            </div>
-            <code
-              v-if="item.status === 'ok' && item.key"
-              class="mt-1 block wrap-anywhere rounded bg-elevated px-1.5 py-0.5 font-mono text-xs"
-              data-test="batch-rotate-plaintext"
-            >{{ item.key }}</code>
-            <p v-else class="mt-1 text-xs text-muted">{{ item.error_code || t('keys.batchRotate.failed') }}</p>
-            <p
-              v-if="batchRotateSealStatus[item.id]"
-              class="mt-1 text-xs"
-              :class="batchRotateSealStatus[item.id] === 'sealed' ? 'text-success' : 'text-error'"
-              data-test="batch-rotate-seal-status"
-            >
-              {{ batchRotateSealStatus[item.id] === 'sealed' ? t('keys.batchRotate.itemSealed') : t('keys.batchRotate.itemSealFailed') }}
-            </p>
-          </div>
-        </div>
-
-        <!-- 轮换删除了旧密文：原本用登录密码封存过的 Key 可以在这里逐条重新封存。 -->
-        <div
-          v-if="canSealKeys && batchRotateSealTargets.length > 0 && batchRotateOkItems.length > 0"
-          class="space-y-2 rounded-lg border border-default p-3"
-          data-test="batch-rotate-seal"
-        >
-          <UCheckbox
-            v-model="batchRotateSealEnabled"
-            :disabled="batchRotateSealing"
-            :label="t('keys.batchRotate.sealOptIn')"
-            :description="t('keys.batchRotate.sealHint')"
-            data-test="batch-rotate-seal-checkbox"
-          />
-          <form
-            v-if="batchRotateSealEnabled"
-            autocomplete="off"
-            class="space-y-1.5 pl-6"
-            data-test="batch-rotate-seal-form"
-            @submit.prevent="resealRotatedKeys"
-          >
-            <input
-              type="text"
-              name="username"
-              autocomplete="username"
-              :value="authStore.user?.email || ''"
-              readonly
-              tabindex="-1"
-              aria-hidden="true"
-              class="sr-only"
-              data-test="batch-rotate-seal-username"
-            />
-            <label for="batch-rotate-seal-password" class="block text-xs font-medium text-default">
-              {{ t('keys.seal.passwordLabel') }}
-            </label>
-            <UInput
-              id="batch-rotate-seal-password"
-              v-model="batchRotateSealPassword"
-              type="password"
-              name="batch-rotate-seal-passphrase"
-              autocomplete="current-password"
-              data-lpignore="true"
-              data-1p-ignore="true"
-              data-bwignore="true"
-              :disabled="batchRotateSealing"
-              class="w-full"
-              data-test="batch-rotate-seal-password"
-            />
-            <div class="flex flex-wrap items-center gap-2">
-              <UButton
-                type="button"
-                color="neutral"
-                variant="soft"
-                size="xs"
-                :loading="batchRotateSealing"
-                :disabled="batchRotateSealing"
-                :label="t('keys.batchRotate.sealAction', { count: batchRotateSealableIds.length })"
-                data-test="batch-rotate-seal-submit"
-                @click="resealRotatedKeys"
-              />
-              <span
-                v-if="batchRotateSealStatus && Object.keys(batchRotateSealStatus).length > 0"
-                class="text-xs text-muted"
-                data-test="batch-rotate-seal-summary"
-              >
-                {{ t('keys.batchRotate.sealSummary', {
-                  sealed: batchRotateSealSummary.sealed,
-                  failed: batchRotateSealSummary.failed
-                }) }}
-              </span>
-            </div>
-          </form>
-          <p v-if="batchRotateSealError" class="text-xs text-error" role="alert" data-test="batch-rotate-seal-error">
-            {{ batchRotateSealError }}
-          </p>
-        </div>
-
-        <div class="flex justify-end">
-          <UButton color="primary" :label="t('keys.secretDialog.done')" data-test="batch-rotate-done" @click="closeBatchRotateResult" />
-        </div>
-      </div>
-    </BaseDialog>
+    <!-- Bulk & Single Rotate Verification + Result Dialogs -->
+    <KeyBatchRotateDialogs
+      ref="rotateDialogsRef"
+      :selected-key-count="selectedKeyCount"
+      :show-batch-rotate-verify-dialog="showBatchRotateVerifyDialog"
+      :batch-rotate-factors-loading="batchRotateFactorsLoading"
+      :batch-rotate-factors="batchRotateFactors"
+      :batch-rotate-running="batchRotateRunning"
+      :show-rotate-verify-dialog="showRotateVerifyDialog"
+      :rotate-verify-target="rotateVerifyTarget"
+      :rotate-verify-loading="rotateVerifyLoading"
+      :verification-factors="verificationFactors"
+      :show-batch-rotate-result="showBatchRotateResult"
+      :batch-rotate-result="batchRotateResult"
+      :batch-rotate-ok-items="batchRotateOkItems"
+      :batch-rotate-copied-all="batchRotateCopiedAll"
+      :batch-rotate-names="batchRotateNames"
+      :batch-rotate-seal-status="batchRotateSealStatus"
+      :can-seal-keys="canSealKeys"
+      :batch-rotate-seal-targets="batchRotateSealTargets"
+      :batch-rotate-seal-enabled="batchRotateSealEnabled"
+      :batch-rotate-sealing="batchRotateSealing"
+      :batch-rotate-seal-password="batchRotateSealPassword"
+      :batch-rotate-sealable-ids="batchRotateSealableIds"
+      :batch-rotate-seal-summary="batchRotateSealSummary"
+      :batch-rotate-seal-error="batchRotateSealError"
+      :user-email="authStore.user?.email || ''"
+      @cancel-batch-verify="cancelBatchRotateVerification"
+      @confirm-batch-verify="confirmBatchRotateWithVerification"
+      @cancel-rotate-verify="cancelRotateVerification"
+      @confirm-rotate-verify="confirmRotateVerification"
+      @close-batch-result="closeBatchRotateResult"
+      @copy-all-rotated="copyAllRotatedKeys"
+      @update:batch-rotate-seal-enabled="batchRotateSealEnabled = $event"
+      @update:batch-rotate-seal-password="batchRotateSealPassword = $event"
+      @reseal-rotated="resealRotatedKeys"
+    />
 
     <!-- Reset Quota Confirmation Dialog -->
     <ConfirmDialog
@@ -1728,7 +1278,8 @@
       :api-key="useKeyPlaintext"
       :base-url="effectiveApiBaseUrl"
       :site-name="effectiveSiteName"
-      :is-subsite="isSubsiteContext"
+      :is-subsite="isHostSubsite"
+      :is-subsite-user="authStore.isSubsiteUser"
       :platform="selectedKey?.group?.platform || null"
       :allow-messages-dispatch="selectedKey?.group?.allow_messages_dispatch || false"
       show-guide-link
@@ -1789,80 +1340,17 @@
     />
 
     <!-- Group Selector Dropdown (Teleported to body to avoid overflow clipping) -->
-    <Teleport to="body">
-      <div
-        v-if="groupSelectorKeyId !== null && dropdownPosition"
-        ref="dropdownRef"
-        data-test="group-selector-dropdown"
-        :class="[
-          'fixed z-50 flex w-max max-w-[calc(100vw-16px)] max-h-[calc(100dvh-16px)] flex-col overflow-hidden rounded-lg bg-default shadow-(--app-shadow-popover) ring ring-default transition-[opacity,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none sm:min-w-[380px]',
-          dropdownPosition.bottom !== undefined ? 'origin-bottom' : 'origin-top'
-        ]"
-        style="pointer-events: auto !important;"
-        :style="{
-          top: dropdownPosition.top !== undefined ? dropdownPosition.top + 'px' : undefined,
-          bottom: dropdownPosition.bottom !== undefined ? dropdownPosition.bottom + 'px' : undefined,
-          left: dropdownPosition.left + 'px',
-          maxHeight: dropdownPosition.maxHeight + 'px'
-        }"
-      >
-        <!-- Search box -->
-        <div class="shrink-0 border-b border-default p-2">
-          <UInput
-            v-model="groupSearchQuery"
-            type="text"
-            icon="i-lucide-search"
-            variant="soft"
-            class="w-full"
-            :placeholder="t('keys.searchGroup')"
-            @click.stop
-          />
-        </div>
-        <!-- Group list -->
-        <div class="min-h-0 flex-1 max-h-80 overflow-y-auto p-1.5">
-          <button
-            v-for="option in filteredGroupOptions"
-            :key="option.value ?? 'null'"
-            data-test="group-selector-option"
-            :data-group-id="option.value ?? undefined"
-            @click="changeGroup(selectedKeyForGroup!, option.value)"
-            :class="[
-              'flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-sm transition-colors',
-              'border-b border-muted last:border-0',
-              selectedKeyForGroup?.group_id === option.value ||
-              (!selectedKeyForGroup?.group_id && option.value === null)
-                ? 'bg-primary/10'
-                : '[@media(hover:hover)_and_(pointer:fine)]:hover:bg-elevated'
-            ]"
-            :title="option.description || undefined"
-          >
-            <GroupOptionItem
-              :name="option.label"
-              :platform="option.platform"
-              :subscription-type="option.subscriptionType"
-              :rate-multiplier="option.rate"
-              :user-rate-multiplier="option.userRate"
-              :peak-rate-enabled="option.peakRateEnabled"
-              :peak-start="option.peakStart"
-              :peak-end="option.peakEnd"
-              :peak-rate-multiplier="option.peakRateMultiplier"
-              :description="option.description"
-              :signals="option.signals"
-              :show-rate-change="option.showRateChange"
-              :status-class="groupStatusClasses[option.value] ?? null"
-              :selected="
-                selectedKeyForGroup?.group_id === option.value ||
-                (!selectedKeyForGroup?.group_id && option.value === null)
-              "
-            />
-          </button>
-          <!-- Empty state when search has no results -->
-          <div v-if="filteredGroupOptions.length === 0" class="py-4 text-center text-sm text-dimmed">
-            {{ t('keys.noGroupFound') }}
-          </div>
-        </div>
-      </div>
-    </Teleport>
+    <KeyGroupSelectorDropdown
+      ref="groupSelectorDropdownRef"
+      :visible="groupSelectorKeyId !== null"
+      :position="dropdownPosition"
+      :search-query="groupSearchQuery"
+      :options="filteredGroupOptions"
+      :selected-key="selectedKeyForGroup"
+      :group-status-classes="groupStatusClasses"
+      @update:search-query="groupSearchQuery = $event"
+      @select-group="changeGroup"
+    />
     <!-- 创建/轮换后 5 分钟内的「再复制一次」浮条（不是 modal）；明文只从内存 store 取。 -->
     <EphemeralKeyBanner
       v-if="ephemeralBarKeyId !== null"
@@ -1885,8 +1373,6 @@ import { useAuthStore } from '@/stores/auth'
 import { useEphemeralKeyStore } from '@/stores/ephemeralKeys'
 import { useTeamsStore } from '@/stores/teams'
 import { teamsAPI } from '@/api/teams'
-import { cancelCollapseMotion, collapseHeight, expandHeight } from '@/utils/collapseMotion'
-import IpWhitelistAssist from '@/components/keys/IpWhitelistAssist.vue'
 import { defineAsyncModal, useIdleModalPrewarm } from '@/composables/useAsyncModal'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { useClipboard } from '@/composables/useClipboard'
@@ -1915,19 +1401,30 @@ import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 	import DataTable from '@/components/common/DataTable.vue'
 	import Pagination from '@/components/common/Pagination.vue'
-	import BaseDialog from '@/components/common/BaseDialog.vue'
-	import QuietStepHead from '@/components/common/QuietStepHead.vue'
-	import ApiKeySecretDialog from '@/components/keys/ApiKeySecretDialog.vue'
 	import EphemeralKeyBanner from '@/components/keys/EphemeralKeyBanner.vue'
+	import KeyCreateEditModal from '@/components/keys/KeyCreateEditModal.vue'
+	import KeyBatchRotateDialogs from '@/components/keys/KeyBatchRotateDialogs.vue'
+	import KeyGroupSelectorDropdown from '@/components/keys/KeyGroupSelectorDropdown.vue'
+	import type { GroupOption, KeyFormData, KeyProvider } from '@/components/keys/types'
 	import TwoFactorSuggestionBanner from '@/components/user/TwoFactorSuggestionBanner.vue'
 	import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 	import EmptyState from '@/components/common/EmptyState.vue'
 	import Select from '@/components/common/Select.vue'
 	import SearchInput from '@/components/common/SearchInput.vue'
-	import Toggle from '@/components/common/Toggle.vue'
 	import Icon from '@/components/icons/Icon.vue'
-	import CcsImportModal from '@/components/keys/CcsImportModal.vue'
 	import EndpointPopover from '@/components/keys/EndpointPopover.vue'
+	import AgentSetupPillButton from '@/components/common/AgentSetupPillButton.vue'
+
+const apiKeySecretDialog = defineAsyncModal(
+  () => import('@/components/keys/ApiKeySecretDialog.vue'),
+  { name: 'ApiKeySecretDialog', width: 'normal' },
+)
+const ApiKeySecretDialog = apiKeySecretDialog.component
+const ccsImportModal = defineAsyncModal(
+  () => import('@/components/keys/CcsImportModal.vue'),
+  { name: 'CcsImportModal', width: 'normal' },
+)
+const CcsImportModal = ccsImportModal.component
 
 const bulkEditKeysModal = defineAsyncModal(
   () => import('@/components/keys/BulkEditKeysModal.vue'),
@@ -1952,27 +1449,24 @@ const UseKeyModal = useKeyModal.component
 const idleKeysModalsPrewarm = useIdleModalPrewarm([
   useKeyModal,
   revealApiKeyDialog,
+  apiKeySecretDialog,
+  ccsImportModal,
 ])
 	import GroupBadge from '@/components/common/GroupBadge.vue'
-	import GroupOptionItem from '@/components/common/GroupOptionItem.vue'
 	import { loadGroupStatusClasses } from '@/features/channel-monitor-v2/groupStatusDot'
 	import GroupRateSignals from '@/components/common/GroupRateSignals.vue'
-	import PlatformIcon from '@/components/common/PlatformIcon.vue'
-	import KeyFactorVerification from '@/components/keys/KeyFactorVerification.vue'
-	import { quietPrimaryUi } from '@/components/keys/quietUi'
 	import { needsKeyVerification } from '@/utils/apiKeyVerification'
 	import UserPageHeader from '@/components/user/UserPageHeader.vue'
-	import type { ApiKey, ApiKeyVerificationFactors, ApiKeyVerificationPayload, CustomEndpoint, Group, PublicSettings, SubscriptionType, GroupPlatform, UpdateApiKeyRequest } from '@/types'
+	import type { ApiKey, ApiKeyVerificationFactors, ApiKeyVerificationPayload, CustomEndpoint, Group, PublicSettings, GroupPlatform, UpdateApiKeyRequest } from '@/types'
 import type { BatchRotateKeyItem, BatchRotateKeysResult, ApiKeyOverview24h } from '@/api/keys'
 import { sealApiKey } from '@/utils/apikeySeal'
 import type { Column } from '@/components/common/types'
-import type { GroupSignalSource } from '@/utils/groupRateSignals'
 import type { BatchApiKeyUsageStats } from '@/api/usage'
 import { formatDateTime } from '@/utils/format'
 import { accountLacksLoginPassword } from '@/utils/accountPassword'
 import { rateLimitWindows, RATE_LIMIT_BAR_CLASS, RATE_LIMIT_TEXT_CLASS } from '@/utils/keyRateLimits'
-import { platformBadgeLightClass } from '@/utils/platformColors'
 import { extractApiErrorCode } from '@/utils/apiError'
+import { apiSiteRoot } from '@/utils/apiBaseUrl'
 import { resolveEffectiveApiBaseUrl, resolveSiteDisplayName } from '@/utils/siteBrand'
 
 // Helper to format date for datetime-local input
@@ -1980,24 +1474,6 @@ const formatDateTimeLocal = (isoDate: string): string => {
   const date = new Date(isoDate)
   const pad = (n: number) => n.toString().padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
-}
-
-interface GroupOption {
-  value: number
-  label: string
-  description: string | null
-  rate: number
-  userRate: number | null
-  peakRateEnabled: boolean
-  peakStart: string
-  peakEnd: string
-  peakRateMultiplier: number
-  subscriptionType: SubscriptionType
-  platform: GroupPlatform
-  signals: GroupSignalSource
-  showRateChange: boolean
-  isSelfOperated?: boolean
-  selfOperatedFundingMode?: 'bonus_only' | 'balance_only' | null
 }
 
 const appStore = useAppStore()
@@ -2169,13 +1645,12 @@ const showBatchRotateVerifyDialog = ref(false)
 const batchRotateFactors = ref<ApiKeyVerificationFactors | null>(null)
 const batchRotateFactorsLoading = ref(false)
 const batchRotateVerificationPayload = ref<ApiKeyVerificationPayload | null>(null)
-const batchRotateVerificationRef = ref<InstanceType<typeof KeyFactorVerification> | null>(null)
+const rotateDialogsRef = ref<InstanceType<typeof KeyBatchRotateDialogs> | null>(null)
 // 单条轮换的身份校验步（轮换即下发明文，与创建同级）。
 const showRotateVerifyDialog = ref(false)
 const rotateVerifyTarget = ref<ApiKey | null>(null)
 const rotateVerifyLoading = ref(false)
 const rotateVerifyPayload = ref<ApiKeyVerificationPayload | null>(null)
-const rotateVerificationRef = ref<InstanceType<typeof KeyFactorVerification> | null>(null)
 let rotateVerifyResolve: ((payload: ApiKeyVerificationPayload | null) => void) | null = null
 const batchRotateResult = ref<BatchRotateKeysResult | null>(null)
 const showBatchRotateResult = ref(false)
@@ -2390,13 +1865,10 @@ const createAuthFactor = ref('')
 const receiptVerifiedPassword = ref('')
 const verifiedPasswordOf = (verification: ApiKeyVerificationPayload | string | null | undefined): string =>
   typeof verification === 'object' && verification?.method === 'password' ? (verification.password ?? '') : ''
-const createVerificationRef = ref<InstanceType<typeof KeyFactorVerification> | null>(null)
+const createEditModalRef = ref<InstanceType<typeof KeyCreateEditModal> | null>(null)
 const showCreateFlow = computed(() => showCreateModal.value && !showEditModal.value)
 // 创建时「更多设置」默认收起；编辑不折叠（见模板里的 key-advanced-settings）。
 const createAdvancedOpen = ref(false)
-// 「更多设置」展开 / 收起的高度动画。编辑弹窗里它始终展开、弹窗关闭时的复位也不该再播一遍，所以这两种情况直接完成。
-const onAdvancedEnter = (el: Element, done: () => void) => (showEditModal.value || !showCreateModal.value ? done() : expandHeight(el, done))
-const onAdvancedLeave = (el: Element, done: () => void) => (showEditModal.value || !showCreateModal.value ? done() : collapseHeight(el, done))
 // 标题栏下的一句话跟着步骤走；编辑弹窗没有。
 const createDialogDescription = computed(() => {
   if (!showCreateFlow.value) return undefined
@@ -2426,8 +1898,9 @@ const openCreateModal = () => {
   createAdvancedOpen.value = false
   verificationPayload.value = null
   createAuthFactor.value = ''
-  createVerificationRef.value?.reset()
+  createEditModalRef.value?.resetVerification()
   showCreateModal.value = true
+  void apiKeySecretDialog.preload()
   void loadVerificationFactors()
   // 同时在后台做一次实时检查（不挡着弹窗弹出）：发现过期就收起这个弹窗，换成必须刷新的对话框。
   void appUpdate.ensureFresh().then((fresh) => {
@@ -2500,33 +1973,67 @@ const useKeyPlaintext = ref('')
 const groupStatusClasses = ref<Record<number, string>>({})
 const publicSettings = ref<PublicSettings | null>(null)
 const customEndpoints = ref<CustomEndpoint[]>([])
-const isSubsiteContext = computed(
+const isHostSubsite = computed(
   () =>
     appStore.isSubsite ||
     Boolean(publicSettings.value?.tenant_isolated) ||
-    (publicSettings.value?.subsite_id ?? 0) > 0 ||
-    authStore.isSubsiteUser
+    (publicSettings.value?.subsite_id ?? 0) > 0
+)
+const isSubsiteContext = computed(
+  () => isHostSubsite.value || authStore.isSubsiteUser
 )
 const effectiveSubsiteDomain = computed(
-  () => publicSettings.value?.subsite_domain || appStore.subsiteDomain || ''
+  () => (isHostSubsite.value ? (publicSettings.value?.subsite_domain || appStore.subsiteDomain || '') : '')
 )
 const effectiveApiBaseUrl = computed(() =>
   resolveEffectiveApiBaseUrl(publicSettings.value?.api_base_url || appStore.apiBaseUrl, {
-    isSubsite: isSubsiteContext.value,
+    isHostSubsite: isHostSubsite.value,
     subsiteDomain: effectiveSubsiteDomain.value,
   })
 )
-const effectiveSiteName = computed(() =>
-  resolveSiteDisplayName(publicSettings.value?.site_name || appStore.siteName, {
-    isSubsite: isSubsiteContext.value,
-    subsiteDomain: effectiveSubsiteDomain.value,
-    fallbackOrigin: effectiveApiBaseUrl.value,
-  })
-)
+const effectiveSiteName = computed(() => {
+  if (!isHostSubsite.value && authStore.isSubsiteUser) {
+    return resolveSiteDisplayName(
+      authStore.user?.tenant_profile?.site_name || appStore.effectiveSiteName || '',
+      {
+        isSubsite: true,
+        fallbackOrigin: effectiveApiBaseUrl.value,
+      },
+    )
+  }
+  return resolveSiteDisplayName(
+    publicSettings.value?.site_name || appStore.effectiveSiteName || appStore.siteName,
+    {
+      isSubsite: isHostSubsite.value,
+      subsiteDomain: effectiveSubsiteDomain.value,
+      fallbackOrigin: effectiveApiBaseUrl.value,
+    },
+  )
+})
+const personalApiKeyEnabled = computed(() => {
+  if (typeof publicSettings.value?.personal_api_key_enabled === 'boolean') {
+    return publicSettings.value.personal_api_key_enabled
+  }
+  return appStore.cachedPublicSettings?.personal_api_key_enabled !== false
+})
+const agentSetupOrigin = computed(() => {
+  const raw = apiSiteRoot(effectiveApiBaseUrl.value)
+  if (!raw) return ''
+  try {
+    const parsed = new URL(raw)
+    const pageIsHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:'
+    if ((parsed.protocol === 'https:' || (!pageIsHttps && parsed.protocol === 'http:')) && !parsed.username && !parsed.password) {
+      return parsed.origin
+    }
+  } catch {
+    // Fall back to AgentSetupPillButton's window.location.origin resolution.
+  }
+  return ''
+})
 const visibleCustomEndpoints = computed<CustomEndpoint[]>(() =>
   isSubsiteContext.value ? [] : customEndpoints.value
 )
-const dropdownRef = ref<HTMLElement | null>(null)
+const groupSelectorDropdownRef = ref<InstanceType<typeof KeyGroupSelectorDropdown> | null>(null)
 const columnDropdownRef = ref<HTMLElement | null>(null)
 const columnDropdownMenuRef = ref<HTMLElement | null>(null)
 const columnDropdownStyle = ref<Record<string, string>>({})
@@ -2591,7 +2098,7 @@ const setGroupButtonRef = (keyId: number, el: Element | ComponentPublicInstance 
   }
 }
 
-const formData = ref({
+const formData = ref<KeyFormData>({
   name: '',
   group_id: null as number | null,
   group_ids: [] as number[],
@@ -2744,8 +2251,6 @@ const selectedGroupIds = computed(() => {
 const showDeepSeekToolInjection = computed(() =>
   selectedGroupIds.value.some((id) => groupOptionById(id)?.platform === 'deepseek'),
 )
-
-type KeyProvider = 'anthropic' | 'openai' | 'cn' | 'other'
 
 const keyProviders = computed<Array<{ value: KeyProvider; label: string; icons: GroupPlatform[] }>>(() => [
   { value: 'anthropic', label: 'Anthropic', icons: ['anthropic'] },
@@ -2910,15 +2415,27 @@ const loadApiKeys = async (silent = false) => {
   const { signal } = controller
   const cacheGen = getViewCacheGeneration()
   const startMutationVersion = keysMutationVersion
+  const requestedTeamId = keyScopeTeamId.value
+  const requestedPage = pagination.value.page
+  const requestedPageSize = pagination.value.page_size
+  const requestedFilters = activeListFilters()
+  const cacheable =
+    requestedTeamId === null &&
+    requestedPage === 1 &&
+    !filterSearch.value &&
+    !filterStatus.value &&
+    filterGroupId.value === '' &&
+    sortState.value.sort_by === 'created_at' &&
+    sortState.value.sort_order === 'desc'
   if (!isSilent) {
     loading.value = true
   }
   try {
-    if (keyScopeTeamId.value !== null) {
-      const response = await teamsAPI.listTeamAPIKeys(keyScopeTeamId.value, {
-        page: pagination.value.page,
-        page_size: pagination.value.page_size,
-        ...activeListFilters(),
+    if (requestedTeamId !== null) {
+      const response = await teamsAPI.listTeamAPIKeys(requestedTeamId, {
+        page: requestedPage,
+        page_size: requestedPageSize,
+        ...requestedFilters,
       })
       if (signal.aborted || !isViewCacheGenerationCurrent(cacheGen) || startMutationVersion !== keysMutationVersion) return
       apiKeys.value = response.items
@@ -2932,7 +2449,7 @@ const loadApiKeys = async (silent = false) => {
       loading.value = false
       return
     }
-    const response = await keysAPI.list(pagination.value.page, pagination.value.page_size, activeListFilters(), {
+    const response = await keysAPI.list(requestedPage, requestedPageSize, requestedFilters, {
       signal
     })
     if (signal.aborted || !isViewCacheGenerationCurrent(cacheGen) || startMutationVersion !== keysMutationVersion) return
@@ -2942,18 +2459,11 @@ const loadApiKeys = async (silent = false) => {
     void loadQueueSnapshot(response.items.filter(key => (key.concurrency_limit ?? 0) > 0).map(key => key.id), signal)
     pagination.value.total = response.total
     pagination.value.pages = response.pages
-    if (
-      pagination.value.page === 1 &&
-      !filterSearch.value &&
-      !filterStatus.value &&
-      filterGroupId.value === '' &&
-      sortState.value.sort_by === 'created_at' &&
-      sortState.value.sort_order === 'desc'
-    ) {
+    if (cacheable) {
       setViewCache(
         KEYS_LIST_CACHE_KEY,
         {
-          page_size: pagination.value.page_size,
+          page_size: requestedPageSize,
           items: response.items,
           total: response.total,
           pages: response.pages,
@@ -2994,7 +2504,7 @@ const loadApiKeys = async (silent = false) => {
       keyOverview.value = {}
     }
   } catch (error) {
-    if (isAbortError(error) || signal.aborted) {
+    if (isAbortError(error) || signal.aborted || !isViewCacheGenerationCurrent(cacheGen)) {
       return
     }
     if (!isSilent || !hasLoadedKeysOnce.value) {
@@ -3061,6 +2571,7 @@ const openSecretDialog = (row: ApiKey | null | undefined, secret: string) => {
   secretRow.value = row ?? null
   secretPlaintext.value = secret
   showSecretDialog.value = true
+  void ccsImportModal.preload()
 }
 
 const closeSecretDialog = () => {
@@ -3142,6 +2653,7 @@ const copyRowKey = async (row: ApiKey) => {
   if (row.has_sealed_secret) {
     revealRow.value = row
     showRevealDialog.value = true
+    void ccsImportModal.preload()
     return
   }
   noSealRow.value = row
@@ -3364,7 +2876,7 @@ const requestKeyRotateVerification = async (): Promise<ApiKeyVerificationPayload
 }
 
 const confirmRotateVerification = () => {
-  const built = rotateVerificationRef.value?.buildVerification() ?? null
+  const built = rotateDialogsRef.value?.buildRotateVerification() ?? null
   if (!built) return
   rotateVerifyPayload.value = built
   showRotateVerifyDialog.value = false
@@ -3506,7 +3018,7 @@ const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
 const closeGroupSelector = (event: MouseEvent) => {
   const target = event.target as HTMLElement
   // Check if click is inside the dropdown or the trigger button
-  if (!target.closest('.group\\/dropdown') && !dropdownRef.value?.contains(target)) {
+  if (!target.closest('.group\\/dropdown') && !groupSelectorDropdownRef.value?.containsTarget(target)) {
     groupSelectorKeyId.value = null
     dropdownPosition.value = null
   }
@@ -3712,7 +3224,6 @@ const attemptedSubmit = ref(false)
 const nudge = ref(false)
 const nameError = computed(() => (attemptedSubmit.value && nameMissing.value ? t('keys.nameRequired') : undefined))
 const groupError = computed(() => (attemptedSubmit.value && groupMissing.value ? t('keys.groupRequired') : undefined))
-const nameInputRef = ref<{ inputRef?: HTMLInputElement | null } | null>(null)
 const resetCreateValidation = () => {
   attemptedSubmit.value = false
   nudge.value = false
@@ -3777,7 +3288,7 @@ const handleSubmit = async () => {
       createStep.value = 2
       return
     }
-    const built = createVerificationRef.value?.buildVerification() ?? null
+    const built = createEditModalRef.value?.buildVerification() ?? null
     if (!built) return
     verification = built
     verificationPayload.value = built
@@ -4100,7 +3611,7 @@ const cancelBatchRotateVerification = () => {
 const confirmBatchRotateWithVerification = async () => {
   if (batchRotateFactorsLoading.value) return
   // 这个对话框只在确认需要校验之后才会打开（openBatchRotateVerification），这里不会遇到「不需要校验」。
-  const built = batchRotateVerificationRef.value?.buildVerification() ?? null
+  const built = rotateDialogsRef.value?.buildBatchRotateVerification() ?? null
   if (!built) return
   batchRotateVerificationPayload.value = built
   showBatchRotateVerifyDialog.value = false
@@ -4223,7 +3734,6 @@ const closeModals = () => {
   // 保留 verificationFactors：回执弹窗紧接着要用 seal_available 决定是否展示
   // 「以后可查看」；下次打开创建弹窗会重新拉取。
   verificationPayload.value = null
-  createVerificationRef.value = null
   selectedKey.value = null
   formData.value = {
     name: '',
@@ -4419,68 +3929,6 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-/* 创建弹窗的 Quiet 细节：数值和注册页一致（auth-quiet.css），按下/展开都只动 transform + opacity。 */
-.key-more-toggle {
-  display: flex;
-  width: 100%;
-  align-items: center;
-  gap: 0.5rem;
-  border-radius: 0.5rem;
-  padding-block: 0.25rem;
-  font-size: 14px;
-  text-align: left;
-  color: var(--ui-text-muted);
-  transition: color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .key-more-toggle:hover {
-    color: var(--ui-text-highlighted);
-  }
-}
-
-.key-more-toggle:focus-visible {
-  outline: 2px solid var(--ui-primary);
-  outline-offset: 2px;
-}
-
-/* Tailwind v4 的 rotate-180 写的是独立的 rotate 属性，过渡要把它列出来。 */
-.key-more-chevron {
-  transition-property: transform, rotate;
-  transition-duration: 200ms;
-  transition-timing-function: var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-}
-
-/* 步骤切换：新那一步淡入并上移 6px（关键帧来自 auth-quiet.css，display 从 none 变回来时会重放）。 */
-.key-step-pane {
-  animation: auth-step-in 200ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)) both;
-}
-
-/* 必填项被拦下：那一格横向轻轻抖一下（只动 transform，约 320ms），红边和提示文字由组件自己的 error 状态负责。
-   类名在每次被拦下时先摘后挂，所以连续点两次也会再抖一次。 */
-.key-field-nudge {
-  animation: key-field-nudge 320ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
-}
-
-@keyframes key-field-nudge {
-  10%, 90% { transform: translateX(-1px); }
-  20%, 80% { transform: translateX(2px); }
-  30%, 50%, 70% { transform: translateX(-4px); }
-  40%, 60% { transform: translateX(4px); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .key-step-pane,
-  .key-field-nudge {
-    animation: none;
-  }
-
-  .key-more-chevron,
-  .key-more-toggle {
-    transition: none;
-  }
-}
-
 /* Row actions: quiet ghost buttons, icon over a short label. */
 .key-row-action { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 5px 6px; border-radius: 6px; color: var(--ui-text-muted); font-size: 11px; line-height: 14px; white-space: nowrap; transition: background-color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); }
 .key-row-action:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 1px; }

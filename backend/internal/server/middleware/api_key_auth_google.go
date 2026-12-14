@@ -88,6 +88,15 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 			return
 		}
 
+		// 与主网关 api_key_auth.go 保持一致：活跃分站域名仅允许本分站普通用户的 API Key，
+		// 拒绝主站用户、管理员及其他分站 Key，置于 Ops 回退归因与停用/过期/IP 等检查前，
+		// 防止跨站枚举与跨租户诊断归因，统一返回中性 Google 401 UNAUTHENTICATED 且不触发匿名暴力破解封禁。
+		if !isSubsiteAPIKeyHostAllowed(c.Request.Context(), apiKey.User) {
+			MarkIngressRejected(c, IngressRejectInvalidAPIKey)
+			abortWithGoogleError(c, http.StatusUnauthorized, "Invalid API key")
+			return
+		}
+
 		// 同 api_key_auth.go：早退中断前也写入 Ops 回退 key，便于错误日志展示
 		// user/group/platform。
 		SetOpsFallbackAPIKey(c, apiKey)
@@ -138,8 +147,12 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 			return
 		}
 		// 请求头覆写变量（{{user_id}} 等）的取值来源，与 APIKeyAuth 保持一致。
-		c.Request = c.Request.WithContext(service.WithHeaderOverrideRequestScope(
-			c.Request.Context(), apiKey.User.ID, apiKey.ID, apiKey.GroupID))
+		baseCtx := context.WithValue(c.Request.Context(), ctxkey.UserID, apiKey.User.ID)
+		baseCtx = service.WithHeaderOverrideRequestScope(baseCtx, apiKey.User.ID, apiKey.ID, apiKey.GroupID)
+		if subID := apiKey.EffectiveSubsiteID(); subID != nil && *subID > 0 {
+			baseCtx = context.WithValue(baseCtx, ctxkey.CallerSubsiteID, *subID)
+		}
+		c.Request = c.Request.WithContext(baseCtx)
 		if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
 			if apiKey.Team == nil || !apiKey.Team.IsActive() {
 				abortWithGoogleError(c, http.StatusForbidden, "Team is disabled or unavailable")
@@ -180,6 +193,9 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 			MarkIngressRejected(c, IngressRejectGroupNotAllowed)
 			abortWithGoogleError(c, 403, "API Key 所属专属分组不再允许当前用户使用")
 			return
+		}
+		if apiKeyService != nil {
+			apiKeyService.ApplySubsiteRuntimeGroupConstraints(c.Request.Context(), apiKey)
 		}
 		var selfOperatedSnap *service.SubsiteSelfOperatedSnapshot
 		if apiKey.Group != nil && apiKey.Group.IsSelfOperated() {
@@ -277,8 +293,8 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 				}
 				var bonusBalance float64
 				if subSvc := apiKeyService.SubsiteService(); subSvc != nil {
-					if bonusRepo := subSvc.BonusRepository(); bonusRepo != nil {
-						balDec, balErr := bonusRepo.GetBalance(c.Request.Context(), selfOperatedSnap.SubsiteID, apiKey.User.ID)
+					if subSvc.BonusRepository() != nil {
+						balDec, balErr := subSvc.GetBonusBalanceCached(c.Request.Context(), selfOperatedSnap.SubsiteID, apiKey.User.ID)
 						if balErr != nil {
 							abortWithGoogleError(c, http.StatusServiceUnavailable, "Billing service temporarily unavailable. Please retry later.")
 							return

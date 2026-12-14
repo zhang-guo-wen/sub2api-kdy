@@ -20,9 +20,16 @@ func nextWithAPIKeyAdmissionOwner(c *gin.Context, apiKeyService *service.APIKeyS
 	var lookup func(context.Context, string) (*service.APIKey, error)
 	var subsiteCheck func(context.Context, *service.APIKey, *service.Group) bool
 	if apiKeyService != nil {
-		lookup = apiKeyService.GetByKey
+		baseLookup := apiKeyService.GetByKey
 		if isResponsesWebSocketRoute(c) {
-			lookup = apiKeyService.GetByKeyUncached
+			baseLookup = apiKeyService.GetByKeyUncached
+		}
+		lookup = func(ctx context.Context, rawKey string) (*service.APIKey, error) {
+			latest, err := baseLookup(ctx, rawKey)
+			if err == nil && latest != nil {
+				apiKeyService.ApplySubsiteRuntimeGroupConstraints(ctx, latest)
+			}
+			return latest, err
 		}
 		subsiteCheck = apiKeyService.IsGroupAllowedForSubsiteAPIKey
 	}
@@ -83,6 +90,9 @@ func newAPIKeyAuthRevalidatorWithOptions(lookup func(context.Context, string) (*
 			return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.ServiceUnavailable("API_KEY_AUTH_UNAVAILABLE", "API key authentication is temporarily unavailable"))
 		}
 		if latest == nil || latest.ID != identity.keyID {
+			return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.Unauthorized("INVALID_API_KEY", "Invalid API key"))
+		}
+		if !isSubsiteAPIKeyHostAllowed(ctx, latest.User) {
 			return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.Unauthorized("INVALID_API_KEY", "Invalid API key"))
 		}
 		// disabled / deleted / unknown status are unconditional rejections; an
@@ -151,7 +161,9 @@ func newAPIKeyAuthRevalidatorWithOptions(lookup func(context.Context, string) (*
 		}
 		// Publish the freshest image permission for forwarding gates; a
 		// revalidation may have relaxed or revoked it since handshake.
-		if permission := service.APIKeyQueueImagePermissionFromContext(ctx); permission != nil {
+		// Only publish for single-group keys so a multi-group key's primary
+		// group never overwrites the bound route group's permission on WS.
+		if permission := service.APIKeyQueueImagePermissionFromContext(ctx); permission != nil && len(latest.CandidateGroupIDs()) <= 1 {
 			permission.Set(service.GroupAllowsImageGeneration(latest.Group))
 		}
 		permissions := service.APIKeyQueueRequestPermissionsFromContext(ctx)
@@ -245,13 +257,13 @@ func apiKeyQueueCoreIdentityChanged(initial apiKeyQueueInitialIdentity, latest *
 }
 
 // apiKeyQueueBlockedModel re-checks only the client-written model candidates
-// this request may bind, and only when the latest group has the allowlist on.
+// this request may bind whenever the latest group has an allowlist or subsite blacklist.
 func apiKeyQueueBlockedModel(latest *service.APIKey, permissions service.APIKeyQueueRequestPermissions) string {
-	if latest == nil || latest.Group == nil || !latest.Group.ModelAllowlistEnabled() {
+	if latest == nil || latest.Group == nil || !latest.HasModelRestrictionsAtIngress() {
 		return ""
 	}
 	for _, candidate := range permissions.Models {
-		if !latest.Group.ModelAllowlist.Allows(candidate) {
+		if !latest.AllowsModelAtIngress(candidate) {
 			return candidate
 		}
 	}
@@ -274,7 +286,7 @@ func apiKeyQueueRevokedCapability(latest *service.APIKey, permissions service.AP
 	if permissions.Capabilities&service.APIKeyQueueCapabilityLive != 0 && !group.AllowLive {
 		return infraerrors.Forbidden("LIVE_NOT_ALLOWED", "Live is not enabled for this group")
 	}
-	if permissions.Capabilities&service.APIKeyQueueCapabilityImageGeneration != 0 && !service.GroupAllowsImageGeneration(group) {
+	if permissions.Capabilities&service.APIKeyQueueCapabilityImageGeneration != 0 && len(latest.CandidateGroupIDs()) <= 1 && !service.GroupAllowsImageGeneration(group) {
 		return infraerrors.Forbidden("IMAGE_GENERATION_NOT_ALLOWED", service.ImageGenerationPermissionMessage())
 	}
 	return nil

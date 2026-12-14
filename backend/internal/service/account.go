@@ -77,13 +77,36 @@ type Account struct {
 	// 解析 map，避免每次模型判定重新分配/复制。
 	modelMappingCache unsafe.Pointer // *modelMappingCacheState
 
-	// header_overrides 热路径缓存（非持久化字段，同 model_mapping 缓存先例）
-	headerOverrideCache               map[string]string
-	headerOverrideCacheReady          bool
-	headerOverrideCacheCredentialsPtr uintptr
-	headerOverrideCacheRawPtr         uintptr
-	headerOverrideCacheRawLen         int
-	headerOverrideCacheRawSig         uint64
+	// header_overrides 热路径缓存（非持久化字段，同 model_mapping 缓存先例）。
+	// 字段本身只保存指向含 atomic.Pointer 状态结构的指针，保证 Account 值复制安全
+	// 且共享只读 *Account 在多 goroutine 并发读时零数据竞争。
+	headerOverrideCache unsafe.Pointer // *headerOverrideCacheState
+}
+
+type headerOverrideMemo struct {
+	credentialsPtr uintptr
+	rawPtr         uintptr
+	rawLen         int
+	rawSig         uint64
+	overrides      map[string]string
+}
+
+type headerOverrideCacheState struct {
+	value atomic.Pointer[headerOverrideMemo]
+}
+
+func (a *Account) headerOverrideState() *headerOverrideCacheState {
+	if a == nil {
+		return nil
+	}
+	if p := atomic.LoadPointer(&a.headerOverrideCache); p != nil {
+		return (*headerOverrideCacheState)(p)
+	}
+	state := &headerOverrideCacheState{}
+	if atomic.CompareAndSwapPointer(&a.headerOverrideCache, nil, unsafe.Pointer(state)) {
+		return state
+	}
+	return (*headerOverrideCacheState)(atomic.LoadPointer(&a.headerOverrideCache))
 }
 
 // modelMappingMemo 是 model_mapping 热路径缓存的不可变快照。指纹字段用于
@@ -122,6 +145,13 @@ func (a *Account) modelMappingState() *modelMappingCacheState {
 type OpenAIEndpointCapability string
 
 const openAILongContextBillingEnabledKey = "openai_long_context_billing_enabled"
+
+// OpenAIIgnoreDefaultServiceTierDowngradeExtraKey opts an OpenAI API-key account
+// into treating terminal "default" response service_tier echoes as
+// non-authoritative (matching the private ChatGPT/Codex OAuth backend contract).
+// Intended for API-key accounts backed by Codex relays or third-party Codex
+// upstreams so Fast/Ultrafast requests are not downgraded to Standard billing.
+const OpenAIIgnoreDefaultServiceTierDowngradeExtraKey = "openai_ignore_default_service_tier_downgrade"
 
 const (
 	OpenAIEndpointCapabilityChatCompletions OpenAIEndpointCapability = "chat_completions"
@@ -215,9 +245,6 @@ func (a *Account) EffectiveLoadFactor() int {
 
 func (a *Account) IsSchedulable() bool {
 	if HasOAuthAdmissionPause(a) {
-		return false
-	}
-	if HasLocalReasoningPause(a) {
 		return false
 	}
 	if !a.IsActive() || !a.Schedulable {
@@ -999,9 +1026,13 @@ func resolveRequestedModelInMapping(mapping map[string]string, requestedModel st
 //
 // 未知/自定义别名在 OpenAI OAuth 路径仍保持允许，见 isOpenAIOAuthServableModel。
 func (a *Account) IsModelSupported(requestedModel string) bool {
-	if HasLocalReasoningModelPause(a, nil, requestedModel) {
-		return false
-	}
+	return a.isModelConfigured(requestedModel)
+}
+
+// isModelConfigured reports whether the account's persistent configuration
+// (passthrough mode, platform family rules, and model_mapping) admits the
+// requested model.
+func (a *Account) isModelConfigured(requestedModel string) bool {
 	// 透传模式仅替换认证、模型语义完全交由上游决定，因此放行所有模型。
 	// 该短路必须在 model_mapping 判定之前：账号从"白名单模式"切换到透传后，
 	// credentials 里常残留旧的非空 model_mapping，若不在此放行，透传账号会被
@@ -1544,6 +1575,41 @@ func (a *Account) IsOpenAILongContextBillingEnabled() bool {
 	}
 	enabled, ok := a.Extra[openAILongContextBillingEnabledKey].(bool)
 	return ok && enabled
+}
+
+// IsOpenAIIgnoreDefaultServiceTierDowngradeEnabled reports whether an OpenAI
+// API-key account explicitly ignores terminal "default" response service_tier
+// downgrades during billing.
+func (a *Account) IsOpenAIIgnoreDefaultServiceTierDowngradeEnabled() bool {
+	if a == nil || !a.IsOpenAIApiKey() || a.Extra == nil {
+		return false
+	}
+	enabled, ok := a.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey].(bool)
+	if !ok || !enabled {
+		return false
+	}
+	return isCustomOpenAITierEndpoint(a.GetOpenAIBaseURL())
+}
+
+func isCustomOpenAITierEndpoint(baseURL string) bool {
+	endpoint, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || (endpoint.Scheme != "https" && endpoint.Scheme != "http") {
+		return false
+	}
+	host := strings.TrimSuffix(endpoint.Hostname(), ".")
+	return host != "" && !strings.EqualFold(host, "api.openai.com")
+}
+
+// IgnoresOpenAIDefaultServiceTierDowngrade reports whether terminal "default"
+// response service_tier values from this account's upstream are non-authoritative
+// for billing. ChatGPT/Codex OAuth-like credentials always use the private Codex
+// contract; OpenAI API-key credentials opt in explicitly when backed by a Codex
+// relay or third-party Codex upstream.
+func (a *Account) IgnoresOpenAIDefaultServiceTierDowngrade() bool {
+	if a == nil {
+		return false
+	}
+	return a.IsOpenAIOAuthLike() || a.IsOpenAIIgnoreDefaultServiceTierDowngradeEnabled()
 }
 
 func (a *Account) IsAnthropic() bool {
@@ -2636,6 +2702,23 @@ func (a *Account) IsCodexCLIOnlyEnabled() bool {
 		return false
 	}
 	enabled, ok := a.Extra["codex_cli_only"].(bool)
+	return ok && enabled
+}
+
+// CodexRequestCompressionExtraKey is the accounts.extra key controlling
+// per-account zstd compression for HTTP requests sent to the ChatGPT Codex
+// Responses endpoint.
+const CodexRequestCompressionExtraKey = "codex_request_compression"
+
+// IsCodexRequestCompressionEnabled reports whether HTTP requests sent from this
+// account to the ChatGPT Codex Responses endpoint are compressed with zstd.
+// Field: accounts.extra.codex_request_compression. Missing or non-boolean
+// values are treated as false.
+func (a *Account) IsCodexRequestCompressionEnabled() bool {
+	if a == nil || !a.IsOpenAIOAuthLike() || a.Extra == nil {
+		return false
+	}
+	enabled, ok := a.Extra[CodexRequestCompressionExtraKey].(bool)
 	return ok && enabled
 }
 

@@ -129,6 +129,49 @@
             >
               {{ t('usage.nativeCompactionV2') }}
             </span>
+            <span
+              v-for="flag in getInlineDiagFlags(row)"
+              :key="flag.key"
+              data-testid="usage-diag-flag-pill"
+              :data-diag-flag="flag.key"
+              class="inline-flex items-center rounded-sm px-1.5 py-0.5 text-[10px] font-medium leading-tight"
+              :class="diagFlagToneClass(flag.tone)"
+            >
+              {{ t(flag.i18nKey) }}
+            </span>
+            <span
+              v-if="getOverflowDiagCount(row) > 0"
+              data-testid="usage-diag-flag-overflow"
+              :title="getOverflowDiagTooltip(row)"
+              class="inline-flex cursor-help items-center rounded-sm bg-elevated px-1.5 py-0.5 text-[10px] font-medium leading-tight text-muted ring-1 ring-inset ring-default"
+            >
+              {{ t('admin.usage.diagFlags.moreFlags', { count: getOverflowDiagCount(row) }) }}
+            </span>
+            <span
+              v-if="hasNotableUpstreamStatus(row)"
+              data-testid="usage-upstream-status-pill"
+              :title="`${t('admin.usage.diagFlags.upstreamStatus')}: HTTP ${row.upstream_status_code}`"
+              class="inline-flex items-center rounded-sm px-1.5 py-0.5 font-mono text-[10px] font-medium leading-tight tabular-nums"
+              :class="upstreamStatusBadgeClass(row.upstream_status_code!)"
+            >
+              HTTP {{ row.upstream_status_code }}
+            </span>
+            <span
+              v-if="hasNotableFailover(row)"
+              data-testid="usage-failover-attempts-pill"
+              :title="`${t('admin.usage.diagFlags.failoverAttempts')}: ${row.failover_attempts}`"
+              class="inline-flex items-center rounded-sm bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-medium leading-tight tabular-nums text-amber-800 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-500/30"
+            >
+              {{ t('admin.usage.diagFlags.failoverBadge', { count: row.failover_attempts }) }}
+            </span>
+            <span
+              v-if="hasNotableStopReason(row)"
+              data-testid="usage-stop-reason-pill"
+              :title="`${t('admin.usage.diagFlags.stopReason')}: ${row.stop_reason}`"
+              class="inline-flex max-w-[120px] items-center truncate rounded-sm bg-elevated px-1.5 py-0.5 font-mono text-[10px] font-medium leading-tight text-toned ring-1 ring-inset ring-default"
+            >
+              {{ row.stop_reason }}
+            </span>
           </div>
         </template>
 
@@ -158,21 +201,42 @@
                 <div class="inline-flex items-center gap-1">
                   <Icon name="arrowUp" size="sm" class="h-3.5 w-3.5 text-violet-500" />
                   <span class="font-medium text-highlighted">{{ row.output_tokens?.toLocaleString() || 0 }}</span>
+                  <button
+                    v-if="canInspectZeroOutput(row)"
+                    type="button"
+                    data-testid="usage-zero-output-inspect"
+                    class="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-300/80 transition-colors hover:bg-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/40 dark:hover:bg-amber-500/30"
+                    :title="t('admin.usage.zeroOutputDiag.inspectTooltip')"
+                    :aria-label="t('admin.usage.zeroOutputDiag.inspectTooltip')"
+                    @click.stop="() => handleInspectZeroOutput(row)"
+                  >
+                    <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-4.35-4.35m0 0A7.5 7.5 0 104.5 4.5a7.5 7.5 0 0012.15 12.15z" />
+                    </svg>
+                  </button>
                 </div>
               </div>
-              <div v-if="row.cache_read_tokens > 0 || row.cache_creation_tokens > 0" class="usage-token-values flex flex-wrap items-center gap-2">
-                <div v-if="row.cache_read_tokens > 0" class="inline-flex items-center gap-1">
-                  <svg class="h-3.5 w-3.5 text-sky-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" /></svg>
-                  <span class="font-medium text-sky-600 dark:text-sky-400">{{ formatCacheTokens(row.cache_read_tokens) }}</span>
+              <div v-if="row.cache_read_tokens > 0 || row.cache_creation_tokens > 0" class="usage-token-values flex flex-wrap items-center gap-x-2 gap-y-1">
+                <div v-if="row.cache_read_tokens > 0" class="inline-flex items-center gap-1.5 whitespace-nowrap">
+                  <span class="inline-flex items-center gap-1">
+                    <svg class="h-3.5 w-3.5 shrink-0 text-sky-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" /></svg>
+                    <span class="font-medium text-sky-600 dark:text-sky-400">{{ formatCacheTokens(row.cache_read_tokens) }}</span>
+                  </span>
+                  <span
+                    v-if="formatCacheHitRateValue(row)"
+                    data-testid="usage-cache-hit-rate-badge"
+                    :title="t('usage.cacheHitRate')"
+                    class="inline-flex items-center whitespace-nowrap rounded-sm px-1.5 py-px text-[11px] font-medium leading-tight tabular-nums bg-purple-100/80 text-purple-700 ring-1 ring-inset ring-purple-200/80 dark:bg-purple-500/15 dark:text-purple-300 dark:ring-purple-500/30"
+                  >{{ t('usage.cacheHitRateBadge', { rate: formatCacheHitRateValue(row) }) }}</span>
                 </div>
                 <div v-if="row.cache_creation_tokens > 0" class="inline-flex items-center gap-1">
-                  <svg class="h-3.5 w-3.5 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
+                  <svg class="h-3.5 w-3.5 shrink-0 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
                   <span class="font-medium text-amber-600 dark:text-amber-400">{{ formatCacheTokens(row.cache_creation_tokens) }}</span>
                   <span v-if="row.cache_creation_1h_tokens > 0" class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-orange-100 text-orange-600 ring-1 ring-inset ring-orange-200 dark:bg-orange-500/20 dark:text-orange-400 dark:ring-orange-500/30">1h</span>
                   <span v-if="row.cache_ttl_overridden" :title="t('usage.cacheTtlOverriddenHint')" class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-rose-100 text-rose-600 ring-1 ring-inset ring-rose-200 dark:bg-rose-500/20 dark:text-rose-400 dark:ring-rose-500/30 cursor-help">R</span>
                 </div>
               </div>
-              <div v-if="hasImageInputTokens(row)" class="flex items-center gap-2">
+              <div v-if="hasImageInputCost(row) && hasImageInputTokens(row)" class="flex items-center gap-2">
                 <div class="inline-flex items-center gap-1">
                   <svg class="h-3.5 w-3.5 text-fuchsia-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
                   <span class="font-medium text-fuchsia-600 dark:text-fuchsia-400">{{ row.image_input_tokens.toLocaleString() }}</span>
@@ -187,7 +251,7 @@
             </div>
             <!-- Token Detail Tooltip -->
             <div
-              class="group relative"
+              class="group relative shrink-0"
               @mouseenter="showTokenTooltip($event, row)"
               @mouseleave="hideTokenTooltip"
               @click.stop="showTokenTooltip($event, row)"
@@ -382,15 +446,15 @@
         <div class="space-y-1.5">
           <div>
             <div class="text-xs font-semibold text-highlighted mb-1">{{ t('usage.tokenDetails') }}</div>
-            <div v-if="tokenTooltipData && tokenTooltipData.input_tokens > 0 && !hasImageInputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
+            <div v-if="tokenTooltipData && tokenTooltipData.input_tokens > 0 && !(hasImageInputCost(tokenTooltipData) && hasImageInputTokens(tokenTooltipData))" class="flex items-center justify-between gap-4">
               <span class="text-muted">{{ t('admin.usage.inputTokens') }}</span>
               <span class="font-medium text-highlighted">{{ tokenTooltipData.input_tokens.toLocaleString() }}</span>
             </div>
-            <div v-if="tokenTooltipData && hasImageInputTokens(tokenTooltipData) && textInputTokens(tokenTooltipData) > 0" class="flex items-center justify-between gap-4">
+            <div v-if="tokenTooltipData && hasImageInputCost(tokenTooltipData) && hasImageInputTokens(tokenTooltipData) && textInputTokens(tokenTooltipData) > 0" class="flex items-center justify-between gap-4">
               <span class="text-muted">{{ t('admin.usage.inputTokens') }}</span>
               <span class="font-medium text-highlighted">{{ textInputTokens(tokenTooltipData).toLocaleString() }}</span>
             </div>
-            <div v-if="tokenTooltipData && hasImageInputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
+            <div v-if="tokenTooltipData && hasImageInputCost(tokenTooltipData) && hasImageInputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
               <span class="text-muted">{{ t('usage.imageInputTokens') }}</span>
               <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">{{ tokenTooltipData.image_input_tokens.toLocaleString() }}</span>
             </div>
@@ -440,6 +504,10 @@
             <div v-if="tokenTooltipData && tokenTooltipData.cache_read_tokens > 0" class="flex items-center justify-between gap-4">
               <span class="text-muted">{{ t('admin.usage.cacheReadTokens') }}</span>
               <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_read_tokens.toLocaleString() }}</span>
+            </div>
+            <div v-if="tokenTooltipData && formatCacheHitRateValue(tokenTooltipData)" data-testid="usage-tooltip-cache-hit-rate" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('usage.cacheHitRate') }}</span>
+              <span class="font-medium text-purple-600 dark:text-purple-300">{{ formatCacheHitRateValue(tokenTooltipData) }}%</span>
             </div>
           </div>
           <div class="flex items-center justify-between gap-6 border-t border-default pt-1.5">
@@ -496,9 +564,9 @@
                 <span class="text-muted">{{ t('usage.inputTokenPrice') }}</span>
                 <span class="font-medium text-sky-600 dark:text-sky-300">{{ formatTokenPricePerMillion(tooltipCosts.input_cost, textInputTokens(tooltipData)) }} {{ t('usage.perMillionTokens') }}</span>
               </div>
-              <div v-if="tooltipData && hasImageInputTokens(tooltipData)" class="flex items-center justify-between gap-4">
+              <div v-if="tooltipData && hasImageInputCost(tooltipData) && hasImageInputTokens(tooltipData)" class="flex items-center justify-between gap-4">
                 <span class="text-muted">{{ t('usage.imageInputTokenPrice') }}</span>
-                <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">{{ formatTokenPricePerMillion(tooltipData.image_input_cost ?? 0, tooltipData.image_input_tokens) }} {{ t('usage.perMillionTokens') }}</span>
+                <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">{{ formatTokenPricePerMillion(tooltipData.image_input_cost ?? 0, Math.min(tooltipData.image_input_tokens, tooltipData.input_tokens || tooltipData.image_input_tokens)) }} {{ t('usage.perMillionTokens') }}</span>
               </div>
               <div v-if="tooltipData && tooltipCosts.output_cost > 0 && textOutputTokens(tooltipData) > 0" class="flex items-center justify-between gap-4">
                 <span class="text-muted">{{ t('usage.outputTokenPrice') }}</span>
@@ -629,6 +697,35 @@
               </span>
             </div>
           </template>
+          <div
+            v-if="tooltipData && hasDiagnosticMetadata(tooltipData)"
+            data-testid="usage-tooltip-diag-metadata"
+            class="space-y-1 border-t border-default pt-1.5"
+          >
+            <div class="text-xs font-semibold text-highlighted">{{ t('admin.usage.diagFlags.sectionTitle') }}</div>
+            <div v-if="tooltipData.upstream_status_code != null && tooltipData.upstream_status_code > 0" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('admin.usage.diagFlags.upstreamStatus') }}</span>
+              <span class="font-mono font-medium text-highlighted">HTTP {{ tooltipData.upstream_status_code }}</span>
+            </div>
+            <div v-if="tooltipData.stop_reason" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('admin.usage.diagFlags.stopReason') }}</span>
+              <span class="font-mono font-medium text-highlighted">{{ tooltipData.stop_reason }}</span>
+            </div>
+            <div v-if="tooltipData.failover_attempts != null && tooltipData.failover_attempts > 0" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('admin.usage.diagFlags.failoverAttempts') }}</span>
+              <span class="font-mono font-medium text-highlighted">{{ tooltipData.failover_attempts }}</span>
+            </div>
+            <div v-if="getUsageDiagFlags(tooltipData).length > 0" class="flex flex-wrap gap-1 pt-0.5">
+              <span
+                v-for="flag in getUsageDiagFlags(tooltipData)"
+                :key="flag.key"
+                class="inline-flex items-center rounded-sm px-1.5 py-0.5 text-[10px] font-medium leading-tight"
+                :class="diagFlagToneClass(flag.tone)"
+              >
+                {{ t(flag.i18nKey) }}
+              </span>
+            </div>
+          </div>
         </div>
         <button
           type="button"
@@ -648,7 +745,7 @@ import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useClipboard } from '@/composables/useClipboard'
 import { formatDateTime, formatReasoningEffort, reasoningEffortValuesEqual } from '@/utils/format'
-import { formatCacheTokens, formatMultiplier, formatMultiplierCompact } from '@/utils/formatters'
+import { formatCacheHitRateValue, formatCacheTokens, formatMultiplier, formatMultiplierCompact } from '@/utils/formatters'
 import { formatTokenPricePerMillion } from '@/utils/usagePricing'
 import {
   getUsageServiceTierLabel,
@@ -657,6 +754,12 @@ import {
   type UsageCostParts,
 } from '@/utils/usageServiceTier'
 import { resolveUsageRequestType } from '@/utils/usageRequestType'
+import {
+  DIAG_FLAG,
+  decodeUsageDiagFlags,
+  diagFlagToneClass,
+  type UsageDiagFlagMeta,
+} from '@/utils/zeroOutputBilling'
 import {
   LATENCY_BAR_CLASSES,
   LATENCY_BAR_FROM_CLASSES,
@@ -703,6 +806,108 @@ function isIndependentToolUsage(row: AdminUsageLog | null): boolean {
     row.cache_creation_tokens === 0 && row.cache_read_tokens === 0
 }
 
+function isExcludedZeroOutputRow(row: AdminUsageLog): boolean {
+  const model = (row.model ?? '').trim().toLowerCase()
+  if (
+    model.startsWith('deepseek-tools-') ||
+    model.includes('embedding') ||
+    model.includes('rerank') ||
+    model.startsWith('whisper') ||
+    model.startsWith('tts-') ||
+    model.includes('-tts') ||
+    model.includes('-asr') ||
+    model.includes('-ocr') ||
+    model.startsWith('gpt-image') ||
+    model.startsWith('dall-e') ||
+    model.startsWith('imagen') ||
+    model.startsWith('sora') ||
+    model.startsWith('veo') ||
+    model.startsWith('kling') ||
+    model.startsWith('cogvideo')
+  ) {
+    return true
+  }
+  const endpoints = [row.inbound_endpoint, row.upstream_endpoint]
+  for (const raw of endpoints) {
+    const lower = (raw ?? '').trim().toLowerCase()
+    if (
+      lower.includes('/embeddings') ||
+      lower.includes(':counttokens') ||
+      lower.includes(':embedcontent') ||
+      lower.includes(':batchembedcontents') ||
+      lower.includes('/count_tokens')
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+const ZERO_OUTPUT_DIAG_INSPECT_MASK =
+  DIAG_FLAG.ZERO_OUTPUT_WAIVED |
+  DIAG_FLAG.CLIENT_DISCONNECT |
+  DIAG_FLAG.STREAM_TRUNCATED |
+  DIAG_FLAG.POLICY_REFUSAL |
+  DIAG_FLAG.CANCEL_GUARD_TRIGGERED
+
+const getUsageDiagFlags = (row: AdminUsageLog): UsageDiagFlagMeta[] =>
+  decodeUsageDiagFlags(row.diag_flags)
+
+const getInlineDiagFlags = (row: AdminUsageLog): UsageDiagFlagMeta[] =>
+  getUsageDiagFlags(row).slice(0, 3)
+
+const getOverflowDiagCount = (row: AdminUsageLog): number =>
+  Math.max(0, getUsageDiagFlags(row).length - 3)
+
+const getOverflowDiagTooltip = (row: AdminUsageLog): string =>
+  getUsageDiagFlags(row).map((flag) => t(flag.i18nKey)).join(' · ')
+
+const hasNotableUpstreamStatus = (row: AdminUsageLog): boolean =>
+  typeof row.upstream_status_code === 'number' &&
+  row.upstream_status_code > 0 &&
+  row.upstream_status_code !== 200
+
+const upstreamStatusBadgeClass = (code: number): string => {
+  if (code >= 500) {
+    return 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-500/30'
+  }
+  if (code >= 400) {
+    return 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-500/30'
+  }
+  return 'bg-elevated text-toned ring-1 ring-inset ring-default'
+}
+
+const hasNotableFailover = (row: AdminUsageLog): boolean =>
+  typeof row.failover_attempts === 'number' && row.failover_attempts > 0
+
+const hasNotableStopReason = (row: AdminUsageLog): boolean =>
+  typeof row.stop_reason === 'string' && row.stop_reason.trim().length > 0
+
+const hasDiagnosticMetadata = (row: AdminUsageLog): boolean =>
+  getUsageDiagFlags(row).length > 0 ||
+  (typeof row.upstream_status_code === 'number' && row.upstream_status_code > 0) ||
+  hasNotableFailover(row) ||
+  hasNotableStopReason(row)
+
+const canInspectZeroOutput = (row: AdminUsageLog): boolean => {
+  if (!props.allowZeroOutputDiagnostic || props.observer) return false
+  if (row.inflight || !(row.id > 0)) return false
+  if ((row.output_tokens ?? 0) !== 0) return false
+  const hasDiagnosticSignal =
+    (row.actual_cost ?? 0) > 0 ||
+    ((row.diag_flags ?? 0) & ZERO_OUTPUT_DIAG_INSPECT_MASK) !== 0 ||
+    row.request_type === 'upstream_zero_output'
+  if (!hasDiagnosticSignal) return false
+  if (isImageUsage(row) || isIndependentToolUsage(row)) return false
+  if (getDisplayBillingMode(row) !== BILLING_MODE_TOKEN) return false
+  if ((row.image_count ?? 0) > 0 || (row.image_output_tokens ?? 0) > 0) return false
+  return !isExcludedZeroOutputRow(row)
+}
+
+const handleInspectZeroOutput = (row: AdminUsageLog) => {
+  emit('inspectZeroOutput', row)
+}
+
 
 import DataTable from '@/components/common/DataTable.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
@@ -724,6 +929,8 @@ interface Props {
   observer?: boolean
   /** 分站后台：行内 owner_cost 的标签（空=不显示），由调用方传入，共享表格不带分站文案 */
   ownerCostLabel?: string
+  /** 仅主站超管用量页开启：允许点击查看 0 输出计费请求的上游原始响应诊断 */
+  allowZeroOutputDiagnostic?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -735,12 +942,14 @@ const props = withDefaults(defineProps<Props>(), {
   showUpstreamEndpoint: true,
   flat: false,
   observer: false,
-  ownerCostLabel: ''
+  ownerCostLabel: '',
+  allowZeroOutputDiagnostic: false
 })
 const emit = defineEmits<{
   requestIdClick: [requestID: string]
   userClick: [userID: number, email?: string]
   sort: [key: string, order: 'asc' | 'desc']
+  inspectZeroOutput: [row: AdminUsageLog]
 }>()
 const { t } = useI18n()
 const displayUser = (row: AdminUsageLog) => row.user ?? row.user_summary
@@ -855,6 +1064,7 @@ const getRequestTypeLabel = (row: AdminUsageLog): string => {
   const requestType = resolveUsageRequestType(row)
   if (requestType === 'cyber') return t('usage.cyber')
   if (requestType === 'claude_refusal') return t('usage.claudeRefusal')
+  if (requestType === 'upstream_zero_output') return t('usage.upstreamZeroOutput')
   if (requestType === 'live') return t('usage.live')
   if (requestType === 'ws_v2') return t('usage.ws')
   if (requestType === 'stream') return t('usage.stream')
@@ -866,6 +1076,7 @@ const getRequestTypeBadgeClass = (row: AdminUsageLog): string => {
   const requestType = resolveUsageRequestType(row)
   if (requestType === 'cyber') return 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200'
   if (requestType === 'claude_refusal') return 'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200'
+  if (requestType === 'upstream_zero_output') return 'bg-amber-100 text-amber-900 ring-1 ring-inset ring-amber-400/50 dark:bg-amber-900/80 dark:text-amber-200 dark:ring-amber-500/40'
   if (requestType === 'live') return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200'
   if (requestType === 'ws_v2') return 'bg-violet-100 text-violet-800 dark:bg-violet-900 dark:text-violet-200'
   if (requestType === 'stream') return 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200'

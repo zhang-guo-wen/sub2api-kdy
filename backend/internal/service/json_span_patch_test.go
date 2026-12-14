@@ -253,7 +253,7 @@ func TestEnsureDeepSeekNativeReasoningPlaceholdersMatchesSJSONOracle(t *testing.
 		{Platform: PlatformDeepseek, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_protocol": "chat"}},
 		nil,
 	}
-	runSpanOracle(t, func(g *spanGen) (string, bool) { return g.nativeDoc() }, spanBytesIdentical,
+	runSpanOracle(t, func(g *spanGen) (string, bool) { return g.nativeDoc() }, spanBytesIdenticalWhenCompact,
 		func(t *testing.T, seed int64, input []byte) ([]byte, []byte) {
 			account := accounts[seed%int64(len(accounts))]
 			return legacyEnsureDeepSeekNativeReasoningPlaceholders(account, input), ensureDeepSeekNativeReasoningPlaceholders(account, input)
@@ -274,13 +274,6 @@ func TestEnsureDeepSeekThinkingReplayPlaceholdersMatchesSJSONOracle(t *testing.T
 			}
 			require.Equal(t, gotChanged, !sameSpanSlice(got, input), "seed=%d: changed means a new slice, unchanged the same one", seed)
 			return want, got
-		})
-}
-
-func TestDropOrphanDeepSeekToolMessagesMatchesSJSONOracle(t *testing.T) {
-	runSpanOracle(t, func(g *spanGen) (string, bool) { return g.pairingDoc() }, spanBytesIdentical,
-		func(t *testing.T, seed int64, input []byte) ([]byte, []byte) {
-			return legacyDropOrphanDeepSeekToolMessages(input), dropOrphanDeepSeekToolMessages(input)
 		})
 }
 

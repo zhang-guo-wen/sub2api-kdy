@@ -756,7 +756,6 @@ describe('AppSidebar in-place collapsible admin navigation', () => {
       model_plaza_enabled: true,
       subsite_enabled: true,
       subsite_self_apply_enabled: false,
-      plugin_management_enabled: true,
       affiliate_enabled: true,
       risk_control_enabled: true,
       invoice_enabled: true,
@@ -833,7 +832,6 @@ describe('AppSidebar in-place collapsible admin navigation', () => {
     expect(mainMenu.find('[data-to="/admin/account-ops"]').exists()).toBe(true)
     expect(mainMenu.find('[data-to="/admin/channels/pricing"]').exists()).toBe(true)
     expect(mainMenu.find('[data-to="/admin/proxies"]').exists()).toBe(true)
-    expect(mainMenu.find('[data-to="/admin/plugins"]').exists()).toBe(true)
 
     // 2. Commerce accordion
     await mainMenu.get('[data-value="/admin/commerce"]').trigger('click')
@@ -937,12 +935,11 @@ describe('AppSidebar in-place collapsible admin navigation', () => {
     wrapper.unmount()
   })
 
-  it('respects feature flags inside Admin collapsible modules (plugins, payment, affiliate, riskControl)', async () => {
+  it('respects feature flags inside Admin collapsible modules (payment, affiliate, riskControl)', async () => {
     sidebarAppState.cachedPublicSettings = {
       model_plaza_enabled: true,
       subsite_enabled: true,
       subsite_self_apply_enabled: false,
-      plugin_management_enabled: false,
       affiliate_enabled: false,
       risk_control_enabled: false,
       custom_menu_items: [],
@@ -954,7 +951,6 @@ describe('AppSidebar in-place collapsible admin navigation', () => {
 
     await mainMenu.get('[data-value="/admin/ops-center"]').trigger('click')
     await flushPromises()
-    expect(mainMenu.find('[data-to="/admin/plugins"]').exists()).toBe(false)
     expect(mainMenu.find('[data-to="/admin/proxies"]').exists()).toBe(true)
 
     await mainMenu.get('[data-value="/admin/commerce"]').trigger('click')
@@ -1102,5 +1098,86 @@ describe('AppSidebar in-place collapsible admin navigation', () => {
     expect(withoutTeams.find('[data-to="/teams"]').exists()).toBe(false)
     expect(withoutTeams.find('[data-value="#section-tools"]').exists()).toBe(false)
     withoutTeams.unmount()
+  })
+
+  it('omits top-left console logo images in expanded and collapsed states while keeping home link and site title', async () => {
+    sidebarAuthState.isAdmin = false
+    sidebarAuthState.isAdminObserver = false
+    sidebarAuthState.isSubsiteUser = false
+    sidebarAuthState.user = { id: 900201, role: 'user', email: 'u@example.test', username: 'u' }
+    sidebarAppState.sidebarCollapsed = false
+    sidebarAppState.subsiteId = 0
+    sidebarAppState.siteName = 'Acme Console'
+    sidebarAppState.siteLogo = 'https://cdn.example.test/logo.png'
+    const { wrapper: expanded } = mountSidebar('/dashboard')
+    await flushPromises()
+    expect(expanded.find('.sidebar-logo').exists()).toBe(false)
+    expect(expanded.find('.sidebar-brand img').exists()).toBe(false)
+    const expandedHome = expanded.get('.sidebar-brand-link')
+    expect(expandedHome.attributes('href')).toBe('/dashboard')
+    expect(expanded.get('.sidebar-brand-title').text()).toBe('Acme Console')
+    expect(expanded.find('[data-testid="sidebar-version-badge"]').exists()).toBe(true)
+    expanded.unmount()
+
+    sidebarAppState.sidebarCollapsed = true
+    const { wrapper: collapsed } = mountSidebar('/dashboard')
+    await flushPromises()
+    expect(collapsed.find('.sidebar-logo').exists()).toBe(false)
+    expect(collapsed.find('.sidebar-brand img').exists()).toBe(false)
+    expect(collapsed.find('.sidebar-brand-title').exists()).toBe(false)
+    const collapsedHome = collapsed.get('.sidebar-brand-home-link')
+    expect(collapsedHome.classes()).toContain('sidebar-brand-link')
+    expect(collapsedHome.attributes('href')).toBe('/dashboard')
+    expect(collapsedHome.attributes('aria-label')).toBe('Acme Console')
+    collapsed.unmount()
+
+    // Admin collapsed rail also omits logo and points to /admin/dashboard
+    sidebarAuthState.isAdmin = true
+    sidebarAuthState.user = { id: 1, role: 'admin', email: 'admin@example.test', username: 'admin' }
+    const { wrapper: adminCollapsed } = mountSidebar('/admin/dashboard')
+    await flushPromises()
+    expect(adminCollapsed.find('.sidebar-logo').exists()).toBe(false)
+    expect(adminCollapsed.find('.sidebar-brand img').exists()).toBe(false)
+    expect(adminCollapsed.get('.sidebar-brand-home-link').attributes('href')).toBe('/admin/dashboard')
+    adminCollapsed.unmount()
+  })
+
+  it('lazy-loads SVG sanitizer only when a menu item has icon_svg and strips malicious SVG scripts', async () => {
+    sidebarAuthState.isAdmin = false
+    sidebarAuthState.isAdminObserver = false
+    sidebarAuthState.isSubsiteUser = false
+    sidebarAuthState.user = { id: 900202, role: 'user', email: 'svg@example.test', username: 'svg' }
+    sidebarAppState.sidebarCollapsed = false
+    sidebarAppState.subsiteId = 0
+    sidebarAppState.cachedPublicSettings = {
+      model_plaza_enabled: true,
+      custom_menu_items: [
+        {
+          id: 'custom-svg-item',
+          label: 'Custom SVG',
+          icon_svg: '<svg viewBox="0 0 16 16"><script>alert(1)</script><circle cx="8" cy="8" r="6" /></svg>',
+          url: 'https://custom.example.test',
+          visibility: 'user',
+          sort_order: 0,
+        },
+      ],
+    }
+
+    const { wrapper } = mountSidebar('/dashboard')
+    // Before dynamic import settles, v-html must stay strictly gated (no raw SVG or script in DOM)
+    expect(wrapper.find('[data-to="/custom/custom-svg-item"] .sidebar-svg-icon script').exists()).toBe(false)
+    expect(wrapper.html()).not.toContain('alert(1)')
+
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-to="/custom/custom-svg-item"] .sidebar-svg-icon svg').exists()).toBe(true)
+    })
+
+    const svgIcon = wrapper.find('[data-to="/custom/custom-svg-item"] .sidebar-svg-icon')
+    expect(svgIcon.exists()).toBe(true)
+    expect(svgIcon.find('svg').exists()).toBe(true)
+    expect(svgIcon.find('circle').exists()).toBe(true)
+    expect(svgIcon.find('script').exists()).toBe(false)
+    expect(svgIcon.html()).not.toContain('alert(1)')
+    wrapper.unmount()
   })
 })

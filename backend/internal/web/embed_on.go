@@ -64,6 +64,7 @@ type MainSiteURLsProvider interface {
 type FrontendServer struct {
 	distFS      fs.FS
 	fileServer  http.Handler
+	staticCache *embeddedStaticAssetCache
 	baseHTML    []byte
 	cache       *HTMLCache
 	settings    PublicSettingsProvider
@@ -111,6 +112,7 @@ func NewFrontendServer(settingsProvider PublicSettingsProvider) (*FrontendServer
 	return &FrontendServer{
 		distFS:      distFS,
 		fileServer:  http.FileServer(http.FS(distFS)),
+		staticCache: newEmbeddedStaticAssetCache(distFS),
 		baseHTML:    baseHTML,
 		cache:       cache,
 		settings:    settingsProvider,
@@ -204,7 +206,13 @@ func (s *FrontendServer) Middleware() gin.HandlerFunc {
 			return
 		}
 
-		// Serve static files normally (hashed assets get long-lived cache headers)
+		// Serve static files with in-memory gzip & ETag/304 caching
+		// (hashed assets also receive long-lived immutable Cache-Control headers;
+		// index.html is handled earlier by serveIndexHTML and never enters staticCache).
+		if s.staticCache != nil && s.staticCache.ServeHTTP(c.Writer, c.Request, cleanPath) {
+			c.Abort()
+			return
+		}
 		applyStaticAssetCacheHeaders(c.Writer.Header(), cleanPath)
 		s.fileServer.ServeHTTP(c.Writer, c.Request)
 		c.Abort()
@@ -288,12 +296,18 @@ func (s *FrontendServer) serveIndexHTML(c *gin.Context) {
 		// Apply per-route SEO metadata, canonical/robots tags, and per-request CSP nonce.
 		// Settings-injected HTML carries per-request CSP nonces and tenant
 		// branding, so never emit ETag or return 304 Not Modified.
-		spec := resolveRouteSEO(c.Request.URL.Path, c.Request.URL.Query(), cached.SEOMeta)
+		siteMeta := cached.SEOMeta
+		if !siteMeta.IsSubsite && siteMeta.ConfiguredOrigin == "" {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+			defer cancel()
+			s.enrichConfiguredOrigin(ctx, &siteMeta)
+		}
+		spec := resolveRouteSEO(c.Request.URL.Path, c.Request.URL.Query(), siteMeta)
 		if !spec.Indexable {
 			c.Header("X-Robots-Tag", "noindex, nofollow")
 		}
-		origin := resolveCanonicalOrigin(c, cached.SEOMeta)
-		content := applyRouteSEO(cached.Content, spec, cached.SEOMeta, origin, nonce)
+		origin := resolveCanonicalOrigin(c, siteMeta)
+		content := applyRouteSEO(cached.Content, spec, siteMeta, origin, nonce)
 
 		applyHTMLNoCacheHeaders(c.Writer.Header())
 		c.Data(http.StatusOK, "text/html; charset=utf-8", content)
@@ -322,6 +336,7 @@ func (s *FrontendServer) serveIndexHTML(c *gin.Context) {
 	rendered := s.injectSettings(settingsJSON)
 	_ = s.cache.SetForKeyAndVersion(tenantKey, rendered, settingsJSON, version)
 	siteMeta := extractSEOSiteMeta(settingsJSON)
+	s.enrichConfiguredOrigin(ctx, &siteMeta)
 	if siteMeta.IsSubsite && siteMeta.SiteLogo != "" {
 		siteMeta.SiteLogo = service.SanitizeSubsiteLogoURL(siteMeta.SiteLogo, s.mainSiteURLs(ctx)...)
 	}

@@ -2,15 +2,73 @@ package service
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/group"
-	"github.com/Wei-Shaw/sub2api/ent/subscriptionplan"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
+
+// SubscriptionPlan represents a subscription plan configuration stored in subscription_plans.
+type SubscriptionPlan struct {
+	ID            int64     `json:"id,omitempty"`
+	GroupID       int64     `json:"group_id,omitempty"`
+	Name          string    `json:"name,omitempty"`
+	Description   string    `json:"description,omitempty"`
+	Price         float64   `json:"price,omitempty"`
+	OriginalPrice *float64  `json:"original_price,omitempty"`
+	Currency      string    `json:"currency,omitempty"`
+	ValidityDays  int       `json:"validity_days,omitempty"`
+	ValidityUnit  string    `json:"validity_unit,omitempty"`
+	Features      string    `json:"features,omitempty"`
+	ProductName   string    `json:"product_name,omitempty"`
+	ForSale       bool      `json:"for_sale,omitempty"`
+	SortOrder     int       `json:"sort_order,omitempty"`
+	CreatedAt     time.Time `json:"created_at,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at,omitempty"`
+}
+
+const subscriptionPlanColumns = `
+	id, group_id, name, description, price, original_price, currency,
+	validity_days, validity_unit, features, product_name, for_sale,
+	sort_order, created_at, updated_at`
+
+func scanSubscriptionPlanRow(rows *sql.Rows) (*SubscriptionPlan, error) {
+	var (
+		p             SubscriptionPlan
+		originalPrice sql.NullFloat64
+	)
+	if err := rows.Scan(
+		&p.ID,
+		&p.GroupID,
+		&p.Name,
+		&p.Description,
+		&p.Price,
+		&originalPrice,
+		&p.Currency,
+		&p.ValidityDays,
+		&p.ValidityUnit,
+		&p.Features,
+		&p.ProductName,
+		&p.ForSale,
+		&p.SortOrder,
+		&p.CreatedAt,
+		&p.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	if originalPrice.Valid {
+		v := originalPrice.Float64
+		p.OriginalPrice = &v
+	}
+	return &p, nil
+}
 
 // normalizePlanCurrency validates and normalizes the display-only currency label.
 // Empty means "no label" and is kept as-is so existing plans stay unchanged.
@@ -89,7 +147,7 @@ type PlanGroupInfo struct {
 }
 
 // GetGroupInfoMap returns a map of group_id → PlanGroupInfo for the given plans.
-func (s *PaymentConfigService) GetGroupInfoMap(ctx context.Context, plans []*dbent.SubscriptionPlan) map[int64]PlanGroupInfo {
+func (s *PaymentConfigService) GetGroupInfoMap(ctx context.Context, plans []*SubscriptionPlan) map[int64]PlanGroupInfo {
 	ids := make([]int64, 0, len(plans))
 	seen := make(map[int64]bool)
 	for _, p := range plans {
@@ -98,44 +156,117 @@ func (s *PaymentConfigService) GetGroupInfoMap(ctx context.Context, plans []*dbe
 			ids = append(ids, p.GroupID)
 		}
 	}
-	if len(ids) == 0 {
+	if len(ids) == 0 || s.entClient == nil {
 		return nil
 	}
-	groups, err := s.entClient.Group.Query().Where(group.IDIn(ids...)).All(ctx)
+	exec := s.entClient
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		exec = tx.Client()
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "$" + strconv.Itoa(i+1)
+		args[i] = id
+	}
+	rows, err := exec.QueryContext(ctx, `
+		SELECT
+			id, platform, name, rate_multiplier,
+			peak_rate_enabled, peak_start, peak_end, peak_rate_multiplier,
+			daily_limit_usd, weekly_limit_usd, monthly_limit_usd, supported_model_scopes
+		FROM groups
+		WHERE deleted_at IS NULL AND id IN (`+strings.Join(placeholders, ",")+`)
+	`, args...)
 	if err != nil {
 		return nil
 	}
-	m := make(map[int64]PlanGroupInfo, len(groups))
-	for _, g := range groups {
-		m[int64(g.ID)] = PlanGroupInfo{
-			Platform:           g.Platform,
-			Name:               g.Name,
-			RateMultiplier:     g.RateMultiplier,
-			PeakRateEnabled:    g.PeakRateEnabled,
-			PeakStart:          g.PeakStart,
-			PeakEnd:            g.PeakEnd,
-			PeakRateMultiplier: g.PeakRateMultiplier,
-			DailyLimitUSD:      g.DailyLimitUsd,
-			WeeklyLimitUSD:     g.WeeklyLimitUsd,
-			MonthlyLimitUSD:    g.MonthlyLimitUsd,
-			ModelScopes:        g.SupportedModelScopes,
+	defer func() { _ = rows.Close() }()
+	m := make(map[int64]PlanGroupInfo, len(ids))
+	for rows.Next() {
+		var (
+			id              int64
+			info            PlanGroupInfo
+			dailyLimitUSD   sql.NullFloat64
+			weeklyLimitUSD  sql.NullFloat64
+			monthlyLimitUSD sql.NullFloat64
+			scopesRaw       []byte
+		)
+		if scanErr := rows.Scan(
+			&id,
+			&info.Platform,
+			&info.Name,
+			&info.RateMultiplier,
+			&info.PeakRateEnabled,
+			&info.PeakStart,
+			&info.PeakEnd,
+			&info.PeakRateMultiplier,
+			&dailyLimitUSD,
+			&weeklyLimitUSD,
+			&monthlyLimitUSD,
+			&scopesRaw,
+		); scanErr != nil {
+			return nil
 		}
+		if dailyLimitUSD.Valid {
+			v := dailyLimitUSD.Float64
+			info.DailyLimitUSD = &v
+		}
+		if weeklyLimitUSD.Valid {
+			v := weeklyLimitUSD.Float64
+			info.WeeklyLimitUSD = &v
+		}
+		if monthlyLimitUSD.Valid {
+			v := monthlyLimitUSD.Float64
+			info.MonthlyLimitUSD = &v
+		}
+		if len(scopesRaw) > 0 && string(scopesRaw) != "null" {
+			_ = json.Unmarshal(scopesRaw, &info.ModelScopes)
+		}
+		m[id] = info
+	}
+	if err := rows.Err(); err != nil {
+		return nil
 	}
 	return m
 }
 
-func (s *PaymentConfigService) ListPlans(ctx context.Context) ([]*dbent.SubscriptionPlan, error) {
-	return s.entClient.SubscriptionPlan.Query().Order(subscriptionplan.BySortOrder()).All(ctx)
+func (s *PaymentConfigService) ListPlans(ctx context.Context) ([]*SubscriptionPlan, error) {
+	return s.queryPlans(ctx, `SELECT `+subscriptionPlanColumns+` FROM subscription_plans ORDER BY sort_order ASC`)
 }
 
-func (s *PaymentConfigService) ListPlansForSale(ctx context.Context) ([]*dbent.SubscriptionPlan, error) {
+func (s *PaymentConfigService) ListPlansForSale(ctx context.Context) ([]*SubscriptionPlan, error) {
 	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
-		return []*dbent.SubscriptionPlan{}, nil
+		return []*SubscriptionPlan{}, nil
 	}
-	return s.entClient.SubscriptionPlan.Query().Where(subscriptionplan.ForSaleEQ(true)).Order(subscriptionplan.BySortOrder()).All(ctx)
+	return s.queryPlans(ctx, `SELECT `+subscriptionPlanColumns+` FROM subscription_plans WHERE for_sale = TRUE ORDER BY sort_order ASC`)
 }
 
-func (s *PaymentConfigService) CreatePlan(ctx context.Context, req CreatePlanRequest) (*dbent.SubscriptionPlan, error) {
+func (s *PaymentConfigService) queryPlans(ctx context.Context, query string, args ...any) (plans []*SubscriptionPlan, err error) {
+	rows, err := s.entClient.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+
+	plans = make([]*SubscriptionPlan, 0)
+	for rows.Next() {
+		p, scanErr := scanSubscriptionPlanRow(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		plans = append(plans, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return plans, nil
+}
+
+func (s *PaymentConfigService) CreatePlan(ctx context.Context, req CreatePlanRequest) (plan *SubscriptionPlan, err error) {
 	if err := validatePlanRequired(req.Name, req.GroupID, req.Price, req.ValidityDays, req.ValidityUnit, req.OriginalPrice); err != nil {
 		return nil, err
 	}
@@ -143,66 +274,124 @@ func (s *PaymentConfigService) CreatePlan(ctx context.Context, req CreatePlanReq
 	if err != nil {
 		return nil, err
 	}
-	b := s.entClient.SubscriptionPlan.Create().
-		SetGroupID(req.GroupID).SetName(req.Name).SetDescription(req.Description).
-		SetPrice(req.Price).SetCurrency(currency).SetValidityDays(req.ValidityDays).SetValidityUnit(req.ValidityUnit).
-		SetFeatures(req.Features).SetProductName(req.ProductName).
-		SetForSale(req.ForSale).SetSortOrder(req.SortOrder)
+	var originalPrice any
 	if req.OriginalPrice != nil {
-		b.SetOriginalPrice(*req.OriginalPrice)
+		originalPrice = *req.OriginalPrice
 	}
-	return b.Save(ctx)
+	now := time.Now().UTC()
+	const query = `
+		INSERT INTO subscription_plans (
+			group_id, name, description, price, original_price, currency,
+			validity_days, validity_unit, features, product_name, for_sale,
+			sort_order, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		RETURNING ` + subscriptionPlanColumns
+	rows, err := s.entClient.QueryContext(
+		ctx, query,
+		req.GroupID, req.Name, req.Description, req.Price, originalPrice, currency,
+		req.ValidityDays, req.ValidityUnit, req.Features, req.ProductName, req.ForSale,
+		req.SortOrder, now, now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, sql.ErrNoRows
+	}
+	plan, err = scanSubscriptionPlanRow(rows)
+	if err != nil {
+		return nil, err
+	}
+	return plan, rows.Err()
 }
 
 // UpdatePlan updates a subscription plan by ID (patch semantics).
-// NOTE: This function exceeds 30 lines due to per-field nil-check patch update boilerplate
-// plus a validation guard for non-nil fields.
-func (s *PaymentConfigService) UpdatePlan(ctx context.Context, id int64, req UpdatePlanRequest) (*dbent.SubscriptionPlan, error) {
+func (s *PaymentConfigService) UpdatePlan(ctx context.Context, id int64, req UpdatePlanRequest) (plan *SubscriptionPlan, err error) {
 	if err := validatePlanPatch(req); err != nil {
 		return nil, err
 	}
-	u := s.entClient.SubscriptionPlan.UpdateOneID(id)
+	setClauses := make([]string, 0, 13)
+	args := make([]any, 0, 14)
+	addField := func(column string, value any) {
+		args = append(args, value)
+		setClauses = append(setClauses, fmt.Sprintf("%s = $%d", column, len(args)))
+	}
 	if req.GroupID != nil {
-		u.SetGroupID(*req.GroupID)
+		addField("group_id", *req.GroupID)
 	}
 	if req.Name != nil {
-		u.SetName(*req.Name)
+		addField("name", *req.Name)
 	}
 	if req.Description != nil {
-		u.SetDescription(*req.Description)
+		addField("description", *req.Description)
 	}
 	if req.Price != nil {
-		u.SetPrice(*req.Price)
+		addField("price", *req.Price)
 	}
 	if req.OriginalPrice != nil {
-		u.SetOriginalPrice(*req.OriginalPrice)
+		addField("original_price", *req.OriginalPrice)
 	}
 	if req.Currency != nil {
-		currency, err := normalizePlanCurrency(*req.Currency)
-		if err != nil {
-			return nil, err
+		currency, normErr := normalizePlanCurrency(*req.Currency)
+		if normErr != nil {
+			return nil, normErr
 		}
-		u.SetCurrency(currency)
+		addField("currency", currency)
 	}
 	if req.ValidityDays != nil {
-		u.SetValidityDays(*req.ValidityDays)
+		addField("validity_days", *req.ValidityDays)
 	}
 	if req.ValidityUnit != nil {
-		u.SetValidityUnit(*req.ValidityUnit)
+		addField("validity_unit", *req.ValidityUnit)
 	}
 	if req.Features != nil {
-		u.SetFeatures(*req.Features)
+		addField("features", *req.Features)
 	}
 	if req.ProductName != nil {
-		u.SetProductName(*req.ProductName)
+		addField("product_name", *req.ProductName)
 	}
 	if req.ForSale != nil {
-		u.SetForSale(*req.ForSale)
+		addField("for_sale", *req.ForSale)
 	}
 	if req.SortOrder != nil {
-		u.SetSortOrder(*req.SortOrder)
+		addField("sort_order", *req.SortOrder)
 	}
-	return u.Save(ctx)
+	addField("updated_at", time.Now().UTC())
+	args = append(args, id)
+	query := fmt.Sprintf(
+		`UPDATE subscription_plans SET %s WHERE id = $%d RETURNING %s`,
+		strings.Join(setClauses, ", "),
+		len(args),
+		subscriptionPlanColumns,
+	)
+	rows, err := s.entClient.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, infraerrors.NotFound("PLAN_NOT_FOUND", "subscription plan not found")
+	}
+	plan, err = scanSubscriptionPlanRow(rows)
+	if err != nil {
+		return nil, err
+	}
+	return plan, rows.Err()
 }
 
 func (s *PaymentConfigService) DeletePlan(ctx context.Context, id int64) error {
@@ -214,13 +403,43 @@ func (s *PaymentConfigService) DeletePlan(ctx context.Context, id int64) error {
 		return infraerrors.Conflict("PENDING_ORDERS",
 			fmt.Sprintf("this plan has %d in-progress orders and cannot be deleted — wait for orders to complete first", count))
 	}
-	return s.entClient.SubscriptionPlan.DeleteOneID(id).Exec(ctx)
+	res, err := s.entClient.ExecContext(ctx, `DELETE FROM subscription_plans WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return infraerrors.NotFound("PLAN_NOT_FOUND", "subscription plan not found")
+	}
+	return nil
 }
 
 // GetPlan returns a subscription plan by ID.
-func (s *PaymentConfigService) GetPlan(ctx context.Context, id int64) (*dbent.SubscriptionPlan, error) {
-	plan, err := s.entClient.SubscriptionPlan.Get(ctx, id)
+func (s *PaymentConfigService) GetPlan(ctx context.Context, id int64) (plan *SubscriptionPlan, err error) {
+	rows, err := s.entClient.QueryContext(
+		ctx,
+		`SELECT `+subscriptionPlanColumns+` FROM subscription_plans WHERE id = $1`,
+		id,
+	)
 	if err != nil {
+		return nil, infraerrors.NotFound("PLAN_NOT_FOUND", "subscription plan not found")
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	if !rows.Next() {
+		return nil, infraerrors.NotFound("PLAN_NOT_FOUND", "subscription plan not found")
+	}
+	plan, err = scanSubscriptionPlanRow(rows)
+	if err != nil {
+		return nil, infraerrors.NotFound("PLAN_NOT_FOUND", "subscription plan not found")
+	}
+	if err := rows.Err(); err != nil {
 		return nil, infraerrors.NotFound("PLAN_NOT_FOUND", "subscription plan not found")
 	}
 	return plan, nil

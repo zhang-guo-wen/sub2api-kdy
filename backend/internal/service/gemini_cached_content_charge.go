@@ -72,7 +72,8 @@ func (s *GatewayService) PrepareCachedContentCharge(ctx context.Context, input *
 		return nil, errors.New("cached content billing user is missing")
 	}
 	capture := &preparedCachedContentCharge{}
-	if err := s.RecordUsage(context.WithValue(ctx, preparedCachedContentChargeKey{}, capture), &copyInput); err != nil {
+	prepareCtx := WithRouteHealthOutcomeSkipped(context.WithValue(ctx, preparedCachedContentChargeKey{}, capture))
+	if err := s.RecordUsage(prepareCtx, &copyInput); err != nil {
 		return nil, err
 	}
 	if capture.intent == nil {
@@ -141,6 +142,13 @@ func (s *GatewayService) ApplyCachedContentCharge(ctx context.Context, intent *M
 	// exhausted-key auth eviction, rate-limit counters, and user-platform quota)
 	// as soon as Apply commits, before guard.Finalize / preauth recovery can fail
 	// transiently and return early (a subsequent retry sees Applied=false).
+	if result != nil && isBonusOnly && cmd.SubsiteID != nil && *cmd.SubsiteID > 0 && (result.Applied || cmd.SubsiteBonusCost > 0) {
+		if s.billingCacheService != nil {
+			_ = s.billingCacheService.InvalidateSubsiteBonusBalance(ctx, *cmd.SubsiteID, cmd.UserID)
+		} else if s.subsiteService != nil {
+			s.subsiteService.InvalidateBonusBalanceCache(ctx, *cmd.SubsiteID, cmd.UserID)
+		}
+	}
 	if result != nil && result.Applied {
 		if isBonusOnly {
 			intent.Usage.SubsiteBonusDeducted = result.SubsiteBonusDeducted

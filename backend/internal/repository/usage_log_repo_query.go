@@ -10,12 +10,7 @@ import (
 	"sync"
 	"time"
 
-	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
-	dbapikey "github.com/Wei-Shaw/sub2api/ent/apikey"
-	dbgroup "github.com/Wei-Shaw/sub2api/ent/group"
 	"github.com/Wei-Shaw/sub2api/ent/schema/mixins"
-	dbuser "github.com/Wei-Shaw/sub2api/ent/user"
-	dbusersub "github.com/Wei-Shaw/sub2api/ent/usersubscription"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -23,7 +18,7 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, upstream_response_model, upstream_model_mismatch, group_id, subscription_id, team_id, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, image_output_tokens, image_output_cost, image_input_tokens, image_input_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, user_agent, ip_address, image_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, service_tier, reasoning_effort, requested_reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, long_context_billing_applied, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, response_request_id, client_request_id, response_msg_id, upstream_request_id, session_id, native_compaction_v2, service_tier_multiplier, subsite_id, subsite_funding_mode, subsite_bonus_deducted, created_at"
+const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, upstream_response_model, upstream_model_mismatch, group_id, subscription_id, team_id, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, image_output_tokens, image_output_cost, image_input_tokens, image_input_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, user_agent, ip_address, image_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, service_tier, reasoning_effort, requested_reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, long_context_billing_applied, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, response_request_id, client_request_id, response_msg_id, upstream_request_id, session_id, native_compaction_v2, service_tier_multiplier, subsite_id, subsite_funding_mode, subsite_bonus_deducted, diag_flags, upstream_status_code, failover_attempts, stop_reason, created_at"
 
 func (r *usageLogRepository) GetByID(ctx context.Context, id int64) (log *service.UsageLog, err error) {
 	query := "SELECT " + usageLogSelectColumns + " FROM usage_logs WHERE id = $1"
@@ -247,42 +242,122 @@ func (r *usageLogRepository) resolvePersonalOnlyFilter(ctx context.Context, filt
 	return filters
 }
 
-// resolveSubsiteUsageUserIDs loads up to maxSubsiteUsageUserIDs+1 user IDs belonging to
-// subsiteID (including soft-deleted users so historical usage remains reconcilable).
-// When the subsite has <= 2000 users, callers filter usage_logs with user_id = ANY($N) to
-// hit idx_usage_logs_user_created_dims instead of a correlated EXISTS against users.
-// Returns (userIDs, isEmpty, useUserIDList). On error or >2000 users, useUserIDList=false
-// so callers safely fall back to EXISTS.
-func (r *usageLogRepository) resolveSubsiteUsageUserIDs(ctx context.Context, subsiteID int64) ([]int64, bool, bool) {
+func (r *usageLogRepository) subsiteHasBoundAtCutoff(ctx context.Context, subsiteID int64) (bool, error) {
 	if r == nil || r.sql == nil || subsiteID <= 0 {
-		return nil, false, false
+		return true, nil
+	}
+	var exists bool
+	err := scanSingleRow(
+		ctx,
+		r.sql,
+		"SELECT EXISTS (SELECT 1 FROM users WHERE subsite_id = $1 AND subsite_bound_at IS NOT NULL)",
+		[]any{subsiteID},
+		&exists,
+	)
+	if err != nil {
+		return true, err
+	}
+	return exists, nil
+}
+
+func (r *usageLogRepository) subsiteUserBoundAt(ctx context.Context, subsiteID, userID int64) (sql.NullTime, error) {
+	var boundAt sql.NullTime
+	if r == nil || r.sql == nil || subsiteID <= 0 || userID <= 0 {
+		return boundAt, sql.ErrNoRows
+	}
+	err := scanSingleRow(
+		ctx,
+		r.sql,
+		"SELECT subsite_bound_at FROM users WHERE id = $1 AND subsite_id = $2",
+		[]any{userID, subsiteID},
+		&boundAt,
+	)
+	return boundAt, err
+}
+
+// resolveSubsiteUsageUserIDs loads up to maxSubsiteUsageUserIDs+1 user IDs belonging to
+// subsiteID (including soft-deleted users so historical usage remains reconcilable),
+// along with whether any member carries a non-NULL subsite_bound_at cutoff.
+// When the subsite has <= 2000 users, callers filter usage_logs with user_id = ANY($N) to
+// hit idx_usage_logs_user_created_dims; if hasBoundAt is true, callers ALSO enforce the
+// per-user (u.subsite_bound_at IS NULL OR created_at >= u.subsite_bound_at) cutoff via EXISTS.
+// Returns (userIDs, isEmpty, useUserIDList, hasBoundAt). On error or >2000 users,
+// useUserIDList=false and hasBoundAt is checked via EXISTS (fail-closed true on error)
+// so callers never bypass subsite_bound_at cutoffs on large subsites.
+func (r *usageLogRepository) resolveSubsiteUsageUserIDs(ctx context.Context, subsiteID int64) ([]int64, bool, bool, bool) {
+	if r == nil || r.sql == nil || subsiteID <= 0 {
+		return nil, false, false, true
 	}
 	if _, ok := r.sql.(*sql.DB); !ok {
-		return nil, false, false
+		return nil, false, false, true
 	}
-	rows, err := r.sql.QueryContext(ctx, "SELECT id FROM users WHERE subsite_id = $1 LIMIT $2", subsiteID, maxSubsiteUsageUserIDs+1)
+	rows, err := r.sql.QueryContext(ctx, "SELECT id, subsite_bound_at FROM users WHERE subsite_id = $1 LIMIT $2", subsiteID, maxSubsiteUsageUserIDs+1)
 	if err != nil {
-		return nil, false, false
+		return nil, false, false, true
 	}
-	defer func() { _ = rows.Close() }()
 	ids := make([]int64, 0, 64)
+	hasBoundAt := false
+	overflow := false
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, false, false
+		var (
+			id      int64
+			boundAt sql.NullTime
+		)
+		if err := rows.Scan(&id, &boundAt); err != nil {
+			_ = rows.Close()
+			return nil, false, false, true
+		}
+		if boundAt.Valid {
+			hasBoundAt = true
 		}
 		ids = append(ids, id)
 		if len(ids) > maxSubsiteUsageUserIDs {
-			return nil, false, false
+			overflow = true
+			break
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, false, false
+	if !overflow {
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, false, false, true
+		}
+	}
+	_ = rows.Close()
+	if overflow {
+		// On >2000 users, raw callers fall back to EXISTS (which enforces u.subsite_bound_at
+		// directly), so return hasBoundAt=true conservatively without an extra DB roundtrip.
+		return nil, false, false, true
 	}
 	if len(ids) == 0 {
-		return nil, true, true
+		return nil, true, true, false
 	}
-	return ids, false, true
+	return ids, false, true, hasBoundAt
+}
+
+// appendSubsiteUsageUserCondition appends the subsite membership predicate for usage_logs
+// (optionally aliased by tableAlias, e.g. "ul"). When any subsite member has a non-NULL
+// subsite_bound_at cutoff (or when falling back to EXISTS), historical main-site rows with
+// created_at < u.subsite_bound_at are strictly excluded.
+func appendSubsiteUsageUserCondition(conditions []string, args []any, tableAlias string, subsiteID int64, userID int64, subsiteUserIDs []int64, hasBoundAt bool) ([]string, []any) {
+	colPrefix := ""
+	existsRefPrefix := "usage_logs."
+	if tableAlias != "" {
+		colPrefix = tableAlias + "."
+		existsRefPrefix = tableAlias + "."
+	}
+	if userID == 0 && len(subsiteUserIDs) > 0 {
+		conditions = append(conditions, fmt.Sprintf("%suser_id = ANY($%d)", colPrefix, len(args)+1))
+		args = append(args, pq.Array(subsiteUserIDs))
+		if !hasBoundAt {
+			return conditions, args
+		}
+	}
+	conditions = append(conditions, fmt.Sprintf(
+		"EXISTS (SELECT 1 FROM users u WHERE u.id = %suser_id AND u.subsite_id = $%d AND (u.subsite_bound_at IS NULL OR %screated_at >= u.subsite_bound_at))",
+		existsRefPrefix, len(args)+1, existsRefPrefix,
+	))
+	args = append(args, subsiteID)
+	return conditions, args
 }
 
 // ListWithFilters lists usage logs with optional filters (for admin)
@@ -297,8 +372,12 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 		args = append(args, filters.UserID)
 	}
 	if filters.UserSubsiteID > 0 {
+		var (
+			subsiteUserIDs []int64
+			hasBoundAt     bool
+		)
 		if filters.UserID == 0 {
-			if subsiteUserIDs, isEmpty, useList := r.resolveSubsiteUsageUserIDs(ctx, filters.UserSubsiteID); useList {
+			if ids, isEmpty, useList, boundAt := r.resolveSubsiteUsageUserIDs(ctx, filters.UserSubsiteID); useList {
 				if isEmpty {
 					if filters.CursorMode || filters.Cursor != nil {
 						return []service.UsageLog{}, &pagination.PaginationResult{
@@ -309,16 +388,11 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 					}
 					return []service.UsageLog{}, paginationResultFromTotal(0, params), nil
 				}
-				conditions = append(conditions, fmt.Sprintf("user_id = ANY($%d)", len(args)+1))
-				args = append(args, pq.Array(subsiteUserIDs))
-			} else {
-				conditions = append(conditions, fmt.Sprintf("EXISTS (SELECT 1 FROM users u WHERE u.id = usage_logs.user_id AND u.subsite_id = $%d)", len(args)+1))
-				args = append(args, filters.UserSubsiteID)
+				subsiteUserIDs = ids
+				hasBoundAt = boundAt
 			}
-		} else {
-			conditions = append(conditions, fmt.Sprintf("EXISTS (SELECT 1 FROM users u WHERE u.id = usage_logs.user_id AND u.subsite_id = $%d)", len(args)+1))
-			args = append(args, filters.UserSubsiteID)
 		}
+		conditions, args = appendSubsiteUsageUserCondition(conditions, args, "", filters.UserSubsiteID, filters.UserID, subsiteUserIDs, hasBoundAt)
 	}
 	if filters.TeamID != nil && *filters.TeamID > 0 {
 		conditions = append(conditions, fmt.Sprintf("team_id = $%d", len(args)+1))
@@ -955,139 +1029,53 @@ func collectUsageLogIDs(logs []service.UsageLog) usageLogIDs {
 }
 
 func (r *usageLogRepository) loadUsers(ctx context.Context, ids []int64, compact bool) (map[int64]*service.User, error) {
-	out := make(map[int64]*service.User)
 	if len(ids) == 0 {
-		return out, nil
+		return make(map[int64]*service.User), nil
 	}
 	// 无条件穿透软删除：ids 来自调用方已按 user_id 筛选的日志行；普通用户路径强制 UserID=本人（本人必为活跃用户），不会借此解析他人已删身份；仅 admin 路径可借此显示已删用户。
+	skipCtx := mixins.SkipSoftDelete(ctx)
+	client := clientFromContext(ctx, r.client)
 	if compact {
-		models, err := r.client.User.Query().
-			Where(dbuser.IDIn(ids...)).
-			Select(dbuser.FieldID, dbuser.FieldEmail, dbuser.FieldUsername, dbuser.FieldDeletedAt).
-			All(mixins.SkipSoftDelete(ctx))
-		if err != nil {
-			return nil, err
-		}
-		for _, m := range models {
-			out[m.ID] = userEntityToService(m)
-		}
-		return out, nil
+		return service.ListUsersByIDsCompactSQL(skipCtx, client, ids)
 	}
-	models, err := r.client.User.Query().Where(dbuser.IDIn(ids...)).All(mixins.SkipSoftDelete(ctx))
-	if err != nil {
-		return nil, err
-	}
-	for _, m := range models {
-		out[m.ID] = userEntityToService(m)
-	}
-	return out, nil
+	return service.ListUsersByIDsSQL(skipCtx, client, ids)
 }
 
 func (r *usageLogRepository) loadAPIKeys(ctx context.Context, ids []int64, compact bool) (map[int64]*service.APIKey, error) {
-	out := make(map[int64]*service.APIKey)
 	if len(ids) == 0 {
-		return out, nil
+		return make(map[int64]*service.APIKey), nil
 	}
+	client := clientFromContext(ctx, r.client)
 	if compact {
-		models, err := r.client.APIKey.Query().
-			Where(dbapikey.IDIn(ids...)).
-			Select(dbapikey.FieldID, dbapikey.FieldName).
-			All(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, m := range models {
-			out[m.ID] = apiKeyEntityToService(m)
-		}
-		return out, nil
+		return queryAPIKeysByIDsCompact(ctx, client, ids)
 	}
-	models, err := r.client.APIKey.Query().Where(dbapikey.IDIn(ids...)).All(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, m := range models {
-		out[m.ID] = apiKeyEntityToService(m)
-	}
-	return out, nil
+	return queryAPIKeysByIDs(ctx, client, ids)
 }
 
 func (r *usageLogRepository) loadAccounts(ctx context.Context, ids []int64, compact bool) (map[int64]*service.Account, error) {
-	out := make(map[int64]*service.Account)
 	if len(ids) == 0 {
-		return out, nil
+		return make(map[int64]*service.Account), nil
 	}
+	client := clientFromContext(ctx, r.client)
 	if compact {
-		models, err := r.client.Account.Query().
-			Where(dbaccount.IDIn(ids...)).
-			Select(dbaccount.FieldID, dbaccount.FieldName).
-			All(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, m := range models {
-			account, convErr := accountEntityToService(m)
-			if convErr != nil {
-				return nil, convErr
-			}
-			out[m.ID] = account
-		}
-		return out, nil
+		return queryAccountsByIDsCompact(ctx, client, ids)
 	}
-	models, err := r.client.Account.Query().Where(dbaccount.IDIn(ids...)).All(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, m := range models {
-		account, convErr := accountEntityToService(m)
-		if convErr != nil {
-			return nil, convErr
-		}
-		out[m.ID] = account
-	}
-	return out, nil
+	return queryAccountsByIDs(ctx, client, ids)
 }
 
 func (r *usageLogRepository) loadGroups(ctx context.Context, ids []int64, compact bool) (map[int64]*service.Group, error) {
-	out := make(map[int64]*service.Group)
 	if len(ids) == 0 {
-		return out, nil
+		return make(map[int64]*service.Group), nil
 	}
+	client := clientFromContext(ctx, r.client)
 	if compact {
-		models, err := r.client.Group.Query().
-			Where(dbgroup.IDIn(ids...)).
-			Select(dbgroup.FieldID, dbgroup.FieldName).
-			All(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, m := range models {
-			out[m.ID] = groupEntityToService(m)
-		}
-		return out, nil
+		return queryGroupsByIDsCompact(ctx, client, ids)
 	}
-	models, err := r.client.Group.Query().Where(dbgroup.IDIn(ids...)).All(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, m := range models {
-		out[m.ID] = groupEntityToService(m)
-	}
-	return out, nil
+	return queryGroupsByIDs(ctx, client, ids)
 }
 
 func (r *usageLogRepository) loadSubscriptions(ctx context.Context, ids []int64) (map[int64]*service.UserSubscription, error) {
-	out := make(map[int64]*service.UserSubscription)
-	if len(ids) == 0 {
-		return out, nil
-	}
-	models, err := r.client.UserSubscription.Query().Where(dbusersub.IDIn(ids...)).All(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, m := range models {
-		out[m.ID] = userSubscriptionEntityToService(m)
-	}
-	return out, nil
+	return queryUserSubscriptionsByIDs(ctx, clientFromContext(ctx, r.client), ids)
 }
 
 func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, error) {
@@ -1166,10 +1154,14 @@ func scanUsageLogWithExtra(scanner interface{ Scan(...any) error }, extraDest ..
 		subsiteID                 sql.NullInt64
 		subsiteFundingMode        sql.NullString
 		subsiteBonusDeducted      float64
+		diagFlags                 sql.NullInt16
+		upstreamStatusCode        sql.NullInt16
+		failoverAttempts          sql.NullInt16
+		stopReason                sql.NullString
 		createdAt                 time.Time
 	)
 
-	dest := make([]any, 0, 71+len(extraDest))
+	dest := make([]any, 0, 75+len(extraDest))
 	dest = append(dest,
 		&id,
 		&userID,
@@ -1241,6 +1233,10 @@ func scanUsageLogWithExtra(scanner interface{ Scan(...any) error }, extraDest ..
 		&subsiteID,
 		&subsiteFundingMode,
 		&subsiteBonusDeducted,
+		&diagFlags,
+		&upstreamStatusCode,
+		&failoverAttempts,
+		&stopReason,
 		&createdAt,
 	)
 	dest = append(dest, extraDest...)
@@ -1388,6 +1384,21 @@ func scanUsageLogWithExtra(scanner interface{ Scan(...any) error }, extraDest ..
 		log.SubsiteFundingMode = &value
 	}
 	log.SubsiteBonusDeducted = subsiteBonusDeducted
+	if diagFlags.Valid {
+		log.DiagFlags = diagFlags.Int16
+	}
+	if upstreamStatusCode.Valid {
+		value := upstreamStatusCode.Int16
+		log.UpstreamStatusCode = &value
+	}
+	if failoverAttempts.Valid {
+		value := failoverAttempts.Int16
+		log.FailoverAttempts = &value
+	}
+	if stopReason.Valid {
+		value := stopReason.String
+		log.StopReason = &value
+	}
 	if accountStatsCost.Valid {
 		log.AccountStatsCost = &accountStatsCost.Float64
 	}
@@ -1422,6 +1433,24 @@ func nullInt(v *int) sql.NullInt64 {
 		return sql.NullInt64{}
 	}
 	return sql.NullInt64{Int64: int64(*v), Valid: true}
+}
+
+func nullInt16(v *int16) sql.NullInt16 {
+	if v == nil {
+		return sql.NullInt16{}
+	}
+	return sql.NullInt16{Int16: *v, Valid: true}
+}
+
+func nullTruncatedString(v *string, maxBytes int) sql.NullString {
+	if v == nil {
+		return sql.NullString{}
+	}
+	s := truncateZeroDiagCol(*v, maxBytes)
+	if s == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: s, Valid: true}
 }
 
 func nullFloat64Ptr(v sql.NullFloat64) *float64 {

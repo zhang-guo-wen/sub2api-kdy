@@ -19,6 +19,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -108,6 +109,8 @@ func TestSettingHandler_GetPublicSettings_ExposesIssue953FeatureToggles(t *testi
 			PersonalAPIKeyEnabled           bool `json:"personal_api_key_enabled"`
 			APIKeyCreateVerificationEnabled bool `json:"api_key_create_verification_enabled"`
 			BarkNotifyEnabled               bool `json:"bark_notify_enabled"`
+			FeishuNotifyEnabled             bool `json:"feishu_notify_enabled"`
+			WeComNotifyEnabled              bool `json:"wecom_notify_enabled"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(recDefault.Body.Bytes(), &defaultResp))
@@ -116,6 +119,8 @@ func TestSettingHandler_GetPublicSettings_ExposesIssue953FeatureToggles(t *testi
 	require.True(t, defaultResp.Data.PersonalAPIKeyEnabled)
 	require.True(t, defaultResp.Data.APIKeyCreateVerificationEnabled)
 	require.True(t, defaultResp.Data.BarkNotifyEnabled)
+	require.True(t, defaultResp.Data.FeishuNotifyEnabled)
+	require.True(t, defaultResp.Data.WeComNotifyEnabled)
 
 	// 2. Explicitly disabled settings propagate to public settings.
 	disabledRepo := &settingHandlerPublicRepoStub{
@@ -124,6 +129,8 @@ func TestSettingHandler_GetPublicSettings_ExposesIssue953FeatureToggles(t *testi
 			service.SettingKeyPersonalAPIKeyEnabled:           "false",
 			service.SettingKeyAPIKeyCreateVerificationEnabled: "false",
 			service.SettingKeyBarkNotifyEnabled:               "false",
+			service.SettingKeyFeishuNotifyEnabled:             "false",
+			service.SettingKeyWeComNotifyEnabled:              "false",
 		},
 	}
 	disabledHandler := NewSettingHandler(service.NewSettingService(disabledRepo, &config.Config{}), "test-version")
@@ -140,6 +147,8 @@ func TestSettingHandler_GetPublicSettings_ExposesIssue953FeatureToggles(t *testi
 			PersonalAPIKeyEnabled           bool `json:"personal_api_key_enabled"`
 			APIKeyCreateVerificationEnabled bool `json:"api_key_create_verification_enabled"`
 			BarkNotifyEnabled               bool `json:"bark_notify_enabled"`
+			FeishuNotifyEnabled             bool `json:"feishu_notify_enabled"`
+			WeComNotifyEnabled              bool `json:"wecom_notify_enabled"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(recDisabled.Body.Bytes(), &disabledResp))
@@ -148,6 +157,8 @@ func TestSettingHandler_GetPublicSettings_ExposesIssue953FeatureToggles(t *testi
 	require.False(t, disabledResp.Data.PersonalAPIKeyEnabled)
 	require.False(t, disabledResp.Data.APIKeyCreateVerificationEnabled)
 	require.False(t, disabledResp.Data.BarkNotifyEnabled)
+	require.False(t, disabledResp.Data.FeishuNotifyEnabled)
+	require.False(t, disabledResp.Data.WeComNotifyEnabled)
 }
 
 func TestSettingHandler_GetPublicSettings_ExposesTencentCaptchaConfiguration(t *testing.T) {
@@ -157,7 +168,7 @@ func TestSettingHandler_GetPublicSettings_ExposesTencentCaptchaConfiguration(t *
 		values: map[string]string{
 			service.SettingKeyTencentCaptchaEnabled: "true",
 			service.SettingKeyTencentCaptchaAppID:   "123456789",
-			service.SettingKeyTencentCaptchaRegion:  service.TencentCaptchaRegionINTL,
+			service.SettingKeyTencentCaptchaRegion:  captcha.TencentCaptchaRegionINTL,
 		},
 	}
 	h := NewSettingHandler(service.NewSettingService(repo, &config.Config{}), "test-version")
@@ -182,7 +193,7 @@ func TestSettingHandler_GetPublicSettings_ExposesTencentCaptchaConfiguration(t *
 	require.Equal(t, 0, resp.Code)
 	require.True(t, resp.Data.TencentCaptchaEnabled)
 	require.Equal(t, "123456789", resp.Data.TencentCaptchaAppID)
-	require.Equal(t, service.TencentCaptchaRegionINTL, resp.Data.TencentCaptchaRegion)
+	require.Equal(t, captcha.TencentCaptchaRegionINTL, resp.Data.TencentCaptchaRegion)
 }
 
 func TestSettingHandler_GetPublicSettings_ExposesWeChatOAuthModeCapabilities(t *testing.T) {
@@ -222,6 +233,26 @@ func TestSettingHandler_GetPublicSettings_ExposesWeChatOAuthModeCapabilities(t *
 	require.True(t, resp.Data.WeChatOAuthEnabled)
 	require.True(t, resp.Data.WeChatOAuthOpenEnabled)
 	require.True(t, resp.Data.WeChatOAuthMPEnabled)
+}
+
+func TestSettingHandler_PublicCodexVersionMatchesGateway(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := NewSettingHandler(service.NewSettingService(&settingHandlerPublicRepoStub{}, &config.Config{}), "test-version")
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/settings/public", nil)
+	h.GetPublicSettings(c)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var resp struct {
+		Data struct {
+			Version      string `json:"version"`
+			CodexVersion string `json:"codex_client_version"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &resp))
+	require.Equal(t, "test-version", resp.Data.Version)
+	require.NotEmpty(t, resp.Data.CodexVersion)
+	require.Equal(t, service.CodexCanonicalClientVersion(), resp.Data.CodexVersion)
 }
 
 // A login page that remounts on every redirect must not be able to re-download the
@@ -721,6 +752,202 @@ func TestSnapshotFlightKeys_UnambiguousWithDelimiters(t *testing.T) {
 	p1 := plazaAnonCacheKey{tenantKey: "subsite:1", tenantDesc: "A|B", mainDesc: "C"}
 	p2 := plazaAnonCacheKey{tenantKey: "subsite:1", tenantDesc: "A", mainDesc: "B|C"}
 	require.NotEqual(t, p1.flightKey(), p2.flightKey(), "fields containing | must never collide in plazaAnon flightKey")
+}
+
+type handlerSettingInvalidationBusStub struct {
+	mu   sync.Mutex
+	subs []func()
+}
+
+func (b *handlerSettingInvalidationBusStub) PublishSettingsChanged(_ context.Context) error {
+	b.mu.Lock()
+	subs := append([]func(){}, b.subs...)
+	b.mu.Unlock()
+	for _, fn := range subs {
+		fn()
+	}
+	return nil
+}
+
+func (b *handlerSettingInvalidationBusStub) SubscribeSettingsChanged(ctx context.Context, handler func()) error {
+	if handler != nil {
+		b.mu.Lock()
+		b.subs = append(b.subs, handler)
+		b.mu.Unlock()
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (b *handlerSettingInvalidationBusStub) subscriberCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.subs)
+}
+
+type peerCachingHandlerSettingRepo struct {
+	shared  *versionedSettingRepoStub
+	mu      sync.RWMutex
+	cache   map[string]string
+	version atomic.Uint64
+}
+
+func newPeerCachingHandlerSettingRepo(shared *versionedSettingRepoStub) *peerCachingHandlerSettingRepo {
+	return &peerCachingHandlerSettingRepo{
+		shared: shared,
+		cache:  make(map[string]string),
+	}
+}
+
+func (r *peerCachingHandlerSettingRepo) CacheVersion() uint64 { return r.version.Load() }
+
+func (r *peerCachingHandlerSettingRepo) InvalidateAll() {
+	r.mu.Lock()
+	clear(r.cache)
+	r.mu.Unlock()
+	r.version.Add(1)
+}
+
+func (r *peerCachingHandlerSettingRepo) Get(ctx context.Context, key string) (*service.Setting, error) {
+	v, err := r.GetValue(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	return &service.Setting{Key: key, Value: v}, nil
+}
+
+func (r *peerCachingHandlerSettingRepo) GetValue(ctx context.Context, key string) (string, error) {
+	r.mu.RLock()
+	if v, ok := r.cache[key]; ok {
+		r.mu.RUnlock()
+		return v, nil
+	}
+	r.mu.RUnlock()
+	m, err := r.shared.GetMultiple(ctx, []string{key})
+	if err != nil {
+		return "", err
+	}
+	v, ok := m[key]
+	if !ok {
+		return "", service.ErrSettingNotFound
+	}
+	r.mu.Lock()
+	r.cache[key] = v
+	r.mu.Unlock()
+	return v, nil
+}
+
+func (r *peerCachingHandlerSettingRepo) Set(_ context.Context, key, value string) error {
+	r.shared.setValue(key, value)
+	r.mu.Lock()
+	delete(r.cache, key)
+	r.mu.Unlock()
+	r.version.Add(1)
+	return nil
+}
+
+func (r *peerCachingHandlerSettingRepo) GetMultiple(ctx context.Context, keys []string) (map[string]string, error) {
+	out := make(map[string]string, len(keys))
+	var missing []string
+	r.mu.RLock()
+	for _, k := range keys {
+		if v, ok := r.cache[k]; ok {
+			out[k] = v
+		} else {
+			missing = append(missing, k)
+		}
+	}
+	r.mu.RUnlock()
+	if len(missing) > 0 {
+		loaded, err := r.shared.GetMultiple(ctx, missing)
+		if err != nil {
+			return nil, err
+		}
+		r.mu.Lock()
+		for k, v := range loaded {
+			r.cache[k] = v
+			out[k] = v
+		}
+		r.mu.Unlock()
+	}
+	return out, nil
+}
+
+func (r *peerCachingHandlerSettingRepo) SetMultiple(_ context.Context, settings map[string]string) error {
+	for k, v := range settings {
+		r.shared.setValue(k, v)
+	}
+	r.mu.Lock()
+	for k := range settings {
+		delete(r.cache, k)
+	}
+	r.mu.Unlock()
+	r.version.Add(1)
+	return nil
+}
+
+func (r *peerCachingHandlerSettingRepo) GetAll(_ context.Context) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+
+func (r *peerCachingHandlerSettingRepo) Delete(_ context.Context, key string) error {
+	r.mu.Lock()
+	delete(r.cache, key)
+	r.mu.Unlock()
+	r.version.Add(1)
+	return nil
+}
+
+func TestSettingHandler_GetPublicSettings_RemoteBroadcastInvalidatesPeerSnapshot(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	shared := &versionedSettingRepoStub{
+		values: map[string]string{
+			service.SettingKeySiteName: "Original Brand",
+		},
+	}
+	bus := &handlerSettingInvalidationBusStub{}
+
+	writerRepo := newPeerCachingHandlerSettingRepo(shared)
+	writerSvc := service.NewSettingService(writerRepo, &config.Config{})
+	writerSvc.SetSettingsCacheInvalidationBus(bus)
+	writerSvc.StartSettingsCacheInvalidationSubscriber(context.Background())
+	t.Cleanup(writerSvc.StopSettingsCacheInvalidationSubscriber)
+
+	peerRepo := newPeerCachingHandlerSettingRepo(shared)
+	peerSvc := service.NewSettingService(peerRepo, &config.Config{})
+	peerSvc.SetSettingsCacheInvalidationBus(bus)
+	peerSvc.StartSettingsCacheInvalidationSubscriber(context.Background())
+	t.Cleanup(peerSvc.StopSettingsCacheInvalidationSubscriber)
+	require.Eventually(t, func() bool { return bus.subscriberCount() == 2 }, time.Second, 5*time.Millisecond)
+
+	peerHandler := NewSettingHandler(peerSvc, "2.4.39")
+	fixedNow := time.Date(2026, time.December, 9, 10, 0, 0, 0, time.UTC)
+	peerHandler.now = func() time.Time { return fixedNow }
+
+	fetchPeer := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/settings/public", nil)
+		peerHandler.GetPublicSettings(c)
+		return w
+	}
+
+	// Warm peer snapshot cache and peer repo keyCache.
+	w1 := fetchPeer()
+	require.Equal(t, http.StatusOK, w1.Code)
+	require.Contains(t, w1.Body.String(), `"site_name":"Original Brand"`)
+
+	// Writer updates settings and publishes invalidation across Redis Pub/Sub.
+	require.NoError(t, writerSvc.UpdateSettings(context.Background(), &service.SystemSettings{
+		SiteName: "Updated Across Nodes",
+	}))
+
+	// Peer's /api/v1/settings/public must immediately drop both handler snapshot and repo keyCache.
+	w2 := fetchPeer()
+	require.Equal(t, http.StatusOK, w2.Code)
+	require.Contains(t, w2.Body.String(), `"site_name":"Updated Across Nodes"`)
+	require.NotEqual(t, w1.Header().Get("ETag"), w2.Header().Get("ETag"))
 }
 
 func BenchmarkSettingHandler_GetPublicSettings_WarmSnapshot(b *testing.B) {

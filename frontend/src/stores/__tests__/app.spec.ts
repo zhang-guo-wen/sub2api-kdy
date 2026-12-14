@@ -53,11 +53,9 @@ function createPublicSettings(overrides: Partial<PublicSettings> = {}): PublicSe
     account_quota_notify_enabled: false,
     balance_low_notify_threshold: 0,
     channel_monitor_enabled: true,
-    channel_monitor_default_interval_seconds: 60,
     available_channels_enabled: false,
     model_plaza_enabled: false,
     model_plaza_require_auth: false,
-    plugin_management_enabled: false,
     service_quota_enabled: false,
     affiliate_enabled: false,
     ...overrides,
@@ -686,5 +684,33 @@ describe('注入配置的 stale-while-revalidate', () => {
 
     expect(store.isSubsite).toBe(true)
     expect(store.siteName).toBe('ai.partner.test')
+  })
+
+  it('revalidatePublicSettingsInBackground 仅在待校准时触发静默回源并收敛状态', async () => {
+    const deferred = createDeferred<PublicSettings>()
+    windowAny.__APP_CONFIG__ = createPublicSettings({ payment_enabled: true, site_name: 'Injected' })
+    vi.mocked(getPublicSettings).mockReturnValueOnce(deferred.promise as never)
+
+    const store = useAppStore()
+    store.initFromInjectedConfig()
+    expect(store.publicSettingsNeedsRevalidate).toBe(true)
+
+    store.revalidatePublicSettingsInBackground()
+    expect(getPublicSettings).toHaveBeenCalledTimes(1)
+
+    // Repeat call while in-flight deduplicates
+    store.revalidatePublicSettingsInBackground()
+    expect(getPublicSettings).toHaveBeenCalledTimes(1)
+
+    deferred.resolve(createPublicSettings({ payment_enabled: true, site_name: 'Revalidated' }))
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(store.publicSettingsNeedsRevalidate).toBe(false)
+    expect(store.siteName).toBe('Revalidated')
+
+    // Once revalidated, background helper is a no-op
+    store.revalidatePublicSettingsInBackground()
+    expect(getPublicSettings).toHaveBeenCalledTimes(1)
   })
 })

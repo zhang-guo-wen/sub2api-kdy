@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,8 +11,8 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/redeemcode"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	subemail "github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 )
 
@@ -51,11 +52,11 @@ func (s *AuthService) SendPendingOAuthVerifyCode(ctx context.Context, email stri
 	if s.settingService != nil {
 		siteName = s.settingService.GetSiteName(ctx)
 	}
-	if err := s.emailService.SendVerifyCode(ctx, email, siteName, firstEmailLocale(locale)); err != nil {
+	if err := s.emailService.SendVerifyCode(ctx, email, siteName, subemail.FirstEmailLocale(locale)); err != nil {
 		return nil, err
 	}
 	return &SendVerifyCodeResult{
-		Countdown: int(verifyCodeCooldown / time.Second),
+		Countdown: int(subemail.VerifyCodeCooldown / time.Second),
 	}, nil
 }
 
@@ -295,11 +296,34 @@ func (s *AuthService) FinalizeOAuthEmailAccount(
 	}
 
 	s.updateOAuthSignupSource(ctx, user.ID, signupSource)
+	var autoBoundSubsite *Subsite
+	if user.SubsiteID == nil {
+		if sub, ok := s.resolveAutoBindSubsiteByAffiliateCode(ctx, affiliateCode); ok && sub != nil && sub.OwnerUserID != user.ID && s.subsiteService != nil {
+			if repo := s.subsiteService.Repository(); repo != nil {
+				bound, bindErr := repo.BindUserSubsiteIfEmpty(ctx, user.ID, sub.ID)
+				if bindErr != nil {
+					if dbent.TxFromContext(ctx) != nil {
+						return bindErr
+					}
+					slog.Warn("oauth email finalize: auto-bind subsite failed", "user_id", user.ID, "subsite_id", sub.ID, "error", bindErr)
+				} else if bound {
+					id := sub.ID
+					now := time.Now().UTC()
+					user.SubsiteID = &id
+					user.SubsiteBoundAt = &now
+					s.subsiteService.InvalidateUserSubsiteCache(user.ID)
+					autoBoundSubsite = sub
+				}
+			}
+		}
+	}
 	grantPlan := s.resolveSignupGrantPlan(ctx, signupSource)
-	s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+	if autoBoundSubsite == nil {
+		s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+	}
 	// snapshot user × platform quota（fail-open）
 	_ = s.snapshotPlatformQuotaDefaults(ctx, user.ID, &grantPlan)
-	s.bindOAuthAffiliate(ctx, user, affiliateCode)
+	s.bindOAuthAffiliate(ctx, user, affiliateCode, autoBoundSubsite)
 	return nil
 }
 
@@ -367,51 +391,111 @@ func (s *AuthService) loadOAuthRegistrationInvitation(ctx context.Context, invit
 		// 与 repository.GetByCode 同一契约：先按 sha256 命中（迁移 328 之后所有
 		// 新行），未命中再回退历史明文列（尚未回填的行）。事务内不能走 repo，
 		// 所以在这里显式实现两段查询。
-		entity, err := client.RedeemCode.Query().
-			Where(redeemcode.CodeHashEQ(HashRedeemCode(normalized))).
-			Only(ctx)
-		if dbent.IsNotFound(err) {
-			entity, err = client.RedeemCode.Query().
-				Where(redeemcode.CodeEQ(normalized)).
-				Only(ctx)
+		code, err := queryOAuthRegistrationInvitationByColumn(ctx, client, "code_hash", HashRedeemCode(normalized))
+		if errors.Is(err, sql.ErrNoRows) {
+			code, err = queryOAuthRegistrationInvitationByColumn(ctx, client, "code", normalized)
 		}
 		if err != nil {
-			if dbent.IsNotFound(err) {
+			if errors.Is(err, sql.ErrNoRows) {
 				return nil, ErrRedeemCodeNotFound
 			}
 			return nil, err
 		}
-		return &RedeemCode{
-			ID:           entity.ID,
-			CodeHash:     entity.CodeHash,
-			CodePrefix:   entity.CodePrefix,
-			Type:         entity.Type,
-			Value:        entity.Value,
-			Status:       entity.Status,
-			UsedBy:       entity.UsedBy,
-			UsedAt:       entity.UsedAt,
-			Notes:        oauthEmailFlowStringValue(entity.Notes),
-			CreatedAt:    entity.CreatedAt,
-			ExpiresAt:    entity.ExpiresAt,
-			GroupID:      entity.GroupID,
-			ValidityDays: entity.ValidityDays,
-		}, nil
+		return code, nil
 	}
 	return s.redeemRepo.GetByCode(ctx, invitationCode)
 }
 
+func queryOAuthRegistrationInvitationByColumn(ctx context.Context, client *dbent.Client, column, value string) (out *RedeemCode, err error) {
+	var query string
+	switch column {
+	case "code_hash":
+		query = `SELECT id, code_hash, code_prefix, type, value, status, used_by, used_at, notes, created_at, expires_at, group_id, validity_days FROM redeem_codes WHERE code_hash = $1 LIMIT 1`
+	case "code":
+		query = `SELECT id, code_hash, code_prefix, type, value, status, used_by, used_at, notes, created_at, expires_at, group_id, validity_days FROM redeem_codes WHERE code = $1 LIMIT 1`
+	default:
+		return nil, fmt.Errorf("unsupported redeem_codes lookup column %q", column)
+	}
+	rows, err := client.QueryContext(ctx, query, value)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, sql.ErrNoRows
+	}
+	var (
+		rc           RedeemCode
+		codeHash     sql.NullString
+		codePrefix   sql.NullString
+		usedBy       sql.NullInt64
+		usedAt       sql.NullTime
+		notes        sql.NullString
+		expiresAt    sql.NullTime
+		groupID      sql.NullInt64
+		validityDays sql.NullInt64
+	)
+	if err := rows.Scan(
+		&rc.ID, &codeHash, &codePrefix, &rc.Type, &rc.Value, &rc.Status,
+		&usedBy, &usedAt, &notes, &rc.CreatedAt, &expiresAt, &groupID, &validityDays,
+	); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if codeHash.Valid {
+		rc.CodeHash = codeHash.String
+	}
+	if codePrefix.Valid {
+		rc.CodePrefix = codePrefix.String
+	}
+	if usedBy.Valid {
+		v := usedBy.Int64
+		rc.UsedBy = &v
+	}
+	if usedAt.Valid {
+		t := usedAt.Time
+		rc.UsedAt = &t
+	}
+	if notes.Valid {
+		rc.Notes = notes.String
+	}
+	if expiresAt.Valid {
+		t := expiresAt.Time
+		rc.ExpiresAt = &t
+	}
+	if groupID.Valid {
+		v := groupID.Int64
+		rc.GroupID = &v
+	}
+	if validityDays.Valid {
+		rc.ValidityDays = int(validityDays.Int64)
+	}
+	return &rc, nil
+}
+
 func (s *AuthService) useOAuthRegistrationInvitation(ctx context.Context, invitationID, userID int64) error {
 	if client := s.oauthEmailFlowClient(ctx); client != nil {
-		affected, err := client.RedeemCode.Update().
-			Where(
-				redeemcode.IDEQ(invitationID),
-				redeemcode.StatusEQ(StatusUnused),
-				redeemcode.Or(redeemcode.ExpiresAtIsNil(), redeemcode.ExpiresAtGT(time.Now().UTC())),
-			).
-			SetStatus(StatusUsed).
-			SetUsedBy(userID).
-			SetUsedAt(time.Now().UTC()).
-			Save(ctx)
+		now := time.Now().UTC()
+		res, err := client.ExecContext(
+			ctx,
+			`UPDATE redeem_codes
+			 SET status = $1, used_by = $2, used_at = $3
+			 WHERE id = $4 AND status = $5 AND (expires_at IS NULL OR expires_at > $6)`,
+			StatusUsed, userID, now, invitationID, StatusUnused, now,
+		)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
 		if err != nil {
 			return err
 		}
@@ -430,34 +514,39 @@ func (s *AuthService) updateOAuthRegistrationInvitation(ctx context.Context, cod
 	if client := s.oauthEmailFlowClient(ctx); client != nil {
 		// 凭据本体不可变：这里绝不 SetCode 回写明文，否则回填过的行会重新长出
 		// 明文卡密。恢复邀请码只需要改状态/使用者/过期时间这些可变字段。
-		update := client.RedeemCode.UpdateOneID(code.ID).
-			SetType(code.Type).
-			SetValue(code.Value).
-			SetStatus(code.Status).
-			SetNotes(code.Notes).
-			SetValidityDays(code.ValidityDays)
+		var expiresAt, usedBy, usedAt, groupID any
 		if code.ExpiresAt != nil {
-			update = update.SetExpiresAt(*code.ExpiresAt)
-		} else {
-			update = update.ClearExpiresAt()
+			expiresAt = *code.ExpiresAt
 		}
 		if code.UsedBy != nil {
-			update = update.SetUsedBy(*code.UsedBy)
-		} else {
-			update = update.ClearUsedBy()
+			usedBy = *code.UsedBy
 		}
 		if code.UsedAt != nil {
-			update = update.SetUsedAt(*code.UsedAt)
-		} else {
-			update = update.ClearUsedAt()
+			usedAt = *code.UsedAt
 		}
 		if code.GroupID != nil {
-			update = update.SetGroupID(*code.GroupID)
-		} else {
-			update = update.ClearGroupID()
+			groupID = *code.GroupID
 		}
-		_, err := update.Save(ctx)
-		return err
+		res, err := client.ExecContext(
+			ctx,
+			`UPDATE redeem_codes
+			 SET type = $2, value = $3, status = $4, notes = $5, validity_days = $6,
+			     expires_at = $7, used_by = $8, used_at = $9, group_id = $10
+			 WHERE id = $1`,
+			code.ID, code.Type, code.Value, code.Status, code.Notes, code.ValidityDays,
+			expiresAt, usedBy, usedAt, groupID,
+		)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return ErrRedeemCodeNotFound
+		}
+		return nil
 	}
 	return s.redeemRepo.Update(ctx, code)
 }
@@ -467,14 +556,7 @@ func (s *AuthService) updateOAuthSignupSource(ctx context.Context, userID int64,
 	if client == nil || userID <= 0 || strings.TrimSpace(signupSource) == "" {
 		return
 	}
-	_ = client.User.UpdateOneID(userID).SetSignupSource(signupSource).Exec(ctx)
-}
-
-func oauthEmailFlowStringValue(value *string) string {
-	if value == nil {
-		return ""
-	}
-	return *value
+	_ = UpdateUserSignupSourceSQL(ctx, client, userID, signupSource)
 }
 
 // ValidatePasswordCredentials checks the local password without completing the

@@ -196,13 +196,19 @@ func TestAnthropicDisconnect_BedrockClientLeavesBeforeAnyFrameBillsEstimatedInpu
 	out := h.await("client left before the first frame")
 
 	requireBedrockClientDisconnect(t, out)
-	split := splitAnthropicIncompleteInput(estimateRequestInputTokens(anthropicKindBedrock.requestBody()))
+	split := splitAnthropicIncompleteInput(estimateRequestInputTokensForProtocol(anthropicKindBedrock.requestBody(), incompleteProtocolAnthropic))
 	require.Greater(t, split.Total, 0)
 	require.Equal(t, split.Fresh, out.result.Usage.InputTokens)
 	require.Equal(t, split.CacheRead, out.result.Usage.CacheReadInputTokens)
 	require.True(t, out.result.Usage.CacheReadEstimated)
 	require.Zero(t, out.result.Usage.OutputTokens)
-	require.Greater(t, billAnthropicDisconnectResult(t, out.result).lastCmd.BalanceCost, 0.0)
+	usageRepo, billingRepo := billAnthropicDisconnectResultWithLog(t, out.result)
+	require.NotNil(t, usageRepo.lastLog)
+	require.Zero(t, usageRepo.lastLog.TotalCost)
+	require.Zero(t, usageRepo.lastLog.ActualCost)
+	require.Zero(t, billingRepo.lastCmd.BalanceCost)
+	require.NotNil(t, usageRepo.lastLog.AccountStatsCost)
+	require.Zero(t, *usageRepo.lastLog.AccountStatsCost)
 }
 
 // The upstream cut the connection after output was delivered but before the

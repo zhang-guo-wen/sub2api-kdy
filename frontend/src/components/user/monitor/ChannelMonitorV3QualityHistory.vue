@@ -1,7 +1,8 @@
 <template>
   <div
     v-if="enabled && groupId"
-    class="channel-signal-quality-history mt-3 border-t border-default pt-3"
+    class="channel-signal-quality-history"
+    :class="embedded ? '' : 'mt-3 border-t border-default pt-3'"
     data-testid="channel-quality-history"
   >
     <div class="channel-signal-timeline__legend mb-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-widest text-dimmed">
@@ -102,17 +103,33 @@
   </div>
 </template>
 
+<script lang="ts">
+import type { MonitorQualityEvent } from '@/api/channelMonitorV2'
+
+const QUALITY_HISTORY_STALE_MS = 30_000
+const QUALITY_HISTORY_MAX_AGE_MS = 2 * 60_000
+const inflightQualityRequests = new Map<number, { generation: number; promise: Promise<MonitorQualityEvent[]> }>()
+</script>
+
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { getQualityArtwork, getQualityEvents, type MonitorQualityEvent } from '@/api/channelMonitorV2'
+import { getQualityArtwork, getQualityEvents } from '@/api/channelMonitorV2'
+import {
+  getViewCacheEntry,
+  getViewCacheGeneration,
+  isViewCacheGenerationCurrent,
+  setViewCache,
+} from '@/utils/viewCache'
 
 const props = withDefaults(defineProps<{
   groupId?: number
   enabled?: boolean
+  embedded?: boolean
 }>(), {
   groupId: undefined,
   enabled: false,
+  embedded: false,
 })
 
 const { t, locale } = useI18n()
@@ -161,28 +178,70 @@ function parseTime(value?: string): number {
   return Number.isFinite(ts) ? ts : -Infinity
 }
 
-async function load({ silent = false }: { silent?: boolean } = {}) {
+function qualityHistoryCacheKey(groupId: number): string {
+  return `user:monitor:v3:quality:${groupId}`
+}
+
+function fetchQualityEventsDeduped(groupId: number, cacheGen: number): Promise<MonitorQualityEvent[]> {
+  const existing = inflightQualityRequests.get(groupId)
+  if (existing && existing.generation === cacheGen) {
+    return existing.promise
+  }
+  const promise = getQualityEvents(groupId, 30).finally(() => {
+    const current = inflightQualityRequests.get(groupId)
+    if (current?.promise === promise) {
+      inflightQualityRequests.delete(groupId)
+    }
+  })
+  inflightQualityRequests.set(groupId, { generation: cacheGen, promise })
+  return promise
+}
+
+async function load({ silent = false, force = false }: { silent?: boolean; force?: boolean } = {}) {
   const generation = ++loadGeneration
   const groupId = props.groupId
-  if (!props.enabled || !props.groupId) {
+  if (!props.enabled || !groupId) {
     events.value = []
     return
   }
-  if (!silent) {
+
+  const cacheKey = qualityHistoryCacheKey(groupId)
+  let effectiveSilent = silent
+  if (!force) {
+    const cached = getViewCacheEntry<MonitorQualityEvent[]>(cacheKey)
+    if (cached) {
+      events.value = cached.data
+      loadFailed.value = false
+      loading.value = false
+      if (!cached.isStale) {
+        return
+      }
+      effectiveSilent = true
+    }
+  }
+
+  const cacheGen = getViewCacheGeneration()
+  if (!effectiveSilent) {
     loading.value = true
     loadFailed.value = false
   }
   try {
-    const list = await getQualityEvents(groupId!, 30)
-    if (generation !== loadGeneration) return
+    const list = await fetchQualityEventsDeduped(groupId, cacheGen)
+    if (generation !== loadGeneration || !isViewCacheGenerationCurrent(cacheGen)) return
     loadFailed.value = false
     // Order newest first so the most recent quality checks appear at the front.
-    events.value = Array.isArray(list)
+    const sorted = Array.isArray(list)
       ? [...list].sort((a, b) => parseTime(b.created_at) - parseTime(a.created_at) || b.id - a.id)
       : []
+    setViewCache(cacheKey, sorted, {
+      generation: cacheGen,
+      staleTimeMs: QUALITY_HISTORY_STALE_MS,
+      maxAgeMs: QUALITY_HISTORY_MAX_AGE_MS,
+    })
+    events.value = sorted
   } catch {
-    if (generation !== loadGeneration) return
-    if (silent && events.value.length > 0) return
+    if (generation !== loadGeneration || !isViewCacheGenerationCurrent(cacheGen)) return
+    if (effectiveSilent && events.value.length > 0) return
     loadFailed.value = true
     events.value = []
   } finally {
@@ -342,7 +401,7 @@ let refreshTimer: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
   refreshTimer = setInterval(() => {
     if (props.enabled && !loading.value && !hovered.value && document.visibilityState !== 'hidden') {
-      void load({ silent: true })
+      void load({ silent: true, force: true })
     }
   }, 60000)
   document.addEventListener('keydown', handleDocumentKeydown)
@@ -388,9 +447,9 @@ const popoverStyle = computed(() => ({
 }
 
 .dark .quality-history-chip {
-  border-color: rgb(71 85 105 / 0.6);
-  background: rgb(15 23 42 / 0.55);
-  color: rgb(203 213 225);
+  border-color: rgb(255 255 255 / 0.12);
+  background: rgb(255 255 255 / 0.05);
+  color: rgb(226 232 240);
 }
 
 .quality-history-chip.is-active {

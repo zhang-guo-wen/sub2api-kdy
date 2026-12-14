@@ -47,21 +47,17 @@ func TestCreateOrderInTx_WritesProviderSnapshot(t *testing.T) {
 	ctx := context.Background()
 	client := newPaymentConfigServiceTestClient(t)
 
-	user, err := client.User.Create().
-		SetEmail("snapshot@example.com").
-		SetPasswordHash("hash").
-		SetUsername("snapshot-user").
-		Save(ctx)
+	user, err := CreateUserSQL(ctx, client, &User{Email: "snapshot@example.com", PasswordHash: "hash", Username: "snapshot-user"})
 	require.NoError(t, err)
 
-	instance, err := client.PaymentProviderInstance.Create().
-		SetProviderKey(payment.TypeAlipay).
-		SetName("Primary Alipay").
-		SetConfig(`{"secretKey":"do-not-copy"}`).
-		SetSupportedTypes("alipay,alipay_direct").
-		SetPaymentMode("redirect").
-		SetEnabled(true).
-		Save(ctx)
+	instance, err := CreatePaymentProviderInstance(ctx, client, &PaymentProviderInstance{
+		ProviderKey:    payment.TypeAlipay,
+		Name:           "Primary Alipay",
+		Config:         `{"secretKey":"do-not-copy"}`,
+		SupportedTypes: "alipay,alipay_direct",
+		PaymentMode:    "redirect",
+		Enabled:        true,
+	})
 	require.NoError(t, err)
 
 	svc := &PaymentService{entClient: client}
@@ -110,7 +106,7 @@ func TestCreateOrderInTx_WritesProviderSnapshot(t *testing.T) {
 	require.NotContains(t, order.ProviderSnapshot, "supported_types")
 	require.NotContains(t, order.ProviderSnapshot, "instance_name")
 
-	persisted, err := client.PaymentOrder.Get(ctx, order.ID)
+	persisted, err := GetPaymentOrderByID(ctx, client, order.ID)
 	require.NoError(t, err)
 	require.Equal(t, float64(2), persisted.ProviderSnapshot["schema_version"])
 }

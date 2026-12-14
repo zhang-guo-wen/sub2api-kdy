@@ -47,11 +47,22 @@
                 autocomplete="username"
                 :disabled="inputsLocked"
                 :readonly="isLoading || passkeyLoading"
+                :aria-invalid="Boolean(errors.email) || undefined"
                 class="input"
                 :class="{ 'input-error': errors.email }"
                 :placeholder="t('auth.emailPlaceholder')"
+                @input="errors.email = ''"
               />
             </div>
+            <p
+              v-if="errors.email"
+              role="alert"
+              class="mt-1.5 flex items-center gap-1.5 text-xs text-error"
+              data-testid="login-email-error"
+            >
+              <Icon name="exclamationCircle" size="xs" class="shrink-0" />
+              <span>{{ errors.email }}</span>
+            </p>
           </div>
 
           <!-- Password Input -->
@@ -70,9 +81,11 @@
                 autocomplete="current-password"
                 :disabled="inputsLocked"
                 :readonly="isLoading || passkeyLoading"
+                :aria-invalid="Boolean(errors.password) || undefined"
                 class="input pr-10"
                 :class="{ 'input-error': errors.password }"
                 :placeholder="t('auth.passwordPlaceholder')"
+                @input="errors.password = ''"
               />
               <button
                 type="button"
@@ -86,12 +99,21 @@
                 <Icon v-else name="eye" size="md" />
               </button>
             </div>
-            <div class="mt-1 flex items-center justify-between">
-              <span></span>
+            <div class="mt-1.5 flex items-start justify-between gap-2">
+              <p
+                v-if="errors.password"
+                role="alert"
+                class="flex items-center gap-1.5 text-xs text-error"
+                data-testid="login-password-error"
+              >
+                <Icon name="exclamationCircle" size="xs" class="shrink-0" />
+                <span>{{ errors.password }}</span>
+              </p>
+              <span v-else></span>
               <router-link
                 v-if="passwordResetEnabled && !backendModeEnabled"
                 to="/forgot-password"
-                class="rounded-sm text-sm font-medium text-primary transition-colors hover:text-primary/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                class="shrink-0 rounded-sm text-sm font-medium text-primary transition-colors hover:text-primary/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
               >
                 {{ t('auth.forgotPassword') }}
               </router-link>
@@ -115,6 +137,15 @@
               @expire="onTurnstileExpire"
               @error="onTurnstileError"
             />
+            <p
+              v-if="errors.turnstile"
+              role="alert"
+              class="mt-1.5 flex items-center gap-1.5 text-xs text-error"
+              data-testid="login-turnstile-error"
+            >
+              <Icon name="exclamationCircle" size="xs" class="shrink-0" />
+              <span>{{ errors.turnstile }}</span>
+            </p>
           </div>
 
           <!-- Submit Button -->
@@ -286,7 +317,7 @@
 import { computed, ref, reactive, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { AuthLayout } from '@/components/layout'
+import AuthLayout from '@/components/layout/AuthLayout.vue'
 import LinuxDoOAuthSection from '@/components/auth/LinuxDoOAuthSection.vue'
 import DingTalkOAuthSection from '@/components/auth/DingTalkOAuthSection.vue'
 import OidcOAuthSection from '@/components/auth/OidcOAuthSection.vue'
@@ -794,12 +825,10 @@ function validateForm(): boolean {
     isValid = false
   }
 
-  // Password validation
+  // Password validation (do not enforce a minimum length on login so existing
+  // accounts with legacy shorter passwords can still sign in).
   if (!formData.password) {
     errors.password = t('auth.passwordRequired')
-    isValid = false
-  } else if (formData.password.length < 6) {
-    errors.password = t('auth.passwordMinLength')
     isValid = false
   }
 
@@ -947,6 +976,13 @@ function activeSubsiteBroker(): SubsiteOAuthBrokerContext | undefined {
 }
 
 async function handleOAuthStart(request: OAuthLoginStart): Promise<void> {
+  if (agreementGateActive.value) {
+    appStore.showWarning(t('legal.loginAgreementPrompt.loginRequiredWarning'))
+    if (loginAgreementMode.value !== 'checkbox') {
+      showAgreementModal.value = true
+    }
+    return
+  }
   if (authActionDisabled.value) return
   const broker = activeSubsiteBroker()
 

@@ -17,72 +17,11 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/service/announcement"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
-
-// 1. H-1: Channel Monitor V1 DisplayName spoofing IDOR blocked & legitimate DisplayName overlaid.
-func TestSubsiteSecurity_H1_ChannelMonitorV1BlocksDisplayNameSpoofingIDOR(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	monitors := []*service.ChannelMonitor{
-		{ID: 1, Name: "public-monitor", Provider: service.MonitorProviderOpenAI, PrimaryModel: "gpt-5", GroupName: "public-group", Enabled: true},
-		{ID: 2, Name: "vip-monitor", Provider: service.MonitorProviderOpenAI, PrimaryModel: "gpt-5", GroupName: "vip-exclusive", Enabled: true},
-	}
-
-	// Attacker subsite owner renamed allowed "public-group" with DisplayName="vip-exclusive"!
-	// OverlaySubsiteGroupForUser sets Name="vip-exclusive", OriginalName="public-group".
-	authorizer := &channelMonitorV2GroupAuthorizerStub{
-		groups: []service.Group{
-			{ID: 10, Name: "vip-exclusive", OriginalName: "public-group"},
-		},
-	}
-	h := newTestChannelMonitorUserHandler(monitors, authorizer)
-
-	// List MUST return ONLY monitor 1 (authorized by OriginalName="public-group"),
-	// overlaid with DisplayName="vip-exclusive", and MUST NOT include monitor 2!
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/channel-monitors", nil)
-	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 42})
-	c.Set(string(middleware.ContextKeyUserRole), "user")
-	h.List(c)
-	require.Equal(t, http.StatusOK, rec.Code)
-
-	var listResp struct {
-		Data struct {
-			Items []struct {
-				ID        int64  `json:"id"`
-				GroupName string `json:"group_name"`
-			} `json:"items"`
-		} `json:"data"`
-	}
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &listResp))
-	require.Len(t, listResp.Data.Items, 1)
-	require.Equal(t, int64(1), listResp.Data.Items[0].ID)
-	require.Equal(t, "vip-exclusive", listResp.Data.Items[0].GroupName)
-
-	// Direct GetStatus on monitor 2 ("vip-exclusive") MUST be denied (404)!
-	recDeny := httptest.NewRecorder()
-	cDeny, _ := gin.CreateTestContext(recDeny)
-	cDeny.Request = httptest.NewRequest(http.MethodGet, "/api/v1/channel-monitors/2/status", nil)
-	cDeny.Params = gin.Params{{Key: "id", Value: "2"}}
-	cDeny.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 42})
-	cDeny.Set(string(middleware.ContextKeyUserRole), "user")
-	h.GetStatus(cDeny)
-	require.Equal(t, http.StatusNotFound, recDeny.Code)
-
-	// GetStatus on monitor 1 succeeds and overlays DisplayName.
-	recAllow := httptest.NewRecorder()
-	cAllow, _ := gin.CreateTestContext(recAllow)
-	cAllow.Request = httptest.NewRequest(http.MethodGet, "/api/v1/channel-monitors/1/status", nil)
-	cAllow.Params = gin.Params{{Key: "id", Value: "1"}}
-	cAllow.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 42})
-	cAllow.Set(string(middleware.ContextKeyUserRole), "user")
-	h.GetStatus(cAllow)
-	require.Equal(t, http.StatusOK, recAllow.Code)
-	require.Contains(t, recAllow.Body.String(), `"group_name":"vip-exclusive"`)
-}
 
 // 2. N-13: Channel Monitor V2 Dimensions & Matrix overlay subsite DisplayName.
 func TestSubsiteSecurity_N13_ChannelMonitorV2OverlaysSubsiteDisplayName(t *testing.T) {
@@ -437,8 +376,8 @@ func TestSubsiteSecurity_SharedContract_H5_B1_InvalidRequest(t *testing.T) {
 		},
 	}
 	annRepo := &fakeConsoleAnnouncementRepo{
-		items: map[int64]*service.Announcement{
-			5: {ID: 5, SubsiteID: &subID, Title: "Old Title", Content: "Old Content", Status: service.AnnouncementStatusActive, StartsAt: &origStart, EndsAt: &origEnd},
+		items: map[int64]*announcement.Announcement{
+			5: {ID: 5, SubsiteID: &subID, Title: "Old Title", Content: "Old Content", Status: announcement.AnnouncementStatusActive, StartsAt: &origStart, EndsAt: &origEnd},
 		},
 	}
 	annSvc := service.NewAnnouncementService(annRepo, nil, nil, nil)
@@ -536,7 +475,7 @@ func TestSubsiteSecurity_N7_WeChatPaymentOAuthSubsiteOriginValidation(t *testing
 		service.SettingKeyWeChatConnectMode:        "mp",
 		service.SettingKeyWeChatConnectRedirectURL: "https://main.example.com/api/v1/auth/oauth/wechat/callback",
 	})
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	repo := &stubHandlerSubsiteRepo{
 		subsites: map[int64]*service.Subsite{
@@ -754,4 +693,76 @@ func TestSubsite_ModelPlazaDescriptionResolutionAndTenantIsolation(t *testing.T)
 	desc, ok = apiKeySvc.ResolveSubsitePlazaDescription(ctx, 0, tenantSuspended)
 	require.False(t, ok)
 	require.Empty(t, desc)
+}
+
+func TestSubsiteSecurity_OpenAIWSTurnRefreshEnforcesActiveSubsiteHostIsolation(t *testing.T) {
+	subA := int64(77)
+	subB := int64(88)
+	gid := int64(20)
+	tenantA := &service.SubsiteTenant{
+		ID:           subA,
+		OwnerUserID:  1,
+		Status:       service.SubsiteStatusActive,
+		Domain:       "a.example.test",
+		DomainStatus: service.SubsiteDomainStatusActive,
+	}
+	subACtx := service.WithSubsiteTenant(context.Background(), tenantA)
+
+	subRepo := &h4SubsiteRepoStub{
+		subsites: map[int64]*service.Subsite{
+			subA: {ID: subA, OwnerUserID: 1, Status: service.SubsiteStatusActive, MaxMarkupRatio: 3.0},
+			subB: {ID: subB, OwnerUserID: 2, Status: service.SubsiteStatusActive, MaxMarkupRatio: 3.0},
+		},
+		distGroups: []service.SubsiteDistributableGroup{
+			{ID: gid, Name: "G20", RateMultiplier: 1.0, SubsiteDistributable: true},
+		},
+		groupConfigs: map[int64][]service.SubsiteGroupConfig{
+			subA: {{SubsiteID: subA, GroupID: gid, Enabled: true, RateMultiplier: 1.5}},
+			subB: {{SubsiteID: subB, GroupID: gid, Enabled: true, RateMultiplier: 1.6}},
+		},
+	}
+	subSvc := service.NewSubsiteService(subRepo, nil, nil, nil, nil, nil)
+
+	makeConnKey := func(role string, userSubID *int64) *service.APIKey {
+		return &service.APIKey{
+			ID:      101,
+			UserID:  500,
+			Key:     "test-key-ws-subsite-host-iso",
+			Status:  service.StatusAPIKeyActive,
+			GroupID: &gid,
+			User:    &service.User{ID: 500, Role: role, Status: service.StatusActive, SubsiteID: userSubID},
+			Group:   &service.Group{ID: gid, Name: "G20", Platform: service.PlatformOpenAI, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard, SubsiteDistributable: true},
+		}
+	}
+
+	// Foreign users (main-site, admin, Subsite B) rejected on active Subsite A ctx with neutral ErrAPIKeyNotFound.
+	for name, key := range map[string]*service.APIKey{
+		"main_site_user": makeConnKey(service.RoleUser, nil),
+		"admin_user":     makeConnKey(service.RoleAdmin, nil),
+		"subsite_B_user": makeConnKey(service.RoleUser, &subB),
+	} {
+		lookup := &h6WSLookupStub{key: key, subsiteSvc: subSvc}
+		_, err := refreshOpenAIWSTurnBillingAPIKey(subACtx, lookup, key)
+		require.ErrorIs(t, err, service.ErrAPIKeyNotFound, name)
+		_, reason := openAIWSAPIKeyCloseStatusAndReason(err)
+		require.Equal(t, "api key is no longer valid", reason, name)
+
+		// Unqueryable / nil lookup path also enforces active subsite host isolation.
+		_, nilLookupErr := refreshOpenAIWSTurnBillingAPIKey(subACtx, nil, key)
+		require.ErrorIs(t, nilLookupErr, service.ErrAPIKeyNotFound, name)
+	}
+
+	// Subsite A user passes on active Subsite A ctx.
+	subAKey := makeConnKey(service.RoleUser, &subA)
+	lookupA := &h6WSLookupStub{key: subAKey, subsiteSvc: subSvc}
+	refreshed, err := refreshOpenAIWSTurnBillingAPIKey(subACtx, lookupA, subAKey)
+	require.NoError(t, err)
+	require.NotNil(t, refreshed)
+
+	// Main-site host (nil tenant) preserves compatibility for Subsite A user and main-site user.
+	_, err = refreshOpenAIWSTurnBillingAPIKey(context.Background(), lookupA, subAKey)
+	require.NoError(t, err)
+	mainKey := makeConnKey(service.RoleUser, nil)
+	_, err = refreshOpenAIWSTurnBillingAPIKey(context.Background(), &h6WSLookupStub{key: mainKey, subsiteSvc: subSvc}, mainKey)
+	require.NoError(t, err)
 }

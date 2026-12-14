@@ -10,22 +10,10 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/apikey"
-	"github.com/Wei-Shaw/sub2api/ent/authidentity"
-	"github.com/Wei-Shaw/sub2api/ent/authidentitychannel"
-	dbgroup "github.com/Wei-Shaw/sub2api/ent/group"
-	"github.com/Wei-Shaw/sub2api/ent/identityadoptiondecision"
-	"github.com/Wei-Shaw/sub2api/ent/predicate"
 	"github.com/Wei-Shaw/sub2api/ent/schema/mixins"
-	dbuser "github.com/Wei-Shaw/sub2api/ent/user"
-	"github.com/Wei-Shaw/sub2api/ent/userallowedgroup"
-	"github.com/Wei-Shaw/sub2api/ent/usersubscription"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 )
 
 type userRepository struct {
@@ -144,23 +132,9 @@ func (r *userRepository) create(ctx context.Context, userIn *service.User, guard
 		}
 	}
 
-	created, err := txClient.User.Create().
-		SetEmail(userIn.Email).
-		SetUsername(userIn.Username).
-		SetNotes(userIn.Notes).
-		SetPasswordHash(userIn.PasswordHash).
-		SetRole(userIn.Role).
-		SetBalance(userIn.Balance).
-		SetConcurrency(userIn.Concurrency).
-		SetStatus(userIn.Status).
-		SetSignupSource(userSignupSourceOrDefault(userIn.SignupSource)).
-		SetNillableLastLoginAt(userIn.LastLoginAt).
-		SetNillableLastActiveAt(userIn.LastActiveAt).
-		SetRpmLimit(userIn.RPMLimit).
-		SetRestrictPublicGroups(userIn.RestrictPublicGroups).
-		SetNillableSubsiteID(userIn.SubsiteID).
-		SetBalanceDisabled(userIn.BalanceDisabled).
-		Save(txCtx)
+	createInput := *userIn
+	createInput.SignupSource = userSignupSourceOrDefault(userIn.SignupSource)
+	created, err := service.InsertUserRowSQL(txCtx, txClient, &createInput)
 	if err != nil {
 		return translatePersistenceError(err, nil, service.ErrEmailExists)
 	}
@@ -183,12 +157,11 @@ func (r *userRepository) create(ctx context.Context, userIn *service.User, guard
 }
 
 func (r *userRepository) GetByID(ctx context.Context, id int64) (*service.User, error) {
-	m, err := clientFromContext(ctx, r.client).User.Query().Where(dbuser.IDEQ(id)).Only(ctx)
+	out, err := service.GetUserByIDSQL(ctx, clientFromContext(ctx, r.client), id)
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrUserNotFound, nil)
 	}
 
-	out := userEntityToService(m)
 	groups, err := r.loadAllowedGroups(ctx, []int64{id})
 	if err != nil {
 		return nil, err
@@ -201,11 +174,10 @@ func (r *userRepository) GetByID(ctx context.Context, id int64) (*service.User, 
 
 func (r *userRepository) GetByIDIncludeDeleted(ctx context.Context, id int64) (*service.User, error) {
 	ctx = mixins.SkipSoftDelete(ctx)
-	m, err := r.client.User.Query().Where(dbuser.IDEQ(id)).Only(ctx)
+	out, err := service.GetUserByIDSQL(ctx, clientFromContext(ctx, r.client), id)
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrUserNotFound, nil)
 	}
-	out := userEntityToService(m)
 	groups, err := r.loadAllowedGroups(ctx, []int64{id})
 	if err != nil {
 		return nil, err
@@ -217,10 +189,7 @@ func (r *userRepository) GetByIDIncludeDeleted(ctx context.Context, id int64) (*
 }
 
 func (r *userRepository) GetByEmail(ctx context.Context, email string) (*service.User, error) {
-	matches, err := r.client.User.Query().
-		Where(userEmailLookupPredicate(email)).
-		Order(dbent.Asc(dbuser.FieldID)).
-		All(ctx)
+	matches, err := service.FindUsersByNormalizedEmailSQL(ctx, clientFromContext(ctx, r.client), email)
 	if err != nil {
 		return nil, err
 	}
@@ -230,14 +199,13 @@ func (r *userRepository) GetByEmail(ctx context.Context, email string) (*service
 	if len(matches) > 1 {
 		return nil, fmt.Errorf("normalized email lookup matched multiple users for %q", strings.TrimSpace(email))
 	}
-	m := matches[0]
+	out := matches[0]
 
-	out := userEntityToService(m)
-	groups, err := r.loadAllowedGroups(ctx, []int64{m.ID})
+	groups, err := r.loadAllowedGroups(ctx, []int64{out.ID})
 	if err != nil {
 		return nil, err
 	}
-	if v, ok := groups[m.ID]; ok {
+	if v, ok := groups[out.ID]; ok {
 		out.AllowedGroups = v
 	}
 	return out, nil
@@ -253,23 +221,25 @@ func (r *userRepository) Update(ctx context.Context, userIn *service.User, field
 	}
 
 	// 使用 ent 事务包裹用户更新与 allowed_groups 同步，避免跨层事务不一致。
-	tx, err := r.client.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
-		return err
-	}
-
+	// 注意：ent 的 Client.Tx 不感知上下文中的事务（只检查 driver 类型），
+	// 因此必须先检查 TxFromContext，避免嵌套调用开启独立事务或自锁。
 	var txClient *dbent.Client
 	txCtx := ctx
-	if err == nil {
-		defer func() { _ = tx.Rollback() }()
-		txClient = tx.Client()
-		txCtx = dbent.NewTxContext(ctx, tx)
+	var ownedTx *dbent.Tx
+	if existingTx := dbent.TxFromContext(ctx); existingTx != nil {
+		txClient = existingTx.Client()
 	} else {
-		// 已处于外部事务中（ErrTxStarted），复用当前事务 client 并由调用方负责提交/回滚。
-		if existingTx := dbent.TxFromContext(ctx); existingTx != nil {
-			txClient = existingTx.Client()
-		} else {
+		tx, err := r.client.Tx(ctx)
+		switch {
+		case errors.Is(err, dbent.ErrTxStarted):
 			txClient = r.client
+		case err != nil:
+			return err
+		default:
+			ownedTx = tx
+			defer func() { _ = ownedTx.Rollback() }()
+			txClient = tx.Client()
+			txCtx = dbent.NewTxContext(ctx, tx)
 		}
 	}
 
@@ -292,93 +262,115 @@ func (r *userRepository) Update(ctx context.Context, userIn *service.User, field
 		}
 	}
 
-	existing, err := clientFromContext(txCtx, txClient).User.Get(txCtx, userIn.ID)
+	existing, err := service.GetUserByIDSQL(txCtx, clientFromContext(txCtx, txClient), userIn.ID)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, nil)
 	}
 	oldEmail := existing.Email
 
-	updateOp := txClient.User.UpdateOneID(userIn.ID)
-	if fields.ExpectedRole != "" {
-		updateOp = updateOp.Where(dbuser.RoleEQ(fields.ExpectedRole))
-	}
+	now := time.Now().UTC()
+	pairs := []sqlColVal{{col: "updated_at", val: now}}
 	if fields.Email {
-		updateOp = updateOp.SetEmail(userIn.Email)
+		if userIn.Email == "" {
+			return errors.New("user email cannot be empty")
+		}
+		pairs = append(pairs, sqlColVal{col: "email", val: userIn.Email})
 	}
 	if fields.Username {
-		updateOp = updateOp.SetUsername(userIn.Username)
+		pairs = append(pairs, sqlColVal{col: "username", val: userIn.Username})
 	}
 	if fields.Notes {
-		updateOp = updateOp.SetNotes(userIn.Notes)
+		pairs = append(pairs, sqlColVal{col: "notes", val: userIn.Notes})
 	}
 	if fields.PasswordHash {
-		updateOp = updateOp.SetPasswordHash(userIn.PasswordHash)
+		if userIn.PasswordHash == "" {
+			return errors.New("user password_hash cannot be empty")
+		}
+		pairs = append(pairs, sqlColVal{col: "password_hash", val: userIn.PasswordHash})
 	}
 	if fields.Role {
-		updateOp = updateOp.SetRole(userIn.Role)
+		pairs = append(pairs, sqlColVal{col: "role", val: userIn.Role})
 	}
 	if fields.Concurrency {
-		updateOp = updateOp.SetConcurrency(userIn.Concurrency)
+		pairs = append(pairs, sqlColVal{col: "concurrency", val: userIn.Concurrency})
 	}
 	if fields.RPMLimit {
-		updateOp = updateOp.SetRpmLimit(userIn.RPMLimit)
+		pairs = append(pairs, sqlColVal{col: "rpm_limit", val: userIn.RPMLimit})
 	}
 	if fields.Status {
-		updateOp = updateOp.SetStatus(userIn.Status)
+		pairs = append(pairs, sqlColVal{col: "status", val: userIn.Status})
 	}
 	if fields.RestrictPublicGroups {
-		updateOp = updateOp.SetRestrictPublicGroups(userIn.RestrictPublicGroups)
+		pairs = append(pairs, sqlColVal{col: "restrict_public_groups", val: userIn.RestrictPublicGroups})
 	}
 	if fields.BalanceNotifySettings {
-		updateOp = updateOp.
-			SetBalanceNotifyEnabled(userIn.BalanceNotifyEnabled).
-			SetBalanceNotifyThresholdType(userIn.BalanceNotifyThresholdType).
-			SetNillableBalanceNotifyThreshold(userIn.BalanceNotifyThreshold)
-		if userIn.BalanceNotifyThreshold == nil {
-			updateOp = updateOp.ClearBalanceNotifyThreshold()
-		}
+		pairs = append(pairs,
+			sqlColVal{col: "balance_notify_enabled", val: userIn.BalanceNotifyEnabled},
+			sqlColVal{col: "balance_notify_threshold_type", val: userIn.BalanceNotifyThresholdType},
+			sqlColVal{col: "balance_notify_threshold", val: sqlNullFloat64Arg(userIn.BalanceNotifyThreshold)},
+		)
 	}
 	if fields.BalanceNotifyExtraEmails {
-		updateOp = updateOp.SetBalanceNotifyExtraEmails(marshalExtraEmails(userIn.BalanceNotifyExtraEmails))
+		pairs = append(pairs, sqlColVal{col: "balance_notify_extra_emails", val: marshalExtraEmails(userIn.BalanceNotifyExtraEmails)})
 	}
 	if fields.BalanceNotifyPrimaryEmailDisabled {
-		updateOp = updateOp.SetBalanceNotifyPrimaryEmailDisabled(userIn.BalanceNotifyPrimaryEmailDisabled)
+		pairs = append(pairs, sqlColVal{col: "balance_notify_primary_email_disabled", val: userIn.BalanceNotifyPrimaryEmailDisabled})
 	}
 	if fields.SignupSource && userIn.SignupSource != "" {
-		updateOp = updateOp.SetSignupSource(userIn.SignupSource)
+		if err := service.ValidateUserSignupSource(userIn.SignupSource); err != nil {
+			return err
+		}
+		pairs = append(pairs, sqlColVal{col: "signup_source", val: userIn.SignupSource})
 	}
 	if fields.LastLoginAt && userIn.LastLoginAt != nil {
-		updateOp = updateOp.SetLastLoginAt(*userIn.LastLoginAt)
+		pairs = append(pairs, sqlColVal{col: "last_login_at", val: *userIn.LastLoginAt})
 	}
 	if fields.LastActiveAt && userIn.LastActiveAt != nil {
-		updateOp = updateOp.SetLastActiveAt(*userIn.LastActiveAt)
+		pairs = append(pairs, sqlColVal{col: "last_active_at", val: *userIn.LastActiveAt})
 	}
-	updated, err := updateOp.Save(txCtx)
+
+	setSQL, args := buildUpdateSetSQL(pairs)
+	args = append(args, userIn.ID)
+	whereClause := fmt.Sprintf("id = $%d", len(args))
+	if fields.ExpectedRole != "" {
+		args = append(args, fields.ExpectedRole)
+		whereClause += fmt.Sprintf(" AND role = $%d", len(args))
+	}
+
+	var updatedEmail string
+	var updatedAt time.Time
+	err = scanSingleRow(
+		txCtx,
+		txClient,
+		`UPDATE users SET `+setSQL+` WHERE `+whereClause+` RETURNING email, updated_at`,
+		args,
+		&updatedEmail, &updatedAt,
+	)
 	if err != nil {
-		if fields.ExpectedRole != "" && dbent.IsNotFound(err) {
+		if fields.ExpectedRole != "" && errors.Is(err, sql.ErrNoRows) {
 			return service.ErrUserSecurityStateChanged
 		}
 		return translatePersistenceError(err, service.ErrUserNotFound, service.ErrEmailExists)
 	}
 
 	if fields.AllowedGroups {
-		if err := r.syncUserAllowedGroupsWithClient(txCtx, txClient, updated.ID, userIn.AllowedGroups); err != nil {
+		if err := r.syncUserAllowedGroupsWithClient(txCtx, txClient, userIn.ID, userIn.AllowedGroups); err != nil {
 			return err
 		}
 	}
-	// 始终以库中的邮箱为准补齐 email 身份：未改邮箱时 updated.Email == oldEmail，
+	// 始终以库中的邮箱为准补齐 email 身份：未改邮箱时 updatedEmail == oldEmail，
 	// 这里退化为幂等的身份补写，与改邮箱前的行为一致。
-	if err := replaceEmailAuthIdentityWithClient(txCtx, txClient, updated.ID, oldEmail, updated.Email, "user_repo_update"); err != nil {
+	if err := replaceEmailAuthIdentityWithClient(txCtx, txClient, userIn.ID, oldEmail, updatedEmail, "user_repo_update"); err != nil {
 		return err
 	}
 
-	if tx != nil {
-		if err := tx.Commit(); err != nil {
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
 			return err
 		}
 	}
 
-	userIn.UpdatedAt = updated.UpdatedAt
+	userIn.UpdatedAt = updatedAt
 	return nil
 }
 
@@ -407,14 +399,14 @@ func replaceEmailAuthIdentityWithClient(ctx context.Context, client *dbent.Clien
 		return nil
 	}
 
-	_, err := clientFromContext(ctx, client).AuthIdentity.Delete().
-		Where(
-			authidentity.UserIDEQ(userID),
-			authidentity.ProviderTypeEQ("email"),
-			authidentity.ProviderKeyEQ("email"),
-			service.AuthIdentitySubjectLookupPredicate("email", oldSubject),
-		).
-		Exec(ctx)
+	_, err := service.DeleteAuthIdentitiesByUserProviderSubject(
+		ctx,
+		clientFromContext(ctx, client),
+		userID,
+		"email",
+		"email",
+		service.NewAuthIdentitySubjectMatch("email", oldSubject),
+	)
 	return err
 }
 
@@ -464,32 +456,23 @@ func (r *userRepository) Delete(ctx context.Context, id int64) error {
 
 // deleteUser 在给定 client（可能是外部事务 client）上删除用户及其身份关联记录，自身不开启/提交事务。
 func (r *userRepository) deleteUser(ctx context.Context, exec *dbent.Client, id int64) error {
-	identityIDs, err := exec.AuthIdentity.Query().
-		Where(authidentity.UserIDEQ(id)).
-		IDs(ctx)
+	identityIDs, err := service.ListAuthIdentityIDsByUserID(ctx, exec, id)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, nil)
 	}
 	if len(identityIDs) > 0 {
-		if _, err := exec.IdentityAdoptionDecision.Update().
-			Where(identityadoptiondecision.IdentityIDIn(identityIDs...)).
-			ClearIdentityID().
-			Save(ctx); err != nil {
+		if _, err := service.ClearIdentityAdoptionDecisionIdentityIDByIdentityIDs(ctx, exec, identityIDs); err != nil {
 			return translatePersistenceError(err, service.ErrUserNotFound, nil)
 		}
-		if _, err := exec.AuthIdentityChannel.Delete().
-			Where(authidentitychannel.IdentityIDIn(identityIDs...)).
-			Exec(ctx); err != nil {
+		if _, err := service.DeleteAuthIdentityChannelsByIdentityIDs(ctx, exec, identityIDs); err != nil {
 			return translatePersistenceError(err, service.ErrUserNotFound, nil)
 		}
-		if _, err := exec.AuthIdentity.Delete().
-			Where(authidentity.UserIDEQ(id)).
-			Exec(ctx); err != nil {
+		if _, err := service.DeleteAuthIdentitiesByUserID(ctx, exec, id); err != nil {
 			return translatePersistenceError(err, service.ErrUserNotFound, nil)
 		}
 	}
 
-	affected, err := exec.User.Delete().Where(dbuser.IDEQ(id)).Exec(ctx)
+	affected, err := service.SoftDeleteUserByIDSQL(ctx, exec, id)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, nil)
 	}
@@ -510,56 +493,48 @@ func (r *userRepository) ListWithFilters(ctx context.Context, params pagination.
 		userCtx = mixins.SkipSoftDelete(ctx)
 	}
 
-	q := r.client.User.Query()
+	wb := &sqlCondBuilder{}
+	wb.add(softDeleteClause(userCtx, "users."))
 
 	if filters.Status != "" {
-		q = q.Where(dbuser.StatusEQ(filters.Status))
+		wb.eq("users.status", filters.Status)
 	}
 	if filters.Role != "" {
-		q = q.Where(dbuser.RoleEQ(filters.Role))
+		wb.eq("users.role", filters.Role)
 	}
 	search := strings.TrimSpace(filters.Search)
 	parsedSearchID, hasSearchID := parsePositiveSearchID(search)
 	if search != "" {
-		searchPredicates := []predicate.User{
-			dbuser.EmailContainsFold(search),
-			dbuser.UsernameContainsFold(search),
-			dbuser.NotesContainsFold(search),
+		pattern := sqlLikeContainsPattern(search)
+		searchConds := make([]string, 0, 5)
+		if hasSearchID {
+			searchConds = append(searchConds, "users.id = "+wb.arg(parsedSearchID))
+		}
+		searchConds = append(searchConds,
+			sqlContainsFoldExpr("users.email", wb.arg(pattern)),
+			sqlContainsFoldExpr("users.username", wb.arg(pattern)),
+			sqlContainsFoldExpr("users.notes", wb.arg(pattern)),
 			// 明文列在阶段 B 清理后为 NULL：按 key 搜索必须同时命中 key_prefix，
 			// 否则新版上「用 key 搜用户」会静默搜不到。
-			dbuser.HasAPIKeysWith(apikey.Or(
-				apikey.KeyContainsFold(search),
-				apikey.KeyPrefixContainsFold(search),
-			)),
-		}
-		if hasSearchID {
-			searchPredicates = append([]predicate.User{dbuser.IDEQ(parsedSearchID)}, searchPredicates...)
-		}
-		q = q.Where(dbuser.Or(searchPredicates...))
+			"EXISTS (SELECT 1 FROM api_keys ak WHERE ak.user_id = users.id AND ak.deleted_at IS NULL AND (LOWER(COALESCE(ak.key, '')) LIKE LOWER("+wb.arg(pattern)+`) ESCAPE '\' OR LOWER(COALESCE(ak.key_prefix, '')) LIKE LOWER(`+wb.arg(pattern)+`) ESCAPE '\'))`,
+		)
+		wb.add("(" + strings.Join(searchConds, " OR ") + ")")
 	}
 
 	if filters.GroupName != "" {
-		q = q.Where(dbuser.HasAllowedGroupsWith(
-			dbgroup.NameContainsFold(filters.GroupName),
-		))
+		gp := sqlLikeContainsPattern(filters.GroupName)
+		wb.add("EXISTS (SELECT 1 FROM user_allowed_groups uag JOIN groups g ON uag.group_id = g.id WHERE uag.user_id = users.id AND g.deleted_at IS NULL AND LOWER(g.name) LIKE LOWER(" + wb.arg(gp) + `) ESCAPE '\')`)
 	}
 
 	if filters.APIKeyGroupID > 0 {
 		// 按"API Key 实际绑定的分组"过滤：用户只要有任意一个未软删除的 API Key
 		// 绑定到该分组即命中（EXISTS 语义）。
-		// 注意：SoftDeleteMixin 的拦截器不会自动下沉到 HasAPIKeysWith 子查询，
-		// 必须显式加 apikey.DeletedAtIsNil()，否则已软删除的 key 会污染过滤结果。
-		q = q.Where(dbuser.HasAPIKeysWith(
-			apikey.GroupIDEQ(filters.APIKeyGroupID),
-			apikey.DeletedAtIsNil(),
-		))
+		wb.add("EXISTS (SELECT 1 FROM api_keys ak WHERE ak.user_id = users.id AND ak.group_id = " + wb.arg(filters.APIKeyGroupID) + " AND ak.deleted_at IS NULL)")
 	}
 
 	// If attribute filters are specified, we need to filter by user IDs first
-	var allowedUserIDs []int64
 	if len(filters.Attributes) > 0 {
-		var attrErr error
-		allowedUserIDs, attrErr = r.filterUsersByAttributes(ctx, filters.Attributes)
+		allowedUserIDs, attrErr := r.filterUsersByAttributes(ctx, filters.Attributes)
 		if attrErr != nil {
 			return nil, nil, attrErr
 		}
@@ -567,60 +542,58 @@ func (r *userRepository) ListWithFilters(ctx context.Context, params pagination.
 			// No users match the attribute filters
 			return []service.User{}, paginationResultFromTotal(0, params), nil
 		}
-		q = q.Where(dbuser.IDIn(allowedUserIDs...))
+		wb.inInt64("users.id", allowedUserIDs)
 	}
 
-	total, err := q.Clone().Count(userCtx)
+	client := clientFromContext(userCtx, r.client)
+	total, err := sqlQueryCount(userCtx, client, `SELECT COUNT(*) FROM users`+wb.whereSQL(), wb.args...)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	usersQuery := q.
-		Offset(params.Offset()).
-		Limit(params.Limit())
+	listWB := wb.clone()
+	orderParts := make([]string, 0, 2)
 	if hasSearchID {
-		usersQuery = usersQuery.Order(exactIDFirstOrder(dbuser.FieldID, parsedSearchID))
+		orderParts = append(orderParts, exactIDFirstOrderSQL("users.id", listWB.arg(parsedSearchID)))
 	}
-	for _, order := range userListOrder(params) {
-		usersQuery = usersQuery.Order(order)
-	}
+	orderParts = append(orderParts, userListOrderSQL(params))
+	limitPh := listWB.arg(params.Limit())
+	offsetPh := listWB.arg(params.Offset())
 
-	users, err := usersQuery.All(userCtx)
+	users, err := service.QueryUsersSQL(
+		userCtx,
+		client,
+		`SELECT `+service.UserSQLColumns+` FROM users`+listWB.whereSQL()+` ORDER BY `+strings.Join(orderParts, ", ")+` LIMIT `+limitPh+` OFFSET `+offsetPh,
+		listWB.args...,
+	)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	outUsers := make([]service.User, 0, len(users))
 	if len(users) == 0 {
-		return outUsers, paginationResultFromTotal(int64(total), params), nil
+		return outUsers, paginationResultFromTotal(total, params), nil
 	}
 
 	userIDs := make([]int64, 0, len(users))
 	userMap := make(map[int64]*service.User, len(users))
 	for i := range users {
 		userIDs = append(userIDs, users[i].ID)
-		u := userEntityToService(users[i])
-		outUsers = append(outUsers, *u)
-		userMap[u.ID] = &outUsers[len(outUsers)-1]
+		outUsers = append(outUsers, *users[i])
+		userMap[users[i].ID] = &outUsers[len(outUsers)-1]
 	}
 
 	shouldLoadSubscriptions := filters.IncludeSubscriptions == nil || *filters.IncludeSubscriptions
 	if shouldLoadSubscriptions {
 		// Batch load active subscriptions with groups to avoid N+1.
-		subs, err := r.client.UserSubscription.Query().
-			Where(
-				usersubscription.UserIDIn(userIDs...),
-				usersubscription.StatusEQ(service.SubscriptionStatusActive),
-			).
-			WithGroup().
-			All(ctx)
+		subs, err := queryActiveUserSubscriptionsByUserIDs(ctx, r.client, userIDs)
 		if err != nil {
 			return nil, nil, err
 		}
 
 		for i := range subs {
 			if u, ok := userMap[subs[i].UserID]; ok {
-				u.Subscriptions = append(u.Subscriptions, *userSubscriptionEntityToService(subs[i]))
+				u.Subscriptions = append(u.Subscriptions, subs[i])
 			}
 		}
 	}
@@ -638,15 +611,15 @@ func (r *userRepository) ListWithFilters(ctx context.Context, params pagination.
 		}
 	}
 
-	return outUsers, paginationResultFromTotal(int64(total), params), nil
+	return outUsers, paginationResultFromTotal(total, params), nil
 }
 
-func userListOrder(params pagination.PaginationParams) []func(*entsql.Selector) {
+func userListOrderSQL(params pagination.PaginationParams) string {
 	sortBy := strings.ToLower(strings.TrimSpace(params.SortBy))
 	sortOrder := params.NormalizedSortOrder(pagination.SortOrderDesc)
 
 	if sortBy == "last_used_at" {
-		return userLastUsedAtOrder(sortOrder)
+		return userLastUsedAtOrderSQL(sortOrder)
 	}
 
 	var field string
@@ -654,56 +627,50 @@ func userListOrder(params pagination.PaginationParams) []func(*entsql.Selector) 
 	nullsLastField := false
 	switch sortBy {
 	case "email":
-		field = dbuser.FieldEmail
+		field = "users.email"
 		defaultField = false
 	case "username":
-		field = dbuser.FieldUsername
+		field = "users.username"
 		defaultField = false
 	case "role":
-		field = dbuser.FieldRole
+		field = "users.role"
 		defaultField = false
 	case "balance":
-		field = dbuser.FieldBalance
+		field = "users.balance"
 		defaultField = false
 	case "concurrency":
-		field = dbuser.FieldConcurrency
+		field = "users.concurrency"
 		defaultField = false
 	case "status":
-		field = dbuser.FieldStatus
+		field = "users.status"
 		defaultField = false
 	case "created_at":
-		field = dbuser.FieldCreatedAt
+		field = "users.created_at"
 		defaultField = false
 	case "last_active_at":
-		field = dbuser.FieldLastActiveAt
+		field = "users.last_active_at"
 		defaultField = false
 		nullsLastField = true
 	default:
-		field = dbuser.FieldID
+		field = "users.id"
 	}
 
 	if sortOrder == pagination.SortOrderAsc {
-		if defaultField && field == dbuser.FieldID {
-			return []func(*entsql.Selector){dbent.Asc(dbuser.FieldID)}
+		if defaultField && field == "users.id" {
+			return "users.id ASC"
 		}
 		if nullsLastField {
-			return []func(*entsql.Selector){
-				entsql.OrderByField(field, entsql.OrderNullsLast()).ToFunc(),
-				dbent.Asc(dbuser.FieldID),
-			}
+			return field + " ASC NULLS LAST, users.id ASC"
 		}
-		return []func(*entsql.Selector){dbent.Asc(field), dbent.Asc(dbuser.FieldID)}
+		return field + " ASC, users.id ASC"
 	}
-	if defaultField && field == dbuser.FieldID {
-		return []func(*entsql.Selector){dbent.Desc(dbuser.FieldID)}
+	if defaultField && field == "users.id" {
+		return "users.id DESC"
 	}
 	if nullsLastField {
-		return []func(*entsql.Selector){
-			entsql.OrderByField(field, entsql.OrderDesc(), entsql.OrderNullsLast()).ToFunc(),
-			dbent.Desc(dbuser.FieldID),
-		}
+		return field + " DESC NULLS LAST, users.id DESC"
 	}
-	return []func(*entsql.Selector){dbent.Desc(field), dbent.Desc(dbuser.FieldID)}
+	return field + " DESC, users.id DESC"
 }
 
 func (r *userRepository) GetLatestUsedAtByUserIDs(ctx context.Context, userIDs []int64) (map[int64]*time.Time, error) {
@@ -716,9 +683,9 @@ func (r *userRepository) GetLatestUsedAtByUserIDs(ctx context.Context, userIDs [
 		return nil, fmt.Errorf("sql executor is not configured")
 	}
 
-	dialectName := dialect.Postgres
-	if r.client != nil {
-		dialectName = r.client.Driver().Dialect()
+	dialectName := dbent.DialectPostgres
+	if r.client != nil && r.client.Dialect() != "" {
+		dialectName = r.client.Dialect()
 	}
 	query, args := latestUserUsedAtQuery(normalizedIDs, dialectName)
 
@@ -746,7 +713,7 @@ func (r *userRepository) GetLatestUsedAtByUserIDs(ctx context.Context, userIDs [
 }
 
 func latestUserUsedAtQuery(userIDs []int64, dialectName string) (string, []any) {
-	if dialectName == dialect.Postgres {
+	if dialectName == dbent.DialectPostgres {
 		// One backward index probe per user on (user_id, created_at) instead of
 		// scanning and aggregating millions of historical rows via GROUP BY.
 		return `
@@ -782,27 +749,16 @@ func (r *userRepository) GetLatestUsedAtByUserID(ctx context.Context, userID int
 	return latestByUserID[userID], nil
 }
 
-func userLastUsedAtOrder(sortOrder string) []func(*entsql.Selector) {
-	orderExpr := func(direction, nulls string, tieOrder func(string) string) func(*entsql.Selector) {
-		return func(s *entsql.Selector) {
-			// Use a backward index probe (ORDER BY created_at DESC LIMIT 1) on
-			// idx_usage_logs_user_created(user_id, created_at) instead of correlated
-			// MAX(created_at), which Postgres cannot rewrite via preprocess_minmax_aggregates
-			// and would otherwise scan every historical usage_logs row per user.
-			subquery := fmt.Sprintf("(SELECT ul.created_at FROM usage_logs AS ul WHERE ul.user_id = %s ORDER BY ul.created_at DESC LIMIT 1)", s.C(dbuser.FieldID))
-			s.OrderExpr(entsql.Expr(subquery + " " + direction + " NULLS " + nulls))
-			s.OrderBy(tieOrder(s.C(dbuser.FieldID)))
-		}
-	}
-
+func userLastUsedAtOrderSQL(sortOrder string) string {
+	// Use a backward index probe (ORDER BY created_at DESC LIMIT 1) on
+	// idx_usage_logs_user_created(user_id, created_at) instead of correlated
+	// MAX(created_at), which Postgres cannot rewrite via preprocess_minmax_aggregates
+	// and would otherwise scan every historical usage_logs row per user.
+	const subquery = "(SELECT ul.created_at FROM usage_logs AS ul WHERE ul.user_id = users.id ORDER BY ul.created_at DESC LIMIT 1)"
 	if sortOrder == pagination.SortOrderAsc {
-		return []func(*entsql.Selector){
-			orderExpr("ASC", "FIRST", entsql.Asc),
-		}
+		return subquery + " ASC NULLS FIRST, users.id ASC"
 	}
-	return []func(*entsql.Selector){
-		orderExpr("DESC", "LAST", entsql.Desc),
-	}
+	return subquery + " DESC NULLS LAST, users.id DESC"
 }
 
 // filterUsersByAttributes returns user IDs that match ALL the given attribute filters
@@ -857,12 +813,8 @@ func (r *userRepository) filterUsersByAttributes(ctx context.Context, attrs map[
 
 func (r *userRepository) UpdateBalance(ctx context.Context, id int64, amount float64) error {
 	client := clientFromContext(ctx, r.client)
-	update := client.User.Update().Where(dbuser.IDEQ(id)).AddBalance(amount)
 	// Track cumulative recharge amount for percentage-based notifications
-	if amount > 0 {
-		update = update.AddTotalRecharged(amount)
-	}
-	n, err := update.Save(ctx)
+	n, err := service.AddUserBalanceSQL(ctx, client, id, amount, amount > 0)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, nil)
 	}
@@ -898,10 +850,15 @@ func (r *userRepository) ApplyRedeemBalanceAdjustment(ctx context.Context, id in
 // 中间件会阻止余额 <= 0 的用户发起后续请求
 func (r *userRepository) DeductBalance(ctx context.Context, id int64, amount float64) error {
 	client := clientFromContext(ctx, r.client)
-	n, err := client.User.Update().
-		Where(dbuser.IDEQ(id), dbuser.BalanceGTE(amount)).
-		AddBalance(-amount).
-		Save(ctx)
+	now := time.Now().UTC()
+	res, err := client.ExecContext(ctx,
+		`UPDATE users SET balance = balance + $1, updated_at = $2 WHERE id = $3 AND balance >= $4`,
+		-amount, now, id, amount,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
 	if err != nil {
 		return err
 	}
@@ -909,10 +866,7 @@ func (r *userRepository) DeductBalance(ctx context.Context, id int64, amount flo
 		return nil
 	}
 
-	n, err = client.User.Update().
-		Where(dbuser.IDEQ(id)).
-		AddBalance(-amount).
-		Save(ctx)
+	n, err = service.AddUserBalanceSQL(ctx, client, id, -amount, false)
 	if err != nil {
 		return err
 	}
@@ -1067,7 +1021,7 @@ func scanBalanceChange(ctx context.Context, client *dbent.Client, query string, 
 
 func (r *userRepository) UpdateConcurrency(ctx context.Context, id int64, amount int) error {
 	client := clientFromContext(ctx, r.client)
-	n, err := client.User.Update().Where(dbuser.IDEQ(id)).AddConcurrency(amount).Save(ctx)
+	n, err := service.AddUserConcurrencySQL(ctx, client, id, amount)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, nil)
 	}
@@ -1163,7 +1117,15 @@ func (r *userRepository) BatchUpdateLimits(ctx context.Context, userIDs []int64,
 }
 
 func (r *userRepository) ExistsByEmail(ctx context.Context, email string) (bool, error) {
-	return r.client.User.Query().Where(userEmailLookupPredicate(email)).Exist(ctx)
+	wb := &sqlCondBuilder{}
+	wb.add(softDeleteClause(ctx, ""))
+	normalized := normalizeEmailLookupValue(email)
+	if normalized == "" {
+		wb.eq("email", email)
+	} else {
+		wb.add("LOWER(TRIM(email)) = " + wb.arg(normalized))
+	}
+	return sqlQueryExists(ctx, clientFromContext(ctx, r.client), `SELECT 1 FROM users`+wb.whereSQL()+` LIMIT 1`, wb.args...)
 }
 
 // emailAliasCandidateLimit 限制一次别名查重最多取回的候选行数。探针都以去点后的
@@ -1190,21 +1152,44 @@ func emailAliasOwnerIDWithClient(ctx context.Context, client *dbent.Client, emai
 		return 0, false, nil
 	}
 
-	preds := make([]predicate.User, 0, 2*len(probes))
+	// REPLACE(LOWER(TRIM(email)), '.', '') — migrations/190 为同一表达式建了索引。
+	const dotStrippedEmailSQL = `REPLACE(LOWER(TRIM(email)), '.', '')`
+	wb := &sqlCondBuilder{}
+	wb.add(softDeleteClause(ctx, ""))
+	orConds := make([]string, 0, 2*len(probes))
 	for _, probe := range probes {
-		preds = append(preds,
-			dotStrippedEmailEQ(probe.Local+"@"+probe.Domain),
+		orConds = append(orConds,
+			dotStrippedEmailSQL+` = `+wb.arg(probe.Local+"@"+probe.Domain),
 			// "+后缀"的内容未知，只能按前缀匹配。
-			dotStrippedEmailLike(escapeLikeWildcards(probe.Local)+"+%@"+escapeLikeWildcards(probe.Domain)),
+			dotStrippedEmailSQL+` LIKE `+wb.arg(escapeLikeWildcards(probe.Local)+"+%@"+escapeLikeWildcards(probe.Domain))+` ESCAPE '\'`,
 		)
 	}
-	candidates, err := client.User.Query().
-		Where(dbuser.Or(preds...)).
-		Limit(emailAliasCandidateLimit).
-		Select(dbuser.FieldID, dbuser.FieldEmail).
-		All(ctx)
+	wb.add("(" + strings.Join(orConds, " OR ") + ")")
+	limitPh := wb.arg(emailAliasCandidateLimit)
+
+	rows, err := client.QueryContext(ctx, `SELECT id, email FROM users`+wb.whereSQL()+` LIMIT `+limitPh, wb.args...)
 	if err != nil {
 		return 0, false, err
+	}
+	type candidate struct {
+		id    int64
+		email string
+	}
+	candidates := make([]candidate, 0)
+	for rows.Next() {
+		var c candidate
+		if scanErr := rows.Scan(&c.id, &c.email); scanErr != nil {
+			_ = rows.Close()
+			return 0, false, scanErr
+		}
+		candidates = append(candidates, c)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return 0, false, rowsErr
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return 0, false, closeErr
 	}
 
 	// 探针会有过度匹配（点号只在 Gmail 家族无意义），最终判定必须回到完整归一化规则。
@@ -1212,15 +1197,15 @@ func emailAliasOwnerIDWithClient(ctx context.Context, client *dbent.Client, emai
 	identity := service.NormalizeEmailForAliasDedup(email)
 	var selfID int64
 	selfExists := false
-	for _, candidate := range candidates {
-		if service.NormalizeEmailForAliasDedup(candidate.Email) != identity {
+	for _, c := range candidates {
+		if service.NormalizeEmailForAliasDedup(c.email) != identity {
 			continue
 		}
-		if candidate.ID != 0 && candidate.ID != currentUserID {
-			return candidate.ID, true, nil
+		if c.id != 0 && c.id != currentUserID {
+			return c.id, true, nil
 		}
-		if candidate.ID == currentUserID {
-			selfID = candidate.ID
+		if c.id == currentUserID {
+			selfID = c.id
 			selfExists = true
 		}
 	}
@@ -1270,42 +1255,21 @@ func (r *userRepository) UpdateEmailWithAliasGuard(
 		return service.ErrEmailExists
 	}
 
-	if _, err := client.User.UpdateOneID(userID).
-		SetEmail(email).
-		SetPasswordHash(passwordHash).
-		Save(ctx); err != nil {
+	res, err := client.ExecContext(ctx,
+		`UPDATE users SET email = $1, password_hash = $2, updated_at = $3 WHERE id = $4`,
+		email, passwordHash, time.Now().UTC(), userID,
+	)
+	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, service.ErrEmailExists)
 	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrUserNotFound
+	}
 	return nil
-}
-
-// dotStrippedEmailExpr 渲染下面的表达式：去掉存量邮箱的大小写、首尾空白（与
-// userEmailLookupPredicate 的精确匹配口径一致，历史数据存在带空白的行）以及全部点号。
-//
-//	REPLACE(LOWER(TRIM(email)), '.', '')
-//
-// 两侧都去点，因此一个域名探针即可同时覆盖 Gmail 点号变体与 FQDN 根点（user@gmail.com.）。
-// migrations/190 为同一表达式建了索引。
-func dotStrippedEmailExpr(b *entsql.Builder, s *entsql.Selector) *entsql.Builder {
-	return b.WriteString("REPLACE(LOWER(TRIM(").
-		Ident(s.C(dbuser.FieldEmail)).
-		WriteString(")), '.', '')")
-}
-
-func dotStrippedEmailEQ(value string) predicate.User {
-	return predicate.User(func(s *entsql.Selector) {
-		s.Where(entsql.P(func(b *entsql.Builder) {
-			dotStrippedEmailExpr(b, s).WriteString(" = ").Arg(value)
-		}))
-	})
-}
-
-func dotStrippedEmailLike(pattern string) predicate.User {
-	return predicate.User(func(s *entsql.Selector) {
-		s.Where(entsql.P(func(b *entsql.Builder) {
-			dotStrippedEmailExpr(b, s).WriteString(" LIKE ").Arg(pattern).WriteString(` ESCAPE '\'`)
-		}))
-	})
 }
 
 // escapeLikeWildcards 转义 LIKE 元字符：本地部分合法可含 % 与 _，不转义会扩大匹配面。
@@ -1321,9 +1285,7 @@ func ensureNormalizedEmailAvailableWithClient(ctx context.Context, client *dbent
 		return nil
 	}
 
-	matches, err := client.User.Query().
-		Where(userEmailLookupPredicate(email)).
-		All(ctx)
+	matches, err := service.FindUsersByNormalizedEmailSQL(ctx, client, email)
 	if err != nil {
 		return err
 	}
@@ -1333,21 +1295,6 @@ func ensureNormalizedEmailAvailableWithClient(ctx context.Context, client *dbent
 		}
 	}
 	return nil
-}
-
-func userEmailLookupPredicate(email string) predicate.User {
-	normalized := normalizeEmailLookupValue(email)
-	if normalized == "" {
-		return dbuser.EmailEQ(email)
-	}
-	return predicate.User(func(s *entsql.Selector) {
-		s.Where(entsql.P(func(b *entsql.Builder) {
-			b.WriteString("LOWER(TRIM(").
-				Ident(s.C(dbuser.FieldEmail)).
-				WriteString(")) = ").
-				Arg(normalized)
-		}))
-	})
 }
 
 func normalizeEmailLookupValue(email string) string {
@@ -1380,28 +1327,17 @@ func countUsersByEmailDomainWithClient(ctx context.Context, client *dbent.Client
 	if client == nil || domain == "" {
 		return 0, nil
 	}
-	return client.User.Query().Where(userEmailDomainPredicate(domain)).Count(ctx)
-}
-
-func userEmailDomainPredicate(domain string) predicate.User {
-	domain = normalizeEmailDomain(domain)
 	escapedDomain := escapeLikeWildcards(domain)
 	exactPattern := "%@" + escapedDomain
 	subdomainPattern := "%@%." + escapedDomain
-	return predicate.User(func(s *entsql.Selector) {
-		s.Where(entsql.P(func(b *entsql.Builder) {
-			b.WriteString("(RTRIM(LOWER(TRIM(").
-				Ident(s.C(dbuser.FieldEmail)).
-				WriteString(")), '.') LIKE ").
-				Arg(exactPattern).
-				WriteString(` ESCAPE '\' OR RTRIM(LOWER(TRIM(`).
-				Ident(s.C(dbuser.FieldEmail)).
-				WriteString(")), '.') LIKE ").
-				Arg(subdomainPattern).
-				WriteString(` ESCAPE '\'`).
-				WriteString(")")
-		}))
-	})
+	wb := &sqlCondBuilder{}
+	wb.add(softDeleteClause(ctx, ""))
+	wb.add("(RTRIM(LOWER(TRIM(email)), '.') LIKE " + wb.arg(exactPattern) + ` ESCAPE '\' OR RTRIM(LOWER(TRIM(email)), '.') LIKE ` + wb.arg(subdomainPattern) + ` ESCAPE '\')`)
+	count, err := sqlQueryCount(ctx, client, `SELECT COUNT(*) FROM users`+wb.whereSQL(), wb.args...)
+	if err != nil {
+		return 0, err
+	}
+	return int(count), nil
 }
 
 // emailAliasUniquenessLockKey 按收件箱身份（而非邮箱字面量）加锁，使同一收件箱的不同
@@ -1416,12 +1352,11 @@ func emailAliasUniquenessLockKey(email string) string {
 
 func (r *userRepository) AddGroupToAllowedGroups(ctx context.Context, userID int64, groupID int64) error {
 	client := clientFromContext(ctx, r.client)
-	err := client.UserAllowedGroup.Create().
-		SetUserID(userID).
-		SetGroupID(groupID).
-		OnConflictColumns(userallowedgroup.FieldUserID, userallowedgroup.FieldGroupID).
-		DoNothing().
-		Exec(ctx)
+	_, err := client.ExecContext(
+		ctx,
+		`INSERT INTO user_allowed_groups (user_id, group_id, created_at) VALUES ($1, $2, $3) ON CONFLICT (user_id, group_id) DO NOTHING`,
+		userID, groupID, time.Now().UTC(),
+	)
 	if isSQLNoRowsError(err) {
 		return nil
 	}
@@ -1430,21 +1365,25 @@ func (r *userRepository) AddGroupToAllowedGroups(ctx context.Context, userID int
 
 func (r *userRepository) RemoveGroupFromAllowedGroups(ctx context.Context, groupID int64) (int64, error) {
 	// 仅操作 user_allowed_groups 联接表，legacy users.allowed_groups 列已弃用。
-	affected, err := r.client.UserAllowedGroup.Delete().
-		Where(userallowedgroup.GroupIDEQ(groupID)).
-		Exec(ctx)
+	res, err := clientFromContext(ctx, r.client).ExecContext(
+		ctx,
+		`DELETE FROM user_allowed_groups WHERE group_id = $1`,
+		groupID,
+	)
 	if err != nil {
 		return 0, err
 	}
-	return int64(affected), nil
+	return res.RowsAffected()
 }
 
 // RemoveGroupFromUserAllowedGroups 移除单个用户的指定分组权限
 func (r *userRepository) RemoveGroupFromUserAllowedGroups(ctx context.Context, userID int64, groupID int64) error {
 	client := clientFromContext(ctx, r.client)
-	_, err := client.UserAllowedGroup.Delete().
-		Where(userallowedgroup.UserIDEQ(userID), userallowedgroup.GroupIDEQ(groupID)).
-		Exec(ctx)
+	_, err := client.ExecContext(
+		ctx,
+		`DELETE FROM user_allowed_groups WHERE user_id = $1 AND group_id = $2`,
+		userID, groupID,
+	)
 	return err
 }
 
@@ -1452,54 +1391,77 @@ func (r *userRepository) RemoveGroupFromUserAllowedGroups(ctx context.Context, u
 // 只用来估算登录首步伪造 passkey_session_token 里用户 ID 段的取值范围（service.UserMaxIDReader），
 // 调用方做了进程内缓存，不在登录热路径上逐次查询。
 func (r *userRepository) MaxUserID(ctx context.Context) (int64, error) {
-	id, err := r.client.User.Query().Order(dbent.Desc(dbuser.FieldID)).FirstID(ctx)
-	if dbent.IsNotFound(err) {
+	wb := &sqlCondBuilder{}
+	wb.add(softDeleteClause(ctx, ""))
+	var id int64
+	err := scanSingleRow(ctx, clientFromContext(ctx, r.client), `SELECT id FROM users`+wb.whereSQL()+` ORDER BY id DESC LIMIT 1`, wb.args, &id)
+	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	return int64(id), nil
+	return id, nil
 }
 
 func (r *userRepository) GetFirstAdmin(ctx context.Context) (*service.User, error) {
-	m, err := r.client.User.Query().
-		Where(
-			dbuser.RoleEQ(service.RoleAdmin),
-			dbuser.StatusEQ(service.StatusActive),
-		).
-		Order(dbent.Asc(dbuser.FieldID)).
-		First(ctx)
+	wb := &sqlCondBuilder{}
+	wb.add(softDeleteClause(ctx, ""))
+	wb.eq("role", service.RoleAdmin)
+	wb.eq("status", service.StatusActive)
+	out, err := service.QueryUserOnlySQL(
+		ctx,
+		clientFromContext(ctx, r.client),
+		`SELECT `+service.UserSQLColumns+` FROM users`+wb.whereSQL()+` ORDER BY id ASC LIMIT 1`,
+		wb.args...,
+	)
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrUserNotFound, nil)
 	}
 
-	out := userEntityToService(m)
-	groups, err := r.loadAllowedGroups(ctx, []int64{m.ID})
+	groups, err := r.loadAllowedGroups(ctx, []int64{out.ID})
 	if err != nil {
 		return nil, err
 	}
-	if v, ok := groups[m.ID]; ok {
+	if v, ok := groups[out.ID]; ok {
 		out.AllowedGroups = v
 	}
 	return out, nil
 }
 
-func (r *userRepository) loadAllowedGroups(ctx context.Context, userIDs []int64) (map[int64][]int64, error) {
-	out := make(map[int64][]int64, len(userIDs))
+func (r *userRepository) loadAllowedGroups(ctx context.Context, userIDs []int64) (out map[int64][]int64, err error) {
+	out = make(map[int64][]int64, len(userIDs))
 	if len(userIDs) == 0 {
 		return out, nil
 	}
 
-	rows, err := clientFromContext(ctx, r.client).UserAllowedGroup.Query().
-		Where(userallowedgroup.UserIDIn(userIDs...)).
-		All(ctx)
+	args := make([]any, len(userIDs))
+	for i, id := range userIDs {
+		args[i] = id
+	}
+	rows, err := clientFromContext(ctx, r.client).QueryContext(
+		ctx,
+		`SELECT user_id, group_id FROM user_allowed_groups WHERE user_id IN (`+sqlPlaceholders(1, len(userIDs))+`)`,
+		args...,
+	)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 
-	for i := range rows {
-		out[rows[i].UserID] = append(out[rows[i].UserID], rows[i].GroupID)
+	for rows.Next() {
+		var uid, gid int64
+		if scanErr := rows.Scan(&uid, &gid); scanErr != nil {
+			return nil, scanErr
+		}
+		out[uid] = append(out[uid], gid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	for userID := range out {
@@ -1516,10 +1478,28 @@ func (r *userRepository) syncUserAllowedGroupsWithClient(ctx context.Context, cl
 		return nil
 	}
 
-	existingRows, err := client.UserAllowedGroup.Query().
-		Where(userallowedgroup.UserIDEQ(userID)).
-		All(ctx)
+	rows, err := client.QueryContext(
+		ctx,
+		`SELECT group_id FROM user_allowed_groups WHERE user_id = $1`,
+		userID,
+	)
 	if err != nil {
+		return err
+	}
+	existingGroupIDs := make([]int64, 0)
+	for rows.Next() {
+		var gid int64
+		if scanErr := rows.Scan(&gid); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		existingGroupIDs = append(existingGroupIDs, gid)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
 		return err
 	}
 
@@ -1531,34 +1511,51 @@ func (r *userRepository) syncUserAllowedGroupsWithClient(ctx context.Context, cl
 		desired[id] = struct{}{}
 	}
 
-	existing := make(map[int64]struct{}, len(existingRows))
+	existing := make(map[int64]struct{}, len(existingGroupIDs))
 	removed := make([]int64, 0)
-	for _, row := range existingRows {
-		existing[row.GroupID] = struct{}{}
-		if _, keep := desired[row.GroupID]; !keep {
-			removed = append(removed, row.GroupID)
+	for _, gid := range existingGroupIDs {
+		existing[gid] = struct{}{}
+		if _, keep := desired[gid]; !keep {
+			removed = append(removed, gid)
 		}
 	}
 	if len(removed) > 0 {
-		if _, err := client.UserAllowedGroup.Delete().
-			Where(userallowedgroup.UserIDEQ(userID), userallowedgroup.GroupIDIn(removed...)).
-			Exec(ctx); err != nil {
+		delArgs := make([]any, 0, len(removed)+1)
+		delArgs = append(delArgs, userID)
+		for _, gid := range removed {
+			delArgs = append(delArgs, gid)
+		}
+		if _, err := client.ExecContext(
+			ctx,
+			`DELETE FROM user_allowed_groups WHERE user_id = $1 AND group_id IN (`+sqlPlaceholders(2, len(removed))+`)`,
+			delArgs...,
+		); err != nil {
 			return err
 		}
 	}
 
-	creates := make([]*dbent.UserAllowedGroupCreate, 0, len(desired))
+	added := make([]int64, 0, len(desired))
 	for groupID := range desired {
 		if _, present := existing[groupID]; !present {
-			creates = append(creates, client.UserAllowedGroup.Create().SetUserID(userID).SetGroupID(groupID))
+			added = append(added, groupID)
 		}
 	}
-	if len(creates) > 0 {
-		if err := client.UserAllowedGroup.
-			CreateBulk(creates...).
-			OnConflictColumns(userallowedgroup.FieldUserID, userallowedgroup.FieldGroupID).
-			DoNothing().
-			Exec(ctx); err != nil {
+	sort.Slice(added, func(i, j int) bool { return added[i] < added[j] })
+	if len(added) > 0 {
+		now := time.Now().UTC()
+		var sb strings.Builder
+		_, _ = sb.WriteString(`INSERT INTO user_allowed_groups (user_id, group_id, created_at) VALUES `)
+		args := make([]any, 0, len(added)*3)
+		for i, gid := range added {
+			if i > 0 {
+				_ = sb.WriteByte(',')
+			}
+			base := i*3 + 1
+			_, _ = fmt.Fprintf(&sb, "($%d,$%d,$%d)", base, base+1, base+2)
+			args = append(args, userID, gid, now)
+		}
+		_, _ = sb.WriteString(` ON CONFLICT (user_id, group_id) DO NOTHING`)
+		if _, err := client.ExecContext(ctx, sb.String(), args...); err != nil {
 			if isSQLNoRowsError(err) {
 				return nil
 			}
@@ -1569,13 +1566,15 @@ func (r *userRepository) syncUserAllowedGroupsWithClient(ctx context.Context, cl
 	return nil
 }
 
-func applyUserEntityToService(dst *service.User, src *dbent.User) {
+func applyUserEntityToService(dst *service.User, src *service.User) {
 	if dst == nil || src == nil {
 		return
 	}
 	dst.ID = src.ID
 	dst.SignupSource = src.SignupSource
 	dst.SubsiteID = src.SubsiteID
+	dst.SubsiteBoundAt = src.SubsiteBoundAt
+	dst.SubsitePreMigrationBalance = src.SubsitePreMigrationBalance
 	dst.BalanceDisabled = src.BalanceDisabled
 	dst.LastLoginAt = src.LastLoginAt
 	dst.LastActiveAt = src.LastActiveAt
@@ -1584,14 +1583,11 @@ func applyUserEntityToService(dst *service.User, src *dbent.User) {
 }
 
 func userSignupSourceOrDefault(signupSource string) string {
-	switch strings.TrimSpace(strings.ToLower(signupSource)) {
-	case "", "email":
-		return "email"
-	case "linuxdo", "wechat", "oidc", "dingtalk":
-		return strings.TrimSpace(strings.ToLower(signupSource))
-	default:
-		return "email"
+	normalized := strings.TrimSpace(strings.ToLower(signupSource))
+	if service.ValidateUserSignupSource(normalized) == nil {
+		return normalized
 	}
+	return "email"
 }
 
 // marshalExtraEmails serializes notify email entries to JSON for storage.
@@ -1602,15 +1598,19 @@ func marshalExtraEmails(entries []service.NotifyEmailEntry) string {
 // UpdateTotpSecret 更新用户的 TOTP 加密密钥
 func (r *userRepository) UpdateTotpSecret(ctx context.Context, userID int64, encryptedSecret *string) error {
 	client := clientFromContext(ctx, r.client)
-	update := client.User.UpdateOneID(userID)
-	if encryptedSecret == nil {
-		update = update.ClearTotpSecretEncrypted()
-	} else {
-		update = update.SetTotpSecretEncrypted(*encryptedSecret)
-	}
-	_, err := update.Save(ctx)
+	res, err := client.ExecContext(ctx,
+		`UPDATE users SET totp_secret_encrypted = $1, updated_at = $2 WHERE id = $3`,
+		sqlNullStringArg(encryptedSecret), time.Now().UTC(), userID,
+	)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, nil)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrUserNotFound
 	}
 	return nil
 }
@@ -1618,12 +1618,20 @@ func (r *userRepository) UpdateTotpSecret(ctx context.Context, userID int64, enc
 // EnableTotp 启用用户的 TOTP 双因素认证
 func (r *userRepository) EnableTotp(ctx context.Context, userID int64) error {
 	client := clientFromContext(ctx, r.client)
-	_, err := client.User.UpdateOneID(userID).
-		SetTotpEnabled(true).
-		SetTotpEnabledAt(time.Now()).
-		Save(ctx)
+	now := time.Now().UTC()
+	res, err := client.ExecContext(ctx,
+		`UPDATE users SET totp_enabled = $1, totp_enabled_at = $2, updated_at = $3 WHERE id = $4`,
+		true, now, now, userID,
+	)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, nil)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrUserNotFound
 	}
 	return nil
 }
@@ -1635,17 +1643,20 @@ func (r *userRepository) BindTotpIfDisabled(ctx context.Context, userID int64, e
 		return service.ErrUserSecurityStateChanged
 	}
 	client := clientFromContext(ctx, r.client)
-	_, err := client.User.UpdateOneID(userID).
-		Where(dbuser.TotpEnabledEQ(false), dbuser.StatusEQ(service.StatusActive), dbuser.DeletedAtIsNil()).
-		SetTotpSecretEncrypted(encryptedSecret).
-		SetTotpEnabled(true).
-		SetTotpEnabledAt(time.Now()).
-		Save(ctx)
-	if dbent.IsNotFound(err) {
-		return service.ErrUserSecurityStateChanged
-	}
+	now := time.Now().UTC()
+	res, err := client.ExecContext(ctx,
+		`UPDATE users SET totp_secret_encrypted = $1, totp_enabled = $2, totp_enabled_at = $3, updated_at = $4 WHERE id = $5 AND totp_enabled = $6 AND status = $7 AND deleted_at IS NULL`,
+		encryptedSecret, true, now, now, userID, false, service.StatusActive,
+	)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, nil)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrUserSecurityStateChanged
 	}
 	return nil
 }
@@ -1653,13 +1664,19 @@ func (r *userRepository) BindTotpIfDisabled(ctx context.Context, userID int64, e
 // DisableTotp 禁用用户的 TOTP 双因素认证
 func (r *userRepository) DisableTotp(ctx context.Context, userID int64) error {
 	client := clientFromContext(ctx, r.client)
-	_, err := client.User.UpdateOneID(userID).
-		SetTotpEnabled(false).
-		ClearTotpEnabledAt().
-		ClearTotpSecretEncrypted().
-		Save(ctx)
+	res, err := client.ExecContext(ctx,
+		`UPDATE users SET totp_enabled = $1, totp_enabled_at = NULL, totp_secret_encrypted = NULL, updated_at = $2 WHERE id = $3`,
+		false, time.Now().UTC(), userID,
+	)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, nil)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrUserNotFound
 	}
 	return nil
 }
@@ -1680,14 +1697,16 @@ func (r *userRepository) ResetTotpForAdmin(ctx context.Context, userID int64) er
 		return service.ErrUserNotFound
 	}
 	client := clientFromContext(ctx, r.client)
-	affected, err := client.User.Update().
-		Where(dbuser.IDEQ(userID), dbuser.TotpEnabledEQ(true), dbuser.DeletedAtIsNil()).
-		SetTotpEnabled(false).
-		ClearTotpEnabledAt().
-		ClearTotpSecretEncrypted().
-		Save(ctx)
+	res, err := client.ExecContext(ctx,
+		`UPDATE users SET totp_enabled = $1, totp_enabled_at = NULL, totp_secret_encrypted = NULL, updated_at = $2 WHERE id = $3 AND totp_enabled = $4 AND deleted_at IS NULL`,
+		false, time.Now().UTC(), userID, true,
+	)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, nil)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
 	}
 	if affected == 0 {
 		// 乐观条件不成立：期间被关掉/删掉/重绑到另一个版本。让服务层回 400/409，
@@ -1704,23 +1723,31 @@ func (r *userRepository) DisableTotpWithExpectedRole(ctx context.Context, userID
 		return service.ErrUserSecurityStateChanged
 	}
 	client := clientFromContext(ctx, r.client)
-	update := client.User.UpdateOneID(userID).
-		Where(dbuser.RoleEQ(expectedRole), dbuser.StatusEQ(service.StatusActive), dbuser.DeletedAtIsNil(), dbuser.TotpEnabledEQ(true))
+	now := time.Now().UTC()
+	var (
+		res sql.Result
+		err error
+	)
 	if expectedSecret == nil {
-		update = update.Where(dbuser.TotpSecretEncryptedIsNil())
+		res, err = client.ExecContext(ctx,
+			`UPDATE users SET totp_enabled = $1, totp_enabled_at = NULL, totp_secret_encrypted = NULL, updated_at = $2 WHERE id = $3 AND role = $4 AND status = $5 AND deleted_at IS NULL AND totp_enabled = $6 AND totp_secret_encrypted IS NULL`,
+			false, now, userID, expectedRole, service.StatusActive, true,
+		)
 	} else {
-		update = update.Where(dbuser.TotpSecretEncryptedEQ(*expectedSecret))
-	}
-	_, err := update.
-		SetTotpEnabled(false).
-		ClearTotpEnabledAt().
-		ClearTotpSecretEncrypted().
-		Save(ctx)
-	if dbent.IsNotFound(err) {
-		return service.ErrUserSecurityStateChanged
+		res, err = client.ExecContext(ctx,
+			`UPDATE users SET totp_enabled = $1, totp_enabled_at = NULL, totp_secret_encrypted = NULL, updated_at = $2 WHERE id = $3 AND role = $4 AND status = $5 AND deleted_at IS NULL AND totp_enabled = $6 AND totp_secret_encrypted = $7`,
+			false, now, userID, expectedRole, service.StatusActive, true, *expectedSecret,
+		)
 	}
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, nil)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrUserSecurityStateChanged
 	}
 	return nil
 }

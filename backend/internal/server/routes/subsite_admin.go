@@ -94,6 +94,8 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	group.PUT("/groups/auto-sync-rule", stepUp, h.SubsiteAdmin.UpdateGroupAutoSyncRule)
 	group.GET("/assignable-groups", h.SubsiteAdmin.ListAssignableGroups)
 	group.PUT("/groups/batch", h.SubsiteAdmin.BatchUpdateGroups)
+	group.PUT("/groups/sort-order", h.SubsiteAdmin.UpdateGroupSortOrders)
+	group.GET("/groups/:group_id/models", h.SubsiteAdmin.ListGroupModels)
 	group.PUT("/groups/:group_id", h.SubsiteAdmin.UpdateGroup)
 
 	// Subsite Announcements (strictly scoped to subsite_id)
@@ -154,8 +156,8 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	group.GET("/payout-account", h.SubsiteAdmin.GetPayoutAccount)
 	group.GET("/payout-account/alipay-qr", h.SubsiteAdmin.GetPayoutAlipayQR)
 	group.POST("/payout-account/send-verify-code", heavy, h.SubsiteAdmin.SendPayoutVerifyCode)
-	group.PUT("/payout-account", h.SubsiteAdmin.UpdatePayoutAccount)
-	group.POST("/payout-account/alipay-qr", h.SubsiteAdmin.UploadPayoutAlipayQR)
+	group.PUT("/payout-account", heavy, h.SubsiteAdmin.UpdatePayoutAccount)
+	group.POST("/payout-account/alipay-qr", heavy, h.SubsiteAdmin.UploadPayoutAlipayQR)
 	group.GET("/withdrawals", heavy, h.SubsiteAdmin.ListWithdrawals)
 	group.POST("/withdrawals", stepUp, h.SubsiteAdmin.CreateWithdrawal)
 	group.POST("/withdrawals/:id/cancel", h.SubsiteAdmin.CancelWithdrawal)
@@ -163,6 +165,11 @@ func RegisterSubsiteAdminRoutesWithSettings(
 
 	// Subsite-Scoped Redeem Codes & Direct Transfers
 	group.GET("/redeem-codes", h.SubsiteAdmin.ListRedeemCodes)
+	if panelRateLimiter != nil {
+		group.POST("/redeem-codes/lookup", panelRateLimiter.SubsiteRedeemLookup(), h.SubsiteAdmin.LookupRedeemCode)
+	} else {
+		group.POST("/redeem-codes/lookup", h.SubsiteAdmin.LookupRedeemCode)
+	}
 	group.POST("/redeem-codes", stepUp, h.SubsiteAdmin.CreateRedeemCodes)
 	group.POST("/redeem-codes/batch-revoke", stepUp, h.SubsiteAdmin.BatchRevokeRedeemCodes)
 	group.POST("/redeem-codes/:id/revoke", stepUp, h.SubsiteAdmin.RevokeRedeemCode)
@@ -231,6 +238,8 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	selfGroups.PATCH("/:id/funding-mode", stepUp, h.SubsiteAdmin.SwitchSelfOperatedGroupFundingMode)
 	selfGroups.PUT("/:id/funding-mode", stepUp, h.SubsiteAdmin.SwitchSelfOperatedGroupFundingMode)
 	selfGroups.PUT("/:id/accounts", stepUp, h.SubsiteAdmin.BindSelfOperatedGroupAccounts)
+	selfGroups.GET("/:id/auto-priority/preview", h.SubsiteAdmin.PreviewSelfOperatedGroupAutoPriority)
+	selfGroups.POST("/:id/auto-priority", stepUp, h.SubsiteAdmin.AutoConfigureSelfOperatedGroupPriority)
 	selfGroups.DELETE("/:id", stepUp, h.SubsiteAdmin.DeleteSelfOperatedGroup)
 
 	// Self-Operated Channel Pricing + Peak/Valley (R5 Part A)
@@ -239,6 +248,7 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	selfChannels.GET("/model-pricing", h.SubsiteAdmin.GetSelfOperatedChannelModelDefaultPricing)
 	selfChannels.GET("/pricing/sync-models", h.SubsiteAdmin.SyncSelfOperatedChannelPricingModels)
 	selfChannels.POST("/pricing/sync-upstream-time-pricing", heavy, h.SubsiteAdmin.SyncSelfOperatedChannelUpstreamTimePricing)
+	selfChannels.POST("/domestic-pricing-batch", heavy, h.SubsiteAdmin.DomesticPricingBatchSelfOperatedChannel)
 	selfChannels.GET("/:id", h.SubsiteAdmin.GetSelfOperatedChannel)
 	selfChannels.POST("", stepUp, h.SubsiteAdmin.CreateSelfOperatedChannel)
 	selfChannels.POST("/batch", stepUp, h.SubsiteAdmin.BatchSelfOperatedChannels)

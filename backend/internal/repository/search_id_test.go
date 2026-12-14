@@ -8,13 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
-	dbpredicate "github.com/Wei-Shaw/sub2api/ent/predicate"
-	"github.com/Wei-Shaw/sub2api/ent/redeemcode"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -35,9 +31,33 @@ func TestParsePositiveSearchID(t *testing.T) {
 		{raw: "  99  ", wantID: 99, wantOK: true},
 		{raw: "007", wantID: 7, wantOK: true},
 		{raw: "#007", wantID: 7, wantOK: true},
+		{raw: "# 12", wantID: 12, wantOK: true},
+		{raw: "#\u00A042001", wantID: 42001, wantOK: true},
+		{raw: "＃42001", wantID: 42001, wantOK: true},
+		{raw: "＃ ４２００１", wantID: 42001, wantOK: true},
+		{raw: "４２００１", wantID: 42001, wantOK: true},
+		{raw: "\u200B#42001\uFEFF", wantID: 42001, wantOK: true},
+		{raw: "\u200E42001\u200F", wantID: 42001, wantOK: true},
+		{raw: "id:42001", wantID: 42001, wantOK: true},
+		{raw: "ID:42001", wantID: 42001, wantOK: true},
+		{raw: "id：42001", wantID: 42001, wantOK: true},
+		{raw: "ID： ４２００１", wantID: 42001, wantOK: true},
+		{raw: "id 42001", wantID: 42001, wantOK: true},
+		{raw: "ID   42001", wantID: 42001, wantOK: true},
+		{raw: "id : 42001", wantID: 42001, wantOK: true},
 		{raw: "", wantID: 0, wantOK: false},
 		{raw: "   ", wantID: 0, wantOK: false},
 		{raw: "#", wantID: 0, wantOK: false},
+		{raw: "＃", wantID: 0, wantOK: false},
+		{raw: "id", wantID: 0, wantOK: false},
+		{raw: "id:", wantID: 0, wantOK: false},
+		{raw: "id：", wantID: 0, wantOK: false},
+		{raw: "id123", wantID: 0, wantOK: false},
+		{raw: "idea", wantID: 0, wantOK: false},
+		{raw: "id:0", wantID: 0, wantOK: false},
+		{raw: "id:-1", wantID: 0, wantOK: false},
+		{raw: "id:+12", wantID: 0, wantOK: false},
+		{raw: "id:12a", wantID: 0, wantOK: false},
 		{raw: "0", wantID: 0, wantOK: false},
 		{raw: "#0", wantID: 0, wantOK: false},
 		{raw: "000", wantID: 0, wantOK: false},
@@ -45,8 +65,9 @@ func TestParsePositiveSearchID(t *testing.T) {
 		{raw: "#-1", wantID: 0, wantOK: false},
 		{raw: "+12", wantID: 0, wantOK: false},
 		{raw: "#+12", wantID: 0, wantOK: false},
-		{raw: "# 12", wantID: 0, wantOK: false},
 		{raw: "##12", wantID: 0, wantOK: false},
+		{raw: "＃＃12", wantID: 0, wantOK: false},
+		{raw: "12 34", wantID: 0, wantOK: false},
 		{raw: "12a", wantID: 0, wantOK: false},
 		{raw: "#12a", wantID: 0, wantOK: false},
 		{raw: "12.3", wantID: 0, wantOK: false},
@@ -67,9 +88,64 @@ func newSQLiteEntClientForSearchIDTest(t *testing.T) (*dbent.Client, *sql.DB) {
 	t.Cleanup(func() { _ = db.Close() })
 	db.SetMaxOpenConns(4)
 
-	drv := entsql.OpenDB(dialect.SQLite, db)
+	drv := dbent.OpenDB(dbent.DialectSQLite, db)
 	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
 	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, service.EnsureCoreHubSQLiteTables(context.Background(), db))
+	_, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS account_groups (
+			account_id INTEGER NOT NULL,
+			group_id INTEGER NOT NULL,
+			priority INTEGER NOT NULL DEFAULT 50,
+			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (account_id, group_id)
+		);
+		CREATE TABLE IF NOT EXISTS proxies (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			protocol TEXT NOT NULL,
+			host TEXT NOT NULL,
+			port INTEGER NOT NULL,
+			username TEXT NULL,
+			password TEXT NULL,
+			password_cipher TEXT NULL,
+			status TEXT NOT NULL DEFAULT 'active',
+			expires_at DATETIME NULL,
+			fallback_mode TEXT NOT NULL DEFAULT 'none',
+			backup_proxy_id INTEGER NULL,
+			expiry_warn_days INTEGER NOT NULL DEFAULT 7,
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL,
+			deleted_at DATETIME NULL
+		);
+		CREATE TABLE IF NOT EXISTS user_allowed_groups (
+			user_id INTEGER NOT NULL,
+			group_id INTEGER NOT NULL,
+			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (user_id, group_id)
+		);
+		CREATE TABLE IF NOT EXISTS user_subscriptions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL,
+			group_id INTEGER NOT NULL,
+			starts_at DATETIME NOT NULL,
+			expires_at DATETIME NOT NULL,
+			status TEXT NOT NULL DEFAULT 'active',
+			daily_window_start DATETIME NULL,
+			weekly_window_start DATETIME NULL,
+			monthly_window_start DATETIME NULL,
+			daily_usage_usd REAL NOT NULL DEFAULT 0,
+			weekly_usage_usd REAL NOT NULL DEFAULT 0,
+			monthly_usage_usd REAL NOT NULL DEFAULT 0,
+			assigned_by INTEGER NULL,
+			assigned_at DATETIME NOT NULL,
+			notes TEXT NULL,
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL,
+			deleted_at DATETIME NULL
+		);
+	`)
+	require.NoError(t, err)
 	return client, db
 }
 
@@ -80,20 +156,12 @@ func TestUserRepositoryListWithFilters_IDSearchExactFirstAndLastUsedAtOrder(t *t
 
 	// Create target user (ID 1) whose email does NOT contain "1", plus multiple
 	// users whose emails contain "1" and sort alphabetically before "zzz@example.com".
-	target, err := client.User.Create().
-		SetEmail("zzz-target@example.com").
-		SetUsername("target").
-		SetPasswordHash("test-hash").
-		Save(ctx)
+	target, err := service.CreateUserSQL(ctx, client, &service.User{Email: "zzz-target@example.com", Username: "target", PasswordHash: "test-hash"})
 	require.NoError(t, err)
 
 	targetIDStr := fmt.Sprintf("%d", target.ID)
 	for i := 0; i < 5; i++ {
-		_, createErr := client.User.Create().
-			SetEmail(fmt.Sprintf("aaa-%d-contains-%s@example.com", i, targetIDStr)).
-			SetUsername(fmt.Sprintf("other-%d", i)).
-			SetPasswordHash("test-hash").
-			Save(ctx)
+		_, createErr := service.CreateUserSQL(ctx, client, &service.User{Email: fmt.Sprintf("aaa-%d-contains-%s@example.com", i, targetIDStr), Username: fmt.Sprintf("other-%d", i), PasswordHash: "test-hash"})
 		require.NoError(t, createErr)
 	}
 
@@ -130,13 +198,9 @@ func TestUserRepositoryListWithFilters_IDSearchExactFirstAndLastUsedAtOrder(t *t
 	require.Len(t, usersHash, 1)
 	require.Equal(t, target.ID, usersHash[0].ID)
 
-	// Verify userLastUsedAtOrder emits backward index probe (ORDER BY ul.created_at DESC LIMIT 1)
+	// Verify userLastUsedAtOrderSQL emits backward index probe (ORDER BY ul.created_at DESC LIMIT 1)
 	// rather than correlated MAX(created_at).
-	sel := entsql.Dialect(dialect.Postgres).Select("id").From(entsql.Table("users"))
-	for _, fn := range userLastUsedAtOrder(pagination.SortOrderDesc) {
-		fn(sel)
-	}
-	orderSQL, _ := sel.Query()
+	orderSQL := userLastUsedAtOrderSQL(pagination.SortOrderDesc)
 	require.Contains(t, orderSQL, "ORDER BY ul.created_at DESC LIMIT 1")
 	require.NotContains(t, orderSQL, "MAX(created_at)")
 }
@@ -146,50 +210,60 @@ func TestAccountRepositoryListWithFilters_IDSearchExactFirstAndSubsiteScope(t *t
 	repo := &accountRepository{client: client, sql: db}
 	ctx := context.Background()
 
-	target, err := client.Account.Create().
-		SetName("zzz-primary").
-		SetPlatform("openai").
-		SetType("apikey").
-		SetCredentials(map[string]any{}).
-		Save(ctx)
-	require.NoError(t, err)
+	target := &service.Account{
+		Name:        "zzz-primary",
+		Platform:    "openai",
+		Type:        "apikey",
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{},
+	}
+	require.NoError(t, repo.Create(ctx, target))
 
 	targetIDStr := fmt.Sprintf("%d", target.ID)
 	for i := 0; i < 4; i++ {
-		_, createErr := client.Account.Create().
-			SetName(fmt.Sprintf("aaa-acc-%d-ref-%s", i, targetIDStr)).
-			SetPlatform("openai").
-			SetType("apikey").
-			SetCredentials(map[string]any{}).
-			Save(ctx)
-		require.NoError(t, createErr)
+		require.NoError(t, repo.Create(ctx, &service.Account{
+			Name:        fmt.Sprintf("aaa-acc-%d-ref-%s", i, targetIDStr),
+			Platform:    "openai",
+			Type:        "apikey",
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Credentials: map[string]any{},
+		}))
 	}
 
 	// Self-operated accounts in two different subsites to verify tenant isolation.
-	sub10Acc, err := client.Account.Create().
-		SetName("sub10-zzz").
-		SetPlatform("anthropic").
-		SetType("apikey").
-		SetSubsiteID(10).
-		SetCredentials(map[string]any{}).
-		Save(ctx)
-	require.NoError(t, err)
-	_, err = client.Account.Create().
-		SetName(fmt.Sprintf("sub10-aaa-%d", sub10Acc.ID)).
-		SetPlatform("anthropic").
-		SetType("apikey").
-		SetSubsiteID(10).
-		SetCredentials(map[string]any{}).
-		Save(ctx)
-	require.NoError(t, err)
-	sub20Acc, err := client.Account.Create().
-		SetName("sub20-secret").
-		SetPlatform("anthropic").
-		SetType("apikey").
-		SetSubsiteID(20).
-		SetCredentials(map[string]any{}).
-		Save(ctx)
-	require.NoError(t, err)
+	sub10 := int64(10)
+	sub20 := int64(20)
+	sub10Acc := &service.Account{
+		Name:        "sub10-zzz",
+		Platform:    "anthropic",
+		Type:        "apikey",
+		Status:      service.StatusActive,
+		Schedulable: true,
+		SubsiteID:   &sub10,
+		Credentials: map[string]any{},
+	}
+	require.NoError(t, repo.Create(ctx, sub10Acc))
+	require.NoError(t, repo.Create(ctx, &service.Account{
+		Name:        fmt.Sprintf("sub10-aaa-%d", sub10Acc.ID),
+		Platform:    "anthropic",
+		Type:        "apikey",
+		Status:      service.StatusActive,
+		Schedulable: true,
+		SubsiteID:   &sub10,
+		Credentials: map[string]any{},
+	}))
+	sub20Acc := &service.Account{
+		Name:        "sub20-secret",
+		Platform:    "anthropic",
+		Type:        "apikey",
+		Status:      service.StatusActive,
+		Schedulable: true,
+		SubsiteID:   &sub20,
+		Credentials: map[string]any{},
+	}
+	require.NoError(t, repo.Create(ctx, sub20Acc))
 
 	// Main list search with bare ID and small page size: exact ID first.
 	accounts, page, err := repo.ListWithFilters(ctx, pagination.PaginationParams{
@@ -244,15 +318,9 @@ func TestRedeemCodeRepositoryListWithFilters_UserIDSearchAndBoundedCount(t *test
 	repo, client := newRedeemCodePaymentBalanceRepo(t)
 	ctx := context.Background()
 
-	u, err := client.User.Create().
-		SetEmail("redeemer@example.com").
-		SetPasswordHash("test-hash").
-		Save(ctx)
+	u, err := service.CreateUserSQL(ctx, client, &service.User{Email: "redeemer@example.com", PasswordHash: "test-hash"})
 	require.NoError(t, err)
-	other, err := client.User.Create().
-		SetEmail("someone-else@example.com").
-		SetPasswordHash("test-hash").
-		Save(ctx)
+	other, err := service.CreateUserSQL(ctx, client, &service.User{Email: "someone-else@example.com", PasswordHash: "test-hash"})
 	require.NoError(t, err)
 
 	now := time.Now().UTC()
@@ -283,13 +351,10 @@ func TestRedeemCodeRepositoryListWithFilters_UserIDSearchAndBoundedCount(t *test
 	}
 
 	// Verify bounded count SQL shape on Postgres dialect (no unbounded count, no EXISTS subquery).
-	countSQL, countArgs := redeemCodeBoundedCountQuery(dialect.Postgres, []dbpredicate.RedeemCode{
-		redeemcode.UsedByIn(u.ID),
-	}, boundedListCountLimit(0, 20))
-	require.Contains(t, countSQL, "SELECT COUNT(*) FROM (SELECT 1 FROM")
-	require.Contains(t, countSQL, "LIMIT 10001")
+	countSQL, countArgs := redeemCodeBoundedCountSQL("used_by IN ($1)", []any{u.ID}, boundedListCountLimit(0, 20))
+	require.Contains(t, countSQL, "SELECT COUNT(*) FROM (SELECT 1 FROM redeem_codes WHERE used_by IN ($1) LIMIT $2) AS _c")
 	require.NotContains(t, strings.ToUpper(countSQL), "EXISTS")
-	require.Equal(t, []any{u.ID}, countArgs)
+	require.Equal(t, []any{u.ID, 10001}, countArgs)
 }
 
 func TestAffiliateRepositoryListUsersWithCustomSettings_IDSearchSQL(t *testing.T) {

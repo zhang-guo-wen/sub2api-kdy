@@ -166,7 +166,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import type { DropdownMenuItem } from '@nuxt/ui'
 import { useI18n } from 'vue-i18n'
-import { saveAs } from 'file-saver'
+import { downloadBlob } from '@/utils/downloadBlob'
 import { subsiteAdminAPI, type SubsiteUsageQueryParams } from '@/api/subsiteAdmin'
 import type { AdminUsageStatsResponse } from '@/api/admin/usage'
 import { isStepUpCancelled } from '@/utils/stepUpErrors'
@@ -668,7 +668,7 @@ const handleExportCsv = async () => {
   try {
     const blob = await subsiteAdminAPI.exportUsageCsv(buildQueryParams(false))
     const filename = `subsite_usage_${startDate.value}_to_${endDate.value}.csv`.replace(/:/g, '-')
-    saveAs(blob, filename)
+    downloadBlob(blob, filename)
     appStore.showSuccess(t('subsiteAdmin.usage.exportSuccess'))
   } catch (error: any) {
     if (isStepUpCancelled(error)) return
@@ -683,7 +683,17 @@ onMounted(() => {
   void loadRankingPublicSetting()
 })
 
+const filterByUser = (userId: number) => {
+  if (!Number.isFinite(userId) || userId <= 0) return
+  draftFilters.value.user_id = userId
+  filters.value.user_id = userId
+  activeTab.value = 'usage'
+  pagination.page = 1
+  void loadAll()
+}
+
 defineExpose({
   reload: loadAll,
+  filterByUser,
 })
 </script>

@@ -83,8 +83,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	// assistant turn without a tool call. Other compatible providers reject
 	// this vendor field, so keep the generic bridge default elsewhere.
 	chatReq, err := apicompat.AnthropicToChatCompletionsRequestWithOptions(&anthropicReq, &apicompat.AnthropicToChatCompletionsOptions{
-		PreserveThinking:    account != nil && account.Platform == PlatformDeepseek,
-		PreserveSafetyCheck: account != nil && account.Platform == PlatformDeepseek,
+		PreserveThinking:           account != nil && account.Platform == PlatformDeepseek,
+		PreserveSafetyCheck:        account != nil && account.Platform == PlatformDeepseek,
+		PreservePromptCacheOptions: account != nil && account.Platform == PlatformKimi,
 	})
 	if err != nil {
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -92,6 +93,10 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	}
 
 	chatReq.Model = upstreamModel
+	if openai.IsGPT61SolModelSpelling(upstreamModel) || openai.GPT62ModelID(upstreamModel) != "" || openai.GPT63ModelID(upstreamModel) != "" {
+		chatReq.Temperature = nil
+		chatReq.TopP = nil
+	}
 	chatReq.ReasoningEffort = openAICompatAnthropicReasoningEffort(&anthropicReq, upstreamModel, chatReq.ReasoningEffort)
 	if account.Platform == PlatformDeepseek && anthropicReq.Thinking != nil {
 		chatReq.Thinking = &apicompat.AnthropicThinking{Type: anthropicReq.Thinking.Type}
@@ -163,8 +168,8 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 			if errors.Is(err, errOpenAIRequestNotSent) {
 				return nil, clientErr
 			}
-			return newClientGoneOpenAIForwardResult(
-				c, account, chatBody, originalModel, billingModel, upstreamModel, reasoningEffort, clientStream, startTime,
+			return newClientGoneOpenAIForwardResultForProtocol(
+				c, account, chatBody, originalModel, billingModel, upstreamModel, reasoningEffort, clientStream, startTime, incompleteProtocolOpenAIChat,
 			), clientErr
 		}
 		return nil, err
@@ -205,7 +210,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	// 5. Convert response
 	// Keep the body that went upstream: a request that ends without a usage report is
 	// billed for the input it really sent (see applyCompatIncompleteUsage).
-	stashCompatUpstreamRequestBody(c, account, chatBody)
+	stashCompatUpstreamRequestBodyForProtocol(c, account, chatBody, incompleteProtocolOpenAIChat)
 	if clientStream {
 		ctx, releaseFallback := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			body = nil
@@ -298,6 +303,8 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
+	directOutcome := newDirectStreamOutcome(context.Background(), c, resp)
+	defer directOutcome.Finish()
 
 	anthropicState := apicompat.NewChatCompletionsToAnthropicStreamState(originalModel)
 	clientDisconnected := false
@@ -322,10 +329,18 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 			if err != nil {
 				continue
 			}
+			sealingTerminal := aEvt.Type == "message_stop" && !watch.TerminalDelivered() && watch.BeginTerminalDelivery(clientDisconnected)
 			writeStreamHeaders()
+			directOutcome.Enable()
+			directOutcome.MarkOutputCommitted()
+			directOutcome.ObserveAnthropicEvent(&aEvt)
 			if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 				clientDisconnected = true
-				watch.Disconnect()
+				if sealingTerminal {
+					watch.AbortTerminalDelivery()
+				} else {
+					watch.Disconnect()
+				}
 				break
 			}
 		}
@@ -343,6 +358,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	// A mid-stream balance abort already delivered output and must never be waived
 	// as a non-billable upstream error.
 	if scan.NonBillableUpstreamError && !errors.Is(scan.Err, errOpenAIUpstreamWaitLimit) && !isBalanceHoldTopUpError(scan.Err) {
+		directOutcome.MarkFailed()
 		upstreamErr = writeCompatUpstreamStreamError(c, "messages", originalModel, scan.UpstreamError)
 	}
 	if gone := isGinClientStreamDisconnect(c, clientDisconnected, watch.Gone()); upstreamErr != nil || scan.Err != nil || (gone && !scan.SawDone) {
@@ -365,6 +381,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 			Duration:                    time.Since(startTime),
 			FirstTokenMs:                scan.FirstTokenMs,
 			ClientDisconnect:            gone,
+			IncompleteStream:            upstreamErr == nil && !nonBillable,
 		}
 		if upstreamErr != nil {
 			return result, upstreamErr
@@ -405,10 +422,18 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 			if err != nil {
 				continue
 			}
+			sealingTerminal := aEvt.Type == "message_stop" && !watch.TerminalDelivered() && watch.BeginTerminalDelivery(clientDisconnected)
 			writeStreamHeaders()
+			directOutcome.Enable()
+			directOutcome.MarkOutputCommitted()
+			directOutcome.ObserveAnthropicEvent(&aEvt)
 			if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 				clientDisconnected = true
-				watch.Disconnect()
+				if sealingTerminal {
+					watch.AbortTerminalDelivery()
+				} else {
+					watch.Disconnect()
+				}
 				break
 			}
 		}

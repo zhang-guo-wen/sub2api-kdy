@@ -1,11 +1,16 @@
 <template>
-  <div class="relative w-full">
+  <div
+    class="relative w-full"
+    @pointerdown="unlockInput"
+    @touchstart="unlockInput"
+  >
     <!-- 列表搜索框不是登录表单：显式 off + 非凭据 name + 密码管理器忽略标记 + 交互前 readonly，
          避免浏览器忽略 autocomplete="off" 在密码框弹出时把保存的账号自动填进搜索框。 -->
     <UInput
       ref="inputRef"
       :model-value="modelValue"
       type="search"
+      enterkeyhint="search"
       name="list-search"
       autocomplete="off"
       autocorrect="off"
@@ -25,6 +30,7 @@
       @touchstart="unlockInput"
       @focus="unlockInput"
       @keydown="unlockInput"
+      @keydown.enter="handleEnter"
       @blur="lockInputIfEmpty"
       @update:model-value="handleInput"
     >
@@ -55,15 +61,18 @@ const props = withDefaults(defineProps<{
   placeholder?: string
   debounceMs?: number
   clearLabel?: string
+  controlSize?: 'md' | 'lg'
 }>(), {
   placeholder: 'Search...',
   debounceMs: 300,
-  clearLabel: ''
+  clearLabel: '',
+  controlSize: 'md'
 })
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void
   (e: 'search', value: string): void
+  (e: 'submit', value: string): void
 }>()
 
 let translate: ((key: string) => string) | null = null
@@ -81,7 +90,8 @@ const clearAriaLabel = computed(() => props.clearLabel || translate?.('common.cl
 
 const inputUi = computed(() => ({
   base: [
-    'rounded-lg focus:outline-none focus-visible:outline-3 focus-visible:outline-offset-0 focus-visible:outline-primary/20 focus-visible:ring-primary',
+    props.controlSize === 'lg' ? 'h-10 rounded-xl' : 'rounded-lg',
+    'focus:outline-none focus-visible:outline-3 focus-visible:outline-offset-0 focus-visible:outline-primary/20 focus-visible:ring-primary',
     hasValue.value ? 'pe-9' : ''
   ]
     .filter(Boolean)
@@ -89,15 +99,20 @@ const inputUi = computed(() => ({
   trailing: 'pe-1.5'
 }))
 
+const unlockElement = (el: EventTarget | null | undefined) => {
+  if (el instanceof HTMLInputElement && el.readOnly) {
+    el.readOnly = false
+    el.removeAttribute('readonly')
+  }
+}
+
 const unlockInput = (event?: Event) => {
   if (!inputUnlocked.value) {
     inputUnlocked.value = true
   }
-  const target = event?.currentTarget ?? event?.target
-  if (target instanceof HTMLInputElement && target.readOnly) {
-    target.readOnly = false
-    target.removeAttribute('readonly')
-  }
+  unlockElement(event?.currentTarget)
+  unlockElement(event?.target)
+  unlockElement(inputRef.value?.inputRef)
 }
 
 const lockInputIfEmpty = () => {
@@ -117,6 +132,18 @@ const handleInput = (raw: string | number | null | undefined) => {
   const sequence = ++searchSequence
   emit('update:modelValue', value)
   debouncedEmitSearch(value, sequence)
+}
+
+const handleEnter = (event: KeyboardEvent) => {
+  if (event.isComposing) return
+  unlockInput(event)
+  searchSequence += 1
+  const rawValue = inputRef.value?.inputRef?.value ?? props.modelValue
+  if (rawValue !== props.modelValue) {
+    emit('update:modelValue', rawValue)
+  }
+  emit('search', rawValue)
+  emit('submit', rawValue)
 }
 
 const clearInput = () => {

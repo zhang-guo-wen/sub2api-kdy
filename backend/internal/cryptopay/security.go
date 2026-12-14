@@ -41,6 +41,7 @@ func (s *Service) securityMonitor(ctx context.Context) {
 	defer timer.Stop()
 	var idle idleGuardPacer
 	var lastIdleScan time.Time
+	var lastAlertPrune time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -65,6 +66,16 @@ func (s *Service) securityMonitor(ctx context.Context) {
 			alertCtx, alertCancel := context.WithTimeout(ctx, 10*time.Second)
 			if err := s.deliverSweepFailureAlerts(alertCtx); err != nil {
 				slog.Warn("[cryptopay] sweep failure notification pending")
+			}
+			if now := time.Now(); lastAlertPrune.IsZero() || now.Sub(lastAlertPrune) >= sweepAlertPruneInterval {
+				if pruned, err := s.pruneResolvedSweepFailureAlerts(alertCtx, now); err != nil {
+					slog.Warn("[cryptopay] sweep failure alert prune failed", "error", err)
+				} else {
+					lastAlertPrune = now
+					if pruned > 0 {
+						slog.Info("[cryptopay] pruned resolved sweep failure alerts", "count", pruned)
+					}
+				}
 			}
 			alertCancel()
 			timer.Reset(min(securityCheckMaxTick, s.idleGuardInterval()))
@@ -286,7 +297,7 @@ func (s *Service) scanIdleWalletSecurity(ctx context.Context, pacer *idleGuardPa
 	if s.settings == nil {
 		return nil
 	}
-	cfg, err := LoadConfig(ctx, NewServiceSettingStore(s.settings))
+	cfg, err := LoadConfig(ctx, s.settings)
 	if err != nil {
 		return err
 	}
@@ -521,7 +532,7 @@ func (s *Service) checkWalletActivity(ctx context.Context) error {
 		return wallet.ErrSecurityLocked
 	}
 	if s.settings != nil {
-		cfg, err := LoadConfig(ctx, NewServiceSettingStore(s.settings))
+		cfg, err := LoadConfig(ctx, s.settings)
 		if err != nil {
 			return err
 		}

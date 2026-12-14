@@ -80,14 +80,6 @@ vi.mock('@/composables/useNavigationLoading', () => ({
   }),
 }))
 
-vi.mock('@/composables/useRoutePrefetch', () => ({
-  useRoutePrefetch: () => ({
-    triggerPrefetch: vi.fn(),
-    cancelPendingPrefetch: vi.fn(),
-    resetPrefetchState: vi.fn(),
-  }),
-}))
-
 function createDeferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void
   const promise = new Promise<T>((resolvePromise) => {
@@ -437,6 +429,68 @@ describe('feature route guard', () => {
       appStore.publicSettingsLoaded = true
       appStore.cachedPublicSettings = {}
       const { navigation, next } = runGuard({ ...(canvasRecord()?.meta ?? {}) }, '/infinite-canvas')
+      await navigation
+      expect(next).toHaveBeenCalledWith()
+    })
+  })
+
+  describe('#1047 first-paint guard non-blocking revalidation & fail-closed boundaries', () => {
+    it('does not block navigation when injected settings explicitly enable the required feature and revalidates in background', async () => {
+      const deferred = createDeferred<{ payment_enabled: boolean }>()
+      appStore.publicSettingsLoaded = true
+      appStore.publicSettingsNeedsRevalidate = true
+      appStore.cachedPublicSettings = { payment_enabled: true }
+      appStore.fetchPublicSettings.mockReturnValueOnce(deferred.promise)
+
+      const { navigation, next } = runGuard({ requiresPayment: true }, '/purchase')
+      await navigation
+
+      // Navigation finishes immediately without waiting for the API promise to settle
+      expect(next).toHaveBeenCalledOnce()
+      expect(next).toHaveBeenCalledWith()
+      expect(appStore.fetchPublicSettings).toHaveBeenCalledTimes(1)
+
+      deferred.resolve({ payment_enabled: true })
+    })
+
+    it('still blocks on revalidation for mainSiteOnly and requiresAdmin even when injected flags are true', async () => {
+      const deferred = createDeferred<{ subsite_enabled: boolean }>()
+      authStore.isAdmin = true
+      appStore.publicSettingsLoaded = true
+      appStore.publicSettingsNeedsRevalidate = true
+      appStore.cachedPublicSettings = { subsite_enabled: true }
+      appStore.fetchPublicSettings.mockImplementationOnce(async () => {
+        const res = await deferred.promise
+        appStore.publicSettingsNeedsRevalidate = false
+        return res
+      })
+
+      const { navigation, next } = runGuard({ mainSiteOnly: true, requiresSubsite: true }, '/subsite-admin')
+      await vi.waitFor(() => expect(appStore.fetchPublicSettings).toHaveBeenCalledTimes(1))
+      expect(next).not.toHaveBeenCalled()
+
+      deferred.resolve({ subsite_enabled: true })
+      await navigation
+      expect(next).toHaveBeenCalledWith()
+    })
+
+    it('still blocks on revalidation when the required feature flag is missing in injected settings', async () => {
+      const deferred = createDeferred<{ subsite_enabled: boolean }>()
+      appStore.publicSettingsLoaded = true
+      appStore.publicSettingsNeedsRevalidate = true
+      appStore.cachedPublicSettings = {}
+      appStore.fetchPublicSettings.mockImplementationOnce(async () => {
+        const res = await deferred.promise
+        appStore.cachedPublicSettings = res
+        appStore.publicSettingsNeedsRevalidate = false
+        return res
+      })
+
+      const { navigation, next } = runGuard({ requiresSubsite: true }, '/subsite-admin')
+      await vi.waitFor(() => expect(appStore.fetchPublicSettings).toHaveBeenCalledTimes(1))
+      expect(next).not.toHaveBeenCalled()
+
+      deferred.resolve({ subsite_enabled: true })
       await navigation
       expect(next).toHaveBeenCalledWith()
     })

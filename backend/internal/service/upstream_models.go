@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
-	"sort"
 	"strings"
 	"time"
 
@@ -21,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/urljoin"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/Wei-Shaw/sub2api/internal/util/sliceutil"
 )
 
 const (
@@ -1162,7 +1162,7 @@ const (
 	// first-party values, so the built-in entry is authoritative.
 	deepSeekV4MaxOutput int64 = 393_216
 	// Flash-family aliases (including the old deepseek-v4-flash* IDs) are served
-	// by DeepSeek-V4.1-Flash-1017; Pro keeps its own family for client grouping.
+	// by DeepSeek-V4.1-Flash-1214; Pro keeps its own family for client grouping.
 	deepSeekV4FlashFamily = "deepseek-v4.1"
 	deepSeekV4ProFamily   = "deepseek-v4-pro"
 )
@@ -1207,6 +1207,8 @@ func builtinDeepSeekModelMetadata(modelID string) (UpstreamModelMetadata, bool) 
 		display = "DeepSeek V4.1 Flash 0910"
 	case id == "deepseek-v4.1-flash-1017":
 		display = "DeepSeek V4.1 Flash 1017"
+	case id == "deepseek-v4.1-flash-1214":
+		display = "DeepSeek V4.1 Flash 1214"
 	case id == "deepseek-v4.1-flash-expires-on-0910":
 		// Alias with a registry expiry marker: the readable name stays the model name.
 		display = "DeepSeek V4.1 Flash"
@@ -1236,6 +1238,32 @@ func builtinDeepSeekModelMetadata(modelID string) (UpstreamModelMetadata, bool) 
 	if !vision {
 		family = deepSeekV4ProFamily
 	}
+
+	var releaseDate string
+	var refPricing *ModelCatalogPricing
+	switch id {
+	case "deepseek-v4.1-flash-1214", "deepseek-flash":
+		releaseDate = "2026-12-14"
+		inP, outP, cacheP := 0.15, 0.6, 0.003
+		refPricing = &ModelCatalogPricing{
+			Input:     &inP,
+			Output:    &outP,
+			CacheRead: &cacheP,
+			Unit:      modelCatalogPricingUnit,
+		}
+	case "deepseek-v4.1-flash-1017":
+		releaseDate = "2026-10-17"
+	case "deepseek-v4-pro", "deepseek-v4-pro-0813":
+		releaseDate = "2026-08-13"
+		inP, outP, cacheP := 0.66, 1.98, 0.022
+		refPricing = &ModelCatalogPricing{
+			Input:     &inP,
+			Output:    &outP,
+			CacheRead: &cacheP,
+			Unit:      modelCatalogPricingUnit,
+		}
+	}
+
 	return UpstreamModelMetadata{
 		ID:                       strings.TrimSpace(modelID),
 		DisplayName:              display,
@@ -1249,6 +1277,8 @@ func builtinDeepSeekModelMetadata(modelID string) (UpstreamModelMetadata, bool) 
 		MaxOutputTokens:          deepSeekV4MaxOutput,
 		ToolCall:                 &toolCall,
 		Family:                   family,
+		ReleaseDate:              releaseDate,
+		ReferencePricing:         refPricing,
 		// First-party values verified against api-docs.deepseek.com; a models.dev
 		// reseller copy (1050K context / output) must not shadow them.
 		Authoritative: true,
@@ -2626,7 +2656,7 @@ func normalizeReasoningLevel(level string) string {
 		return "none"
 	case "extra-high", "extra_high":
 		return "xhigh"
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent":
 		return level
 	default:
 		return ""
@@ -2638,7 +2668,9 @@ func normalizeCodexInputModalities(modalities []string) []string {
 	normalized := make([]string, 0, len(modalities))
 	for _, modality := range modalities {
 		modality = strings.ToLower(strings.TrimSpace(modality))
-		if modality != "text" && modality != "image" {
+		switch modality {
+		case "text", "image", "audio", "video":
+		default:
 			continue
 		}
 		if _, exists := seen[modality]; exists {
@@ -2737,19 +2769,5 @@ func grokUpstreamModelEntryID(entry upstreamModelEntry) string {
 }
 
 func dedupeAndSortModelIDs(models []string) []string {
-	seen := make(map[string]struct{}, len(models))
-	result := make([]string, 0, len(models))
-	for _, model := range models {
-		model = strings.TrimSpace(model)
-		if model == "" {
-			continue
-		}
-		if _, exists := seen[model]; exists {
-			continue
-		}
-		seen[model] = struct{}{}
-		result = append(result, model)
-	}
-	sort.Strings(result)
-	return result
+	return sliceutil.SortedUniqueTrimmedStrings(models)
 }

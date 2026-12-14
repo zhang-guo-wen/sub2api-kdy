@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,14 +15,11 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/streamengine"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
 
-type FrameConn interface {
-	ReadFrame(ctx context.Context) (coderws.MessageType, []byte, error)
-	WriteFrame(ctx context.Context, msgType coderws.MessageType, payload []byte) error
-	Close() error
-}
+type FrameConn = streamengine.WSFrameConn
 
 type Usage struct {
 	InputTokens                  int
@@ -211,9 +207,7 @@ func Relay(
 	}
 
 	writeUpstream := func(msgType coderws.MessageType, payload []byte) error {
-		writeCtx, cancel := context.WithTimeout(relayCtx, writeTimeout)
-		defer cancel()
-		return upstreamConn.WriteFrame(writeCtx, msgType, payload)
+		return streamengine.WriteFrameWithTimeout(relayCtx, upstreamConn, writeTimeout, msgType, payload)
 	}
 	writeClientFrameUpstream := func(msgType coderws.MessageType, payload []byte) error {
 		isResponseCreate := isClientResponseCreateFrame(msgType, payload)
@@ -247,9 +241,7 @@ func Relay(
 		// 发出的 close 帧一起冲掉，客户端只能看到裸 EOF 而收不到关闭码。与读
 		// 侧 conn.Read(context.Background()) 同理，取消路径的连接回收由各退出
 		// 分支的显式 Close/CloseNow 兜底。
-		writeCtx, cancel := context.WithTimeout(context.Background(), writeTimeout)
-		defer cancel()
-		return clientConn.WriteFrame(writeCtx, msgType, payload)
+		return streamengine.WriteFrameDetachedTimeout(clientConn, writeTimeout, msgType, payload)
 	}
 
 	clientToUpstreamFrames := &atomic.Int64{}
@@ -654,34 +646,14 @@ func runIdleWatchdog(
 	onTrace func(event RelayTraceEvent),
 	exitCh chan<- relayExitSignal,
 ) {
-	if idleTimeout <= 0 {
-		return
-	}
-	checkInterval := minDuration(idleTimeout/4, 5*time.Second)
-	if checkInterval < time.Second {
-		checkInterval = time.Second
-	}
-	ticker := time.NewTicker(checkInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			last := time.Unix(0, lastActivity.Load())
-			if nowFn().Sub(last) < idleTimeout {
-				continue
-			}
-			emitRelayTrace(onTrace, RelayTraceEvent{
-				Stage:     "idle_timeout_triggered",
-				Direction: "watchdog",
-				Error:     context.DeadlineExceeded.Error(),
-			})
-			exitCh <- relayExitSignal{stage: "idle_timeout", err: context.DeadlineExceeded}
-			return
-		}
-	}
+	streamengine.RunWSIdleWatchdog(ctx, nowFn, idleTimeout, lastActivity, func() {
+		emitRelayTrace(onTrace, RelayTraceEvent{
+			Stage:     "idle_timeout_triggered",
+			Direction: "watchdog",
+			Error:     context.DeadlineExceeded.Error(),
+		})
+		exitCh <- relayExitSignal{stage: "idle_timeout", err: context.DeadlineExceeded}
+	})
 }
 
 func emitRelayTrace(onTrace func(event RelayTraceEvent), event RelayTraceEvent) {
@@ -747,7 +719,8 @@ func observeUpstreamMessage(
 	}
 	now := nowFn()
 
-	if state.firstTokenMs == nil && isTokenEvent(eventType) {
+	tokenEvent := isTokenEventWithPayload(eventType, message)
+	if state.firstTokenMs == nil && tokenEvent {
 		ms := int(now.Sub(startAt).Milliseconds())
 		if ms >= 0 {
 			state.firstTokenMs = &ms
@@ -768,7 +741,7 @@ func observeUpstreamMessage(
 	var turnTiming *relayTurnTiming
 	if responseID != "" {
 		turnTiming = openAIWSRelayGetOrInitTurnTiming(state, responseID, now)
-		if turnTiming != nil && turnTiming.firstTokenMs == nil && isTokenEvent(eventType) {
+		if turnTiming != nil && turnTiming.firstTokenMs == nil && tokenEvent {
 			ms := int(now.Sub(turnTiming.startAt).Milliseconds())
 			if ms >= 0 {
 				turnTiming.firstTokenMs = &ms
@@ -1336,27 +1309,7 @@ func (s *relayState) currentRequestModel() string {
 }
 
 func isDisconnectError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) {
-		return true
-	}
-	switch coderws.CloseStatus(err) {
-	case coderws.StatusNormalClosure, coderws.StatusGoingAway, coderws.StatusNoStatusRcvd, coderws.StatusAbnormalClosure:
-		return true
-	}
-	message := strings.ToLower(strings.TrimSpace(err.Error()))
-	if message == "" {
-		return false
-	}
-	return strings.Contains(message, "failed to read frame header: eof") ||
-		strings.Contains(message, "unexpected eof") ||
-		strings.Contains(message, "use of closed network connection") ||
-		strings.Contains(message, "connection reset by peer") ||
-		strings.Contains(message, "broken pipe") ||
-		strings.Contains(message, "an existing connection was forcibly closed by the remote host") ||
-		strings.Contains(message, "an established connection was aborted")
+	return streamengine.IsWSDisconnectError(err)
 }
 
 func isTerminalEvent(eventType string) bool {
@@ -1378,22 +1331,33 @@ func shouldParseUsage(eventType string) bool {
 
 func isTokenEvent(eventType string) bool {
 	eventType = strings.TrimSpace(eventType)
+	switch eventType {
+	case "response.relay_ready", "keepalive", "codex.client.keepalive", "ping":
+		return false
+	}
 	return strings.HasSuffix(eventType, ".delta") ||
 		eventType == "response.output_text.done" ||
 		eventType == "response.function_call_arguments.done"
 }
 
-func minDuration(a, b time.Duration) time.Duration {
-	if a <= 0 {
-		return b
+func isTokenEventWithPayload(eventType string, message []byte) bool {
+	if !isTokenEvent(eventType) {
+		return false
 	}
-	if b <= 0 {
-		return a
+	switch strings.TrimSpace(eventType) {
+	case "response.output_text.delta",
+		"response.reasoning_summary_text.delta",
+		"response.reasoning_text.delta",
+		"response.refusal.delta",
+		"response.audio_transcript.delta":
+		if len(message) > 0 {
+			d := gjson.GetBytes(message, "delta")
+			if d.Exists() && d.Type == gjson.String && strings.TrimSpace(d.Str) == "" {
+				return false
+			}
+		}
 	}
-	if a < b {
-		return a
-	}
-	return b
+	return true
 }
 
 func waitRelayExit(exitCh <-chan relayExitSignal, timeout time.Duration) (relayExitSignal, bool) {

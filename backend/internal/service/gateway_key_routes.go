@@ -38,12 +38,22 @@ func (s *GatewayService) resolveAPIKeyRouteCandidate(ctx context.Context, key *A
 	if forcePlatform, ok := ctx.Value(ctxkey.ForcePlatform).(string); ok && forcePlatform != "" {
 		return key, nil
 	}
-	group, resolvedID, err := s.resolveGatewayGroup(ctx, key.GroupID)
+	resolveCtx := ctx
+	if subID := key.EffectiveSubsiteID(); subID != nil && *subID > 0 {
+		resolveCtx = context.WithValue(resolveCtx, ctxkey.CallerSubsiteID, *subID)
+	}
+	if _, hasUserID := resolveCtx.Value(ctxkey.UserID).(int64); !hasUserID && key.UserID > 0 {
+		resolveCtx = context.WithValue(resolveCtx, ctxkey.UserID, key.UserID)
+	}
+	group, resolvedID, err := s.resolveGatewayGroup(resolveCtx, key.GroupID)
 	if err != nil {
 		return nil, err
 	}
 	if group == nil || resolvedID == nil || *resolvedID == *key.GroupID {
 		return key, nil
+	}
+	if !group.IsActiveForSubsiteID(key.EffectiveSubsiteID()) {
+		return nil, ErrNoAvailableAccounts
 	}
 	return cloneAPIKeyWithGroupID(key, group), nil
 }
@@ -92,6 +102,9 @@ func (s *GatewayService) selectAccountAlongKeyRoutesOnce(ctx context.Context, ap
 	groupIDs := apiKey.CandidateGroupIDs()
 	if len(groupIDs) == 0 {
 		result, err := s.SelectAccountWithLoadAwareness(ctx, apiKey.GroupID, sessionHash, requestedModel, excludedIDs, metadataUserID, sub2apiUserID)
+		if err == nil && apiKey.GroupID != nil {
+			RecordDirectRouteSelection(ctx, apiKey.ID, requestedModel, sessionHash, *apiKey.GroupID)
+		}
 		return result, apiKey, err
 	}
 	plan := planRouteGroups(ctx, s.routeGroupDeps(ctx, apiKey), apiKey, groupIDs, requestedModel, sessionHash)
@@ -113,16 +126,29 @@ func (s *GatewayService) selectAccountAlongKeyRoutesOnce(ctx context.Context, ap
 		}
 		result, err := s.SelectAccountWithLoadAwareness(routeCtx, routed.GroupID, sessionHash, candidate.model, excludedIDs, metadataUserID, sub2apiUserID)
 		if err == nil {
+			plan.releaseUnusedProbes(candidate.sourceGroupID)
+			releaseProbe := recordActiveRouteSelection(ctx, apiKey.ID, requestedModel, sessionHash, candidate.sourceGroupID, derefGroupID(routed.GroupID), plan.health, plan.probeGenFor(candidate.sourceGroupID))
+			if result != nil && releaseProbe != nil {
+				result.releaseRouteProbe = releaseProbe
+			}
 			plan.remember(ctx, candidate.sourceGroupID)
 			return result, routed, nil
 		}
 		lastErr = err
 		if !shouldContinueAlongKeyRoutes(err) {
+			plan.releaseUnusedProbes(0)
 			return nil, apiKey, err
 		}
 	}
+	plan.releaseUnusedProbes(0)
 	if lastErr == nil {
 		lastErr = routes.err
+	}
+	if lastErr == nil && routes.allSkippedForModelRestriction() {
+		if summary := routes.skipSummary(); summary != "" {
+			return nil, apiKey, fmt.Errorf("%w: %w (%s)", ErrNoAvailableAccounts, ErrGroupModelNotAllowed, summary)
+		}
+		return nil, apiKey, fmt.Errorf("%w: %w", ErrNoAvailableAccounts, ErrGroupModelNotAllowed)
 	}
 	// 路由层把候选组全部过滤时此前返回裸 ErrNoAvailableAccounts，线上只能看到
 	// "No available accounts: no available accounts"。这里补上每个候选被过滤的

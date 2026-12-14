@@ -26,7 +26,6 @@ import type {
   MonitorModelRow,
   MonitorSnapshot,
 } from '../src/api/channelMonitorV2'
-import type { UserMonitorDetail, UserMonitorView } from '../src/api/channelMonitor'
 import type { UserAvailableChannel } from '../src/api/channels'
 import type { RedeemHistoryItem } from '../src/api/redeem'
 import type {
@@ -317,6 +316,20 @@ function createAdminFixtures(now: Date, groups: Group[], sourceKeys: ApiKey[], s
       extra: {
         preview: true,
         plan_type: index % 2 === 0 ? 'team' : 'pro',
+        ...(index === 0 ? {
+          zero_output_client_cancel_policy: 'bill_after_accepted' as const,
+          upstream_vendor_fingerprint: 'sub2api',
+          relay_keepalive_events: ['response.relay_ready'],
+        } : {}),
+        ...(index === 1 ? {
+          zero_output_client_cancel_policy: 'waive_always' as const,
+          upstream_vendor_fingerprint: 'new-api',
+          relay_keepalive_events: ['codex.client.keepalive'],
+        } : {}),
+        ...(index === 2 ? {
+          zero_output_client_cancel_policy: 'bill_always' as const,
+          upstream_vendor_fingerprint: 'openai-official',
+        } : {}),
         ...(upstreamBillingProbe ? { upstream_billing_probe: upstreamBillingProbe as never, upstream_billing_probe_enabled: true } : {}),
         ...(index === 1 ? {
           upstream_balance_alert: {
@@ -358,17 +371,22 @@ function createAdminFixtures(now: Date, groups: Group[], sourceKeys: ApiKey[], s
     const owner = adminUsers.find(item => item.id === apiKey.user_id) ?? adminUsers[0]
     const account = adminAccounts[index % adminAccounts.length]
     const group = adminGroups[(row.group_id ?? 1) - 1]
-    return {
+    const baseRow: AdminUsageLog = {
       ...row,
       id: 950001 + index,
       user_id: owner.id,
       api_key_id: apiKey.id,
       account_id: account.id,
       request_id: `admin-preview-request-${index + 1}`,
+      client_request_id: `cli-demo-usage-${index + 1}`,
       upstream_request_id: `upstream-demo-${index + 1}`,
       upstream_model: row.model,
       upstream_response_model: row.model,
       upstream_model_mismatch: false,
+      upstream_status_code: 200,
+      failover_attempts: 0,
+      stop_reason: 'end_turn',
+      diag_flags: 0,
       account_rate_multiplier: account.rate_multiplier ?? 1,
       account_stats_cost: row.total_cost * (account.rate_multiplier ?? 1),
       user: owner,
@@ -376,6 +394,45 @@ function createAdminFixtures(now: Date, groups: Group[], sourceKeys: ApiKey[], s
       account: { id: account.id, name: account.name },
       group,
     }
+    if (index === 1) {
+      return {
+        ...baseRow,
+        output_tokens: 0,
+        output_cost: 0,
+        actual_cost: 0,
+        request_type: 'upstream_zero_output',
+        client_request_id: 'cli_20261204_session_8801_alpha',
+        upstream_request_id: 'demo-upstream-alpha-req-01',
+        diag_flags: (1 << 0) | (1 << 1),
+        upstream_status_code: 200,
+        stop_reason: 'client_disconnect',
+      }
+    }
+    if (index === 2) {
+      return {
+        ...baseRow,
+        output_tokens: 0,
+        output_cost: 0,
+        actual_cost: 0.0124,
+        total_cost: 0.0124,
+        client_request_id: 'cli_demo_zero_accepted_8802',
+        upstream_request_id: 'demo-upstream-beta-req-02',
+        diag_flags: (1 << 0) | (1 << 2) | (1 << 6),
+        upstream_status_code: 200,
+        failover_attempts: 1,
+        stop_reason: 'client_disconnect',
+      }
+    }
+    if (index === 3) {
+      return {
+        ...baseRow,
+        diag_flags: (1 << 3) | (1 << 5),
+        upstream_status_code: 502,
+        failover_attempts: 2,
+        stop_reason: 'max_tokens',
+      }
+    }
+    return baseRow
   })
 
   const adminProxies: Proxy[] = [
@@ -526,43 +583,6 @@ function createPageFixtures(now: Date, user: User, groups: Group[]) {
     metrics: makeMetric(entry.count, entry.error, entry.ttft, entry.cache),
     health: makeHealth(entry.state, entry.score),
   }))
-  const monitorViews: UserMonitorView[] = monitorCases.map((entry, index) => ({
-    id: 7001 + index,
-    name: `${entry.group?.name ?? entry.platform} · ${PREVIEW_LABEL}`,
-    provider: entry.platform,
-    group_name: entry.group?.name ?? '',
-    primary_model: entry.model,
-    primary_status: entry.state === 'healthy' ? 'operational' : entry.state === 'warning' ? 'degraded' : entry.state === 'unknown' ? 'error' : 'failed',
-    primary_latency_ms: entry.ttft,
-    primary_ping_latency_ms: entry.ttft == null ? null : Math.max(35, Math.round(entry.ttft * 0.16)),
-    availability_7d: entry.state === 'healthy' ? 99.92 - index * 0.08 : entry.state === 'warning' ? 96.4 : entry.state === 'critical' ? 71.8 : 0,
-    extra_models: [{ model: `${entry.model}-mini`, status: entry.state === 'healthy' ? 'operational' : 'degraded', latency_ms: entry.ttft == null ? null : Math.round(entry.ttft * 0.72) }],
-    timeline: Array.from({ length: 30 }, (_, point) => ({
-      status: entry.state === 'healthy' ? 'operational' : entry.state === 'warning' ? 'degraded' : entry.state === 'unknown' ? 'error' : point > 22 ? 'failed' : 'degraded',
-      latency_ms: entry.ttft == null ? null : entry.ttft + (point % 4) * 40,
-      ping_latency_ms: entry.ttft == null ? null : Math.round(entry.ttft * 0.16),
-      checked_at: at(-(29 - point) * 60 * 60_000),
-    })),
-    latest_quota: index === 0 ? {
-      source: 'usage', success: true, plan_level: 'demo', fetched_at: at(-60_000),
-      tiers: [{ window: '5h', used_percent: 42, reset_at: at(2 * 60 * 60_000) }, { window: '7d', used_percent: 68, reset_at: at(4 * DAY) }],
-    } : null,
-  }))
-  const monitorDetails: Record<number, UserMonitorDetail> = Object.fromEntries(monitorViews.map(item => [item.id, {
-    id: item.id,
-    name: item.name,
-    provider: item.provider,
-    group_name: item.group_name,
-    models: [item.primary_model, ...item.extra_models.map(model => model.model)].map((model, index) => ({
-      model,
-      latest_status: index === 0 ? item.primary_status : item.extra_models[index - 1].status,
-      latest_latency_ms: index === 0 ? item.primary_latency_ms : item.extra_models[index - 1].latency_ms,
-      availability_7d: Math.max(0, item.availability_7d - index * 0.4),
-      availability_15d: Math.max(0, item.availability_7d - index * 0.5 - 0.2),
-      availability_30d: Math.max(0, item.availability_7d - index * 0.6 - 0.5),
-      avg_latency_7d_ms: item.primary_latency_ms,
-    })),
-  }]))
 
   const tokenPricing = (input: number, output: number) => ({
     billing_mode: 'token' as const,
@@ -854,8 +874,6 @@ function createPageFixtures(now: Date, user: User, groups: Group[]) {
     monitorDimensions,
     monitorMatrixRows,
     monitorModels,
-    monitorViews,
-    monitorDetails,
     availableChannels,
     modelPlaza,
     paymentPlans,
@@ -881,10 +899,9 @@ export const settings: PublicSettings = {
   wechat_oauth_enabled: false, oidc_oauth_enabled: false, oidc_oauth_provider_name: '',
   github_oauth_enabled: false, google_oauth_enabled: false, backend_mode_enabled: false,
   version: PREVIEW_LABEL, balance_low_notify_enabled: false, account_quota_notify_enabled: false,
-  balance_low_notify_threshold: 20, channel_monitor_enabled: true, channel_monitor_mode: 'v2',
-  channel_monitor_default_interval_seconds: 60, channel_monitor_show_quota: true,
+  balance_low_notify_threshold: 20, channel_monitor_enabled: true,
   available_channels_enabled: true,
-  model_plaza_enabled: true, model_plaza_require_auth: false, plugin_management_enabled: false,
+  model_plaza_enabled: true, model_plaza_require_auth: false,
   service_quota_enabled: false, affiliate_enabled: true, allow_user_view_error_requests: true,
   subsite_enabled: true,
   subsite_self_apply_enabled: true,
@@ -893,4 +910,6 @@ export const settings: PublicSettings = {
   personal_api_key_enabled: true,
   api_key_create_verification_enabled: true,
   bark_notify_enabled: true,
+  feishu_notify_enabled: true,
+  wecom_notify_enabled: true,
 }

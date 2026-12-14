@@ -30,6 +30,7 @@ var DefaultModels = []Model{
 	{ID: "gpt-6.1-sol", Object: "model", Created: 1790640000, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6.1 Sol"},
 	{ID: "gpt-6.2-sol", Object: "model", Created: 1794873600, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6.2 Sol"},
 	{ID: "gpt-6.2-astra", Object: "model", Created: 1794873600, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6.2 Astra"},
+	{ID: "gpt-6.3-astra", Object: "model", Created: 1796947200, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6.3 Astra"},
 	{ID: "gpt-6-sol", Object: "model", Created: 1790035200, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6 Sol"},
 	{ID: "gpt-6-luna", Object: "model", Created: 1790035200, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6 Luna"},
 	{ID: "gpt-6-astra", Object: "model", Created: 1788480000, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6 Astra"},
@@ -99,6 +100,12 @@ var CodexGPT61SolMetadata []byte
 //go:embed codex_gpt62_sol.json
 var CodexGPT62SolMetadata []byte
 
+// CodexGPT63AstraMetadata is the official descriptor synced from openai/codex
+// rust-v0.177.3, codex-rs/models-manager/models.json.
+//
+//go:embed codex_gpt63_astra.json
+var CodexGPT63AstraMetadata []byte
+
 // CodexGPT62AstraMetadata is the complete official descriptor from openai/codex
 // rust-v0.174.0, codex-rs/models-manager/models.json.
 //
@@ -110,6 +117,7 @@ var (
 	codexGPT61SolInstructionsTemplate string
 	codexGPT62SolInstructionsTemplate string
 	codexGPT62AstraInstructionsTmpl   string
+	codexGPT63AstraInstructionsTmpl   string
 )
 
 func extractOfficialInstructionsTemplate(raw []byte) string {
@@ -129,12 +137,16 @@ func initCodexOfficialInstructions() {
 		codexGPT61SolInstructionsTemplate = extractOfficialInstructionsTemplate(CodexGPT61SolMetadata)
 		codexGPT62SolInstructionsTemplate = extractOfficialInstructionsTemplate(CodexGPT62SolMetadata)
 		codexGPT62AstraInstructionsTmpl = extractOfficialInstructionsTemplate(CodexGPT62AstraMetadata)
+		codexGPT63AstraInstructionsTmpl = extractOfficialInstructionsTemplate(CodexGPT63AstraMetadata)
 	})
 }
 
 // CodexOfficialModelMetadata returns the embedded official Codex model manifest
 // descriptor for models whose complete 0.174.0+ metadata is bundled.
 func CodexOfficialModelMetadata(model string) []byte {
+	if GPT63ModelID(model) == "gpt-6.3-astra" {
+		return CodexGPT63AstraMetadata
+	}
 	switch GPT62ModelID(model) {
 	case "gpt-6.2-sol":
 		return CodexGPT62SolMetadata
@@ -250,6 +262,11 @@ func CanonicalizeOpenAIModelAliasSpelling(model string) string {
 func CodexBaseInstructionsForModel(model string) string {
 	canonical := CanonicalizeOpenAIModelAliasSpelling(model)
 	switch {
+	case GPT63ModelID(canonical) == "gpt-6.3-astra":
+		initCodexOfficialInstructions()
+		if strings.TrimSpace(codexGPT63AstraInstructionsTmpl) != "" {
+			return codexGPT63AstraInstructionsTmpl
+		}
 	case GPT62ModelID(canonical) == "gpt-6.2-sol":
 		initCodexOfficialInstructions()
 		if strings.TrimSpace(codexGPT62SolInstructionsTemplate) != "" {
@@ -299,6 +316,49 @@ func IsGPT6SolOrLunaModelSpelling(model string) bool {
 		}
 	}
 	return false
+}
+
+// GPT63ModelID returns the published model ID for dated snapshots and local
+// effort/compact spellings. Keep disabled effort suffixes identifiable for
+// request validation. Codex CLI UI aliases ("ultra", "persistent") are
+// intentionally excluded from raw API model/effort spellings because Codex
+// resolves them client-side.
+func GPT63ModelID(model string) string {
+	canonical := CanonicalizeOpenAIModelAliasSpelling(model)
+	if canonical == "gpt-6.3-astra" {
+		return "gpt-6.3-astra"
+	}
+	suffix, ok := strings.CutPrefix(canonical, "gpt-6.3-astra-")
+	if ok {
+		switch suffix {
+		case "none", "minimal", "low", "medium", "high", "xhigh", "max", "openai-compact":
+			return "gpt-6.3-astra"
+		}
+		if isGPT6DateSuffix(suffix) {
+			return "gpt-6.3-astra"
+		}
+	}
+	return ""
+}
+
+func isGPT6DateSuffix(suffix string) bool {
+	if len(suffix) != 10 || suffix[4] != '-' || suffix[7] != '-' {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// IsGPT63AstraModelSpelling reports whether model resolves to gpt-6.3-astra.
+func IsGPT63AstraModelSpelling(model string) bool {
+	return GPT63ModelID(model) != ""
 }
 
 // GPT62ModelID returns the published model ID for local effort and compact
@@ -358,7 +418,7 @@ func IsGPT61TerraModelSpelling(model string) bool {
 }
 
 func RequiresResponsesForToolCalls(model string) bool {
-	return IsGPT61SolModelSpelling(model) || IsGPT61TerraModelSpelling(model)
+	return GPT63ModelID(model) != "" || GPT62ModelID(model) != "" || IsGPT61SolModelSpelling(model) || IsGPT61TerraModelSpelling(model)
 }
 
 // ValidateGPT61SolReasoningEffort rejects disabled reasoning instead of silently
@@ -371,4 +431,38 @@ func ValidateGPT61SolReasoningEffort(model, effort string) error {
 		}
 	}
 	return nil
+}
+
+// ValidateGPT63ReasoningEffort rejects disabled and minimal reasoning on GPT-6.3.
+func ValidateGPT63ReasoningEffort(model, effort string) error {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "none", "minimal":
+		if base := GPT63ModelID(model); base != "" {
+			return fmt.Errorf("%s does not support reasoning effort %q; use low, medium, high, xhigh or max", base, effort)
+		}
+	}
+	return nil
+}
+
+// ValidateGPT62ReasoningEffort rejects disabled and minimal reasoning on GPT-6.2.
+func ValidateGPT62ReasoningEffort(model, effort string) error {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "none", "minimal":
+		if base := GPT62ModelID(model); base != "" {
+			return fmt.Errorf("%s does not support reasoning effort %q; use low, medium, high, xhigh or max", base, effort)
+		}
+	}
+	return nil
+}
+
+// ValidateGPT61ReasoningEffort applies the published effort scale of each
+// GPT-6.1, GPT-6.2, and GPT-6.3 model.
+func ValidateGPT61ReasoningEffort(model, effort string) error {
+	if err := ValidateGPT63ReasoningEffort(model, effort); err != nil {
+		return err
+	}
+	if err := ValidateGPT62ReasoningEffort(model, effort); err != nil {
+		return err
+	}
+	return ValidateGPT61SolReasoningEffort(model, effort)
 }

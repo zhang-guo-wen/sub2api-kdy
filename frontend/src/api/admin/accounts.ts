@@ -8,11 +8,14 @@ import { apiClient } from '../client'
 import { SILENT_STEP_UP } from '../silentStepUp'
 import type {
   Account,
+  AccountCacheStats,
+  AccountCacheWindowMinutes,
   AccountListItem,
   CreateAccountRequest,
   UpdateAccountRequest,
   PaginatedResponse,
   AccountUsageInfo,
+  GroupCacheSummaryResponse,
   WindowStats,
   ClaudeModel,
   AccountUsageStatsResponse,
@@ -33,7 +36,8 @@ import type {
   OllamaCloudUsageSettings,
   OllamaCloudUsageState,
   GrokMediaEligibilityMode,
-  GrokMediaEligibilityState
+  GrokMediaEligibilityState,
+  AccountZeroOutputProfile
 } from '@/types'
 
 /**
@@ -54,6 +58,7 @@ export async function list(
     search?: string
     privacy_mode?: string
     upstream_host?: string
+    has_upstream_balance?: boolean
     lite?: string
     include_scheduler_score?: string
     sort_by?: string
@@ -98,6 +103,7 @@ export async function getUpstreamBillingRatesWithEtag(
     search?: string
     privacy_mode?: string
     upstream_host?: string
+    has_upstream_balance?: boolean
     sort_by?: string
     sort_order?: 'asc' | 'desc'
   },
@@ -133,6 +139,7 @@ export async function listWithEtag(
     search?: string
     privacy_mode?: string
     upstream_host?: string
+    has_upstream_balance?: boolean
     lite?: string
     include_scheduler_score?: string
     sort_by?: string
@@ -621,6 +628,91 @@ export async function getBatchTodayStats(accountIds: number[]): Promise<BatchTod
     account_ids: accountIds
   }, SILENT_STEP_UP)
   return data
+}
+
+export interface BatchCacheStatsResponse {
+  window_minutes: AccountCacheWindowMinutes
+  group_id: number
+  stats: Record<string, AccountCacheStats>
+  computed_at: string
+}
+
+export interface CacheStatsWithEtagResult<T> {
+  data: T | null
+  etag: string | null
+  notModified: boolean
+}
+
+/**
+ * 批量获取多个账号最近滑动窗口（5m / 15m / 60m）的提示词缓存率统计，可选按分组过滤。
+ */
+export async function getBatchCacheStats(
+  accountIds: number[],
+  options?: {
+    groupId?: number | null
+    windowMinutes?: AccountCacheWindowMinutes
+    etag?: string | null
+    signal?: AbortSignal
+  }
+): Promise<CacheStatsWithEtagResult<BatchCacheStatsResponse>> {
+  const headers: Record<string, string> = {}
+  if (options?.etag) {
+    headers['If-None-Match'] = options.etag
+  }
+  const response = await apiClient.post<BatchCacheStatsResponse>(
+    '/admin/accounts/cache-stats/batch',
+    {
+      account_ids: accountIds,
+      group_id: options?.groupId && options.groupId > 0 ? options.groupId : 0,
+      window_minutes: options?.windowMinutes ?? 5
+    },
+    {
+      ...SILENT_STEP_UP,
+      headers,
+      signal: options?.signal,
+      validateStatus: (status) => (status >= 200 && status < 300) || status === 304
+    }
+  )
+  const nextEtag = (response.headers?.etag as string | undefined) || (response.headers?.ETag as string | undefined) || options?.etag || null
+  if (response.status === 304) {
+    return { data: null, etag: nextEtag, notModified: true }
+  }
+  return { data: response.data, etag: nextEtag, notModified: false }
+}
+
+/**
+ * 获取单个分组内全部可见上游账号的最近滑动窗口（5m / 15m / 60m）缓存率汇总与排行。
+ */
+export async function getGroupCacheSummary(
+  groupId: number,
+  options?: {
+    windowMinutes?: AccountCacheWindowMinutes
+    etag?: string | null
+    signal?: AbortSignal
+  }
+): Promise<CacheStatsWithEtagResult<GroupCacheSummaryResponse>> {
+  const headers: Record<string, string> = {}
+  if (options?.etag) {
+    headers['If-None-Match'] = options.etag
+  }
+  const response = await apiClient.get<GroupCacheSummaryResponse>(
+    '/admin/accounts/group-cache-summary',
+    {
+      ...SILENT_STEP_UP,
+      params: {
+        group_id: groupId,
+        window_minutes: options?.windowMinutes ?? 5
+      },
+      headers,
+      signal: options?.signal,
+      validateStatus: (status) => (status >= 200 && status < 300) || status === 304
+    }
+  )
+  const nextEtag = (response.headers?.etag as string | undefined) || (response.headers?.ETag as string | undefined) || options?.etag || null
+  if (response.status === 304) {
+    return { data: null, etag: nextEtag, notModified: true }
+  }
+  return { data: response.data, etag: nextEtag, notModified: false }
 }
 
 /**
@@ -1209,6 +1301,23 @@ export async function refreshOllamaCloudUsage(id: number): Promise<OllamaCloudUs
   return data
 }
 
+/**
+ * Fetch reusable zero-output diagnostic profile and onboarding recommendation for an account.
+ */
+export async function getZeroOutputProfile(
+  id: number,
+  hours: number = 24
+): Promise<AccountZeroOutputProfile> {
+  const { data } = await apiClient.get<AccountZeroOutputProfile>(
+    `/admin/accounts/${id}/zero-output-profile`,
+    {
+      ...SILENT_STEP_UP,
+      params: { hours }
+    }
+  )
+  return data
+}
+
 export const accountsAPI = {
   list,
   listWithEtag,
@@ -1232,6 +1341,8 @@ export const accountsAPI = {
   getBatchUsage,
   getTodayStats,
   getBatchTodayStats,
+  getBatchCacheStats,
+  getGroupCacheSummary,
   clearRateLimit,
   recoverState,
   resetAccountQuota,
@@ -1280,7 +1391,8 @@ export const accountsAPI = {
   saveOllamaCloudUsageSession,
   deleteOllamaCloudUsageSession,
   setOllamaCloudUsageAutoRefresh,
-  refreshOllamaCloudUsage
+  refreshOllamaCloudUsage,
+  getZeroOutputProfile
 }
 
 export default accountsAPI

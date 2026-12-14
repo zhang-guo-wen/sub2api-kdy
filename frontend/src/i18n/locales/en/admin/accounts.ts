@@ -58,6 +58,33 @@ export default {
       dataActions: 'Data',
       toolActions: 'Tools',
       viewColumns: 'Columns',
+      hasUpstreamBalanceOnly: 'With balance only',
+      hasUpstreamBalanceOnlyHint: 'Only show API-key accounts with a numeric upstream balance snapshot (pairs with sorting by Upstream Balance)',
+      hasUpstreamBalanceFilterLabel: 'Upstream balance',
+      hasUpstreamBalanceFilterValue: 'Has balance',
+      groupAutoPriority: {
+        action: 'Auto Priority by Rate',
+        modalTitle: 'Auto-Configure Priority by Rate: {name}',
+        description: 'Ranks all accounts bound to this group by effective rate multiplier ascending and assigns priorities 1..N (lower number = scheduled first). Ties keep their current relative priority.',
+        empty: 'No accounts are bound to this group yet.',
+        summaryWillChange: '{total} account(s) in group; {changed} priority value(s) will be updated.',
+        summaryUpToDate: '{total} account(s) in group; priorities are already ordered by lowest rate first.',
+        badgePending: '{count} change(s)',
+        badgeOptimal: 'Already Optimal',
+        sharedGroupWarning: 'Note: {count} account(s) are shared across multiple groups. Updating an account priority also affects its scheduling priority in other groups.',
+        sharedGroupsBadge: '{count} groups',
+        unchanged: 'unchanged',
+        applyButton: 'Apply Priorities',
+        applySuccess: 'Updated priorities for {updated} of {total} account(s)',
+        applyFailed: 'Failed to apply auto priorities',
+        previewFailed: 'Failed to load auto-priority preview',
+        columns: {
+          order: 'Rank',
+          account: 'Account',
+          rate: 'Account Rate',
+          priorityChange: 'Priority'
+        }
+      },
       upstreamGrouping: {
         toggle: 'Group by upstream',
         toggleHint: 'Group accounts by normalized upstream base URL host',
@@ -74,7 +101,19 @@ export default {
         allScopeSummary: 'Grouped by upstream · {groups} upstreams · {total} accounts',
         filteredScopeSummary: 'Filtered by upstream {host} across all pages · {total} accounts',
         selectGroup: 'Select all accounts in this upstream group',
-        openUpstream: 'Open upstream site'
+        openUpstream: 'Open upstream site',
+        groupActions: 'Group actions',
+        enableAll: 'Enable all',
+        disableAll: 'Disable all',
+        enableSchedulableAll: 'Enable scheduling',
+        disableSchedulableAll: 'Pause scheduling',
+        confirmEnableMessage: 'Enable all {count} account(s) under upstream "{host}"?',
+        confirmDisableMessage: 'Disable all {count} account(s) under upstream "{host}"?',
+        confirmEnableSchedulableMessage: 'Enable scheduling for all {count} account(s) under upstream "{host}"?',
+        confirmDisableSchedulableMessage: 'Pause scheduling for all {count} account(s) under upstream "{host}"?',
+        bulkStatusEnabled: 'Enabled {count} account(s)',
+        bulkStatusDisabled: 'Disabled {count} account(s)',
+        bulkStatusPartial: 'Updated {success} account(s), {failed} failed'
       },
       accountDetail: { open: 'Account details', overview: 'Overview', usage: 'Usage', schedule: 'Schedule' },
       selectedCount: '{count} selected',
@@ -166,6 +205,7 @@ export default {
       schedulableRateGuardPauseHintCustom: 'Upstream rate {rate}x exceeded custom threshold {threshold}x; scheduling was automatically paused.',
       failedToToggleSchedulable: 'Failed to toggle scheduling status',
       groupCountTotal: '{count} groups total',
+      groupRateTooltip: '{name} · {rate}x',
       platforms: {
         anthropic: 'Anthropic',
         claude: 'Claude',
@@ -288,6 +328,7 @@ export default {
         status: 'Status',
         schedulable: 'Schedulable',
         todayStats: 'Today Stats',
+        cacheRate: 'Cache Rate',
         groups: 'Groups',
         usageWindows: 'Usage Windows',
         proxy: 'Proxy',
@@ -303,6 +344,35 @@ export default {
         hint: 'Displayed as "group / base score / sticky bonus". The base score is computed within the current filtered candidate set and includes priority, load, queue depth, error rate, first-token latency, reset window, quota headroom, billing rate, and related factors. The sticky bonus applies only when sticky weighting is enabled for previous_response_id or session_hash. Higher scores are preferred.'
       },
       usageWindowsHint: '"5h / 7d" are the upstream account\'s official rolling usage windows (e.g. OpenAI ChatGPT, Claude). They are imposed by the upstream provider on the account itself — not configured by sub2api, and unrelated to the models you map. Usage resets automatically once each window rolls over, and the limit cannot be lifted from within sub2api.',
+      cacheRate: {
+        columnHint: 'Token-weighted prompt cache hit rate over the rolling window (cache read ÷ total input tokens). Scoped strictly to the selected group when a group filter is active, or aggregated across all groups otherwise.',
+        detailTitle: 'Last {window} Cache Breakdown',
+        scopeGroup: 'Group {group}',
+        scopeAll: 'All Groups',
+        tokenCacheRate: 'Token Cache Rate',
+        requestHitRate: 'Request Hit Rate',
+        cacheReadTokens: 'Cache Read',
+        uncachedInputTokens: 'Uncached Input',
+        cacheCreationTokens: 'Cache Write',
+        requestsShort: '{count} req',
+        hitShort: 'hit {pct}%',
+        readTokensShort: 'read {tokens}',
+        lowSampleTag: 'Low sample',
+        lowSampleHint: 'Only {count} request(s) in this window; low-cache alerts require at least 5 requests.',
+        noTraffic: 'No traffic ({window})',
+        formulaHint: 'Token cache rate = cache_read ÷ (uncached_input + cache_write + cache_read), matching Channel Monitor.',
+        stripAriaLabel: 'Group upstream cache rate overview',
+        upstreamCount: '{count} upstreams',
+        groupWeightedLabel: 'Last {window} weighted cache',
+        groupVolumeSummary: '{requests} req · read {cacheRead}',
+        lowCacheAlertBadge: '{count} upstream <30%',
+        windowSelectorLabel: 'Cache rate rolling window',
+        sortLowest: 'Lowest first',
+        sortTraffic: 'Top traffic',
+        emptyGroupUpstreams: 'No visible upstream accounts are bound to this group',
+        showAllUpstreams: 'Show all {count} upstreams',
+        sectionTitle: 'Last {window} Cache Rate'
+      },
       ollamaCloud: {
         title: 'Ollama Cloud usage',
         sessionSecurityHint: 'The browser session is encrypted at rest and sent only to the fixed official settings URL.',
@@ -774,6 +844,75 @@ export default {
         notFoundNeedKey: 'Upstream responded (HTTP {status}), but no known request ID header was found. If the upstream requires auth, enter the API Key and retry.',
         failed: 'Auto-detect failed. Check the upstream URL, network, or proxy settings.'
       },
+      zeroOutputBilling: {
+        sectionTitle: 'Zero-Output Cancel Billing & Recognition',
+        policyLabel: 'Zero-output client cancel policy',
+        policyHelp: 'Controls whether client-canceled requests with 0 output tokens are waived or billed for sent input tokens.',
+        policyOptions: {
+          inherit: 'Inherit global default',
+          bill_after_accepted: 'Bill after accepted (bill_after_accepted)',
+          waive_always: 'Always waive (waive_always)',
+          bill_always: 'Bill always on cancel (bill_always)'
+        },
+        policyShort: {
+          bill_after_accepted: 'Bill accepted',
+          waive_always: 'Always waive',
+          bill_always: 'Bill always'
+        },
+        policyDescriptions: {
+          inherit: 'Follows the global default policy in System Settings (default: bill_after_accepted).',
+          bill_after_accepted: 'Waives pure keepalive/pre-accept cancels (clearing account cost); bills client cancels once upstream starts model lifecycle.',
+          waive_always: 'Always waives before content is delivered and clears account cost; ideal for relays that only bill when output tokens are produced (e.g. New-API).',
+          bill_always: 'Bills client cancel as soon as the request is written upstream and keeps account cost; for upstreams that charge immediately on receipt.'
+        },
+        keepaliveLabel: 'Custom relay keepalive SSE events',
+        keepaliveHelp: 'Press Enter or comma to add synthetic relay keepalive SSE event names (lowercase, deduplicated, max 20). Matching events keep progress at none.',
+        keepalivePlaceholder: 'Type event name & press Enter, e.g. response.relay_ready',
+        keepaliveQuickAdd: 'Quick add:',
+        keepaliveCount: '{count}/{max}',
+        keepaliveRemove: 'Remove {event}',
+        vendorFingerprintLabel: 'Upstream vendor fingerprint (optional)',
+        vendorFingerprintHelp: 'Optional tag to identify the upstream stack or override auto-detection (e.g. new-api, sub2api, openai-official, anthropic-official).',
+        vendorFingerprintPlaceholder: 'Leave empty to auto-detect, e.g. new-api / sub2api',
+        profile: {
+          title: 'Zero-Output Behavior Profile',
+          subtitle: 'Analyzes last {hours}h zero-output samples to classify upstream progress and recommend a policy',
+          analyzeButton: 'Analyze 24h Profile',
+          refreshButton: 'Refresh Profile',
+          loading: 'Analyzing last {hours}h diagnostic samples...',
+          loadFailed: 'Failed to load zero-output behavior profile',
+          hours24: 'Last 24h',
+          hours72: 'Last 72h',
+          detectedVendor: 'Detected vendor',
+          vendorUnknown: 'Unidentified',
+          effectivePolicy: 'Effective policy',
+          defaultPolicyHint: 'Global default: {policy}',
+          bucketsTitle: 'Last {hours}h Progress Breakdown',
+          emptyBuckets: 'No zero-output diagnostic samples in the last {hours}h.',
+          countUnit: '{count} reqs',
+          preWaiveCost: 'Pre-waive ${cost}',
+          sampleUpstreamIds: 'Sample upstream IDs',
+          idCopied: 'Upstream ID copied',
+          recommendationTitle: 'Recommended Policy',
+          applyRecommended: 'Apply Recommended Policy',
+          appliedFeedback: 'Applied to policy field — click Save to persist',
+          recommendationReasons: {
+            vendor_new_api: 'Detected New-API/One-API upstream headers (typically does not charge zero-output client cancellations); verify sample upstream IDs on upstream billing before applying.',
+            vendor_sub2api: 'Detected Sub2API relay upstream headers; bill_after_accepted waives pre-accepted keepalive cancels while charging post-accepted client cancellations.',
+            vendor_official: 'Detected official provider headers; bill_after_accepted waives pre-accepted disconnects and bills once model execution is accepted.',
+            no_samples: 'No zero-output diagnostic samples observed in the selected window; inherit the global default policy.',
+            observed_accepted_cancels: 'Observed post-accepted client-cancel samples; verify sample upstream IDs against upstream bills to confirm bill_after_accepted vs waive_always.',
+            observed_none_only: 'Observed pre-accepted (none) zero-output samples; verify one sample upstream ID on upstream to decide between bill_after_accepted (default) and bill_always.',
+            default_verify: 'Keep default bill_after_accepted policy and verify sample upstream IDs on upstream ledger if billing diverges.'
+          },
+          progress: {
+            none: 'Keepalive / None (none)',
+            accepted: 'Accepted (accepted)',
+            delivered: 'Delivered (delivered)',
+            unknown: 'Unknown'
+          }
+        }
+      },
       // OpenAI specific hints
       openai: {
         baseUrlHint: 'Leave default for official OpenAI API',
@@ -792,6 +931,11 @@ export default {
         longContextBilling: 'API long-context pricing',
         longContextBillingDesc:
           'Disabled by default. Enable only when this account\'s upstream charges OpenAI API long-context rates above the model threshold.',
+        ignoreDefaultServiceTierDowngrade: 'Ignore upstream default service tier downgrade',
+        ignoreDefaultServiceTierDowngradeDesc:
+          'Off by default. Only applies to custom URLs. For Codex relays that always return service_tier=default, retain outbound Fast / Ultrafast billing. Explicit flex downgrades and no-promotion rules still apply. Direct OpenAI API requests always honor actual downgrades.',
+        ignoreDefaultServiceTierDowngradeCustomBaseUrlHint:
+          'Custom Base URL detected: if this upstream is backed by a self-hosted or third-party Codex pool, enable this option to prevent Fast / Ultrafast requests from being billed as Standard.',
         responsesWebsocketsV2: 'Responses WebSocket v2',
         responsesWebsocketsV2Desc:
           'Disabled by default. Enable to allow responses_websockets_v2 capability (still gated by global and account-type switches).',
@@ -854,6 +998,9 @@ export default {
         codexCLIOnlyAppServer: 'Allow Codex app-server clients',
         codexCLIOnlyAppServerDesc:
           "Effective only when the switch above is on. When enabled, this account also allows third-party clients that embed the Codex engine over the app-server protocol (e.g. Claude Code's codex plugin); they still pass the global engine-fingerprint gate. OR-combined with the global app-server toggle.",
+        codexRequestCompression: 'Compress Codex requests (zstd)',
+        codexRequestCompressionDesc:
+          'Compresses HTTP request bodies sent to the ChatGPT Codex Responses endpoint with zstd, as the official Codex client does when signed in with ChatGPT. Greatly reduces upload traffic for long conversations. WebSocket traffic and /compact are not affected.',
         codexFingerprintMode: 'Codex fingerprint convergence',
         codexFingerprintModeDesc: 'When multiple users share the same OAuth account, converge device/session identifiers to account-level stable values to reduce upstream-visible device and session count. Off by default (client identifiers pass through as-is); opt in explicitly when needed. Some accounts reported quota shrinkage after enabling convergence, so choose based on your own measurements.',
         codexFingerprintOff: 'Off (passthrough, default)',
@@ -1052,7 +1199,21 @@ export default {
         statusArmed: 'Threshold < {threshold} · Cooldown {cooldown}',
         statusAlerting: 'Low balance alerting',
         lastNotified: 'Last notified: {time}',
-        lastRecovered: 'Last recovered: {time}'
+        lastRecovered: 'Last recovered: {time}',
+        autoPauseTitle: 'Auto-pause scheduling on low balance',
+        autoPauseHint: 'Pauses scheduling only (never sets account status to disabled) after consecutive confirmed low-balance probes to prevent false positives.',
+        autoPauseThresholdLabel: 'Auto-pause threshold',
+        autoPauseThresholdPlaceholder: 'e.g. 5 (0 allowed)',
+        autoPauseThresholdHint: 'Counts low-balance probes at or below this value and pauses scheduling once confirmed.',
+        autoPauseThresholdRequired: 'Please enter a valid auto-pause threshold (0 - 10,000,000)',
+        autoPauseConfirmCountLabel: 'Confirmation probes',
+        autoPauseConfirmCountHint: 'Require N consecutive distinct low-balance probes before pausing scheduling (default 2).',
+        autoPauseConfirmCountOption: '{count} consecutive',
+        autoResumeLabel: 'Auto-resume scheduling after top-up',
+        autoResumeHint: 'Automatically restores scheduling once probed balance rises above the pause threshold without overriding manual off or other guards.',
+        autoPauseSummaryBadge: 'Auto-pause',
+        autoPausedBannerTitle: 'Scheduling auto-paused due to low upstream balance',
+        autoPausedBannerDesc: 'Balance stayed at or below {threshold}; scheduling was paused at {time} while keeping the account active for recovery probes.'
       },
       selectedModels: 'Selected {count} model(s)',
       hiddenMappingsHint: '{count} model mapping(s) are active in mapping mode; switch to Mapping to review them',
@@ -1358,6 +1519,7 @@ export default {
       priorityHint: 'Lower value accounts are used first',
       billingRateMultiplier: 'Billing Rate Multiplier',
       billingRateMultiplierHint: '0 = free, affects account billing only',
+      billingRateMultiplierInvalid: 'Please enter a valid non-negative rate multiplier',
       expiresAt: 'Expires At',
       expiresAtHint: 'Leave empty for no expiration',
       expiresAtTimezoneHint: 'Input is interpreted in your browser time zone ({timezone}).',
@@ -2098,6 +2260,11 @@ export default {
         thresholdPlaceholder: 'e.g. 5',
         thresholdHint: 'Trigger a notification when balance drops below this value (USD)',
         rechargeUrl: 'Recharge URL',
+      },
+      subsiteSelfOperatedHint: {
+        title: 'Account #{id} ({name}) is a subsite self-operated account',
+        description: 'This account belongs to subsite "{subsite}" (#{subsiteId}) and is isolated from the main-site account pool.',
+        action: 'View in Subsite Self-Operated Monitor',
       },
     },
 

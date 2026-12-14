@@ -386,6 +386,16 @@
                   <div class="max-w-28 truncate" :title="rebateModeLabel(row.rebate_mode)">
                     {{ rebateModeShortLabel(row.rebate_mode) }}
                   </div>
+                  <UBadge
+                    v-if="row.main_site_aff_policy === 'auto_bind_subsite'"
+                    color="primary"
+                    variant="subtle"
+                    size="xs"
+                    class="mt-1"
+                    :data-testid="`subsite-auto-bind-badge-${row.id}`"
+                  >
+                    {{ t('admin.subsites.policyDialog.autoBindBadge') }}
+                  </UBadge>
                 </div>
               </template>
 
@@ -437,7 +447,15 @@
                     icon="cog"
                     tone="neutral"
                     :data-testid="`policy-subsite-${row.id}`"
-                    @click="openPolicyDialog(row)"
+                    @click="() => openPolicyDialog(row)"
+                  />
+                  <AdminRowAction
+                    v-if="row.status !== 'closed'"
+                    :label="t('admin.subsites.actions.migrateUsers')"
+                    icon="users"
+                    tone="primary"
+                    :data-testid="`migrate-users-subsite-${row.id}`"
+                    @click="() => openMigrationDialog(row)"
                   />
                   <AdminRowAction
                     v-if="row.status === 'active'"
@@ -1391,6 +1409,17 @@
         <UFormField :label="t('admin.subsites.policyDialog.rebateModeLabel')">
           <Select v-model="policyForm.rebate_mode" :options="rebateModeOptions" :searchable="false" />
         </UFormField>
+        <UFormField
+          :label="t('admin.subsites.policyDialog.mainSiteAffPolicyLabel')"
+          :description="t('admin.subsites.policyDialog.mainSiteAffPolicyHint')"
+        >
+          <Select
+            v-model="policyForm.main_site_aff_policy"
+            :options="mainSiteAffPolicyOptions"
+            :searchable="false"
+            data-testid="policy-main-site-aff-select"
+          />
+        </UFormField>
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <UFormField :label="t('admin.subsites.policyDialog.maxMarkupLabel')" required>
             <UInput v-model.number="policyForm.max_markup_ratio" type="number" min="1" max="20" step="any" class="w-full" data-testid="policy-max-markup-input" />
@@ -2093,11 +2122,19 @@
         </div>
       </template>
     </BaseDialog>
+
+    <SubsiteUserMigrationModal
+      :show="Boolean(migrationTarget)"
+      :subsite="migrationTarget"
+      @close="migrationTarget = null"
+      @migrated="() => loadSubsites()"
+    />
   </AppLayout>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'
@@ -2105,6 +2142,7 @@ import AdminPageHeader from '@/components/admin/page/AdminPageHeader.vue'
 import AdminRowAction from '@/components/admin/page/AdminRowAction.vue'
 import AdminSelfOperatedPanel from '@/components/admin/subsites/AdminSelfOperatedPanel.vue'
 import AdminSubsiteWithdrawalsPanel from '@/components/admin/subsite/AdminSubsiteWithdrawalsPanel.vue'
+import SubsiteUserMigrationModal from '@/components/admin/SubsiteUserMigrationModal.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import DataTable from '@/components/common/DataTable.vue'
@@ -2126,6 +2164,7 @@ import {
   type AdminSubsiteSecurityActionMode,
   type AdminSubsiteSecurityScope,
   type BatchDistributableGroupItem,
+  type SubsiteMainSiteAffPolicy,
   type UpdateAdminSubsiteConfigRequest,
 } from '@/api/admin/subsites'
 import type {
@@ -2158,6 +2197,7 @@ type AdminTab = 'subsites' | 'applications' | 'withdrawals' | 'groups' | 'selfOp
 
 const { t, te } = useI18n()
 const appStore = useAppStore()
+const route = useRoute()
 
 function translateOptional(key: string, fallback: string): string {
   if (typeof te === 'function' && !te(key)) {
@@ -2244,6 +2284,11 @@ function rebateModeShortLabel(mode: string): string {
 const migrationPolicyOptions = computed(() => [
   { value: 'fallback_main_standard', label: t('admin.subsites.closeDialog.migrationPolicies.fallback_main_standard') },
   { value: 'keep_disabled', label: t('admin.subsites.closeDialog.migrationPolicies.keep_disabled') },
+])
+
+const mainSiteAffPolicyOptions = computed(() => [
+  { value: 'keep_main_site', label: t('admin.subsites.policyDialog.mainSiteAffPolicies.keep_main_site') },
+  { value: 'auto_bind_subsite', label: t('admin.subsites.policyDialog.mainSiteAffPolicies.auto_bind_subsite') },
 ])
 
 const ledgerStatusFilterOptions = computed(() => [
@@ -2774,6 +2819,7 @@ const savingPolicy = ref(false)
 const policyForm = reactive({
   site_name: '',
   rebate_mode: 'hybrid' as SubsiteRebateMode,
+  main_site_aff_policy: 'keep_main_site' as SubsiteMainSiteAffPolicy,
   max_markup_ratio: 3,
   commission_freeze_days: 7,
 })
@@ -2782,8 +2828,16 @@ function openPolicyDialog(item: AdminSubsiteItem) {
   policyTarget.value = item
   policyForm.site_name = item.site_name || ''
   policyForm.rebate_mode = item.rebate_mode || 'hybrid'
+  policyForm.main_site_aff_policy =
+    item.main_site_aff_policy === 'auto_bind_subsite' ? 'auto_bind_subsite' : 'keep_main_site'
   policyForm.max_markup_ratio = item.max_markup_ratio || 3
   policyForm.commission_freeze_days = item.commission_freeze_days ?? 7
+}
+
+// Batch User Migration Modal
+const migrationTarget = ref<AdminSubsiteItem | null>(null)
+function openMigrationDialog(item: AdminSubsiteItem) {
+  migrationTarget.value = item
 }
 
 async function handleSavePolicy() {
@@ -2808,6 +2862,7 @@ async function handleSavePolicy() {
     await subsitesAPI.updatePolicy(policyTarget.value.id, {
       site_name: siteName,
       rebate_mode: policyForm.rebate_mode,
+      main_site_aff_policy: policyForm.main_site_aff_policy,
       max_markup_ratio: maxMarkup,
       commission_freeze_days: freezeDays,
     })
@@ -3764,18 +3819,82 @@ async function refreshActiveTab() {
   }
 }
 
+let skipNextSelfOperatedEnsure = false
+
+function firstQueryString(raw: unknown): string {
+  if (Array.isArray(raw)) {
+    return typeof raw[0] === 'string' ? raw[0].trim() : ''
+  }
+  return typeof raw === 'string' ? raw.trim() : ''
+}
+
+function parseAdminTabQuery(raw: string): AdminTab | null {
+  switch (raw) {
+    case 'subsites':
+    case 'applications':
+    case 'withdrawals':
+    case 'groups':
+    case 'ledger':
+    case 'audit':
+      return raw
+    case 'self-operated':
+    case 'selfOperated':
+    case 'self_operated':
+      return 'selfOperated'
+    default:
+      return null
+  }
+}
+
+async function applyRouteQuery() {
+  const targetTab = parseAdminTabQuery(firstQueryString(route.query.tab))
+  if (!targetTab) return
+
+  const rawSubtab = firstQueryString(route.query.subtab)
+  const subtab: 'groups' | 'accounts' | undefined =
+    rawSubtab === 'accounts' || rawSubtab === 'groups' ? rawSubtab : undefined
+  const rawSearch = firstQueryString(route.query.search)
+  const isSelfOperated = targetTab === 'selfOperated'
+
+  if (isSelfOperated && activeTab.value !== 'selfOperated') {
+    skipNextSelfOperatedEnsure = true
+  }
+  activeTab.value = targetTab
+
+  if (isSelfOperated) {
+    await nextTick()
+    await adminSelfOperatedPanelRef.value?.applyQueryFilters({
+      subtab,
+      search: rawSearch,
+    })
+  }
+}
+
 watch(activeTab, (tab) => {
   if (tab === 'applications' && !applicationsLoaded.value) void loadApplications()
   else if (tab === 'withdrawals') void adminWithdrawalsPanelRef.value?.ensureLoaded()
   else if (tab === 'groups' && !groupsLoaded.value) void loadDistributableGroups()
-  else if (tab === 'selfOperated') void adminSelfOperatedPanelRef.value?.ensureLoaded()
-  else if (tab === 'ledger' && !ledgerLoaded.value) void loadLedger()
+  else if (tab === 'selfOperated') {
+    if (skipNextSelfOperatedEnsure) {
+      skipNextSelfOperatedEnsure = false
+      return
+    }
+    void adminSelfOperatedPanelRef.value?.ensureLoaded()
+  } else if (tab === 'ledger' && !ledgerLoaded.value) void loadLedger()
   else if (tab === 'audit' && !auditLoaded.value) void loadAuditLogs()
 })
+
+watch(
+  [() => route.query.tab, () => route.query.subtab, () => route.query.search],
+  () => {
+    void applyRouteQuery()
+  },
+)
 
 onMounted(() => {
   document.addEventListener('mousedown', handleOwnerOutsideClick)
   void Promise.all([loadSubsiteConfig(), loadSubsites(), loadPendingWithdrawalsBadge()])
+  void applyRouteQuery()
 })
 
 onUnmounted(() => {

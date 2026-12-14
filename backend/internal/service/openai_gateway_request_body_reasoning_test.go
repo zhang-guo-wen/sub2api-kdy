@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -317,6 +318,61 @@ func TestFilterOpenAIResponsesNoneReasoningEffortForAccount(t *testing.T) {
 			wantNested:    true,
 			wantReasoning: true,
 		},
+		{
+			name:          "custom relay preserves none for OpenAI reasoning model gpt-6.2-sol",
+			account:       &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://relay.example/v1"}},
+			body:          `{"model":"gpt-6.2-sol","reasoning":{"effort":"none"},"reasoning_effort":"none"}`,
+			wantNested:    true,
+			wantFlat:      true,
+			wantReasoning: true,
+		},
+		{
+			name:          "custom relay preserves none for OpenAI reasoning model gpt-5.4",
+			account:       &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://relay.example/v1"}},
+			body:          `{"model":"gpt-5.4","reasoning":{"effort":"none"}}`,
+			wantNested:    true,
+			wantReasoning: true,
+		},
+		{
+			name: "custom relay preserves none when alias maps to OpenAI reasoning model",
+			account: &Account{
+				Platform: PlatformOpenAI,
+				Type:     AccountTypeAPIKey,
+				Credentials: map[string]any{
+					"base_url":      "https://relay.example/v1",
+					"model_mapping": map[string]any{"custom-uf": "gpt-6.2-sol"},
+				},
+			},
+			body:          `{"model":"custom-uf","reasoning":{"effort":"none"}}`,
+			wantNested:    true,
+			wantReasoning: true,
+		},
+		{
+			name:          "custom relay still strips none for non-reasoning OpenAI model gpt-4o",
+			account:       &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://relay.example/v1"}},
+			body:          `{"model":"gpt-4o","reasoning":{"effort":"none"},"reasoning_effort":"none"}`,
+			wantReasoning: false,
+		},
+		{
+			name:          "custom relay preserves none for OpenAI reasoning model o3 and o4-mini",
+			account:       &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://relay.example/v1"}},
+			body:          `{"model":"o4-mini","reasoning":{"effort":"none"}}`,
+			wantNested:    true,
+			wantReasoning: true,
+		},
+		{
+			name:          "custom relay preserves none for OpenAI codex reasoning model",
+			account:       &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://relay.example/v1"}},
+			body:          `{"model":"codex-auto-review","reasoning":{"effort":"none"}}`,
+			wantNested:    true,
+			wantReasoning: true,
+		},
+		{
+			name:          "custom relay still strips none for non-reasoning gpt-5-chat-latest",
+			account:       &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://relay.example/v1"}},
+			body:          `{"model":"gpt-5-chat-latest","reasoning":{"effort":"none"}}`,
+			wantReasoning: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -327,6 +383,16 @@ func TestFilterOpenAIResponsesNoneReasoningEffortForAccount(t *testing.T) {
 			require.Equal(t, tt.wantFlat, gjson.GetBytes(got, "reasoning_effort").Exists())
 			require.Equal(t, tt.wantSummary, gjson.GetBytes(got, "reasoning.summary").Exists())
 			require.Equal(t, tt.wantReasoning, gjson.GetBytes(got, "reasoning").Exists())
+
+			var obj map[string]any
+			require.NoError(t, json.Unmarshal([]byte(tt.body), &obj))
+			deleteOpenAIResponsesNoneReasoningEffortFromObject(tt.account, obj)
+			objJSON, err := json.Marshal(obj)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantNested, gjson.GetBytes(objJSON, "reasoning.effort").Exists())
+			require.Equal(t, tt.wantFlat, gjson.GetBytes(objJSON, "reasoning_effort").Exists())
+			require.Equal(t, tt.wantSummary, gjson.GetBytes(objJSON, "reasoning.summary").Exists())
+			require.Equal(t, tt.wantReasoning, gjson.GetBytes(objJSON, "reasoning").Exists())
 		})
 	}
 }
@@ -465,4 +531,140 @@ func TestNormalizeOpenAIResponsesWebSocketCompatibilityBodyStripsReasoningConten
 	require.NoError(t, err)
 	require.False(t, changed)
 	require.JSONEq(t, string(body), string(normalized))
+}
+
+// 兼容上游（自部署 OpenAI 兼容推理引擎）只认 content[].reasoning_text，
+// 非官方 base_url 的 OpenAI 账号回放历史 reasoning 时必须原样保留 content。
+func TestNormalizeOpenAIResponsesWebSocketCompatibilityBodyKeepsReasoningContentForCompatibleEndpoint(t *testing.T) {
+	body := []byte(`{"type":"response.create","model":"gpt-5.6-sol","store":true,"input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"portable"}],"content":[{"type":"reasoning_text","text":"visible reasoning"}]}]}`)
+	for _, baseURL := range []string{
+		"https://llm.internal.example/v1",
+		"https://gateway.internal.example",
+	} {
+		t.Run(baseURL, func(t *testing.T) {
+			account := &Account{
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Credentials: map[string]any{"base_url": baseURL},
+			}
+
+			normalized, changed, err := normalizeOpenAIResponsesWebSocketCompatibilityBody(body, account, false)
+
+			require.NoError(t, err)
+			require.False(t, changed)
+			require.JSONEq(t, string(body), string(normalized))
+			require.Equal(t, "visible reasoning", gjson.GetBytes(normalized, "input.0.content.0.text").String())
+			require.Equal(t, "portable", gjson.GetBytes(normalized, "input.0.summary.0.text").String())
+		})
+	}
+}
+
+// 默认/官方路径行为保持不变：无 base_url、官方 api.openai.com（含大小写与
+// 尾部点归一化）、无法解析的 base_url 以及 OAuth 账号仍摘除 content[]。
+func TestNormalizeOpenAIResponsesWebSocketCompatibilityBodyStripsReasoningContentForOfficialEndpoint(t *testing.T) {
+	body := []byte(`{"type":"response.create","model":"gpt-5.6-sol","store":true,"input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"keep"}],"content":[{"type":"reasoning_text","text":"remove"}]}]}`)
+
+	cases := map[string]*Account{
+		"api key without base url": {
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeAPIKey,
+		},
+		"api key official base url": {
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"base_url": "https://api.openai.com/v1"},
+		},
+		"api key official host normalized": {
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"base_url": "https://API.OPENAI.COM./v1"},
+		},
+		"api key unparsable base url": {
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"base_url": "://bad"},
+		},
+		"oauth account": {
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+		},
+	}
+
+	for name, account := range cases {
+		t.Run(name, func(t *testing.T) {
+			normalized, changed, err := normalizeOpenAIResponsesWebSocketCompatibilityBody(body, account, false)
+
+			require.NoError(t, err)
+			require.True(t, changed)
+			require.False(t, gjson.GetBytes(normalized, "input.0.content").Exists())
+			require.Equal(t, "keep", gjson.GetBytes(normalized, "input.0.summary.0.text").String())
+		})
+	}
+}
+
+func TestAccountResolvesToOfficialOpenAIEndpoint(t *testing.T) {
+	cases := []struct {
+		name    string
+		account *Account
+		want    bool
+	}{
+		{
+			name:    "nil account",
+			account: nil,
+			want:    true,
+		},
+		{
+			name:    "api key official endpoint",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://api.openai.com/v1"}},
+			want:    true,
+		},
+		{
+			// 大小写、端口、尾部点都必须归一后再比较。
+			name:    "api key official endpoint normalized",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://API.OPENAI.COM.:8443/v1"}},
+			want:    true,
+		},
+		{
+			// 安全关键：必须精确匹配 Hostname，不能用 Contains/后缀匹配。
+			name:    "api key lookalike domain",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://api.openai.com.evil.com/v1"}},
+			want:    false,
+		},
+		{
+			name:    "api key compatible endpoint",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://llm.internal.example/v1"}},
+			want:    false,
+		},
+		{
+			name:    "api key no base url falls back to official",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
+			want:    true,
+		},
+		{
+			name:    "api key unparsable base url",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "://bad"}},
+			want:    true,
+		},
+		{
+			name:    "upstream account compatible endpoint",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeUpstream, Credentials: map[string]any{"base_url": "https://thirdparty.example/v1"}},
+			want:    false,
+		},
+		{
+			name:    "oauth account",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth},
+			want:    true,
+		},
+		{
+			name:    "setup token account",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeSetupToken},
+			want:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, accountResolvesToOfficialOpenAIEndpoint(tc.account))
+		})
+	}
 }

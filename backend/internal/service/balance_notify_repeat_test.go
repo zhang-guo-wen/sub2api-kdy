@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/stretchr/testify/require"
 )
 
@@ -624,13 +625,13 @@ func TestBalanceLowEmail_NotifyInsufficientBalanceRepeatsEveryMinuteAcrossReplic
 }
 
 func TestBalanceLowEmail_RateGuardExemptsDailyCapButSkipsSyntheticDomains(t *testing.T) {
-	guard := newEmailRateGuard()
+	guard := email.NewRateGuard()
 	now := time.Date(2026, 12, 5, 13, 0, 0, 0, time.UTC)
-	guard.now = func() time.Time { return now }
+	guard.SetNowFunc(func() time.Time { return now })
 
 	// Balance-low reminders must NOT stop after the 10/day global non-transactional cap.
-	for i := 0; i < emailGuardGlobalNonTransactionalDailyCap+5; i++ {
-		allowed, reason := guard.allow(context.Background(), nil, NotificationEmailSendInput{
+	for i := 0; i < email.EmailGuardGlobalNonTransactionalDailyCap+5; i++ {
+		allowed, reason := guard.Allow(context.Background(), nil, email.NotificationSendInput{
 			Event:          NotificationEmailEventBalanceLow,
 			RecipientEmail: "active-user@example.com",
 		})
@@ -639,7 +640,7 @@ func TestBalanceLowEmail_RateGuardExemptsDailyCapButSkipsSyntheticDomains(t *tes
 
 	// Synthetic/unroutable domains must still be fast-skipped before SMTP.
 	for _, synthetic := range []string{"u@fake.local", "u@demo.test", "u@localhost"} {
-		allowed, reason := guard.allow(context.Background(), nil, NotificationEmailSendInput{
+		allowed, reason := guard.Allow(context.Background(), nil, email.NotificationSendInput{
 			Event:          NotificationEmailEventBalanceLow,
 			RecipientEmail: synthetic,
 		})
@@ -838,4 +839,59 @@ func TestNotifyInsufficientBalance_ClusterCooldownUsesDedicatedContext(t *testin
 	}
 	require.True(t, sawPush, "expected push cluster cooldown call")
 	require.True(t, sawEmail, "expected email cluster cooldown call")
+}
+
+func TestSettlementLowBalance_WebhookRequiresFreshUserCheckAndNoStaleFallback(t *testing.T) {
+	f := newSettlementNotifyFixture(t, 10899)
+	f.svc.emailService = nil // Even without email service, webhook channels MUST NOT skip live user validation.
+	custom := 100.0
+	f.users.users[10899] = &User{
+		ID:                     10899,
+		Email:                  "webhook-user@example.com",
+		Status:                 StatusActive,
+		Balance:                80,
+		BalanceNotifyEnabled:   true,
+		BalanceNotifyThreshold: &custom,
+	}
+
+	// 1. Transient user-read failure for a webhook-enabled user (even when Bark is also enabled):
+	//    must NOT emit a stale snapshot push and must release the cooldown slot for retry.
+	f.users.mu.Lock()
+	f.users.err = context.DeadlineExceeded
+	f.users.mu.Unlock()
+	r := settled(10899, 90, 80)
+	r.NotifyThreshold = &custom
+	r.BarkNotifyEnabled = true
+	r.WebhookNotifyEnabled = true
+
+	f.svc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{r})
+	f.neverPushed(t, 10899)
+	require.GreaterOrEqual(t, f.users.loadCalls(), 1, "webhook repeat must attempt live user read")
+
+	// 2. Once user DB recovers, immediate next settlement retries (cooldown slot was released!)
+	//    and delivers using the fresh balance (not stale 80).
+	f.users.mu.Lock()
+	f.users.err = nil
+	f.users.users[10899].Balance = 72.5
+	f.users.mu.Unlock()
+	r2 := settled(10899, 80, 72.5)
+	r2.NotifyThreshold = &custom
+	r2.BarkNotifyEnabled = false
+	r2.WebhookNotifyEnabled = true
+
+	f.svc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{r2})
+	f.pushed(t, 10899, 1)
+	require.Contains(t, f.push.snapshot()[0].body, "当前余额 72.50，已低于提醒阈值 100.00")
+
+	// 3. If user becomes frozen/opted-out before the next repeat window, webhook push is suppressed.
+	f.advance(2 * time.Minute)
+	f.users.mu.Lock()
+	f.users.users[10899].BalanceDisabled = true
+	f.users.mu.Unlock()
+	r3 := settled(10899, 72.5, 65)
+	r3.NotifyThreshold = &custom
+	r3.WebhookNotifyEnabled = true
+
+	f.svc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{r3})
+	f.neverPushedMore(t, 10899, 1)
 }

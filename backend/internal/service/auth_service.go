@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
+	subemail "github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -122,19 +125,21 @@ type AuthService struct {
 	refreshTokenCache     RefreshTokenCache
 	cfg                   *config.Config
 	settingService        *SettingService
-	emailService          *EmailService
-	turnstileService      *TurnstileService
-	tencentCaptchaService *TencentCaptchaService
-	aliyunCaptchaService  *AliyunCaptchaService
-	emailQueueService     *EmailQueueService
+	emailService          *subemail.EmailService
+	turnstileService      *captcha.TurnstileService
+	tencentCaptchaService *captcha.TencentCaptchaService
+	aliyunCaptchaService  *captcha.AliyunCaptchaService
+	emailQueueService     *subemail.EmailQueueService
 	promoService          *PromoService
 	affiliateService      *AffiliateService
 	defaultSubAssigner    DefaultSubscriptionAssigner
 	userPlatformQuotaRepo UserPlatformQuotaRepository
 	billingCacheService   *BillingCacheService
+	authCacheInvalidator  APIKeyAuthCacheInvalidator
 	personalAPIKeyRevoker PersonalAPIKeyRevoker
 	loginTwoFactorPolicy  LoginTwoFactorPolicy
 	subsiteService        *SubsiteService
+	loginLockout          LoginLockoutStore
 
 	// stats 是登录会话的进程内计数（refresh 结果、会话绑定、登录发令牌兜底），按需创建。
 	statsOnce sync.Once
@@ -176,9 +181,9 @@ func NewAuthService(
 	refreshTokenCache RefreshTokenCache,
 	cfg *config.Config,
 	settingService *SettingService,
-	emailService *EmailService,
-	turnstileService *TurnstileService,
-	emailQueueService *EmailQueueService,
+	emailService *subemail.EmailService,
+	turnstileService *captcha.TurnstileService,
+	emailQueueService *subemail.EmailQueueService,
 	promoService *PromoService,
 	defaultSubAssigner DefaultSubscriptionAssigner,
 	affiliateService *AffiliateService,
@@ -208,16 +213,47 @@ func (s *AuthService) EntClient() *dbent.Client {
 	return s.entClient
 }
 
-func (s *AuthService) SetTencentCaptchaService(tencentCaptchaService *TencentCaptchaService) {
+func (s *AuthService) SetTencentCaptchaService(tencentCaptchaService *captcha.TencentCaptchaService) {
 	s.tencentCaptchaService = tencentCaptchaService
 }
 
-func (s *AuthService) SetAliyunCaptchaService(aliyunCaptchaService *AliyunCaptchaService) {
+func (s *AuthService) SetAliyunCaptchaService(aliyunCaptchaService *captcha.AliyunCaptchaService) {
 	s.aliyunCaptchaService = aliyunCaptchaService
 }
 
 func (s *AuthService) SetBillingCacheService(billingCacheService *BillingCacheService) {
 	s.billingCacheService = billingCacheService
+}
+
+func (s *AuthService) SetAuthCacheInvalidator(invalidator APIKeyAuthCacheInvalidator) {
+	if s == nil {
+		return
+	}
+	s.authCacheInvalidator = invalidator
+}
+
+func (s *AuthService) invalidateAuthCacheForUser(ctx context.Context, userID int64) {
+	if s == nil || userID <= 0 {
+		return
+	}
+	var invalidator APIKeyAuthCacheInvalidator
+	switch {
+	case s.authCacheInvalidator != nil:
+		invalidator = s.authCacheInvalidator
+	case s.affiliateService != nil && s.affiliateService.authCacheInvalidator != nil:
+		invalidator = s.affiliateService.authCacheInvalidator
+	case s.promoService != nil && s.promoService.authCacheInvalidator != nil:
+		invalidator = s.promoService.authCacheInvalidator
+	}
+	if invalidator == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cacheCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), liveBalanceAdjustmentTimeout)
+	defer cancel()
+	invalidator.InvalidateAuthCacheByUserID(cacheCtx, userID)
 }
 
 func (s *AuthService) SetPersonalAPIKeyRevoker(revoker PersonalAPIKeyRevoker) {
@@ -257,19 +293,85 @@ func applySubsiteAttributionOnNewUser(ctx context.Context, user *User) {
 	}
 }
 
-// bindSubsitePostRegistration finalizes subsite user attribution (daily counter + affiliate inviter)
-// without ever overwriting existing user attribution. Returns true if subsite attribution took precedence.
-func (s *AuthService) bindSubsitePostRegistration(ctx context.Context, user *User) bool {
-	return s.bindSubsitePostRegistrationWithCode(ctx, user, "")
+// resolveAutoBindSubsiteByAffiliateCode checks whether a main-host registration carrying
+// affiliateCode should be attributed to the inviter's active subsite (when that subsite
+// opts into main_site_aff_policy == "auto_bind_subsite").
+func (s *AuthService) resolveAutoBindSubsiteByAffiliateCode(ctx context.Context, affiliateCode string) (*Subsite, bool) {
+	if s == nil || s.affiliateService == nil || s.subsiteService == nil {
+		return nil, false
+	}
+	if !s.affiliateService.IsEnabled(ctx) {
+		return nil, false
+	}
+	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+		return nil, false
+	}
+	code := strings.TrimSpace(affiliateCode)
+	if code == "" {
+		return nil, false
+	}
+	inviterID, err := s.affiliateService.ResolveAffiliateInviterIDByCode(ctx, code)
+	if err != nil || inviterID <= 0 {
+		return nil, false
+	}
+	ownedSubsiteID, err := s.subsiteService.GetOwnedSubsiteIDCached(ctx, inviterID)
+	if err != nil || ownedSubsiteID == nil || *ownedSubsiteID <= 0 {
+		return nil, false
+	}
+	sub, _, ok := s.subsiteService.GetSubsiteForUserProfile(ctx, *ownedSubsiteID)
+	if !ok || sub == nil || sub.Status != SubsiteStatusActive {
+		return nil, false
+	}
+	if sub.EffectiveMainSiteAffPolicy() != SubsiteMainSiteAffPolicyAutoBindSubsite {
+		return nil, false
+	}
+	return sub, true
 }
 
-func (s *AuthService) bindSubsitePostRegistrationWithCode(ctx context.Context, user *User, affiliateCode string) bool {
+// applySubsiteAttributionForRegistration sets user.SubsiteID (and SubsiteBoundAt for
+// main-host affiliate auto-bind) before persisting a brand-new user and before
+// granting any main-site default subscriptions.
+func (s *AuthService) applySubsiteAttributionForRegistration(ctx context.Context, user *User, affiliateCode string) *Subsite {
+	applySubsiteAttributionOnNewUser(ctx, user)
+	if user == nil || user.SubsiteID != nil {
+		return nil
+	}
+	sub, ok := s.resolveAutoBindSubsiteByAffiliateCode(ctx, affiliateCode)
+	if !ok || sub == nil {
+		return nil
+	}
+	id := sub.ID
+	now := time.Now().UTC()
+	user.SubsiteID = &id
+	user.SubsiteBoundAt = &now
+	return sub
+}
+
+func (s *AuthService) bindSubsitePostRegistrationWithAutoBound(ctx context.Context, user *User, affiliateCode string, autoBoundSubsite *Subsite) bool {
 	if s == nil || user == nil || user.ID <= 0 {
 		return false
 	}
 	tenant, ok := SubsiteTenantFromContext(ctx)
 	if !ok || tenant == nil || !tenant.IsActive() {
-		return false
+		// On main host, honor ONLY the single pre-registration auto-bind decision resolved
+		// before main-site default subscriptions were granted; never re-resolve or trigger a
+		// second auto-bind after assignSubscriptions has already run.
+		if autoBoundSubsite == nil || autoBoundSubsite.OwnerUserID == user.ID {
+			return false
+		}
+		if user.SubsiteID == nil || *user.SubsiteID != autoBoundSubsite.ID {
+			return false
+		}
+		if s.subsiteService != nil {
+			s.subsiteService.InvalidateUserSubsiteCache(user.ID)
+			if repo := s.subsiteService.Repository(); repo != nil {
+				_ = repo.IncrementDailyNewUsers(ctx, autoBoundSubsite.ID, time.Now().UTC(), 1)
+			}
+			s.subsiteService.BindAffiliateInviterForSubsite(ctx, user.ID, autoBoundSubsite.OwnerUserID)
+		} else if s.affiliateService != nil {
+			_, _ = s.affiliateService.BindInviterIfEmpty(ctx, user.ID, autoBoundSubsite.OwnerUserID)
+		}
+		return true
 	}
 	if tenant.OwnerUserID == user.ID {
 		return false
@@ -451,6 +553,7 @@ func (s *AuthService) RegisterWithVerification(ctx context.Context, email, passw
 		RPMLimit:     defaultRPMLimit,
 		Status:       StatusActive,
 	}
+	autoBoundSubsite := s.applySubsiteAttributionForRegistration(ctx, user, affiliateCode)
 
 	if err := s.createUserAndClaimInvitation(ctx, user, invitationRedeemCode); err != nil {
 		// 优先检查邮箱冲突错误（竞态条件下可能发生）
@@ -467,7 +570,9 @@ func (s *AuthService) RegisterWithVerification(ctx context.Context, email, passw
 		}
 	}
 	s.postAuthUserBootstrap(ctx, user, "email", true)
-	s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+	if autoBoundSubsite == nil {
+		s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+	}
 	// snapshot user × platform quota（fail-open）
 	_ = s.snapshotPlatformQuotaDefaults(ctx, user.ID, &grantPlan)
 	if s.affiliateService != nil {
@@ -475,7 +580,7 @@ func (s *AuthService) RegisterWithVerification(ctx context.Context, email, passw
 			logger.LegacyPrintf("service.auth", "[Auth] Failed to initialize affiliate profile for user %d: %v", user.ID, err)
 		}
 	}
-	if !s.bindSubsitePostRegistrationWithCode(ctx, user, affiliateCode) && s.affiliateService != nil {
+	if !s.bindSubsitePostRegistrationWithAutoBound(ctx, user, affiliateCode, autoBoundSubsite) && s.affiliateService != nil {
 		if code := strings.TrimSpace(affiliateCode); code != "" {
 			if err := s.affiliateService.BindInviterByCode(ctx, user.ID, code); err != nil {
 				// 邀请返利码绑定失败不影响注册，只记录日志
@@ -554,7 +659,7 @@ func (s *AuthService) SendVerifyCode(ctx context.Context, email string, locale .
 		siteName = s.settingService.GetSiteName(ctx)
 	}
 
-	return s.emailService.SendVerifyCode(ctx, email, siteName, firstEmailLocale(locale))
+	return s.emailService.SendVerifyCode(ctx, email, siteName, subemail.FirstEmailLocale(locale))
 }
 
 // SendVerifyCodeAsync 异步发送邮箱验证码并返回倒计时
@@ -572,6 +677,17 @@ func (s *AuthService) SendVerifyCodeAsync(ctx context.Context, email string, loc
 	}
 	if err := ValidateRegistrationEmailFormat(email); err != nil {
 		return nil, err
+	}
+	// Fail fast before per-email checks when email delivery is explicitly
+	// unconfigured/disabled for this tenant (tenant-level gate -> zero enumeration).
+	if s.emailService != nil && s.emailService.SettingRepo() != nil {
+		if _, cfgErr := s.emailService.GetSMTPConfig(ctx); cfgErr != nil {
+			if errors.Is(cfgErr, subemail.ErrEmailNotConfigured) {
+				return nil, subemail.ErrEmailNotConfigured
+			}
+			logger.LegacyPrintf("service.auth", "[Auth] Failed to check email delivery configuration: %v", cfgErr)
+			return nil, ErrServiceUnavailable
+		}
 	}
 	// 检查邮箱是否已存在（含 +别名 / Gmail 点号变体归一化；在发信前拦截，避免批量脚本消耗发信配额）
 	existsEmail, err := s.existsByEmailOrAlias(ctx, email)
@@ -607,7 +723,7 @@ func (s *AuthService) SendVerifyCodeAsync(ctx context.Context, email string, loc
 		subsiteID = tenant.ID
 	}
 	logger.LegacyPrintf("service.auth", "[Auth] Enqueueing verify code for: %s", logredact.MaskEmail(email))
-	if err := s.emailQueueService.EnqueueVerifyCodeWithSubsite(subsiteID, email, siteName, firstEmailLocale(locale)); err != nil {
+	if err := s.emailQueueService.EnqueueVerifyCodeWithSubsite(subsiteID, email, siteName, subemail.FirstEmailLocale(locale)); err != nil {
 		logger.LegacyPrintf("service.auth", "[Auth] Failed to enqueue: %v", err)
 		return nil, fmt.Errorf("enqueue verify code: %w", err)
 	}
@@ -644,7 +760,7 @@ func (s *AuthService) VerifyCaptcha(ctx context.Context, proof CaptchaProof, rem
 	required := !isSubsite && s.cfg != nil && s.cfg.Server.Mode == "release" && s.cfg.Turnstile.Required
 	if s.settingService == nil {
 		if required {
-			return ErrTurnstileNotConfigured
+			return captcha.ErrTurnstileNotConfigured
 		}
 		return nil
 	}
@@ -662,24 +778,24 @@ func (s *AuthService) VerifyCaptcha(ctx context.Context, proof CaptchaProof, rem
 	}
 	if tencentEnabled {
 		if s.tencentCaptchaService == nil {
-			return ErrTencentCaptchaNotConfigured
+			return captcha.ErrTencentCaptchaNotConfigured
 		}
 		return s.tencentCaptchaService.VerifyTicketWithConfig(ctx, providerConfig.Tencent, proof.TencentTicket, proof.TencentRandstr, remoteIP)
 	}
 	if aliyunEnabled {
 		if s.aliyunCaptchaService == nil {
-			return ErrAliyunCaptchaNotConfigured
+			return captcha.ErrAliyunCaptchaNotConfigured
 		}
 		return s.aliyunCaptchaService.VerifyParamWithConfig(ctx, providerConfig.Aliyun, proof.TurnstileToken)
 	}
 	if turnstileEnabled {
 		if s.turnstileService == nil || strings.TrimSpace(providerConfig.TurnstileSecretKey) == "" {
-			return ErrTurnstileNotConfigured
+			return captcha.ErrTurnstileNotConfigured
 		}
 		return s.turnstileService.VerifyTokenWithSecret(ctx, providerConfig.TurnstileSecretKey, proof.TurnstileToken, remoteIP)
 	}
 	if required {
-		return ErrTurnstileNotConfigured
+		return captcha.ErrTurnstileNotConfigured
 	}
 	return nil
 }
@@ -717,12 +833,12 @@ func (s *AuthService) VerifyActionCaptchaIfEnabled(ctx context.Context, proof Ca
 	}
 	if aliyunEnabled {
 		if s.aliyunCaptchaService == nil {
-			return ErrAliyunCaptchaNotConfigured
+			return captcha.ErrAliyunCaptchaNotConfigured
 		}
 		return s.aliyunCaptchaService.VerifyParamWithConfig(ctx, providerConfig.Aliyun, proof.TurnstileToken)
 	}
 	if s.tencentCaptchaService == nil {
-		return ErrTencentCaptchaNotConfigured
+		return captcha.ErrTencentCaptchaNotConfigured
 	}
 	return s.tencentCaptchaService.VerifyTicketWithConfig(
 		ctx,
@@ -806,119 +922,6 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (string
 	return token, user, nil
 }
 
-// LoginOrRegisterOAuth 用于第三方 OAuth/SSO 登录：
-// - 如果邮箱已存在：直接登录（不需要本地密码）
-// - 如果邮箱不存在：创建新用户并登录
-//
-// 注意：该函数用于 LinuxDo OAuth 登录场景（不同于上游账号的 OAuth，例如 Claude/OpenAI/Gemini）。
-// 为了满足现有数据库约束（需要密码哈希），新用户会生成随机密码并进行哈希保存。
-func (s *AuthService) LoginOrRegisterOAuth(ctx context.Context, email, username string) (string, *User, error) {
-	email = strings.TrimSpace(email)
-	if email == "" || len(email) > 255 {
-		return "", nil, infraerrors.BadRequest("INVALID_EMAIL", "invalid email")
-	}
-	if _, err := mail.ParseAddress(email); err != nil {
-		return "", nil, infraerrors.BadRequest("INVALID_EMAIL", "invalid email")
-	}
-
-	// 第三方显示名先过滤再截断：用户名会进入管理面、邮件与通知，禁止携带标记字符。
-	username = SanitizeUsername(username)
-
-	user, err := s.userRepo.GetByEmail(ctx, email)
-	created := false
-	if err != nil {
-		if errors.Is(err, ErrUserNotFound) {
-			// OAuth 首次登录视为注册（fail-close：settingService 未配置时不允许注册）
-			if s.settingService == nil || !s.settingService.IsRegistrationEnabled(ctx) {
-				return "", nil, ErrRegDisabled
-			}
-
-			randomPassword, err := randomHexString(32)
-			if err != nil {
-				logger.LegacyPrintf("service.auth", "[Auth] Failed to generate random password for oauth signup: %v", err)
-				return "", nil, ErrServiceUnavailable
-			}
-			hashedPassword, err := s.HashPassword(randomPassword)
-			if err != nil {
-				return "", nil, fmt.Errorf("hash password: %w", err)
-			}
-
-			signupSource := inferLegacySignupSource(email)
-			grantPlan := s.resolveSignupGrantPlan(ctx, signupSource)
-			var defaultRPMLimit int
-			if s.settingService != nil {
-				defaultRPMLimit = s.settingService.GetDefaultUserRPMLimit(ctx)
-			}
-
-			newUser := &User{
-				Email:        email,
-				Username:     username,
-				PasswordHash: hashedPassword,
-				Role:         RoleUser,
-				Balance:      grantPlan.Balance,
-				Concurrency:  grantPlan.Concurrency,
-				RPMLimit:     defaultRPMLimit,
-				Status:       StatusActive,
-				SignupSource: signupSource,
-			}
-
-			applySubsiteAttributionOnNewUser(ctx, newUser)
-			if err := s.userRepo.Create(ctx, newUser); err != nil {
-				if errors.Is(err, ErrEmailExists) {
-					// 并发场景：GetByEmail 与 Create 之间用户被创建。
-					user, err = s.userRepo.GetByEmail(ctx, email)
-					if err != nil {
-						logger.LegacyPrintf("service.auth", "[Auth] Database error getting user after conflict: %v", err)
-						return "", nil, ErrServiceUnavailable
-					}
-				} else {
-					logger.LegacyPrintf("service.auth", "[Auth] Database error creating oauth user: %v", err)
-					return "", nil, ErrServiceUnavailable
-				}
-			} else {
-				user = newUser
-				created = true
-				s.postAuthUserBootstrap(ctx, user, signupSource, false)
-				s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
-				// snapshot user × platform quota（fail-open）
-				_ = s.snapshotPlatformQuotaDefaults(ctx, user.ID, &grantPlan)
-				s.bindSubsitePostRegistration(ctx, user)
-			}
-		} else {
-			logger.LegacyPrintf("service.auth", "[Auth] Database error during oauth login: %v", err)
-			return "", nil, ErrServiceUnavailable
-		}
-	}
-
-	if !user.IsActive() {
-		return "", nil, ErrUserNotActive
-	}
-
-	// 已有账号启用了任一登录 2FA 因子时，拒绝直接签发令牌，防止旧直登接口绕过 2FA。
-	if !created {
-		factors, factorErr := s.loginRequiredFactors(ctx, user)
-		if factorErr != nil {
-			return "", nil, factorErr
-		}
-		if len(factors) > 0 {
-			return "", user, ErrLoginTOTPRequired
-		}
-	}
-
-	// 尽力补全：当用户名为空时，使用第三方返回的用户名回填。
-	if user.Username == "" && username != "" {
-		user.Username = username
-		if err := s.userRepo.Update(ctx, user, UserUpdateFields{Username: true}); err != nil {
-			logger.LegacyPrintf("service.auth", "[Auth] Failed to update username after oauth login: %v", err)
-		}
-	}
-	token, err := s.GenerateToken(ctx, user)
-	if err != nil {
-		return "", nil, fmt.Errorf("generate token: %w", err)
-	}
-	return token, user, nil
-}
-
 // canBypassRegistrationDisabledForOAuth 在钉钉企业模式（internal_only）且
 // dingtalk_connect_bypass_registration=true 时，允许跳过全局 registration_enabled 检查。
 func (s *AuthService) canBypassRegistrationDisabledForOAuth(ctx context.Context, signupSource string) bool {
@@ -933,7 +936,6 @@ func (s *AuthService) canBypassRegistrationDisabledForOAuth(ctx context.Context,
 }
 
 // LoginOrRegisterOAuthWithTokenPair 用于第三方 OAuth/SSO 登录，返回完整的 TokenPair。
-// 与 LoginOrRegisterOAuth 功能相同，但返回 TokenPair 而非单个 token。
 // invitationCode 仅在邀请码注册模式下新用户注册时使用；已有账号登录时忽略。
 // affiliateCode 用于邀请返利绑定，仅在新用户注册时使用。
 // signupSource 标识来源渠道（"dingtalk"/"linuxdo"/"wechat"/"oidc" 等），仅用于豁免检查。
@@ -1042,6 +1044,7 @@ func (s *AuthService) loginOrRegisterOAuthWithTokenPair(ctx context.Context, ema
 				Status:       StatusActive,
 				SignupSource: signupSource,
 			}
+			autoBoundSubsite := s.applySubsiteAttributionForRegistration(ctx, newUser, affiliateCode)
 
 			if s.entClient != nil && invitationRedeemCode != nil {
 				tx, err := s.entClient.Tx(ctx)
@@ -1074,10 +1077,12 @@ func (s *AuthService) loginOrRegisterOAuthWithTokenPair(ctx context.Context, ema
 					user = newUser
 					created = true
 					s.postAuthUserBootstrap(ctx, user, signupSource, false)
-					s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+					if autoBoundSubsite == nil {
+						s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+					}
 					// snapshot user × platform quota（fail-open）
 					_ = s.snapshotPlatformQuotaDefaults(ctx, user.ID, &grantPlan)
-					s.bindOAuthAffiliate(ctx, user, affiliateCode)
+					s.bindOAuthAffiliate(ctx, user, affiliateCode, autoBoundSubsite)
 				}
 			} else {
 				if err := s.createOAuthRegisteredUser(ctx, newUser); err != nil {
@@ -1095,10 +1100,12 @@ func (s *AuthService) loginOrRegisterOAuthWithTokenPair(ctx context.Context, ema
 					user = newUser
 					created = true
 					s.postAuthUserBootstrap(ctx, user, signupSource, false)
-					s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+					if autoBoundSubsite == nil {
+						s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+					}
 					// snapshot user × platform quota（fail-open）
 					_ = s.snapshotPlatformQuotaDefaults(ctx, user.ID, &grantPlan)
-					s.bindOAuthAffiliate(ctx, user, affiliateCode)
+					s.bindOAuthAffiliate(ctx, user, affiliateCode, autoBoundSubsite)
 					if invitationRedeemCode != nil {
 						if err := s.redeemRepo.Use(ctx, invitationRedeemCode.ID, user.ID); err != nil {
 							return nil, nil, false, ErrInvitationCodeInvalid
@@ -1259,7 +1266,7 @@ func authSourceSignupSettings(defaults *AuthSourceDefaultSettings, signupSource 
 
 // bindOAuthAffiliate initializes the affiliate profile and binds subsite attribution /
 // inviter for an OAuth-registered user. Failures are logged but never block registration.
-func (s *AuthService) bindOAuthAffiliate(ctx context.Context, user *User, affiliateCode string) {
+func (s *AuthService) bindOAuthAffiliate(ctx context.Context, user *User, affiliateCode string, autoBoundSubsite *Subsite) {
 	if user == nil || user.ID <= 0 {
 		return
 	}
@@ -1268,7 +1275,7 @@ func (s *AuthService) bindOAuthAffiliate(ctx context.Context, user *User, affili
 			logger.LegacyPrintf("service.auth", "[Auth] Failed to initialize affiliate profile for user %d: %v", user.ID, err)
 		}
 	}
-	if s.bindSubsitePostRegistrationWithCode(ctx, user, affiliateCode) {
+	if s.bindSubsitePostRegistrationWithAutoBound(ctx, user, affiliateCode, autoBoundSubsite) {
 		return
 	}
 	if s.affiliateService == nil {
@@ -1303,9 +1310,7 @@ func (s *AuthService) updateUserSignupSource(ctx context.Context, userID int64, 
 	if strings.TrimSpace(signupSource) == "" {
 		return
 	}
-	if err := s.entClient.User.UpdateOneID(userID).
-		SetSignupSource(signupSource).
-		Exec(ctx); err != nil {
+	if err := UpdateUserSignupSourceSQL(ctx, s.entClient, userID, signupSource); err != nil {
 		logger.LegacyPrintf("service.auth", "[Auth] Failed to update signup source: user_id=%d source=%s err=%v", userID, signupSource, err)
 	}
 }
@@ -1315,10 +1320,7 @@ func (s *AuthService) touchUserLogin(ctx context.Context, userID int64) {
 		return
 	}
 	now := time.Now().UTC()
-	if err := s.entClient.User.UpdateOneID(userID).
-		SetLastLoginAt(now).
-		SetLastActiveAt(now).
-		Exec(ctx); err != nil {
+	if err := TouchUserLoginSQL(ctx, s.entClient, userID, now); err != nil {
 		logger.LegacyPrintf("service.auth", "[Auth] Failed to touch login timestamps: user_id=%d err=%v", userID, err)
 	}
 }
@@ -1338,7 +1340,7 @@ func (s *AuthService) backfillEmailIdentityOnSuccessfulLogin(ctx context.Context
 func (s *AuthService) shouldApplyEmailFirstBindDefaults(
 	ctx context.Context,
 	userID int64,
-	identity *dbent.AuthIdentity,
+	identity *AuthIdentity,
 	created bool,
 ) bool {
 	// ensureEmailAuthIdentity 在没有 ent client / 保留邮箱时返回 (nil,false)；
@@ -1403,7 +1405,7 @@ func (s *AuthService) hasProviderGrantRecord(
 	return rows.Next(), rows.Err()
 }
 
-func (s *AuthService) ensureEmailAuthIdentity(ctx context.Context, user *User, source string) (*dbent.AuthIdentity, bool) {
+func (s *AuthService) ensureEmailAuthIdentity(ctx context.Context, user *User, source string) (*AuthIdentity, bool) {
 	if s == nil || s.entClient == nil || user == nil || user.ID <= 0 {
 		return nil, false
 	}
@@ -1473,8 +1475,9 @@ func (s *AuthService) validateRegistrationEmailSuffixPolicy(ctx context.Context,
 }
 
 // validateRegistrationEmailQuota 精确黑名单命中直接拒绝；保留白名单为空时的全放行行为；
-// 配置白名单后，非白名单域名默认直接拒绝（严格白名单模式）；仅当域名限量注册开关开启时，
-// 非白名单域名每个最多允许一个账户。
+// 配置白名单后，非白名单域名默认直接拒绝（严格白名单模式）；仅当域名限量注册开关开启
+// 且当前租户有效开启了注册邮箱验证时，非白名单域名才允许每域名最多注册一个账户
+// （关闭邮箱验证时跳过限量豁免，严格执行白名单，防止随机未验证域名绕过注册）。
 func (s *AuthService) validateRegistrationEmailQuota(ctx context.Context, email string) error {
 	if err := s.validateRegistrationEmailAlias(ctx, email); err != nil {
 		return err
@@ -1489,7 +1492,7 @@ func (s *AuthService) validateRegistrationEmailQuota(ctx context.Context, email 
 	if !IsRegistrationEmailSuffixLimited(email, whitelist) {
 		return nil
 	}
-	if !s.settingService.IsRegistrationEmailDomainQuotaEnabled(ctx) {
+	if !s.settingService.IsRegistrationEmailDomainQuotaEnabled(ctx) || !s.settingService.IsEmailVerifyEnabled(ctx) {
 		return buildEmailSuffixNotAllowedError(whitelist)
 	}
 
@@ -1544,8 +1547,8 @@ func (s *AuthService) createUserWithRegistrationEmailGuard(ctx context.Context, 
 	if !IsRegistrationEmailSuffixLimited(user.Email, whitelist) {
 		return s.userRepo.CreateWithEmailAliasGuard(ctx, user)
 	}
-	// 开关关闭时非白名单域名在校验阶段已被拒绝；此处兜底防御设置竞态变更。
-	if s.settingService == nil || !s.settingService.IsRegistrationEmailDomainQuotaEnabled(ctx) {
+	// 开关关闭或邮箱验证关闭时非白名单域名在校验阶段已被拒绝；此处兜底防御设置竞态变更。
+	if s.settingService == nil || !s.settingService.IsRegistrationEmailDomainQuotaEnabled(ctx) || !s.settingService.IsEmailVerifyEnabled(ctx) {
 		return buildEmailSuffixNotAllowedError(whitelist)
 	}
 	if domain == "" {
@@ -1634,6 +1637,63 @@ func buildEmailSuffixNotAllowedError(whitelist []string) error {
 	})
 }
 
+const (
+	DefaultJWTIssuer   = "sub2api"
+	DefaultJWTAudience = "sub2api-api"
+)
+
+func (s *AuthService) jwtIssuer() string {
+	if s != nil && s.cfg != nil {
+		if iss := strings.TrimSpace(s.cfg.JWT.Issuer); iss != "" {
+			return iss
+		}
+	}
+	return DefaultJWTIssuer
+}
+
+func (s *AuthService) jwtAudience() string {
+	if s != nil && s.cfg != nil {
+		if aud := strings.TrimSpace(s.cfg.JWT.Audience); aud != "" {
+			return aud
+		}
+	}
+	return DefaultJWTAudience
+}
+
+func (s *AuthService) jwtRequireIssAud() bool {
+	return s != nil && s.cfg != nil && s.cfg.JWT.RequireIssAud
+}
+
+// validateTokenIssAud enforces zero-logout phased iss/aud validation:
+//   - Any non-empty iss/aud that does not match expected values is rejected immediately.
+//   - Empty iss/aud (legacy pre-v2.4.45 tokens) is accepted while RequireIssAud is false,
+//     and rejected once JWT_REQUIRE_ISS_AUD=true is enabled.
+func (s *AuthService) validateTokenIssAud(claims *JWTClaims) bool {
+	if claims == nil {
+		return false
+	}
+	expectedIssuer := s.jwtIssuer()
+	expectedAudience := s.jwtAudience()
+	strict := s.jwtRequireIssAud()
+
+	if claims.Issuer != "" {
+		if claims.Issuer != expectedIssuer {
+			return false
+		}
+	} else if strict {
+		return false
+	}
+
+	if len(claims.Audience) > 0 {
+		if !slices.Contains(claims.Audience, expectedAudience) {
+			return false
+		}
+	} else if strict {
+		return false
+	}
+	return true
+}
+
 // ValidateToken 验证JWT token并返回用户声明
 func (s *AuthService) ValidateToken(tokenString string) (*JWTClaims, error) {
 	// 先做长度校验，尽早拒绝异常超长 token，降低 DoS 风险。
@@ -1662,6 +1722,9 @@ func (s *AuthService) ValidateToken(tokenString string) (*JWTClaims, error) {
 			// token 过期但仍返回 claims（用于 RefreshToken 等场景）
 			// jwt-go 在解析时即使遇到过期错误，token.Claims 仍会被填充
 			if claims, ok := token.Claims.(*JWTClaims); ok {
+				if !s.validateTokenIssAud(claims) {
+					return nil, ErrInvalidToken
+				}
 				return claims, ErrTokenExpired
 			}
 			return nil, ErrTokenExpired
@@ -1670,6 +1733,9 @@ func (s *AuthService) ValidateToken(tokenString string) (*JWTClaims, error) {
 	}
 
 	if claims, ok := token.Claims.(*JWTClaims); ok && token.Valid {
+		if !s.validateTokenIssAud(claims) {
+			return nil, ErrInvalidToken
+		}
 		return claims, nil
 	}
 
@@ -1759,6 +1825,8 @@ func (s *AuthService) generateAccessToken(user *User, sessionID, bindingHash, bi
 		BindingHash:   bindingHash,
 		BindingCoarse: bindingCoarse,
 		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    s.jwtIssuer(),
+			Audience:  jwt.ClaimStrings{s.jwtAudience()},
 			ExpiresAt: jwt.NewNumericDate(expiresAt),
 			IssuedAt:  jwt.NewNumericDate(now),
 			NotBefore: jwt.NewNumericDate(now),
@@ -1911,15 +1979,24 @@ func (s *AuthService) preparePasswordResetWithSubsite(ctx context.Context, email
 					subsiteTenant = &tenantCopy
 				}
 			}
-			if effectiveDomain == "" {
-				logger.LegacyPrintf("service.auth", "[Auth] Password reset suppressed for subsite user %d: active subsite %d has no active domain", user.ID, subsiteTenant.ID)
-				return "", "", nil, false
-			}
 			siteName := subsiteTenant.DisplayName()
 			if siteName == "" {
 				siteName = defaultSiteName
 			}
-			resetURL := fmt.Sprintf("https://%s/reset-password", effectiveDomain)
+			var resetURL string
+			if effectiveDomain != "" {
+				resetURL = fmt.Sprintf("https://%s/reset-password", effectiveDomain)
+			} else {
+				// Active subsite has no custom domain configured yet: fall back to the
+				// main frontendBaseURL so users are never stranded, while keeping the
+				// subsite's brand name and subsite email delivery context.
+				effectiveBaseURL := strings.TrimSuffix(strings.TrimSpace(frontendBaseURL), "/")
+				if effectiveBaseURL == "" {
+					logger.LegacyPrintf("service.auth", "[Auth] Password reset suppressed for subsite user %d: active subsite %d has no active domain or fallback URL", user.ID, subsiteTenant.ID)
+					return "", "", nil, false
+				}
+				resetURL = fmt.Sprintf("%s/reset-password", effectiveBaseURL)
+			}
 			return siteName, resetURL, subsiteTenant, true
 		}
 	}
@@ -1937,37 +2014,6 @@ func (s *AuthService) preparePasswordResetWithSubsite(ctx context.Context, email
 	resetURL := fmt.Sprintf("%s/reset-password", effectiveBaseURL)
 
 	return siteName, resetURL, nil, true
-}
-
-// RequestPasswordReset 请求密码重置（同步发送）
-// Security: Returns the same response regardless of whether the email exists (prevent user enumeration)
-func (s *AuthService) RequestPasswordReset(ctx context.Context, email, frontendBaseURL string, locale ...string) error {
-	if !s.IsPasswordResetEnabled(ctx) {
-		return infraerrors.Forbidden("PASSWORD_RESET_DISABLED", "password reset is not enabled")
-	}
-	if s.emailService == nil {
-		return ErrServiceUnavailable
-	}
-
-	siteName, resetURL, subsiteTenant, shouldProceed := s.preparePasswordResetWithSubsite(ctx, email, frontendBaseURL)
-	if !shouldProceed {
-		return nil // Silent success to prevent enumeration
-	}
-
-	sendCtx := ctx
-	if subsiteTenant != nil {
-		sendCtx = WithSubsiteTenant(ctx, subsiteTenant)
-	} else if _, hasTenant := SubsiteTenantFromContext(ctx); hasTenant {
-		sendCtx = WithoutSubsiteTenant(ctx)
-	}
-
-	if err := s.emailService.SendPasswordResetEmail(sendCtx, email, siteName, resetURL, firstEmailLocale(locale)); err != nil {
-		logger.LegacyPrintf("service.auth", "[Auth] Failed to send password reset email to %s: %v", email, err)
-		return nil // Silent success to prevent enumeration
-	}
-
-	logger.LegacyPrintf("service.auth", "[Auth] Password reset email sent to: %s", email)
-	return nil
 }
 
 // RequestPasswordResetAsync 异步请求密码重置（队列发送）
@@ -1990,7 +2036,7 @@ func (s *AuthService) RequestPasswordResetAsync(ctx context.Context, email, fron
 		subsiteID = subsiteTenant.ID
 	}
 
-	if err := s.emailQueueService.EnqueuePasswordResetWithSubsite(subsiteID, email, siteName, resetURL, firstEmailLocale(locale)); err != nil {
+	if err := s.emailQueueService.EnqueuePasswordResetWithSubsite(subsiteID, email, siteName, resetURL, subemail.FirstEmailLocale(locale)); err != nil {
 		logger.LegacyPrintf("service.auth", "[Auth] Failed to enqueue password reset email for %s: %v", email, err)
 		return nil // Silent success to prevent enumeration
 	}
@@ -2026,7 +2072,7 @@ func (s *AuthService) ResetPasswordForUser(ctx context.Context, email, token, ne
 	user, err := s.userRepo.GetByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, ErrUserNotFound) {
-			return 0, ErrInvalidResetToken // Token was valid but user was deleted
+			return 0, subemail.ErrInvalidResetToken // Token was valid but user was deleted
 		}
 		logger.LegacyPrintf("service.auth", "[Auth] Database error getting user for password reset: %v", err)
 		return 0, ErrServiceUnavailable
@@ -2062,6 +2108,11 @@ func (s *AuthService) ResetPasswordForUser(ctx context.Context, email, token, ne
 
 	// 忘记密码重置属于账号找回/应急恢复场景：同步吊销个人接口密钥，防止遗留 uak_ 继续持有访问权限。
 	s.RevokePersonalAPIKeyQuietly(ctx, user.ID, "password reset")
+	// 密码重置成功后解除该邮箱的登录失败锁定，避免找回密码后仍被锁在外面。
+	_ = s.ClearLoginLockout(ctx, email)
+	if user.Email != "" && !strings.EqualFold(user.Email, email) {
+		_ = s.ClearLoginLockout(ctx, user.Email)
+	}
 
 	logger.LegacyPrintf("service.auth", "[Auth] Password reset successful for user: %s", email)
 	return user.ID, nil

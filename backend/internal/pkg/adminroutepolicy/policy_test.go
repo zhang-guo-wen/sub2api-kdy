@@ -143,7 +143,6 @@ func TestCredentialRevealingReadsRequireStepUp(t *testing.T) {
 		"/api/v1/admin/accounts/data",
 		"/api/v1/admin/backups/:id/download-url",
 		"/api/v1/admin/backups/s3-config",
-		"/api/v1/admin/plugins/:id/config",
 		"/api/v1/admin/users/:id/api-keys",
 		"/api/v1/admin/groups/:id/api-keys",
 		"/api/v1/admin/debug-dumps/:name",
@@ -191,8 +190,6 @@ func TestRedactedResourceReadsAreSecretFreeButWritesAreGated(t *testing.T) {
 		"/api/v1/admin/settings",
 		"/api/v1/admin/payment/orders",
 		"/api/v1/admin/backups",
-		"/api/v1/admin/data-management/config",
-		"/api/v1/admin/plugins",
 	}
 	for _, path := range reads {
 		resolved, ok := Resolve("GET", path)
@@ -209,8 +206,6 @@ func TestRedactedResourceReadsAreSecretFreeButWritesAreGated(t *testing.T) {
 		"/api/v1/admin/settings",
 		"/api/v1/admin/payment/providers",
 		"/api/v1/admin/backups",
-		"/api/v1/admin/data-management/backups",
-		"/api/v1/admin/plugins/upload",
 	} {
 		resolved, ok := Resolve("POST", path)
 		if !ok {
@@ -531,7 +526,6 @@ func TestLowRiskAdminProbesDoNotCrossSensitiveBoundaries(t *testing.T) {
 		{"GET", "/api/v1/admin/accounts/data"},
 		{"GET", "/api/v1/admin/proxies/data"},
 		{"GET", "/api/v1/admin/backups/s3-config"},
-		{"GET", "/api/v1/admin/plugins/:id/config"},
 		{"GET", "/api/v1/admin/debug-dumps/:name"},
 		{"GET", "/api/v1/admin/users/:id/api-keys"},
 		{"GET", "/api/v1/admin/groups/:id/api-keys"},
@@ -596,8 +590,6 @@ func TestSixHardenedAdminRouteFamiliesRequireStepUpForMutationsOnly(t *testing.T
 	}{
 		{"/api/v1/admin/risk-control", "/api/v1/admin/risk-control/config"},
 		{"/api/v1/admin/prompt-audit", "/api/v1/admin/prompt-audit/config"},
-		{"/api/v1/admin/channel-monitors", "/api/v1/admin/channel-monitors"},
-		{"/api/v1/admin/channel-monitor-templates", "/api/v1/admin/channel-monitor-templates"},
 		{"/api/v1/admin/channels", "/api/v1/admin/channels"},
 		{"/api/v1/admin/security-penalties", "/api/v1/admin/security-penalties/config"},
 	}
@@ -697,5 +689,19 @@ func TestProviderCredentialMutationsRequireStepUpAndMarkSensitiveResource(t *tes
 		if !ok || read.Class != ClassSecretFree {
 			t.Fatalf("GET %s 应保持 secret_free，实际 %+v ok=%v", f.readPath, read, ok)
 		}
+	}
+}
+
+func TestGroupAutoPriorityPolicy(t *testing.T) {
+	preview, ok := Resolve("GET", "/api/v1/admin/groups/:id/auto-priority/preview")
+	if !ok || preview.Class != ClassSecretFree {
+		t.Fatalf("GET auto-priority/preview 应为 secret_free，实际 %+v ok=%v", preview, ok)
+	}
+	apply, ok := Resolve("POST", "/api/v1/admin/groups/:id/auto-priority")
+	if !ok || apply.Class != ClassStepUpRequired || apply.Resource != ResourceUpstreamAccounts || apply.Rule != "exact:groups.auto-priority" {
+		t.Fatalf("POST auto-priority 必须要求 step-up（upstream_accounts），实际 %+v ok=%v", apply, ok)
+	}
+	if IsMachineAllowlisted("POST", "/api/v1/admin/groups/:id/auto-priority") {
+		t.Fatal("POST auto-priority 不得进入机器白名单")
 	}
 }

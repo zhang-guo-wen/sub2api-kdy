@@ -5,14 +5,19 @@ import (
 	"context"
 	"errors"
 	"io"
+	"mime"
+	"mime/multipart"
 	"mime/quotedprintable"
 	"net"
 	"net/mail"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/stretchr/testify/require"
 )
 
@@ -309,16 +314,16 @@ func TestNotificationEmailFallbackClassification(t *testing.T) {
 }
 
 func TestEmailQueueTasksPreserveLocaleHints(t *testing.T) {
-	queue := &EmailQueueService{taskChan: make(chan EmailTask, 2)}
+	queue := email.NewEmailQueueServiceForTest(2)
 	require.NoError(t, queue.EnqueueVerifyCode("user@example.com", "Sub2API", "zh-CN"))
 	require.NoError(t, queue.EnqueuePasswordReset("user@example.com", "Sub2API", "https://example.com/reset", "en-US"))
 
-	verifyTask := <-queue.taskChan
-	require.Equal(t, TaskTypeVerifyCode, verifyTask.TaskType)
+	verifyTask := <-queue.TaskChan()
+	require.Equal(t, email.TaskTypeVerifyCode, verifyTask.TaskType)
 	require.Equal(t, "zh-CN", verifyTask.Locale)
 
-	resetTask := <-queue.taskChan
-	require.Equal(t, TaskTypePasswordReset, resetTask.TaskType)
+	resetTask := <-queue.TaskChan()
+	require.Equal(t, email.TaskTypePasswordReset, resetTask.TaskType)
 	require.Equal(t, "en-US", resetTask.Locale)
 }
 
@@ -550,7 +555,7 @@ func TestNotificationEmailSubsiteApplicationApproved_TemplatesAndIdempotency(t *
 
 	// 5. Idempotent delivery ledger deduplicates duplicate sends for the same application ID
 	svc.RememberRecipientLocale(ctx, 88, "owner@example.com", "zh-CN")
-	ok1 := emailSvc.SendSubsiteApplicationApprovedNotice(ctx, SubsiteApplicationApprovedEmailInput{
+	ok1 := emailSvc.SendSubsiteApplicationApprovedNotice(ctx, email.SubsiteApplicationApprovedEmailInput{
 		ApplicationID:  42,
 		UserID:         88,
 		RecipientEmail: "owner@example.com",
@@ -566,7 +571,7 @@ func TestNotificationEmailSubsiteApplicationApproved_TemplatesAndIdempotency(t *
 	require.Contains(t, body, "https://main.example.com/subsite-admin")
 
 	// Second send with same application ID is skipped by delivery ledger
-	ok2 := emailSvc.SendSubsiteApplicationApprovedNotice(ctx, SubsiteApplicationApprovedEmailInput{
+	ok2 := emailSvc.SendSubsiteApplicationApprovedNotice(ctx, email.SubsiteApplicationApprovedEmailInput{
 		ApplicationID:  42,
 		UserID:         88,
 		RecipientEmail: "owner@example.com",
@@ -597,7 +602,7 @@ func TestNotificationEmailSubsiteApplicationApproved_FallbackLocaleAndLedgerDedu
 	svc.RememberRecipientLocale(ctx, 99, "en-owner@example.com", "en-US")
 
 	// 1. Empty input.Locale preserves remembered English locale in fallback and records delivery key
-	ok1 := emailSvc.SendSubsiteApplicationApprovedNotice(ctx, SubsiteApplicationApprovedEmailInput{
+	ok1 := emailSvc.SendSubsiteApplicationApprovedNotice(ctx, email.SubsiteApplicationApprovedEmailInput{
 		ApplicationID:  501,
 		UserID:         99,
 		RecipientEmail: "en-owner@example.com",
@@ -612,7 +617,7 @@ func TestNotificationEmailSubsiteApplicationApproved_FallbackLocaleAndLedgerDedu
 	require.NotContains(t, body, "开通申请已通过")
 
 	// 2. Retrying the same application ID while template stays invalid is deduplicated by the ledger
-	ok2 := emailSvc.SendSubsiteApplicationApprovedNotice(ctx, SubsiteApplicationApprovedEmailInput{
+	ok2 := emailSvc.SendSubsiteApplicationApprovedNotice(ctx, email.SubsiteApplicationApprovedEmailInput{
 		ApplicationID:  501,
 		UserID:         99,
 		RecipientEmail: "en-owner@example.com",
@@ -631,7 +636,7 @@ func TestNotificationEmailSubsiteApplicationApproved_FallbackLocaleAndLedgerDedu
 		"",
 	)
 	require.NoError(t, repo.Set(ctx, legacyKey, "sent"))
-	ok3 := emailSvc.SendSubsiteApplicationApprovedNotice(ctx, SubsiteApplicationApprovedEmailInput{
+	ok3 := emailSvc.SendSubsiteApplicationApprovedNotice(ctx, email.SubsiteApplicationApprovedEmailInput{
 		ApplicationID:  502,
 		UserID:         99,
 		RecipientEmail: "en-owner@example.com",
@@ -645,7 +650,7 @@ func TestNotificationEmailSubsiteApplicationApproved_FallbackLocaleAndLedgerDedu
 	failWriteRepo := &failReceiptSettingRepo{SettingRepository: repo, failPrefix: notificationEmailDeliveryKeyPrefix}
 	failEmailSvc := NewEmailService(failWriteRepo, nil)
 	_ = NewNotificationEmailService(failWriteRepo, failEmailSvc)
-	ok4 := failEmailSvc.SendSubsiteApplicationApprovedNotice(ctx, SubsiteApplicationApprovedEmailInput{
+	ok4 := failEmailSvc.SendSubsiteApplicationApprovedNotice(ctx, email.SubsiteApplicationApprovedEmailInput{
 		ApplicationID:  503,
 		UserID:         99,
 		RecipientEmail: "en-owner@example.com",
@@ -748,6 +753,129 @@ func TestNotificationEmailMemorySettingRepoSatisfiesInterface(t *testing.T) {
 	require.False(t, strings.Contains(notificationEmailPreferenceKey(NotificationEmailEventBalanceLow, "User@Example.com"), "User@Example.com"))
 }
 
+type prunableNotificationEmailSettingRepo struct {
+	*notificationEmailMemorySettingRepo
+	mu         sync.Mutex
+	setCalls   int
+	updatedAt  map[string]time.Time
+	pruneCalls []struct {
+		prefix    string
+		olderThan time.Time
+		limit     int
+	}
+}
+
+func newPrunableNotificationEmailSettingRepo() *prunableNotificationEmailSettingRepo {
+	return &prunableNotificationEmailSettingRepo{
+		notificationEmailMemorySettingRepo: newNotificationEmailMemorySettingRepo(),
+		updatedAt:                          make(map[string]time.Time),
+	}
+}
+
+func (r *prunableNotificationEmailSettingRepo) Set(ctx context.Context, key, value string) error {
+	r.mu.Lock()
+	r.setCalls++
+	r.updatedAt[key] = time.Now().UTC()
+	r.mu.Unlock()
+	return r.notificationEmailMemorySettingRepo.Set(ctx, key, value)
+}
+
+func (r *prunableNotificationEmailSettingRepo) PruneExpiredByKeyPrefix(_ context.Context, prefix string, olderThan time.Time, limit int) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pruneCalls = append(r.pruneCalls, struct {
+		prefix    string
+		olderThan time.Time
+		limit     int
+	}{prefix: prefix, olderThan: olderThan, limit: limit})
+
+	r.notificationEmailMemorySettingRepo.mu.Lock()
+	defer r.notificationEmailMemorySettingRepo.mu.Unlock()
+	var deleted int64
+	for key := range r.values {
+		if int(deleted) >= limit {
+			break
+		}
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if ts, ok := r.updatedAt[key]; ok && ts.Before(olderThan) {
+			delete(r.values, key)
+			delete(r.updatedAt, key)
+			deleted++
+		}
+	}
+	return deleted, nil
+}
+
+func TestNotificationEmailService_RememberRecipientLocaleSkipsRedundantWrites(t *testing.T) {
+	ctx := context.Background()
+	repo := newPrunableNotificationEmailSettingRepo()
+	svc := NewNotificationEmailService(repo, nil)
+
+	// First call writes both user and email locale keys.
+	svc.RememberRecipientLocale(ctx, 42, "User@Example.com", "zh-CN,zh;q=0.9")
+	require.Equal(t, 2, repo.setCalls)
+	require.Equal(t, "zh", svc.ResolveRecipientLocale(ctx, 42, "user@example.com"))
+
+	// Repeating the same normalized locale produces zero redundant writes.
+	svc.RememberRecipientLocale(ctx, 42, "user@example.com", "zh-Hans")
+	require.Equal(t, 2, repo.setCalls)
+
+	// Switching locale updates both keys cleanly.
+	svc.RememberRecipientLocale(ctx, 42, "user@example.com", "en-US")
+	require.Equal(t, 4, repo.setCalls)
+	require.Equal(t, "en", svc.ResolveRecipientLocale(ctx, 42, "user@example.com"))
+}
+
+func TestNotificationEmailService_PruneExpiredDeliveryRecordsPreservesActiveAndLocales(t *testing.T) {
+	ctx := context.Background()
+	repo := newPrunableNotificationEmailSettingRepo()
+	svc := NewNotificationEmailService(repo, nil)
+
+	require.Equal(t, 14*24*time.Hour, notificationEmailDeliveryRetention)
+
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	expiredAt := now.Add(-notificationEmailDeliveryRetention - time.Hour)
+	stale30dAt := now.Add(-30 * 24 * time.Hour)
+	recentAt := now.Add(-10 * 24 * time.Hour)
+
+	expiredDeliveryKey := notificationEmailDeliveryKey(NotificationEmailEventBalanceLow, "user", "1", "a@example.com", "old")
+	stale30dDeliveryKey := notificationEmailDeliveryKey(NotificationEmailEventSubscriptionExpiryReminder, "sub", "99", "a@example.com", "7d")
+	recentDeliveryKey := notificationEmailDeliveryKey(NotificationEmailEventBalanceLow, "user", "1", "a@example.com", "recent")
+	localeUserKey := notificationEmailLocaleUserKeyPrefix + "1"
+	localeEmailKey := notificationEmailLocaleEmailKeyPrefix + notificationEmailHash("a@example.com")
+	prefKey := notificationEmailPreferenceKey(NotificationEmailEventBalanceLow, "a@example.com")
+
+	repo.values[expiredDeliveryKey] = expiredAt.Format(time.RFC3339Nano)
+	repo.updatedAt[expiredDeliveryKey] = expiredAt
+	repo.values[stale30dDeliveryKey] = stale30dAt.Format(time.RFC3339Nano)
+	repo.updatedAt[stale30dDeliveryKey] = stale30dAt
+	repo.values[recentDeliveryKey] = recentAt.Format(time.RFC3339Nano)
+	repo.updatedAt[recentDeliveryKey] = recentAt
+	repo.values[localeUserKey] = "zh"
+	repo.updatedAt[localeUserKey] = expiredAt
+	repo.values[localeEmailKey] = "zh"
+	repo.updatedAt[localeEmailKey] = expiredAt
+	repo.values[prefKey] = "unsubscribed"
+	repo.updatedAt[prefKey] = expiredAt
+
+	pruned, err := svc.PruneExpiredDeliveryRecords(ctx, now)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), pruned)
+	require.Len(t, repo.pruneCalls, 1)
+	require.Equal(t, notificationEmailDeliveryKeyPrefix, repo.pruneCalls[0].prefix)
+	require.Equal(t, now.Add(-14*24*time.Hour), repo.pruneCalls[0].olderThan)
+
+	// Expired (>14d) delivery receipts removed (including 30d renewal cycle); recent dedup receipt, user locales, and unsubscribe preference preserved.
+	require.NotContains(t, repo.values, expiredDeliveryKey)
+	require.NotContains(t, repo.values, stale30dDeliveryKey)
+	require.Contains(t, repo.values, recentDeliveryKey)
+	require.Contains(t, repo.values, localeUserKey)
+	require.Contains(t, repo.values, localeEmailKey)
+	require.Contains(t, repo.values, prefKey)
+}
+
 func TestNotificationEmailService_SubsiteBlankNameAndExternalRechargeURL(t *testing.T) {
 	repo := newNotificationEmailMemorySettingRepo()
 	repo.values[SettingKeySiteName] = "Main Secret Brand"
@@ -779,6 +907,7 @@ func TestNotificationEmailService_SubsiteBlankNameAndExternalRechargeURL(t *test
 type notificationEmailTestSMTPServer struct {
 	listener      net.Listener
 	wg            sync.WaitGroup
+	conns         atomic.Int64
 	messages      atomic.Int64
 	messageMu     sync.Mutex
 	messageBodies []string
@@ -787,9 +916,9 @@ type notificationEmailTestSMTPServer struct {
 func startNotificationEmailTestSMTPServer(t *testing.T) *notificationEmailTestSMTPServer {
 	t.Helper()
 	// 生产默认拒绝回环目标；这里放行是为了让测试能连本机的假 SMTP，结束后恢复原值避免污染同包后续用例。
-	prev := smtpAllowPrivateTargets.Load()
-	SetSMTPAllowPrivateTargetsForTest(true)
-	t.Cleanup(func() { SetSMTPAllowPrivateTargetsForTest(prev) })
+	prev := email.SMTPAllowPrivateTargetsFlag.Load()
+	email.SetSMTPAllowPrivateTargetsForTest(true)
+	t.Cleanup(func() { email.SetSMTPAllowPrivateTargetsForTest(prev) })
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
@@ -798,6 +927,12 @@ func startNotificationEmailTestSMTPServer(t *testing.T) *notificationEmailTestSM
 	go server.serve()
 	t.Cleanup(server.close)
 	return server
+}
+
+func (s *notificationEmailTestSMTPServer) port() int {
+	_, portStr, _ := net.SplitHostPort(s.listener.Addr().String())
+	p, _ := strconv.Atoi(portStr)
+	return p
 }
 
 func (s *notificationEmailTestSMTPServer) settings() map[string]string {
@@ -832,6 +967,29 @@ func (s *notificationEmailTestSMTPServer) lastMessageBody(t *testing.T) string {
 	message, err := mail.ReadMessage(strings.NewReader(s.lastMessage()))
 	require.NoError(t, err)
 
+	if mediaType, params, err := mime.ParseMediaType(message.Header.Get("Content-Type")); err == nil &&
+		strings.HasPrefix(strings.ToLower(mediaType), "multipart/") && params["boundary"] != "" {
+		mr := multipart.NewReader(message.Body, params["boundary"])
+		var fallback string
+		for {
+			part, nextErr := mr.NextPart()
+			if errors.Is(nextErr, io.EOF) {
+				break
+			}
+			require.NoError(t, nextErr)
+			partBytes, readErr := io.ReadAll(part)
+			require.NoError(t, readErr)
+			partType, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
+			if strings.EqualFold(partType, "text/html") {
+				return string(partBytes)
+			}
+			if fallback == "" {
+				fallback = string(partBytes)
+			}
+		}
+		return fallback
+	}
+
 	bodyReader := io.Reader(message.Body)
 	if strings.EqualFold(message.Header.Get("Content-Transfer-Encoding"), "quoted-printable") {
 		bodyReader = quotedprintable.NewReader(message.Body)
@@ -858,6 +1016,7 @@ func (s *notificationEmailTestSMTPServer) serve() {
 }
 
 func (s *notificationEmailTestSMTPServer) handleConn(conn net.Conn) {
+	s.conns.Add(1)
 	defer func() { _ = conn.Close() }()
 	rw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
 	writeLine := func(line string) bool {

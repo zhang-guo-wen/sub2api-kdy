@@ -1,14 +1,25 @@
-import { mount } from '@vue/test-utils'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ref } from 'vue'
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { MonitorHealth, MonitorMatrixRow, MonitorMetric } from '@/api/channelMonitorV2'
+import { getQualityEvents } from '@/api/channelMonitorV2'
 import type { GroupSignalSource } from '@/utils/groupRateSignals'
+import { clearViewCache } from '@/utils/viewCache'
+import { CHANNEL_MONITOR_COUNTDOWN_KEY } from '../channelMonitorCountdown'
 import ChannelMonitorV3Card from '../ChannelMonitorV3Card.vue'
+
+vi.mock('@/api/channelMonitorV2', () => ({
+  getQualityEvents: vi.fn().mockResolvedValue([]),
+  getQualityArtwork: vi.fn().mockResolvedValue(''),
+}))
+
+const mockedGetQualityEvents = vi.mocked(getQualityEvents)
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return {
     ...actual,
-    useI18n: () => ({ t: (key: string) => key, te: () => true }),
+    useI18n: () => ({ t: (key: string) => key, te: () => true, locale: { value: 'zh-CN' } }),
   }
 })
 
@@ -39,7 +50,7 @@ function health(overall: MonitorHealth['overall']): MonitorHealth {
   }
 }
 
-function row(overall: MonitorHealth['overall']): MonitorMatrixRow {
+function row(overall: MonitorHealth['overall'], overrides: Partial<MonitorMatrixRow> = {}): MonitorMatrixRow {
   return {
     platform: 'openai',
     group_id: 1,
@@ -53,6 +64,7 @@ function row(overall: MonitorHealth['overall']): MonitorMatrixRow {
         health: health(overall),
       },
     ],
+    ...overrides,
   }
 }
 
@@ -64,7 +76,6 @@ function mountCard(options: {
     attachTo: document.body,
     props: {
       row: row(options.overall ?? 'healthy'),
-      countdownSeconds: 0,
       timelineLength: 12,
       userRateMultiplier: 0.08,
       signals: options.signals ?? null,
@@ -86,6 +97,11 @@ const rateDown: GroupSignalSource = {
 }
 const newGroup: GroupSignalSource = { is_new: true, launched_at: '2026-11-05T01:00:00Z', launch_rate: 0.06 }
 
+beforeEach(() => {
+  vi.clearAllMocks()
+  clearViewCache()
+})
+
 afterEach(() => {
   document.body.innerHTML = ''
 })
@@ -94,7 +110,7 @@ describe('ChannelMonitorV3Card freshness and rate signals', () => {
   it('passes the shared bucket anchor and step to its timeline', () => {
     const wrapper = mount(ChannelMonitorV3Card, {
       props: {
-        row: row('healthy'), countdownSeconds: 0, timelineLength: 18,
+        row: row('healthy'), timelineLength: 18,
         anchorBucketStart: '2026-11-17T12:00:00Z', bucketSeconds: 300,
       },
       global: { stubs: { ProviderIcon: true, ChannelMonitorV3Timeline: true } },
@@ -180,7 +196,7 @@ describe('ChannelMonitorV3Card low cache rate', () => {
     base.metrics = cacheMetrics
     base.buckets = [{ bucket_start: '2026-09-09T12:00:00Z', metrics: cacheMetrics, health: health('healthy') }]
     return mount(ChannelMonitorV3Card, {
-      props: { row: base, countdownSeconds: 0, timelineLength: 12 },
+      props: { row: base, timelineLength: 12 },
       global: { stubs: { ProviderIcon: true, ChannelMonitorV3Timeline: true } },
     })
   }
@@ -226,6 +242,119 @@ describe('ChannelMonitorV3Card low cache rate', () => {
     const classes = cacheValue(wrapper).classes()
     expect(classes).toContain('text-gray-900')
     expect(classes).not.toContain('text-black')
+    wrapper.unmount()
+  })
+})
+
+describe('ChannelMonitorV3Card health status pill removal', () => {
+  it.each(['healthy', 'warning', 'critical', 'unknown'] as const)(
+    'never renders a status text pill when latest health is %s',
+    (overall) => {
+      const wrapper = mountCard({ overall })
+      expect(wrapper.find('[data-testid="channel-status-health-pill"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="channel-status-sample-badge"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('channelMonitorV3.statusNormal')
+      expect(wrapper.text()).not.toContain('channelMonitorV3.warning')
+      expect(wrapper.text()).not.toContain('channelMonitorV3.critical')
+      expect(wrapper.text()).not.toContain('channelMonitorV3.unknown')
+      expect(wrapper.text()).not.toContain('正常')
+      expect(wrapper.text()).not.toContain('需关注')
+      expect(wrapper.text()).not.toContain('样本不足')
+      wrapper.unmount()
+    },
+  )
+})
+
+describe('ChannelMonitorV3Card collapsible quality history and shared countdown', () => {
+  function mountLiveCard(options: {
+    qualityEnabled?: boolean
+    countdownRef?: ReturnType<typeof ref<number | null>>
+  } = {}) {
+    return mount(ChannelMonitorV3Card, {
+      attachTo: document.body,
+      props: {
+        row: row('healthy', { group_id: 42, quality_enabled: options.qualityEnabled ?? true }),
+        timelineLength: 18,
+        userRateMultiplier: 0.14,
+      },
+      global: {
+        provide: options.countdownRef ? { [CHANNEL_MONITOR_COUNTDOWN_KEY as symbol]: options.countdownRef } : {},
+        stubs: {
+          ProviderIcon: true,
+          teleport: true,
+          transition: { inheritAttrs: false, template: '<slot />' },
+        },
+      },
+    })
+  }
+
+  it('starts collapsed by default without mounting quality history or fetching quality events', async () => {
+    const wrapper = mountLiveCard({ qualityEnabled: true })
+    await flushPromises()
+    const toggle = wrapper.get('[data-testid="quality-history-toggle"]')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(toggle.text()).toContain('channelMonitorV3.qualityCheckToggle')
+    expect(wrapper.find('[data-testid="quality-history-panel"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="channel-quality-history"]').exists()).toBe(false)
+    expect(mockedGetQualityEvents).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('expands on click to fetch and show quality history, and collapses on second click', async () => {
+    mockedGetQualityEvents.mockResolvedValue([
+      {
+        id: 101,
+        group_id: 42,
+        model_id: 'gpt-6-astra',
+        status: 'success',
+        error_message: '',
+        created_at: '2026-12-13T12:00:00Z',
+      },
+    ])
+    const wrapper = mountLiveCard({ qualityEnabled: true })
+    await flushPromises()
+
+    const toggle = wrapper.get('[data-testid="quality-history-toggle"]')
+    await toggle.trigger('click')
+    await flushPromises()
+
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(wrapper.find('[data-testid="quality-history-panel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="channel-quality-history"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="quality-history-chip-101"]').exists()).toBe(true)
+    expect(mockedGetQualityEvents).toHaveBeenCalledTimes(1)
+    expect(mockedGetQualityEvents).toHaveBeenCalledWith(42, 30)
+
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('[data-testid="quality-history-panel"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="channel-quality-history"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('hides the quality toggle when quality_enabled is false', async () => {
+    const wrapper = mountLiveCard({ qualityEnabled: false })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="quality-history-toggle"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quality-history-panel"]').exists()).toBe(false)
+    expect(mockedGetQualityEvents).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('displays the provided page-level countdown in the timeline legend right slot', async () => {
+    const countdownRef = ref<number | null>(50)
+    const wrapper = mountLiveCard({ qualityEnabled: true, countdownRef })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="channel-card-countdown"]').attributes('data-seconds')).toBe('50')
+
+    countdownRef.value = 49
+    await flushPromises()
+    expect(wrapper.get('[data-testid="channel-card-countdown"]').attributes('data-seconds')).toBe('49')
+
+    countdownRef.value = null
+    await flushPromises()
+    expect(wrapper.find('[data-testid="channel-card-countdown"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })

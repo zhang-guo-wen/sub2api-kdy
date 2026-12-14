@@ -10,6 +10,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"reflect"
@@ -20,8 +21,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay"
-	"github.com/Wei-Shaw/sub2api/internal/cryptopay/addresses"
-	"github.com/Wei-Shaw/sub2api/internal/cryptopay/sweeper"
+	"github.com/Wei-Shaw/sub2api/internal/cryptopayhost"
 	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -32,7 +32,7 @@ import (
 
 // CryptoHandler serves the built-in crypto deposit channel.
 type CryptoHandler struct {
-	addresses          *addresses.Service
+	addresses          *cryptopay.AddressService
 	store              cryptopay.SettingStore
 	service            *cryptopay.Service
 	security           cryptoAdminSecurityVerifier
@@ -48,13 +48,14 @@ type CryptoHandler struct {
 	poolTopUpper cryptoPoolTopUpper
 	// reloader is an optional test seam; production applies config through service.
 	reloader                    cryptoConfigReloader
+	staleCursorResetter         cryptoStaleCursorResetter
 	sharedOrders                cryptoAdminSharedOrderService
 	sharedAddressChecker        cryptoSharedAddressCollisionChecker
 	sharedActiveOrderRPCChecker cryptoSharedActiveOrderRPCChecker
 	sharedConfigSaver           cryptoSharedConfigAtomicSaver
 }
 
-func NewCryptoHandler(addressService *addresses.Service, settings *service.SettingService, cryptoSvc *cryptopay.Service, totpService *service.TotpService, cfg *config.Config) *CryptoHandler {
+func NewCryptoHandler(addressService *cryptopay.AddressService, settings *service.SettingService, cryptoSvc *cryptopay.Service, totpService *service.TotpService, cfg *config.Config) *CryptoHandler {
 	var mnemonicExporter cryptoMnemonicExporter
 	var privateKeyExporter cryptoAddressPrivateKeyExporter
 	var depositConfirmer cryptoDepositConfirmer
@@ -70,7 +71,7 @@ func NewCryptoHandler(addressService *addresses.Service, settings *service.Setti
 	return &CryptoHandler{
 		addresses:          addressService,
 		sweepGate:          sweepGate,
-		store:              cryptopay.NewServiceSettingStore(settings),
+		store:              cryptopayhost.NewSettingStore(settings),
 		service:            cryptoSvc,
 		security:           service.NewCryptoSecurityService(totpService, cfg),
 		securityConfig:     cfg,
@@ -102,11 +103,11 @@ func (h *CryptoHandler) GetDepositAddresses(c *gin.Context) {
 		families := make([]string, 0, 2)
 		for _, chain := range cfg.Chains {
 			if chain == cryptopay.ChainSolana {
-				families = append(families, addresses.FamilySolana)
+				families = append(families, cryptopay.FamilySolana)
 				continue
 			}
 			if cryptopay.IsEVMChain(chain) {
-				families = append(families, addresses.FamilyEVM)
+				families = append(families, cryptopay.FamilyEVM)
 			}
 		}
 		h.addresses.SetFamilies(families)
@@ -126,9 +127,9 @@ func buildDepositAddressResponse(chains []string, assigned map[string]string) gi
 	out := make([]gin.H, 0, len(chains))
 	solanaEnabled := false
 	for _, chain := range chains {
-		family := addresses.FamilyEVM
+		family := cryptopay.FamilyEVM
 		if chain == cryptopay.ChainSolana {
-			family = addresses.FamilySolana
+			family = cryptopay.FamilySolana
 			solanaEnabled = true
 		}
 		out = append(out, gin.H{
@@ -137,11 +138,11 @@ func buildDepositAddressResponse(chains []string, assigned map[string]string) gi
 		})
 	}
 	data := gin.H{
-		"evm":    assigned[addresses.FamilyEVM],
+		"evm":    assigned[cryptopay.FamilyEVM],
 		"chains": out,
 	}
 	if solanaEnabled {
-		data["solana"] = assigned[addresses.FamilySolana]
+		data["solana"] = assigned[cryptopay.FamilySolana]
 	}
 	return data
 }
@@ -349,6 +350,12 @@ func (h *CryptoHandler) AdminUpdateConfig(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if newlyEnabled := cryptopay.NewlyEnabledScanChains(existing, merged); len(newlyEnabled) > 0 {
+		if err := h.resetStaleReenabledCursors(c.Request.Context(), newlyEnabled); err != nil {
+			slog.Warn("[cryptopay] failed to reset stale cursors on chain re-enable; scanner will fast-forward on next pass",
+				"chains", newlyEnabled, "error", err)
+		}
+	}
 	// The save is durable now; applied only says whether the running service
 	// already uses it. A sweep or scan in progress delays the apply, and the
 	// admin must not be held behind it (see reloadCryptoConfig).
@@ -364,6 +371,23 @@ var cryptoConfigApplyWait = 3 * time.Second
 // cryptoConfigReloader applies the stored crypto config to the running service.
 type cryptoConfigReloader interface {
 	ReloadWithin(ctx context.Context, wait time.Duration) bool
+}
+
+// cryptoStaleCursorResetter clears stale scan cursors for long-disabled chains
+// right after they are re-enabled so neither the status UI nor the scanner
+// tries to backfill days/weeks of historical blocks.
+type cryptoStaleCursorResetter interface {
+	ResetStaleReenabledCursors(ctx context.Context, chains []string) error
+}
+
+func (h *CryptoHandler) resetStaleReenabledCursors(ctx context.Context, chains []string) error {
+	if h.staleCursorResetter != nil {
+		return h.staleCursorResetter.ResetStaleReenabledCursors(ctx, chains)
+	}
+	if h.service != nil {
+		return h.service.ResetStaleReenabledCursors(ctx, chains)
+	}
+	return nil
 }
 
 func (h *CryptoHandler) configReloader() cryptoConfigReloader {
@@ -470,7 +494,7 @@ func (h *CryptoHandler) AdminInitializeWallet(c *gin.Context) {
 }
 
 type cryptoPoolTopUpper interface {
-	TopUpAddressPool(context.Context, int) (*addresses.PoolStatus, error)
+	TopUpAddressPool(context.Context, int) (*cryptopay.PoolStatus, error)
 }
 
 func (h *CryptoHandler) poolTopUpService() (cryptoPoolTopUpper, bool) {
@@ -775,7 +799,7 @@ func reconcileRefusal(err error) (int, string, bool) {
 	switch {
 	case errors.Is(err, cryptopay.ErrScanBusy):
 		return http.StatusConflict, "A sweep is running; reconcile after it finishes", true
-	case errors.Is(err, sweeper.ErrLegacySweepRecord):
+	case errors.Is(err, cryptopay.ErrLegacySweepRecord):
 		return http.StatusConflict, "This is an old record handled by hand and cannot be reconciled here", true
 	}
 	return 0, "", false
@@ -796,7 +820,7 @@ func (h *CryptoHandler) AdminListBlockedSweeps(c *gin.Context) {
 		return
 	}
 	if list == nil {
-		list = []sweeper.BlockedJob{}
+		list = []cryptopay.BlockedJob{}
 	}
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }

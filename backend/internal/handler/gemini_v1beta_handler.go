@@ -20,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/zerooutputdiag"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/google/uuid"
@@ -66,6 +67,9 @@ func (h *GatewayHandler) selectGeminiStudioAccount(ctx context.Context, apiKey *
 	sawAntigravity := false
 	for _, id := range geminiStudioGroupIDs(apiKey) {
 		gid := id
+		if grp := h.groupForModelsList(ctx, apiKey, gid); !h.isCandidateGroupAuthorizedForListing(ctx, apiKey, gid, grp) {
+			continue
+		}
 		account, err := h.geminiCompatService.SelectAccountForAIStudioEndpoints(ctx, &gid)
 		if err == nil {
 			return account, nil
@@ -107,30 +111,52 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		return
 	}
 
-	// 分组级模型白名单启用时过滤 models[].name（含前缀 models/xxx）。
+	// 分组级模型白名单/分站黑名单启用时过滤 models[].name（含前缀 models/xxx）。
+	geminiGroupAllowsModel := func(group *service.Group, modelName string) bool {
+		if group == nil || !group.HasModelRestrictions() {
+			return true
+		}
+		return group.AllowsModel(modelName)
+	}
 	filterGeminiModels := func(models []gemini.Model) []gemini.Model {
-		if apiKey.Group == nil || !apiKey.Group.ModelAllowlistEnabled() {
+		if apiKey.Group == nil || !apiKey.HasModelRestrictionsAtIngress() {
 			return models
 		}
 		filtered := make([]gemini.Model, 0, len(models))
 		for _, model := range models {
-			if apiKey.Group.ModelAllowlist.Allows(model.Name) {
+			if apiKey.AllowsModelAtIngress(model.Name) {
 				filtered = append(filtered, model)
 			}
 		}
 		return filtered
 	}
 
+	rawStudioGroupIDs := geminiStudioGroupIDs(apiKey)
+	studioGroupIDs := make([]int64, 0, len(rawStudioGroupIDs))
+	perGroupPolicies := make(map[int64]*service.Group, len(rawStudioGroupIDs))
+	for _, groupID := range rawStudioGroupIDs {
+		grp := h.groupForModelsList(c.Request.Context(), apiKey, groupID)
+		if !h.isCandidateGroupAuthorizedForListing(c.Request.Context(), apiKey, groupID, grp) {
+			continue
+		}
+		studioGroupIDs = append(studioGroupIDs, groupID)
+		perGroupPolicies[groupID] = grp
+	}
+
 	agModels := make([]gemini.Model, 0)
 	seenAGModels := make(map[string]bool)
 	if h.geminiCompatService != nil {
-		for _, groupID := range geminiStudioGroupIDs(apiKey) {
+		for _, groupID := range studioGroupIDs {
 			ids, err := h.geminiCompatService.AntigravityGeminiModelIDs(c.Request.Context(), &groupID, forcePlatform != service.PlatformAntigravity)
 			if err != nil {
 				requestLogger(c, "handler.gemini_v1beta.models").Warn("unable to list Antigravity mappings", zap.Int64("group_id", groupID), zap.Error(err))
 				continue
 			}
+			grp := perGroupPolicies[groupID]
 			for _, id := range ids {
+				if !geminiGroupAllowsModel(grp, id) {
+					continue
+				}
 				if !seenAGModels[id] {
 					agModels = append(agModels, gemini.FallbackModel(id))
 					seenAGModels[id] = true
@@ -143,12 +169,13 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 	// 就是该分组真正能跑的模型集。此前只统计 Antigravity / 原生 Gemini 账号，
 	// 于是「Gemini 分组只放 OpenAI 类型账号」会返回空目录，客户端 sync 到 0 个模型。
 	if h.gatewayService != nil && forcePlatform != service.PlatformAntigravity {
-		for _, groupID := range geminiStudioGroupIDs(apiKey) {
+		for _, groupID := range studioGroupIDs {
 			gid := groupID
+			grp := perGroupPolicies[groupID]
 			for _, platform := range []string{service.PlatformOpenAI, service.PlatformKimi, service.PlatformZhipu, service.PlatformDeepseek, service.PlatformMiniMax} {
 				for _, id := range h.gatewayService.GetAvailableModels(c.Request.Context(), &gid, platform) {
 					id = strings.TrimSpace(id)
-					if id == "" || seenAGModels[id] {
+					if id == "" || seenAGModels[id] || !geminiGroupAllowsModel(grp, id) {
 						continue
 					}
 					agModels = append(agModels, gemini.FallbackModel(id))
@@ -196,8 +223,8 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		}
 	}
 
-	if apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
-		if filtered, dropped, ok := filterUpstreamGeminiModelsBody(res.Body, apiKey.Group.ModelAllowlist); ok && dropped {
+	if apiKey.Group != nil && apiKey.HasModelRestrictionsAtIngress() {
+		if filtered, dropped, ok := filterUpstreamGeminiModelsBodyWithPredicate(res.Body, apiKey.AllowsModelAtIngress); ok && dropped {
 			res.Body = filtered
 		}
 	}
@@ -252,6 +279,10 @@ func appendUpstreamGeminiModels(body []byte, extra []gemini.Model) ([]byte, bool
 // 为 false，调用方应保持原始响应以完整透传上游头）；ok=false 表示解析失败，
 // 调用方同样应透传原始响应。
 func filterUpstreamGeminiModelsBody(body []byte, allowlist service.GroupModelAllowlist) (filtered []byte, dropped bool, ok bool) {
+	return filterUpstreamGeminiModelsBodyWithPredicate(body, allowlist.Allows)
+}
+
+func filterUpstreamGeminiModelsBodyWithPredicate(body []byte, allows func(string) bool) (filtered []byte, dropped bool, ok bool) {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return nil, false, false
@@ -273,7 +304,7 @@ func filterUpstreamGeminiModelsBody(body []byte, allowlist service.GroupModelAll
 		if err := json.Unmarshal(raw, &model); err != nil {
 			return nil, false, false
 		}
-		if allowlist.Allows(model.Name) {
+		if allows(model.Name) {
 			kept = append(kept, raw)
 		}
 	}
@@ -327,7 +358,9 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 		googleError(c, http.StatusBadRequest, "Invalid model in URL")
 		return
 	}
-	if apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() && !apiKey.Group.ModelAllowlist.Allows(modelName) {
+	if apiKey.Group != nil && apiKey.HasModelRestrictionsAtIngress() && !apiKey.AllowsModelAtIngress(modelName) {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+		middleware.MarkIngressRejected(c, middleware.IngressRejectModelNotAllowed)
 		googleError(c, http.StatusNotFound, "Model is not available for this group")
 		return
 	}
@@ -401,7 +434,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		googleError(c, http.StatusBadRequest, "Invalid model in URL")
 		return
 	}
-	if apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() && !apiKey.Group.ModelAllowlist.Allows(modelName) {
+	if apiKey.Group != nil && apiKey.HasModelRestrictionsAtIngress() && !apiKey.AllowsModelAtIngress(modelName) {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+		middleware.MarkIngressRejected(c, middleware.IngressRejectModelNotAllowed)
 		googleError(c, http.StatusNotFound, "Model is not available for this group")
 		return
 	}
@@ -446,6 +481,21 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	defer finishModelResponse()
 	if channelMapping.Mapped {
 		modelName = channelMapping.MappedModel
+	}
+	isGeminiImageAction := strings.EqualFold(strings.TrimSpace(action), "predict")
+	bodyHasGeminiImageIntent := service.IsGeminiImageGenerationRequest("", "", body)
+	isGeminiImageReq := func(reqM, mappedM string) bool {
+		return isGeminiImageAction || bodyHasGeminiImageIntent || service.IsGeminiImageGenerationRequest(reqM, mappedM, nil)
+	}
+	if isGeminiImageReq(reqModel, modelName) {
+		if len(apiKey.CandidateGroupIDs()) <= 1 && !service.GroupAllowsImageGeneration(apiKey.Group) {
+			googleError(c, http.StatusForbidden, service.ImageGenerationPermissionMessage())
+			return
+		}
+		imgCtx := service.WithOpenAIImageGenerationIntent(c.Request.Context())
+		permissions := service.APIKeyQueueRequestPermissionsFromContext(imgCtx)
+		permissions.Capabilities |= service.APIKeyQueueCapabilityImageGeneration
+		c.Request = c.Request.WithContext(service.WithAPIKeyQueueRequestPermissions(imgCtx, permissions))
 	}
 
 	boundCache, rewrittenCacheBody, cacheOK := h.resolveGeminiCachedContentBinding(c, reqLog, apiKey, modelName, body)
@@ -535,6 +585,15 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	if balanceGuard != nil {
 		c.Request = c.Request.WithContext(service.ContextWithBalancePreauthorizationGuard(c.Request.Context(), balanceGuard))
 	}
+
+	stopStreamHeaderKeepalive := func() {}
+	if stream {
+		stopStreamHeaderKeepalive = service.StartStreamSSEKeepalive(
+			c,
+			service.ResolveStreamSSEKeepaliveOptions(h.cfg, service.StreamSSEKeepaliveProtocolGeminiNative),
+		)
+	}
+	defer stopStreamHeaderKeepalive()
 
 	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
 	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(c, modelName, body))
@@ -680,6 +739,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		finishSelection := requesttiming.Observe(c.Request.Context(), "gemini_account_selection")
 		if boundCache != nil {
 			selection, err = h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, "", modelName, cacheExcluded, "", int64(0))
+			if err == nil && apiKey.GroupID != nil {
+				service.RecordDirectRouteSelection(c.Request.Context(), apiKey.ID, reqModel, sessionKey, *apiKey.GroupID)
+			}
 		} else {
 			selection, routedKey, err = h.gatewayService.SelectAccountAlongKeyRoutes(c.Request.Context(), apiKey, sessionKey, reqModel, fs.FailedAccountIDs, "", int64(0), service.PlatformGemini) // Gemini 不使用会话限制
 		}
@@ -700,6 +762,11 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			}
 			apiKey = routedKey
 			modelName = openAIChannelForwardModel(channelMapping, reqModel)
+		}
+		if err == nil && isGeminiImageReq(reqModel, modelName) && !service.GroupAllowsImageGeneration(apiKey.Group) {
+			releaseRejectedKeyRouteSelection(selection)
+			googleError(c, http.StatusForbidden, service.ImageGenerationPermissionMessage())
+			return
 		}
 		if boundCache == nil && err == nil && (selection == nil || selection.Account == nil) {
 			err = service.ErrNoAvailableAccounts
@@ -770,6 +837,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		accountReleaseFunc := selection.ReleaseFunc
 		if !selection.Acquired {
 			if selection.WaitPlan == nil {
+				selection.ReleaseRouteProbe()
 				if fs.LastFailoverErr != nil {
 					h.handleGeminiFailoverExhausted(c, fs.LastFailoverErr)
 					return
@@ -783,6 +851,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			if err != nil {
 				reqLog.Warn("gemini.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 			} else if !canWait {
+				selection.ReleaseRouteProbe()
 				if fs.LastFailoverErr != nil {
 					h.handleGeminiFailoverExhausted(c, fs.LastFailoverErr)
 					return
@@ -814,6 +883,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			)
 			finishAccountSlot()
 			if err != nil {
+				selection.ReleaseRouteProbe()
 				reqLog.Warn("gemini.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				if !failoverClientGone(c) && !service.IsGinClientContextErrorMatch(c, err) && fs.LastFailoverErr != nil {
 					h.handleGeminiFailoverExhausted(c, fs.LastFailoverErr)
@@ -831,6 +901,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		admissionCtx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
 		latest, vetoed, reason := h.gatewayService.GatewayProfitControlVetoLatest(admissionCtx, account)
 		if vetoed {
+			selection.ReleaseRouteProbe()
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
@@ -850,6 +921,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		account = latest
 		selection.Account = latest
 		if boundCache != nil && (account.ID != boundCache.AccountID || !service.IsGeminiExplicitCacheAccount(account) || account.GetMappedModel(modelName) != boundCache.UpstreamModelID()) {
+			selection.ReleaseRouteProbe()
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
@@ -867,6 +939,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
 
 		// 5) forward (根据平台分流)
+		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		var result *service.ForwardResult
 		requestCtx := c.Request.Context()
 		if fs.SwitchCount > 0 {
@@ -892,8 +965,14 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			accountReleaseFunc()
 		}
 		if result != nil {
+			if err == nil {
+				h.gatewayService.SettleRouteGroupForwardResult(c.Request.Context(), c, apiKey, reqModel, result)
+			}
 			// 结果里的字符串可能是请求体的子串：复制后，排队的计费任务不再钉住请求体。
 			result.DetachRequestStrings()
+			if result.Usage.OutputTokens > 0 {
+				zerooutputdiag.DiscardBuffers(c.Request.Context())
+			}
 			payloadHash := precomputedRequestPayloadHash
 			if payloadHash == "" && len(body) > 0 {
 				payloadHash = service.HashUsageRequestPayload(body)
@@ -908,7 +987,13 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				APIKeyService: h.apiKeyService, SessionID: service.ExtractClientSessionID(c),
 				ChannelUsageFields: clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel).Detached(),
 			}
-			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
+			usageParentCtx := c.Request.Context()
+			if err != nil {
+				// Partial-usage billing runs before InvalidateUpstreamAffinity below:
+				// keep route health untouched here so invalidation records the failure.
+				usageParentCtx = service.WithRouteHealthOutcomeSkipped(usageParentCtx)
+			}
+			h.submitUsageRecordTask(usageParentCtx, func(ctx context.Context) {
 				if recordErr := h.gatewayService.RecordUsage(ctx, usageInput); recordErr != nil {
 					logger.L().With(
 						zap.String("component", "handler.gemini_v1beta.models"),
@@ -921,7 +1006,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		}
 		if err != nil {
 			if service.IsBalanceHoldTopUpError(err) {
-				if !service.IsResponseCommitted(c) && !c.Writer.Written() && !failoverClientGone(c) {
+				if !service.IsResponseCommitted(c) && !failoverClientGone(c) && (service.OpenAICompactKeepaliveAdjustedWrittenSize(c) < 0 || !c.Writer.Written()) {
 					status, _, message, retryAfter := billingErrorDetails(err)
 					if retryAfter > 0 {
 						c.Header("Retry-After", strconv.Itoa(retryAfter))
@@ -937,6 +1022,11 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), apiKey.GroupID, sessionKey, account, err)
 			var failoverErr *service.UpstreamFailoverError
 			if result == nil && errors.As(err, &failoverErr) {
+				if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward ||
+					service.IsOpenAIStreamSSEKeepaliveArmed(c) {
+					h.handleGeminiFailoverExhausted(c, failoverErr)
+					return
+				}
 				if boundCache != nil {
 					h.handleGeminiCachedContentFailoverExhausted(c, failoverErr)
 					return
@@ -945,6 +1035,10 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				failoverAction := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 				switch failoverAction {
 				case FailoverContinue:
+					if !service.TryDisarmOpenAIStreamSSEKeepalive(c) {
+						h.handleGeminiFailoverExhausted(c, failoverErr)
+						return
+					}
 					continue
 				case FailoverExhausted:
 					h.handleGeminiFailoverExhausted(c, fs.LastFailoverErr)
@@ -955,6 +1049,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				}
 			}
 			// ForwardNative already wrote the response
+			if result != nil {
+				reqLog.Warn("gemini.stream_partial_usage_recorded", zap.Int64("account_id", account.ID), zap.Error(err))
+			}
 			logGatewayForwardFailure(reqLog, c, "gemini.forward_failed", err, zap.Int64("account_id", account.ID))
 			return
 		}
@@ -1081,6 +1178,9 @@ type pathParseError struct{ msg string }
 func (e *pathParseError) Error() string { return e.msg }
 
 func googleError(c *gin.Context, status int, message string) {
+	if service.WriteGoogleSSEErrorIfCommitted(c, status, message) {
+		return
+	}
 	setGatewayRetryAfter(c, status, "", "", message)
 	c.JSON(status, gin.H{
 		"error": gin.H{

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/user"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 	"github.com/shopspring/decimal"
@@ -474,6 +473,7 @@ func sumUnsettledPersonalSettlementsEntTx(ctx context.Context, client *dbent.Cli
 		WHERE s.user_id = $1
 		  AND s.team_id IS NULL
 		  AND s.status IN (0, 1, 2, 3)
+		  AND s.user_id > 0
 	`, userID)
 	if err != nil {
 		return decimal.Zero, err
@@ -1613,11 +1613,7 @@ FROM cleared`, userID)
 			return service.ErrAffiliateQuotaEmpty
 		}
 
-		affected, err := txClient.User.Update().
-			Where(user.IDEQ(userID)).
-			AddBalance(transferred).
-			AddTotalRecharged(transferred).
-			Save(txCtx)
+		affected, err := service.AddUserBalanceSQL(txCtx, txClient, userID, transferred, true)
 		if err != nil {
 			return fmt.Errorf("credit user balance by affiliate quota: %w", err)
 		}

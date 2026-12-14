@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net/http"
 	"strings"
 	"time"
 
@@ -32,6 +33,21 @@ func newClientGoneOpenAIForwardResult(
 	)
 }
 
+func newClientGoneOpenAIForwardResultForProtocol(
+	c *gin.Context,
+	account *Account,
+	requestBody []byte,
+	originalModel, billingModel, upstreamModel string,
+	reasoningEffort *string,
+	stream bool,
+	startTime time.Time,
+	protocol incompleteRequestProtocol,
+) *OpenAIForwardResult {
+	return newClientGoneOpenAIForwardResultWithPartialForProtocol(
+		c, account, requestBody, originalModel, billingModel, upstreamModel, reasoningEffort, stream, startTime, nil, 0, false, protocol,
+	)
+}
+
 func newClientGoneOpenAIForwardResultWithPartial(
 	c *gin.Context,
 	account *Account,
@@ -43,17 +59,41 @@ func newClientGoneOpenAIForwardResultWithPartial(
 	partialUsage *OpenAIUsage,
 	outputEstimate int,
 	hasTerminal bool,
+	respHeaders ...http.Header,
+) *OpenAIForwardResult {
+	protocol := incompleteProtocolForEndpoint(GetActualOpenAIUpstreamEndpoint(c))
+	if protocol == incompleteProtocolAuto && c != nil && c.Request != nil && c.Request.URL != nil {
+		protocol = incompleteProtocolForEndpoint(c.Request.URL.Path)
+	}
+	return newClientGoneOpenAIForwardResultWithPartialForProtocol(
+		c, account, requestBody, originalModel, billingModel, upstreamModel, reasoningEffort, stream, startTime, partialUsage, outputEstimate, hasTerminal, protocol, respHeaders...,
+	)
+}
+
+func newClientGoneOpenAIForwardResultWithPartialForProtocol(
+	c *gin.Context,
+	account *Account,
+	requestBody []byte,
+	originalModel, billingModel, upstreamModel string,
+	reasoningEffort *string,
+	stream bool,
+	startTime time.Time,
+	partialUsage *OpenAIUsage,
+	outputEstimate int,
+	hasTerminal bool,
+	protocol incompleteRequestProtocol,
+	respHeaders ...http.Header,
 ) *OpenAIForwardResult {
 	var usage OpenAIUsage
 	if partialUsage != nil {
 		usage = *partialUsage
 	}
 	outputCap := resolveIncompleteOutputTokenCap(
-		extractRequestedMaxOutputTokens(requestBody),
+		extractRequestedMaxOutputTokensForProtocol(requestBody, protocol),
 		resolveModelMaxOutputTokens(nil, account, upstreamModel, originalModel),
 	)
 	hasFinalOutput := hasTerminal && partialUsage != nil && partialUsage.OutputTokens > 0
-	filledOutput, rawOutput, effectiveCap, _ := fillIncompleteStreamUsageWithCap(&usage, outputEstimate, requestBody, 0, false, outputCap, hasFinalOutput)
+	filledOutput, rawOutput, effectiveCap, _ := fillIncompleteStreamUsageWithCapForProtocol(&usage, outputEstimate, requestBody, 0, false, outputCap, hasFinalOutput, protocol, upstreamModel, billingModel, originalModel)
 	if !openAIUsageHasTokens(&usage) {
 		return nil
 	}
@@ -77,7 +117,7 @@ func newClientGoneOpenAIForwardResultWithPartial(
 		)
 	}
 	logger.L().With(fields...).Warn("openai_usage.client_gone_estimated")
-	return &OpenAIForwardResult{
+	res := &OpenAIForwardResult{
 		Usage:            usage,
 		Model:            originalModel,
 		BillingModel:     billingModel,
@@ -89,4 +129,11 @@ func newClientGoneOpenAIForwardResultWithPartial(
 		Duration:         time.Since(startTime),
 		ClientDisconnect: true,
 	}
+	if len(respHeaders) > 0 && respHeaders[0] != nil {
+		// Preserve upstream headers so usage_logs.upstream_request_id is
+		// populated without overwriting res.RequestID with untrusted upstream
+		// header prefixes that could collide with billing dedup IDs.
+		res.UpstreamHeaders = respHeaders[0]
+	}
+	return res
 }

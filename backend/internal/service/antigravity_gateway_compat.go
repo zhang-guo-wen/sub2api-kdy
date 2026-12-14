@@ -34,6 +34,13 @@ const (
 	AntigravityCredentialRejectedReason GatewayFailureReason = "antigravity_oauth_credential_rejected"
 )
 
+func (p antigravityCompatProtocol) incompleteProtocol() incompleteRequestProtocol {
+	if p == antigravityCompatResponses {
+		return incompleteProtocolOpenAIResponses
+	}
+	return incompleteProtocolOpenAIChat
+}
+
 type antigravityCompatRequest struct {
 	protocol        antigravityCompatProtocol
 	originalBody    []byte
@@ -243,7 +250,7 @@ func (s *AntigravityGatewayService) forwardAntigravityCompat(
 			if clientErr == nil && c != nil && c.Request != nil {
 				clientErr = c.Request.Context().Err()
 			}
-			return geminiClientGoneForwardResult(
+			return geminiClientGoneForwardResultForProtocol(
 				"antigravity_usage.client_gone_estimated",
 				account,
 				call.request.originalBody,
@@ -251,6 +258,7 @@ func (s *AntigravityGatewayService) forwardAntigravityCompat(
 				call.billingModel,
 				call.request.clientStream,
 				call.request.startTime,
+				call.request.protocol.incompleteProtocol(),
 			), clientErr
 		}
 		return nil, s.handleAntigravityCompatTransportError(ctx, c, err)
@@ -301,6 +309,7 @@ func (s *AntigravityGatewayService) prepareAntigravityCompatCall(
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "Invalid request")
 	}
+	geminiBody = applyOutboundMaxOutputTokensCap(ctx, c, s.settingService, nil, account, geminiBody, incompleteProtocolGemini, mappedModel, request.originalModel)
 
 	request.reasoningEffort = ApplyThinkingEnabledFallback(request.reasoningEffort, request.originalBody, mappedModel)
 	return &antigravityCompatUpstreamCall{
@@ -476,7 +485,7 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatResponse(
 		if balanceAborted {
 			event = "antigravity_usage.balance_abort_estimated"
 		}
-		applyIncompleteGeminiUsage(
+		applyIncompleteGeminiUsageForProtocol(
 			event,
 			account,
 			call.billingModel,
@@ -484,6 +493,7 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatResponse(
 			streamResult.outputTokens,
 			call.request.originalBody,
 			streamResult.hasFinalOutput,
+			call.request.protocol.incompleteProtocol(),
 			call.request.originalModel,
 		)
 	} else if responseErr != nil {
@@ -496,6 +506,9 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatResponse(
 			call.request.originalBody,
 			0,
 			streamResult.hasFinalOutput,
+			account,
+			call.billingModel,
+			call.request.originalModel,
 		)
 	}
 

@@ -44,28 +44,23 @@ func (s *UserRepoAPIKeyGroupFilterSuite) mustCreateUser(email string) *service.U
 	return u
 }
 
-func (s *UserRepoAPIKeyGroupFilterSuite) mustCreateGroup(name string) *dbent.Group {
+func (s *UserRepoAPIKeyGroupFilterSuite) mustCreateGroup(name string) *service.Group {
 	s.T().Helper()
-	g, err := s.client.Group.Create().
-		SetName(name).
-		SetStatus(service.StatusActive).
-		Save(s.ctx)
-	s.Require().NoError(err, "create group")
-	return g
+	return mustCreateGroup(s.T(), s.client, &service.Group{
+		Name:   name,
+		Status: service.StatusActive,
+	})
 }
 
-func (s *UserRepoAPIKeyGroupFilterSuite) mustCreateAPIKey(userID int64, key, name string, groupID *int64) *dbent.APIKey {
+func (s *UserRepoAPIKeyGroupFilterSuite) mustCreateAPIKey(userID int64, key, name string, groupID *int64) *service.APIKey {
 	s.T().Helper()
-	create := s.client.APIKey.Create().
-		SetUserID(userID).
-		SetKey(key).
-		SetName(name)
-	if groupID != nil {
-		create = create.SetGroupID(*groupID)
-	}
-	ak, err := create.Save(s.ctx)
-	s.Require().NoError(err, "create api key")
-	return ak
+	return mustCreateApiKey(s.T(), s.client, &service.APIKey{
+		UserID:  userID,
+		Key:     key,
+		Name:    name,
+		GroupID: groupID,
+		Status:  service.StatusActive,
+	})
 }
 
 func (s *UserRepoAPIKeyGroupFilterSuite) ids(users []service.User) []int64 {
@@ -104,8 +99,9 @@ func (s *UserRepoAPIKeyGroupFilterSuite) TestSoftDeletedAPIKeyExcluded() {
 	g := s.mustCreateGroup("grp-soft")
 	u := s.mustCreateUser("soft@test.com")
 	ak := s.mustCreateAPIKey(u.ID, "sk-soft", "K", &g.ID)
-	// 软删除该 key：SoftDeleteMixin 的 Hook 把 Delete 转为 UPDATE deleted_at。
-	s.Require().NoError(s.client.APIKey.DeleteOne(ak).Exec(s.ctx), "soft delete api key")
+	// 软删除该 key。
+	_, err := s.client.ExecContext(s.ctx, `UPDATE api_keys SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL`, ak.ID)
+	s.Require().NoError(err, "soft delete api key")
 
 	s.Require().Empty(s.listByAPIKeyGroup(g.ID), "user with only a soft-deleted key must not match")
 }
@@ -133,7 +129,7 @@ func (s *UserRepoAPIKeyGroupFilterSuite) TestAPIKeyGroupAndStatusFilter() {
 	// disabled 用户，key 也绑 target 分组 → 只用 group 过滤会命中，但 status=active 后排除
 	disabled := s.mustCreateUser("disabled-hit@test.com")
 	s.mustCreateAPIKey(disabled.ID, "sk-disabled", "K2", &g.ID)
-	_, err := s.client.User.UpdateOneID(disabled.ID).SetStatus(service.StatusDisabled).Save(s.ctx)
+	_, err := s.client.ExecContext(s.ctx, `UPDATE users SET status = $1 WHERE id = $2`, service.StatusDisabled, disabled.ID)
 	s.Require().NoError(err, "disable user")
 
 	// active 用户，key 绑其它分组 → group 过滤排除

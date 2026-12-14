@@ -12,10 +12,9 @@ export default {
     chartsFailed: 'Usage data could not be loaded',
     welcomeMessage: "Welcome back! Here's an overview of your account.",
     balance: 'Balance',
-    subsiteBonus: {
+    bonusWallet: {
       title: 'Bonus Wallet',
       subtitle: 'Usable only on groups marked Bonus Only',
-      balance: 'Available Bonus',
       totalRedeemed: 'Total Redeemed',
       totalConsumed: 'Total Consumed',
       isolationHint: 'Bonus balance cannot be transferred, withdrawn, or used to purchase subscriptions.',
@@ -43,12 +42,9 @@ export default {
     todayRequests: 'Today Requests',
     todayCost: 'Today Cost',
     todayTokens: 'Today Tokens',
-    totalTokens: 'Tokens (30 days)',
     last30Days: '30 days',
-    cacheToday: 'Cache (Today)',
     performance: 'Performance',
     avgResponse: 'Avg Response',
-    averageTime: 'Average time',
     timeRange: 'Time Range',
     granularity: 'Granularity',
     day: 'Day',
@@ -58,7 +54,6 @@ export default {
     platformBreakdown: 'Per-platform Breakdown',
     platformBreakdownEmpty: 'No platform usage yet',
     platformCount: '{count} platforms',
-    platformOther: 'Other',
     platformQuota: {
       title: 'Quota Usage',
       daily: 'Daily',
@@ -82,21 +77,15 @@ export default {
     output: 'Output',
     cache: 'Cache',
     recentUsage: 'Recent Usage',
-    last7Days: 'Last 7 days',
     noUsageRecords: 'No usage records',
     startUsingApi: 'Start using the API to see your usage history here.',
     viewAllUsage: 'View all usage',
     quickActions: 'Quick Actions',
     createApiKey: 'Create API Key',
-    generateNewKey: 'Generate a new API key',
     batchImageAgent: 'Batch Image Assistant',
-    batchImageAgentDesc: 'Copy instructions for an agent',
     infiniteCanvas: 'Infinite Canvas',
-    infiniteCanvasDesc: 'Draw, video, and chat inside the sidebar',
     viewUsage: 'View Usage',
-    checkDetailedLogs: 'Check detailed usage logs',
     redeemCode: 'Redeem Code',
-    addBalanceWithCode: 'Add balance with a code',
     adminWorkbench: {
       quickHint: 'Direct access to core management workspaces',
       accountPoolHealthy: 'All healthy',
@@ -195,7 +184,6 @@ export default {
     providerCN: 'Chinese models',
     providerOther: 'Other',
     selectGroup: 'Select a group',
-    selfOperatedBadge: 'Dedicated',
     fundingModeBonusOnly: 'Bonus Only',
     fundingModeBalanceOnly: 'Balance Only',
     smartRouting: 'Smart routing',
@@ -416,7 +404,6 @@ export default {
     usageDialog: {
       open: 'Usage details',
       title: 'API key usage',
-      subtitle: 'Only this key\'s own requests and spend are shown; account cost and upstream details are never exposed',
       today: 'Today',
       range: 'Selected range',
       requests: 'requests',
@@ -527,11 +514,13 @@ export default {
       },
       codexModelCatalog: {
         mode: 'Catalog source',
-        remote: 'Remote catalog (Codex 0.156.0+)',
-        local: 'Local file (older clients)',
+        remote: 'Remote catalog (auto-refresh)',
+        local: 'Local file',
         oversized: 'The complete catalog exceeds the 1 MiB remote limit. Local file mode is selected; download it to the configured path.',
         title: 'Codex model catalog',
-        description: 'Codex loads and refreshes the remote catalog using your configured authentication. For local file mode, fetch the catalog below and save it at the configured path.',
+        description: 'Compatible Codex clients refresh remote catalogs automatically. Models depend on your API key’s group. For a local file, download the catalog and save it at the configured path.',
+        clientVersion: 'Effective gateway Codex version',
+        viewModels: 'View models in this catalog',
         fetch: 'Fetch catalog',
         retry: 'Retry',
         download: 'Download catalog',
@@ -645,7 +634,7 @@ export default {
     rateLimit7d: '7-Day Limit (USD)',
     anthropicCacheTtlMode: 'Anthropic cache TTL',
     anthropicCacheTtlModeHint:
-      'Applies only when this key resolves to an Anthropic upstream. It decides both the cache TTL written into the request and the TTL used for billing. Force 1h / Force 5m = send and bill at that TTL; Off = leave the request alone and bill what the upstream reports; Inherit = leave it to the account and global settings. Priority: API key, then account, then the global switch.',
+      'Applies to Claude / Anthropic requests and controls cache TTL and billing tier. Force 1h / Force 5m applies the selected TTL; Off leaves requests unchanged; Inherit uses the site default.',
     anthropicCacheTtlInherit: 'Inherit global setting',
     anthropicCacheTtlOff: 'Off (no injection)',
     anthropicCacheTtl1h: 'Force 1-hour cache',
@@ -729,6 +718,30 @@ export default {
     exportWaiting: 'Rate limited, waiting to resume…',
     exportRateLimited: 'Usage export is still rate limited. Try a shorter date range or try again later.',
     exportRecordsChanged: 'Usage records changed during export. Try again or choose a completed date range.',
+    exportTasks: {
+      title: 'Export Tasks',
+      menuLabel: 'Export Tasks',
+      asyncNotice: 'Exports run asynchronously in the background. Refreshing or leaving this page will not interrupt progress; files stay downloadable for 24 hours.',
+      submittedHint: 'Export task queued in the background — refreshing the page will not interrupt it',
+      completedReady: 'Export ready ({count} rows) — download started',
+      completedTruncated: 'Export ready (truncated at {count} rows) — download started',
+      emptyTitle: 'No export tasks yet',
+      emptyHint: 'Choose "Export Excel" or "Export CSV" to queue a background export and download it here anytime.',
+      rowsLabel: '{count} rows',
+      expiresAt: 'Expires {time}',
+      truncatedBadge: 'Row limit reached',
+      download: 'Download',
+      downloadFailed: 'Failed to download export file. Please try again.',
+      cancelFailed: 'Failed to cancel export task. Please try again.',
+      status: {
+        pending: 'Queued',
+        running: 'Exporting',
+        completed: 'Ready',
+        failed: 'Failed',
+        canceled: 'Canceled',
+        expired: 'Expired'
+      }
+    },
     statsBusy: 'Statistics are busy, retrying shortly',
     statsBusyGaveUp: 'Statistics are still busy. Showing the previous data; try Refresh in a moment.',
     model: 'Model',
@@ -784,6 +797,7 @@ export default {
     compactionOnly: 'Compaction Only',
     cyber: 'Cyber',
     claudeRefusal: 'Claude policy refusal',
+    upstreamZeroOutput: 'Upstream zero output',
     live: 'Live',
     unknown: 'Unknown',
     in: 'In',
@@ -791,6 +805,12 @@ export default {
     cacheHit: 'Cache hit',
     cacheCreate: 'Cache create',
     cacheHitRate: 'Cache hit rate',
+    cacheHitRateBadge: 'Cache {rate}%',
+    legendInput: 'Input',
+    legendOutput: 'Output',
+    legendCacheCreation: 'Cache Creation',
+    legendCacheRead: 'Cache Read',
+    legendCacheHitRate: 'Cache Hit Rate',
     inputTokenPrice: 'Input price',
     outputTokenPrice: 'Output price',
     perMillionTokens: '/ 1M tokens',
@@ -859,7 +879,7 @@ export default {
     },
     tabs: { usage: 'Usage', errors: 'Error Requests', ranking: 'User Ranking' },
     ranking: {
-      subtitle: 'Privacy-masked usage ranking for the selected time range and filters (peer account details are hidden)',
+      subtitle: 'Usage ranking for the selected time range and filters',
       selfBadge: 'You',
       selfRankSummary: 'Your rank: #{rank}',
       userCount: '{count} ranked',
@@ -885,13 +905,13 @@ export default {
       categories: {
         auth: 'Auth failed', rate_limit: 'Rate limited', quota: 'Balance/Subscription',
         invalid_request: 'Invalid request', service_unavailable: 'Service unavailable',
-        upstream: 'Upstream error', internal: 'Platform error', other: 'Other', cyber: 'Cyber policy',
+        upstream: 'Provider error', internal: 'Platform error', other: 'Other', cyber: 'Cyber policy',
         client_disconnected: 'User disconnected',
       },
       detail: {
         title: 'Error Request Detail',
         responseBody: 'Response Body',
-        upstreamStatus: 'Upstream Status',
+        upstreamStatus: 'Provider Status',
         loadFailed: 'Failed to load detail, please try again',
       },
     },
@@ -986,47 +1006,6 @@ export default {
   },
 
   // Channel Status (user-facing read-only view)
-  channelStatus: {
-    title: 'Channel Status',
-    description: 'Inspect channel availability, latency and recent status',
-    searchPlaceholder: 'Search channels...',
-    allProviders: 'All Providers',
-    loadError: 'Failed to load channel status',
-    detailLoadError: 'Failed to load channel detail',
-    detailTitle: 'Channel Detail',
-    closeDetail: 'Close',
-    windowTab: {
-      '7d': '7 days',
-      '15d': '15 days',
-      '30d': '30 days'
-    },
-    overall: {
-      operational: 'OPERATIONAL',
-      degraded: 'DEGRADED',
-      unavailable: 'UNAVAILABLE'
-    },
-    columns: {
-      name: 'Name',
-      provider: 'Provider',
-      groupName: 'Group',
-      primaryModel: 'Primary Model',
-      availability7d: '7d Availability',
-      latency: 'Latency (ms)'
-    },
-    detailColumns: {
-      model: 'Model',
-      latestStatus: 'Latest Status',
-      latestLatency: 'Latest Latency (ms)',
-      availability7d: '7d Availability',
-      availability15d: '15d Availability',
-      availability30d: '30d Availability',
-      avgLatency7d: '7d Avg Latency (ms)'
-    },
-    empty: {
-      title: 'No channels available',
-      description: 'No monitored channels have been configured yet.'
-    }
-  },
 
   // Available Channels (user-facing)
   availableChannels: {
@@ -1040,12 +1019,9 @@ export default {
     public: 'Public',
     exclusiveTooltip: 'Exclusive groups granted to you by an admin',
     publicTooltip: 'Groups open to all users',
-    selfOperated: 'Dedicated',
-    selfOperatedTooltip: 'Dedicated group provided by this site',
     fundingModeBonusOnly: 'Bonus Only',
     fundingModeBalanceOnly: 'Balance Only',
     fundingModeBonusOnlyTooltip: 'Consumes bonus balance only',
-    fundingModeBalanceOnlyTooltip: 'Consumes standard account balance only',
     columns: {
       name: 'Channel',
       description: 'Description',
@@ -1078,7 +1054,6 @@ export default {
   modelPlaza: {
     title: 'Model Plaza',
     description: 'Browse available models and pricing by group',
-    loading: 'Loading...',
     empty: 'No groups to display',
     loadFailed: 'Failed to load model plaza',
     noSearchResult: 'No matching models',
@@ -1103,6 +1078,10 @@ export default {
       noModels: 'No models configured for this group',
       noPricing: 'Pricing not configured',
       peakNote: 'Peak hours {window}: billing rate ×{multiplier}',
+      independentRateItemImage: 'Image ×{multiplier}',
+      independentRateItemVideo: 'Video ×{multiplier}',
+      independentRateItemTool: 'Tools ×{multiplier}',
+      independentRateNote: 'Independent billing rate: {items} (fixed multiplier; does not inherit group or personal rate)',
       longContextDisabledNote: 'Long-context tier pricing is disabled for this group: requests above the threshold are billed at the base tier; official tiers are for reference only'
     },
     table: {
@@ -1327,8 +1306,7 @@ export default {
     subscriptionRefreshFailed: 'Redeemed successfully, but failed to refresh subscription status.',
     pleaseEnterCode: 'Please enter a redeem code',
     errors: {
-      REDEEM_CODE_SITE_MISMATCH: 'This redeem code cannot be used on this site or account. Please verify the code and try again.',
-      REDEEM_CODE_SUBSITE_MISMATCH: 'This redeem code cannot be used on this site or account. Please verify the code and try again.'
+      REDEEM_CODE_SITE_MISMATCH: 'This redeem code cannot be used on this site or account. Please verify the code and try again.'
     }
   },
 
@@ -1344,23 +1322,14 @@ export default {
     },
     accountBalance: 'Account Balance',
     concurrencyLimit: 'Concurrency Limit',
-    rpmLimit: 'RPM Limit',
-    rpmUnlimited: 'Unlimited',
     memberSince: 'Member Since',
-    overviewTitle: 'Account Overview',
-    overviewDescription: 'Check account status, profile sources, and common actions at a glance.',
     basicsTitle: 'Profile & Avatar',
     basicsDescription: 'Keep your public profile details and avatar aligned.',
     linkedProfileSources: 'Profile Sources',
     linkedProfileSourcesDescription: 'Some profile details may stay synced from third-party sign-in methods.',
-    securityTitle: 'Security Settings',
-    securityDescription: 'Password, two-factor authentication, and alerts live in the right rail.',
     administrator: 'Administrator',
     user: 'User',
     username: 'Username',
-    email: 'Email',
-    status: 'Status',
-    role: 'Role',
     enterUsername: 'Enter username',
     editProfile: 'Edit Profile',
     updateProfile: 'Update Profile',
@@ -1498,10 +1467,7 @@ export default {
       deviceKeyHint: 'The key is stored encrypted and never shown again after saving',
       keepKeyHint: 'The saved key is never shown. Leave this field blank to update only the toggle, or enter a new key to replace it. Use Clear to remove it.',
       loadFailed: 'Bark settings could not be loaded. Refresh successfully before making changes.',
-      totpRequired: 'Enable two-factor authentication (2FA) for this account in Profile before changing Bark settings.',
-      configureTotp: 'Set up 2FA in Profile',
       changeVerificationHint: 'Saving, replacing a key, changing the toggle and clearing settings each require fresh 2FA. The existing key receives a change notification first; failed delivery prevents the update.',
-      verifyChangeHint: 'Verify this Bark settings change with your account’s current six-digit 2FA code. The existing key is notified before the update is saved.',
       configured: 'Configured',
       notConfigured: 'Not configured',
       enabled: 'Enable push',
@@ -1509,9 +1475,40 @@ export default {
       clear: 'Clear',
       saved: 'Saved',
       cleared: 'Cleared',
-      test: 'Send test push',
-      testSent: 'Test push sent — check your phone',
-      testFailed: 'Test push failed — verify the key',
+    },
+    webhookChannels: {
+      loadFailed: 'Notification channel settings could not be loaded. Refresh successfully before making changes.',
+      configured: 'Configured',
+      notConfigured: 'Not configured',
+      webhookUrl: 'Webhook URL',
+      keepUrlHint: 'The saved webhook URL is never shown again. Leave this field blank to update only the toggle or signing secret, enter a new URL to replace it, or use Clear to remove it.',
+      signingSecret: 'Signing Secret (Optional)',
+      signingSecretPlaceholder: 'Enter Feishu custom bot signing secret if enabled',
+      keepSecretPlaceholder: 'Saved — leave blank to retain',
+      signingSecretHint: 'Optional HMAC-SHA256 signature verification secret from Feishu bot security settings. Stored encrypted and never shown again; changing the webhook URL clears any previous secret unless you enter a new one.',
+      clearSecret: 'Clear saved signing secret',
+      enabled: 'Enable notifications',
+      save: 'Save',
+      clear: 'Clear',
+      test: 'Send test notification',
+      testing: 'Sending...',
+      saveBeforeTest: 'Save your changes before sending a test notification',
+      saved: 'Notification channel saved',
+      cleared: 'Notification channel cleared',
+      testSent: 'Test notification sent — check your chat group',
+      testFailed: 'Test notification failed — verify webhook URL and signing secret',
+      feishu: {
+        title: 'Feishu Bot Notifications',
+        description: 'Receive low-balance, deposit, and group subscription alerts via a Feishu / Lark custom bot webhook',
+        urlPlaceholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx',
+        urlHint: 'Supports official HTTPS endpoints on open.feishu.cn or open.larksuite.com. Stored encrypted and never shown again after saving.',
+      },
+      wecom: {
+        title: 'WeCom Bot Notifications',
+        description: 'Receive low-balance, deposit, and group subscription alerts via a WeCom group bot webhook',
+        urlPlaceholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxxxxxx',
+        urlHint: 'Supports official HTTPS endpoints on qyapi.weixin.qq.com. Stored encrypted and never shown again after saving.',
+      },
     },
     // Switch for "verify my identity when creating an API key" (Profile -> security).
     keyVerification: {
@@ -1578,7 +1575,7 @@ export default {
       examplesToggleShow: 'API examples',
       examplesToggleHide: 'Hide examples',
       examplesTitle: 'Quick integration examples',
-      examplesHint: 'Works with both Authorization: Bearer and X-API-Key headers for upstream channel managers and automation scripts.',
+      examplesHint: 'Works with both Authorization: Bearer and X-API-Key headers for third-party integrations and automation scripts.',
       headerModeBearer: 'Bearer header',
       headerModeApiKey: 'X-API-Key header',
       exampleProfileLabel: 'Query account & balance',
@@ -1607,14 +1604,14 @@ export default {
       confirmEnableWritePlainAction: 'Confirm enable',
       confirmDisableWriteAction: 'Revert to read-only',
       revealTitle: 'Copy and save your personal API key now',
-      revealWarning: 'This key is shown only once and cannot be viewed again after closing this dialog. Copy it now to your server or channel manager.',
+      revealWarning: 'This key is shown only once and cannot be viewed again after closing this dialog. Copy and save it now.',
       copyKey: 'Copy key',
       copiedKey: 'Copied',
       copyFailed: 'Copy failed — please select and copy manually',
       revealDone: 'I have saved it',
       revealWaitHint: 'Confirm you have saved the key before closing',
       deleteTitle: 'Delete personal API key',
-      deleteConfirm: 'Deleting immediately revokes this personal API key. Any server or channel manager using it will receive 401 immediately. Continue?',
+      deleteConfirm: 'Deleting immediately revokes this personal API key. Any script or integration using it will receive 401 immediately. Continue?',
       confirmDeleteAction: 'Confirm delete',
       createdSuccess: 'Personal API key created',
       regeneratedSuccess: 'Personal API key regenerated; the previous key is now invalid',
@@ -1691,10 +1688,6 @@ export default {
   },
 
   // Table
-  table: {
-    expandActions: 'Expand More Actions',
-    collapseActions: 'Collapse Actions'
-  },
 
   // Pagination
   pagination: {

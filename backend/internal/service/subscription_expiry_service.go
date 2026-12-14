@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/google/uuid"
 )
 
@@ -23,6 +24,10 @@ const (
 	// subscriptionExpiryReminderLeaderLockTTL bounds crash recovery; the scan can
 	// page through many subscriptions, so keep it comfortably above one cycle.
 	subscriptionExpiryReminderLeaderLockTTL = 5 * time.Minute
+	// notificationEmailDeliveryPruneLeaderLockKey serializes periodic pruning of
+	// expired notification_email_delivery:* receipts across instances.
+	notificationEmailDeliveryPruneLeaderLockKey = "notification_email:delivery:prune:leader"
+	notificationEmailDeliveryPruneLeaderLockTTL = 5 * time.Minute
 )
 
 // SubscriptionExpiryService periodically updates expired subscription status.
@@ -41,6 +46,9 @@ type SubscriptionExpiryService struct {
 
 	smtpWarningMu   sync.Mutex
 	lastSMTPWarning time.Time
+
+	deliveryPruneMu   sync.Mutex
+	lastDeliveryPrune time.Time
 }
 
 func NewSubscriptionExpiryService(userSubRepo UserSubscriptionRepository, interval time.Duration) *SubscriptionExpiryService {
@@ -116,6 +124,39 @@ func (s *SubscriptionExpiryService) runOnce() {
 		log.Printf("[SubscriptionExpiry] Updated %d expired subscriptions", updated)
 	}
 	s.sendExpiryReminders(ctx)
+	s.pruneExpiredNotificationDeliveries(ctx, time.Now())
+}
+
+func (s *SubscriptionExpiryService) pruneExpiredNotificationDeliveries(ctx context.Context, now time.Time) {
+	if s == nil || s.notificationEmailService == nil {
+		return
+	}
+	if _, ok := s.notificationEmailService.settingRepo.(SettingPrefixPruner); !ok {
+		return
+	}
+	s.deliveryPruneMu.Lock()
+	due := s.lastDeliveryPrune.IsZero() || now.Sub(s.lastDeliveryPrune) >= notificationEmailDeliveryPruneInterval
+	s.deliveryPruneMu.Unlock()
+	if !due {
+		return
+	}
+	release, ok := tryAcquireSingletonLeaderLock(ctx, s.lockCache, s.db, notificationEmailDeliveryPruneLeaderLockKey, s.instanceID, notificationEmailDeliveryPruneLeaderLockTTL)
+	if !ok {
+		return
+	}
+	defer release()
+
+	pruned, err := s.notificationEmailService.PruneExpiredDeliveryRecords(ctx, now)
+	if err != nil {
+		log.Printf("[NotificationEmail] Prune expired delivery records failed: %v", err)
+		return
+	}
+	s.deliveryPruneMu.Lock()
+	s.lastDeliveryPrune = now
+	s.deliveryPruneMu.Unlock()
+	if pruned > 0 {
+		log.Printf("[NotificationEmail] Pruned %d expired delivery receipt rows from settings", pruned)
+	}
 }
 
 func (s *SubscriptionExpiryService) sendExpiryReminders(ctx context.Context) {
@@ -174,7 +215,7 @@ func (s *SubscriptionExpiryService) smtpConfigured(ctx context.Context) bool {
 	if err == nil {
 		return true
 	}
-	if errors.Is(err, ErrEmailNotConfigured) {
+	if errors.Is(err, email.ErrEmailNotConfigured) {
 		s.smtpWarningMu.Lock()
 		defer s.smtpWarningMu.Unlock()
 		now := time.Now()

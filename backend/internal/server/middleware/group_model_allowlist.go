@@ -31,11 +31,10 @@ import (
 func GroupModelAllowlist() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		apiKey, ok := GetAPIKeyFromContext(c)
-		if !ok || apiKey == nil || apiKey.Group == nil || (!apiKey.Group.ModelAllowlistEnabled() && apiKey.ConcurrencyLimit <= 0) {
+		if !ok || apiKey == nil || apiKey.Group == nil || (!apiKey.HasModelRestrictionsAtIngress() && apiKey.ConcurrencyLimit <= 0) {
 			c.Next()
 			return
 		}
-		allowlist := apiKey.Group.ModelAllowlist
 		if c.Request == nil {
 			c.Next()
 			return
@@ -74,13 +73,13 @@ func GroupModelAllowlist() gin.HandlerFunc {
 			permissions.Models = models
 			c.Request = c.Request.WithContext(service.WithAPIKeyQueueRequestPermissions(c.Request.Context(), permissions))
 		}
-		if !apiKey.Group.ModelAllowlistEnabled() {
+		if !apiKey.HasModelRestrictionsAtIngress() {
 			c.Next()
 			return
 		}
 		blocked := ""
 		for _, candidate := range models {
-			if !allowlist.Allows(candidate) {
+			if !apiKey.AllowsModelAtIngress(candidate) {
 				blocked = candidate
 				break
 			}
@@ -119,29 +118,31 @@ func isResponsesWebSocketRoute(c *gin.Context) bool {
 // 不敏感）与 multipart 表单（首/末字段）三类解析器，这里返回「任一解析器可能
 // 绑定到的全部模型值」，调用方必须逐一校验，任一未命中即拒绝。
 func groupModelAllowlistModelsFromBody(c *gin.Context) ([]string, bool) {
-	body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
+	// Normalize exactly like the gateway handlers do. The allowlist must read
+	// the same payload the handler will parse: a UTF-8 BOM or raw control bytes
+	// inside JSON strings (e.g. Codex custom_tool_call_output terminal bytes)
+	// must be normalized under the route's body limit rather than len(body),
+	// otherwise escaping even a single control byte (+5 bytes) fails with 400.
+	// Multipart bodies are binary and must not be rewritten.
+	contentType := strings.ToLower(c.GetHeader("Content-Type"))
+	var (
+		body []byte
+		err  error
+	)
+	if strings.Contains(contentType, "multipart/") {
+		body, err = httputil.ReadRequestBodyWithPrealloc(c.Request)
+	} else {
+		body, err = httputil.ReadLenientJSONRequestBodyWithPrealloc(
+			c.Request,
+			httputil.EffectiveNormalizedBodyLimit(c.Request.Context()),
+		)
+	}
 	if err != nil {
 		if RejectRequestBodyReadError(c, "middleware.group_model_allowlist", err) {
 			return nil, false
 		}
 		AbortWithRequestBodyReadFailure(c, "middleware.group_model_allowlist", err)
 		return nil, false
-	}
-	// Normalize exactly like the gateway handlers do. The allowlist must read
-	// the same payload the handler will parse: a UTF-8 BOM (or raw control
-	// bytes) makes gjson see no top-level object, which used to yield an empty
-	// candidate set and silently skip the check while the handler still parsed
-	// the model through NormalizeLenientJSONRequestBody. Multipart bodies are
-	// binary and must not be rewritten.
-	contentType := strings.ToLower(c.GetHeader("Content-Type"))
-	if !strings.Contains(contentType, "multipart/") {
-		normalized, normalizeErr := httputil.NormalizeLenientJSONRequestBody(body, int64(len(body)))
-		if normalizeErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": "Failed to normalize request body"}})
-			c.Abort()
-			return nil, false
-		}
-		body = normalized
 	}
 	requestmodel.ResetRequestBody(c.Request, body)
 	return requestmodel.FromBodyCandidates(c.FullPath(), c.GetHeader("Content-Type"), body), true
@@ -162,6 +163,12 @@ func groupModelAllowlistModelFromParams(c *gin.Context) string {
 		return modelAction
 	}
 	return ""
+}
+
+// GroupModelAllowlistErrorWriter selects the protocol-appropriate error writer
+// for model admission rejections (Google / Anthropic / OpenAI).
+func GroupModelAllowlistErrorWriter(c *gin.Context) GatewayErrorWriter {
+	return groupModelAllowlistErrorWriter(c)
 }
 
 // groupModelAllowlistErrorWriter 按入口协议选择错误格式：

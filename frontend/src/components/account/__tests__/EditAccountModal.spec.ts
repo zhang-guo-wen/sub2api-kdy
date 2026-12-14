@@ -851,6 +851,57 @@ describe('EditAccountModal', () => {
     )
   })
 
+  it('loads the Codex request compression toggle and writes false when it is cleared', async () => {
+    const account = buildAccount()
+    account.type = 'oauth'
+    account.extra = { codex_request_compression: true }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="edit-codex-request-compression-toggle"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+
+    await toggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_request_compression).toBe(false)
+  })
+
+  it('submits the Codex request compression toggle when switched on for OAuth and setup-token accounts', async () => {
+    for (const accountType of ['oauth', 'setup-token'] as const) {
+      const account = buildAccount()
+      account.type = accountType
+      updateAccountMock.mockReset()
+      checkMixedChannelRiskMock.mockReset()
+      checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+      updateAccountMock.mockResolvedValue(account)
+
+      const wrapper = mountModal(account)
+      const toggle = wrapper.get('[data-testid="edit-codex-request-compression-toggle"]')
+      expect(toggle.attributes('aria-checked')).toBe('false')
+
+      await toggle.trigger('click')
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+      expect(updateAccountMock).toHaveBeenCalledTimes(1)
+      expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_request_compression).toBe(true)
+    }
+  })
+
+  it('omits the Codex request compression toggle for OpenAI API key accounts', async () => {
+    const account = buildAccount()
+    account.type = 'apikey'
+    const wrapper = mountModal(account)
+
+    expect(
+      wrapper.find('[data-testid="edit-codex-request-compression-toggle"]').exists()
+    ).toBe(false)
+  })
+
   it('writes the upstream request id header into extra only when it changes', async () => {
     const account = buildAccount()
     account.extra = { openai_compact_mode: 'force_on' }
@@ -2216,11 +2267,21 @@ describe('EditAccountModal section nav', () => {
         last_balance: 5,
         unit: 'USD',
         last_notified_at: '2026-12-06T10:00:00Z'
+      },
+      upstream_balance_pause: {
+        at: '2026-12-06T10:05:00Z',
+        reason: 'low_balance',
+        threshold: 2,
+        balance: 1.5,
+        unit: 'USD',
+        consecutive_low_count: 2,
+        observed_at: '2026-12-06T10:04:00Z'
       }
     }
     const wrapper = mountModal(account)
     await flushPromises()
     expect(wrapper.find('[data-testid="upstream-balance-alert-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="upstream-balance-alert-auto-paused-banner"]').exists()).toBe(true)
 
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     await flushPromises()
@@ -2232,9 +2293,92 @@ describe('EditAccountModal section nav', () => {
       cooldown_minutes: 120,
       notify_email: true,
       notify_bark: false,
-      custom_emails: ['ops@example.com']
+      custom_emails: ['ops@example.com'],
+      auto_pause_enabled: false,
+      auto_pause_confirm_count: 2,
+      auto_resume_enabled: false
     })
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.upstream_balance_alert_state).toBeUndefined()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.upstream_balance_pause).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('hydrates and submits low-balance auto-pause fields when enabled', async () => {
+    updateAccountMock.mockReset().mockResolvedValue(buildAccount())
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const account = buildAccount()
+    account.extra = {
+      upstream_balance_alert: {
+        enabled: true,
+        threshold: 20,
+        cooldown_minutes: 60,
+        notify_email: true,
+        notify_bark: true,
+        auto_pause_enabled: true,
+        auto_pause_threshold: 2,
+        auto_pause_confirm_count: 3,
+        auto_resume_enabled: true
+      }
+    }
+    const wrapper = mountModal(account)
+    await flushPromises()
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.upstream_balance_alert).toEqual({
+      enabled: true,
+      threshold: 20,
+      cooldown_minutes: 60,
+      notify_email: true,
+      notify_bark: true,
+      auto_pause_enabled: true,
+      auto_pause_threshold: 2,
+      auto_pause_confirm_count: 3,
+      auto_resume_enabled: true
+    })
+    wrapper.unmount()
+  })
+
+  it('forces auto_pause_enabled=false on submit when top-level upstream_balance_alert is turned off', async () => {
+    updateAccountMock.mockReset().mockResolvedValue(buildAccount())
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const account = buildAccount()
+    account.extra = {
+      upstream_balance_alert: {
+        enabled: true,
+        threshold: 20,
+        cooldown_minutes: 60,
+        notify_email: true,
+        notify_bark: true,
+        auto_pause_enabled: true,
+        auto_pause_threshold: null,
+        auto_pause_confirm_count: 3,
+        auto_resume_enabled: true
+      }
+    }
+    const wrapper = mountModal(account)
+    await flushPromises()
+
+    await wrapper.get('[data-testid="upstream-balance-alert-enabled"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.upstream_balance_alert).toEqual({
+      enabled: false,
+      threshold: 20,
+      cooldown_minutes: 60,
+      notify_email: true,
+      notify_bark: true,
+      auto_pause_enabled: false,
+      auto_pause_confirm_count: 3,
+      auto_resume_enabled: true
+    })
     wrapper.unmount()
   })
 
@@ -2263,6 +2407,127 @@ describe('EditAccountModal section nav', () => {
     const wrapper = mountModal(account)
     await flushPromises()
     expect(wrapper.get('[data-testid="upstream-balance-alert-card"]').text()).toContain('< ¥25')
+    wrapper.unmount()
+  })
+
+  it('allows clearing concurrency (#9308) and toggles openai_ignore_default_service_tier_downgrade (#9367) for OpenAI API Key accounts', async () => {
+    const account = buildAccount()
+    account.platform = 'openai'
+    account.type = 'apikey'
+    account.concurrency = 10
+    account.credentials = {
+      ...(account.credentials as Record<string, unknown>),
+      base_url: 'https://codex-relay.example.test/v1'
+    }
+    account.extra = {}
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+
+    // Custom base URL shows the downgrade hint while toggle is off
+    expect(wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-hint"]').exists()).toBe(true)
+
+    const concurrencyInput = wrapper.get<HTMLInputElement>('[data-testid="account-concurrency-input"]')
+    await concurrencyInput.setValue('')
+    expect(concurrencyInput.element.value).toBe('')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).not.toHaveBeenCalled()
+
+    await concurrencyInput.setValue('25')
+    await wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-hint"]').exists()).toBe(false)
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.concurrency).toBe(25)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_ignore_default_service_tier_downgrade).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('切回官方地址时停用并清除中转档位设置', async () => {
+    const account = {
+      ...buildAccount(),
+      platform: 'openai' as const,
+      type: 'apikey' as const,
+      credentials: { api_key: 'test-key-must-not-leak', base_url: 'https://relay.example/v1' },
+      extra: { openai_ignore_default_service_tier_downgrade: true }
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    const toggle = wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('https://api.openai.com/v1')
+    expect(toggle.attributes('disabled')).toBeDefined()
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('https://another-relay.example/v1')
+    expect(toggle.attributes('disabled')).toBeUndefined()
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('https://api.openai.com/v1')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty(
+      'openai_ignore_default_service_tier_downgrade'
+    )
+    wrapper.unmount()
+  })
+
+  it('auto-enables upstream billing probe when enabling upstream_balance_alert and does not disable unset probe on unrelated edits (#1068)', async () => {
+    // 1. Legacy account with unset upstream_billing_probe_enabled: unrelated submit must NOT send false.
+    const legacyAcc = buildAccount()
+    legacyAcc.extra = {}
+    updateAccountMock.mockReset().mockResolvedValue(legacyAcc)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const wrapper1 = mountModal(legacyAcc)
+    await flushPromises()
+    await wrapper1.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]).not.toHaveProperty('upstream_billing_probe_enabled')
+    wrapper1.unmount()
+
+    // 2. Enabling upstream_balance_alert automatically turns on upstream_billing_probe_enabled.
+    const alertAcc = buildAccount()
+    alertAcc.extra = {}
+    updateAccountMock.mockReset().mockResolvedValue(alertAcc)
+    const wrapper2 = mountModal(alertAcc)
+    await flushPromises()
+    const probeToggle = wrapper2.get('[data-testid="upstream-billing-auto-probe"]')
+    expect(probeToggle.attributes('aria-checked')).toBe('false')
+
+    await wrapper2.get('[data-testid="upstream-balance-alert-enabled"]').trigger('click')
+    await flushPromises()
+    expect(probeToggle.attributes('aria-checked')).toBe('true')
+
+    await wrapper2.get<HTMLInputElement>('[data-testid="upstream-balance-alert-threshold"]').setValue('15')
+    await flushPromises()
+    await wrapper2.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.upstream_billing_probe_enabled).toBe(true)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.upstream_balance_alert).toMatchObject({
+      enabled: true,
+      threshold: 15,
+      notify_email: true
+    })
+    wrapper2.unmount()
+  })
+
+  it('locks tabbed edit form minimum height to prevent centered modal bounce when deleting models', async () => {
+    const wrapper = mountModal(buildAccount())
+    await flushPromises()
+
+    const form = wrapper.get('form#edit-account-form')
+    expect(form.classes()).toContain('min-h-[min(680px,calc(95dvh_-_11rem))]')
+    expect(form.classes()).toContain('sm:min-h-[min(680px,calc(90dvh_-_9.75rem))]')
     wrapper.unmount()
   })
 

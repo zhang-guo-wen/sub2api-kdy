@@ -10,12 +10,8 @@ import (
 	"testing"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	_ "github.com/Wei-Shaw/sub2api/ent/runtime"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 )
 
 const parameterLimitTestDriverName = "sub2api_param_limit_test"
@@ -25,9 +21,9 @@ var registerParameterLimitTestDriverOnce sync.Once
 func TestAccountsToService_LargeActiveAccountSetDoesNotExceedPostgresParameterLimit(t *testing.T) {
 	repo := newParameterLimitAccountRepo(t)
 
-	accounts := make([]*dbent.Account, 0, 65536)
+	accounts := make([]*service.Account, 0, 65536)
 	for i := range 65536 {
-		accounts = append(accounts, &dbent.Account{
+		accounts = append(accounts, &service.Account{
 			ID:          int64(i + 1),
 			Name:        "large-active",
 			Platform:    service.PlatformOpenAI,
@@ -55,7 +51,7 @@ func newParameterLimitAccountRepo(t *testing.T) *accountRepository {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 
-	drv := entsql.OpenDB(dialect.Postgres, db)
+	drv := dbent.OpenDB(dbent.DialectPostgres, db)
 	client := dbent.NewClient(dbent.Driver(drv))
 	t.Cleanup(func() { _ = client.Close() })
 
