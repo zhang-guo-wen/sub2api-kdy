@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
 
+	"github.com/Wei-Shaw/sub2api/internal/cryptopay"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
 	"github.com/Wei-Shaw/sub2api/internal/service/invoice"
@@ -264,6 +267,12 @@ func buildLoginAgreementRevisionNormalized(trimmedUpdatedAt string, normalized [
 // cryptoConfigEnabled reads the enabled flag out of the crypto channel's
 // stored JSON config. Anything unreadable counts as disabled: the channel is
 // opt-in, and a corrupt row must not expose the deposit page.
+//
+// The process-level CRYPTO_SHARED_ADDRESS_DISABLED switch overrides the stored
+// shared_address.enabled flag here too. The raw row still carries the operator's
+// original intent (the loader keeps the block so drainable orders stay
+// discoverable), so reading it verbatim would advertise a shared-only deposit
+// page that DepositInfo and CreateSharedOrder both refuse.
 func cryptoConfigEnabled(raw string) bool {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -278,7 +287,13 @@ func cryptoConfigEnabled(raw string) bool {
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return false
 	}
-	return cfg.Enabled || (cfg.SharedAddress != nil && cfg.SharedAddress.Enabled)
+	if cfg.Enabled {
+		return true
+	}
+	if cfg.SharedAddress == nil || !cfg.SharedAddress.Enabled {
+		return false
+	}
+	return !cryptopay.SharedAddressEnvDisabled()
 }
 
 // GetFrontendURL 获取前端基础URL（数据库优先，fallback 到配置文件）
@@ -408,6 +423,9 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		SettingKeyBalanceLowNotifyEnabled,
 		SettingKeyBalanceLowNotifyThreshold,
 		SettingKeyBalanceLowNotifyRechargeURL,
+		SettingKeyBalanceLowNotifyCooldownMinutes,
+		SettingKeyBalanceLowNotifyRunwayEnabled,
+		SettingKeyBalanceLowNotifyRunwayTiers,
 		SettingKeyAccountQuotaNotifyEnabled,
 		SettingKeyChannelMonitorEnabled,
 		SettingKeyChannelMonitorHideThroughput,
@@ -416,6 +434,7 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		SettingKeyModelPlazaEnabled,
 		SettingKeyModelPlazaRequireAuth,
 		SettingKeyAffiliateEnabled,
+		SettingKeyAffiliateWithdrawalEnabled,
 		SettingKeyRiskControlEnabled,
 		SettingKeyAllowUserViewErrorRequests,
 		SettingKeyUsageUserRankingEnabled,
@@ -496,9 +515,17 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 	}
 
 	var balanceLowNotifyThreshold float64
-	if v, err := strconv.ParseFloat(settings[SettingKeyBalanceLowNotifyThreshold], 64); err == nil && v >= 0 {
+	if v, err := strconv.ParseFloat(settings[SettingKeyBalanceLowNotifyThreshold], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
 		balanceLowNotifyThreshold = v
 	}
+	balanceLowNotifyCooldownMinutes := DefaultBalanceLowCooldownMinutes
+	if rawCooldown := strings.TrimSpace(settings[SettingKeyBalanceLowNotifyCooldownMinutes]); rawCooldown != "" {
+		if parsed, err := strconv.Atoi(rawCooldown); err == nil {
+			balanceLowNotifyCooldownMinutes = ClampBalanceLowCooldownMinutes(parsed)
+		}
+	}
+	balanceLowNotifyRunwayEnabled := !isFalseSettingValue(settings[SettingKeyBalanceLowNotifyRunwayEnabled])
+	balanceLowNotifyRunwayTiers := FormatRunwayTiersCSV(ParseRunwayTiersCSV(settings[SettingKeyBalanceLowNotifyRunwayTiers]))
 
 	pub := &PublicSettings{
 		RegistrationEnabled:                 settings[SettingKeyRegistrationEnabled] == "true",
@@ -556,15 +583,18 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		// scan-delegation switch (CRYPTO_INSTANCE_ENABLED) deliberately stays
 		// out of this expression: a frontend that does not scan must still show
 		// a channel that is enabled and locally serviceable.
-		CryptoEnabled:               cryptoConfigEnabled(settings[SettingKeyCryptoConfig]) && CryptoUserAPIReady(s.cfg),
-		OIDCOAuthEnabled:            oidcEnabled,
-		OIDCOAuthProviderName:       oidcProviderName,
-		GitHubOAuthEnabled:          gitHubEnabled,
-		GoogleOAuthEnabled:          googleEnabled,
-		BalanceLowNotifyEnabled:     settings[SettingKeyBalanceLowNotifyEnabled] == "true",
-		AccountQuotaNotifyEnabled:   settings[SettingKeyAccountQuotaNotifyEnabled] == "true",
-		BalanceLowNotifyThreshold:   balanceLowNotifyThreshold,
-		BalanceLowNotifyRechargeURL: settings[SettingKeyBalanceLowNotifyRechargeURL],
+		CryptoEnabled:                   cryptoConfigEnabled(settings[SettingKeyCryptoConfig]) && CryptoUserAPIReady(s.cfg),
+		OIDCOAuthEnabled:                oidcEnabled,
+		OIDCOAuthProviderName:           oidcProviderName,
+		GitHubOAuthEnabled:              gitHubEnabled,
+		GoogleOAuthEnabled:              googleEnabled,
+		BalanceLowNotifyEnabled:         settings[SettingKeyBalanceLowNotifyEnabled] == "true",
+		AccountQuotaNotifyEnabled:       settings[SettingKeyAccountQuotaNotifyEnabled] == "true",
+		BalanceLowNotifyThreshold:       balanceLowNotifyThreshold,
+		BalanceLowNotifyRechargeURL:     settings[SettingKeyBalanceLowNotifyRechargeURL],
+		BalanceLowNotifyCooldownMinutes: balanceLowNotifyCooldownMinutes,
+		BalanceLowNotifyRunwayEnabled:   balanceLowNotifyRunwayEnabled,
+		BalanceLowNotifyRunwayTiers:     balanceLowNotifyRunwayTiers,
 
 		ChannelMonitorEnabled:         !isFalseSettingValue(settings[SettingKeyChannelMonitorEnabled]),
 		ChannelMonitorHideThroughput:  !isFalseSettingValue(settings[SettingKeyChannelMonitorHideThroughput]),
@@ -575,7 +605,8 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		ModelPlazaEnabled:     settings[SettingKeyModelPlazaEnabled] == "true",
 		ModelPlazaRequireAuth: settings[SettingKeyModelPlazaRequireAuth] == "true",
 
-		AffiliateEnabled: settings[SettingKeyAffiliateEnabled] == "true",
+		AffiliateEnabled:           settings[SettingKeyAffiliateEnabled] == "true",
+		AffiliateWithdrawalEnabled: settings[SettingKeyAffiliateWithdrawalEnabled] == "true" || settings[SettingKeyAffiliateWithdrawalEnabled] == "1",
 
 		RiskControlEnabled: settings[SettingKeyRiskControlEnabled] == "true",
 
@@ -590,8 +621,8 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		FeishuNotifyEnabled:             !isFalseSettingValue(settings[SettingKeyFeishuNotifyEnabled]),
 		WeComNotifyEnabled:              !isFalseSettingValue(settings[SettingKeyWeComNotifyEnabled]),
 
-		SubsiteEnabled:          !isFalseSettingValue(settings[SettingKeySubsiteEnabled]),
-		SubsiteSelfApplyEnabled: !isFalseSettingValue(settings[SettingKeySubsiteSelfApplyEnabled]),
+		SubsiteEnabled:          isTrueSettingValue(settings[SettingKeySubsiteEnabled]),
+		SubsiteSelfApplyEnabled: isTrueSettingValue(settings[SettingKeySubsiteEnabled]) && isTrueSettingValue(settings[SettingKeySubsiteSelfApplyEnabled]),
 
 		SiteTheme: parseSiteThemeSettings(settings),
 	}
@@ -610,6 +641,8 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		pub.Version = ""
 		// H-7: WebAuthn Passkey RPID is bound to the main domain; disable Passkey UI on custom subsite domains.
 		pub.PasskeyEnabled = false
+		// V-02: Promo codes are main-site-only; disable promo UI on active subsite hosts.
+		pub.PromoCodeEnabled = false
 		// Isolate main-site legal agreements from subsites (they contain main-site brand/entity/URLs).
 		pub.LoginAgreementEnabled = false
 		pub.LoginAgreementDocuments = []LoginAgreementDocument{}
@@ -620,6 +653,7 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		// B-6: Clear main-site branding/link fallbacks on subsite domains; subsite invite rebate
 		// requires both the platform affiliate switch and the subsite's invite_rebate_enabled toggle.
 		pub.AffiliateEnabled = pub.AffiliateEnabled && tenant.InviteRebateEnabled
+		pub.AffiliateWithdrawalEnabled = false
 		pub.SubsiteEnabled = false
 		pub.SubsiteSelfApplyEnabled = false
 		pub.DocURL = ""
@@ -1019,12 +1053,15 @@ type PublicSettingsInjectionPayload struct {
 	Version                             string                   `json:"version,omitempty"`
 	CodexClientVersion                  string                   `json:"codex_client_version"`
 	// 服务器全局时区（IANA 名称与当前 UTC 偏移），高峰时段等服务端本地时间窗口的展示标注用
-	ServerTimezone              string  `json:"server_timezone"`
-	ServerUTCOffset             string  `json:"server_utc_offset"`
-	BalanceLowNotifyEnabled     bool    `json:"balance_low_notify_enabled"`
-	AccountQuotaNotifyEnabled   bool    `json:"account_quota_notify_enabled"`
-	BalanceLowNotifyThreshold   float64 `json:"balance_low_notify_threshold"`
-	BalanceLowNotifyRechargeURL string  `json:"balance_low_notify_recharge_url"`
+	ServerTimezone                  string  `json:"server_timezone"`
+	ServerUTCOffset                 string  `json:"server_utc_offset"`
+	BalanceLowNotifyEnabled         bool    `json:"balance_low_notify_enabled"`
+	AccountQuotaNotifyEnabled       bool    `json:"account_quota_notify_enabled"`
+	BalanceLowNotifyThreshold       float64 `json:"balance_low_notify_threshold"`
+	BalanceLowNotifyRechargeURL     string  `json:"balance_low_notify_recharge_url"`
+	BalanceLowNotifyCooldownMinutes int     `json:"balance_low_notify_cooldown_minutes"`
+	BalanceLowNotifyRunwayEnabled   bool    `json:"balance_low_notify_runway_enabled"`
+	BalanceLowNotifyRunwayTiers     string  `json:"balance_low_notify_runway_tiers"`
 
 	// Feature flags — MUST match the opt-in/opt-out registry in
 	// frontend/src/utils/featureFlags.ts. Missing a field here is the bug
@@ -1040,6 +1077,7 @@ type PublicSettingsInjectionPayload struct {
 	ModelPlazaEnabled               bool `json:"model_plaza_enabled"`
 	ModelPlazaRequireAuth           bool `json:"model_plaza_require_auth"`
 	AffiliateEnabled                bool `json:"affiliate_enabled"`
+	AffiliateWithdrawalEnabled      bool `json:"affiliate_withdrawal_enabled"`
 	RiskControlEnabled              bool `json:"risk_control_enabled"`
 	AllowUserViewErrorRequests      bool `json:"allow_user_view_error_requests"`
 	UsageUserRankingEnabled         bool `json:"usage_user_ranking_enabled"`
@@ -1155,6 +1193,9 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		AccountQuotaNotifyEnabled:           settings.AccountQuotaNotifyEnabled,
 		BalanceLowNotifyThreshold:           settings.BalanceLowNotifyThreshold,
 		BalanceLowNotifyRechargeURL:         settings.BalanceLowNotifyRechargeURL,
+		BalanceLowNotifyCooldownMinutes:     settings.BalanceLowNotifyCooldownMinutes,
+		BalanceLowNotifyRunwayEnabled:       settings.BalanceLowNotifyRunwayEnabled,
+		BalanceLowNotifyRunwayTiers:         settings.BalanceLowNotifyRunwayTiers,
 
 		ChannelMonitorEnabled:           settings.ChannelMonitorEnabled,
 		ChannelMonitorHideThroughput:    settings.ChannelMonitorHideThroughput,
@@ -1163,6 +1204,7 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		ModelPlazaEnabled:               settings.ModelPlazaEnabled,
 		ModelPlazaRequireAuth:           settings.ModelPlazaRequireAuth,
 		AffiliateEnabled:                settings.AffiliateEnabled,
+		AffiliateWithdrawalEnabled:      settings.AffiliateWithdrawalEnabled,
 		RiskControlEnabled:              settings.RiskControlEnabled,
 		AllowUserViewErrorRequests:      settings.AllowUserViewErrorRequests,
 		UsageUserRankingEnabled:         settings.UsageUserRankingEnabled,
@@ -1246,9 +1288,21 @@ func safeRawJSONArray(raw string) json.RawMessage {
 	return json.RawMessage("[]")
 }
 
+// CSPAllowedFrameOriginsEnv is an optional comma-separated env allowlist
+// constraining which DB-configured origins may enter CSP frame-src.
+// Set to "none" to forbid all DB-driven frame-src origins.
+const CSPAllowedFrameOriginsEnv = "CSP_ALLOWED_FRAME_ORIGINS"
+
 // GetFrameSrcOrigins returns deduplicated http(s) origins from home_content URL,
 // purchase_subscription_url, and all custom_menu_items URLs. Used by the router layer for CSP frame-src injection.
+// When CSP_ALLOWED_FRAME_ORIGINS is configured, only origins matching that env allowlist are returned
+// (and "none" / invalid-only lists return no DB origins).
 func (s *SettingService) GetFrameSrcOrigins(ctx context.Context) ([]string, error) {
+	allowedOrigins, allowlistConfigured := parseAllowedFrameSrcOrigins(os.Getenv(CSPAllowedFrameOriginsEnv))
+	if allowlistConfigured && len(allowedOrigins) == 0 {
+		return nil, nil
+	}
+
 	settings, err := s.GetPublicSettings(ctx)
 	if err != nil {
 		return nil, err
@@ -1259,6 +1313,15 @@ func (s *SettingService) GetFrameSrcOrigins(ctx context.Context) ([]string, erro
 
 	addOrigin := func(rawURL string) {
 		if origin := extractOriginFromURL(rawURL); origin != "" {
+			if allowlistConfigured {
+				canonical := canonicalizeFrameSrcOrigin(origin)
+				if canonical == "" {
+					return
+				}
+				if _, ok := allowedOrigins[canonical]; !ok {
+					return
+				}
+			}
 			if _, ok := seen[origin]; !ok {
 				seen[origin] = struct{}{}
 				origins = append(origins, origin)
@@ -1280,6 +1343,65 @@ func (s *SettingService) GetFrameSrcOrigins(ctx context.Context) ([]string, erro
 	}
 
 	return origins, nil
+}
+
+// parseAllowedFrameSrcOrigins parses CSP_ALLOWED_FRAME_ORIGINS.
+// Empty/unset returns (nil, false) for backward compatibility.
+// Any non-empty value enters strict allowlist mode (configured=true): "none"
+// (or "'none'") or entries with no valid http(s) origins fail closed with an empty set.
+func parseAllowedFrameSrcOrigins(raw string) (map[string]struct{}, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, false
+	}
+	allowed := make(map[string]struct{})
+	for _, token := range strings.Split(trimmed, ",") {
+		entry := strings.TrimSpace(token)
+		if entry == "" {
+			continue
+		}
+		lower := strings.ToLower(entry)
+		if lower == "none" || lower == "'none'" {
+			return map[string]struct{}{}, true
+		}
+		if canonical := canonicalizeFrameSrcOrigin(entry); canonical != "" {
+			allowed[canonical] = struct{}{}
+		}
+	}
+	return allowed, true
+}
+
+// canonicalizeFrameSrcOrigin validates and normalizes an http(s) origin for
+// CSP frame-src allowlist matching. Wildcards, userinfo, and CSP separators
+// are rejected so no crafted entry can widen CSP directives.
+func canonicalizeFrameSrcOrigin(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n;,*") {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port
+	}
+	return scheme + "://" + host
 }
 
 // extractOriginFromURL returns the scheme+host origin from rawURL.

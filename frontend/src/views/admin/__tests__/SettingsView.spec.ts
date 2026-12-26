@@ -33,8 +33,13 @@ const {
   getBetaPolicySettings,
   getUpstreamBillingProbeSettings,
   updateUpstreamBillingProbeSettings,
+  applyUpstreamBillingProbeDefaults,
   getModelWhitelistAutoSyncSettings,
   updateModelWhitelistAutoSyncSettings,
+  applyModelWhitelistAutoSyncDefaults,
+  getAPIKeyAccountCreateDefaults,
+  updateAPIKeyAccountCreateDefaults,
+  confirmMock,
   getOllamaCloudUsageSettings,
   updateOllamaCloudUsageSettings,
   getGroups,
@@ -77,11 +82,35 @@ const {
     interval_minutes: 30,
   }),
   updateUpstreamBillingProbeSettings: vi.fn().mockImplementation(async (payload) => payload),
+  applyUpstreamBillingProbeDefaults: vi.fn().mockResolvedValue({ affected: 5 }),
   getModelWhitelistAutoSyncSettings: vi.fn().mockResolvedValue({
     enabled: true,
+    default_enabled: true,
     default_interval_hours: 1,
   }),
   updateModelWhitelistAutoSyncSettings: vi.fn().mockImplementation(async (payload) => payload),
+  applyModelWhitelistAutoSyncDefaults: vi.fn().mockResolvedValue({ affected: 4 }),
+  getAPIKeyAccountCreateDefaults: vi.fn().mockResolvedValue({
+    pool_mode_enabled: true,
+    pool_mode_retry_count: 3,
+    upstream_billing_probe_enabled: true,
+    upstream_billing_rate_sync_enabled: true,
+    upstream_balance_alert_enabled: true,
+    upstream_balance_alert_threshold: 10,
+    upstream_balance_alert_cooldown_minutes: 60,
+    upstream_balance_alert_notify_email: true,
+    upstream_balance_alert_notify_bark: true,
+    upstream_balance_auto_pause_enabled: false,
+    upstream_balance_auto_pause_threshold: null,
+    upstream_balance_auto_pause_confirm_count: 2,
+    upstream_balance_auto_resume_enabled: false,
+    upstream_rate_guard_enabled: false,
+    upstream_rate_guard_mode: "selling_price",
+    upstream_rate_guard_max_rate_multiplier: null,
+    upstream_rate_guard_auto_resume: true,
+  }),
+  updateAPIKeyAccountCreateDefaults: vi.fn().mockImplementation(async (payload) => payload),
+  confirmMock: vi.fn().mockResolvedValue(true),
   getOllamaCloudUsageSettings: vi.fn().mockResolvedValue({
     enabled: false,
     interval_minutes: 60,
@@ -131,10 +160,14 @@ vi.mock("@/api/admin", () => ({
       getRegistrationEmailBlacklist: vi.fn().mockResolvedValue({ emails: [], max: 20000 }),
     },
     accounts: {
+      getAPIKeyAccountCreateDefaults,
+      updateAPIKeyAccountCreateDefaults,
       getUpstreamBillingProbeSettings,
       updateUpstreamBillingProbeSettings,
+      applyUpstreamBillingProbeDefaults,
       getModelWhitelistAutoSyncSettings,
       updateModelWhitelistAutoSyncSettings,
+      applyModelWhitelistAutoSyncDefaults,
       getOllamaCloudUsageSettings,
       updateOllamaCloudUsageSettings,
     },
@@ -184,6 +217,10 @@ vi.mock("@/composables/useClipboard", () => ({
   useClipboard: () => ({
     copyToClipboard: vi.fn(),
   }),
+}));
+
+vi.mock("@/composables/useConfirmation", () => ({
+  confirm: (...args: unknown[]) => confirmMock(...args),
 }));
 
 vi.mock("@/utils/apiError", () => ({
@@ -278,14 +315,24 @@ vi.mock("vue-i18n", async () => {
     "admin.settings.upstreamBillingProbe.intervalHint": "范围 5–1440 分钟。",
     "admin.settings.upstreamBillingProbe.balanceIntervalMinutes": "余额读取间隔（分钟）",
     "admin.settings.upstreamBillingProbe.balanceIntervalHint": "范围 5–1440 分钟。",
+    "admin.settings.apiKeyAccountCreateDefaults.title": "自定义上游账号全局默认配置",
+    "admin.settings.apiKeyAccountCreateDefaults.saved": "自定义上游账号全局默认配置已保存",
+    "admin.settings.apiKeyAccountCreateDefaults.saveFailed": "保存自定义上游账号全局默认配置失败",
+    "admin.settings.upstreamBillingProbe.applyToAll": "应用到已有账号",
+    "admin.settings.upstreamBillingProbe.applyToAllConfirm": "确认应用全局探测间隔",
+    "admin.settings.upstreamBillingProbe.applyToAllSuccess": "已将全局探测间隔应用到 {count} 个已有账号",
     "admin.settings.upstreamBillingProbe.saved": "上游倍率与余额自动探测设置已保存",
     "admin.settings.upstreamBillingProbe.saveFailed": "保存上游倍率与余额自动探测设置失败",
     "admin.settings.modelWhitelistAutoSync.title": "上游模型自动同步",
     "admin.settings.modelWhitelistAutoSync.description": "按全局开关与默认周期定时拉取并更新已开启账号的上游模型白名单。",
     "admin.settings.modelWhitelistAutoSync.enabled": "启用全局自动同步",
     "admin.settings.modelWhitelistAutoSync.enabledHint": "关闭后后台定时任务将暂停自动同步；单账号仍可手动点击“立即同步”。",
+    "admin.settings.modelWhitelistAutoSync.defaultEnabled": "新账号与未覆写账号默认开启",
     "admin.settings.modelWhitelistAutoSync.defaultIntervalHours": "默认同步周期（小时）",
     "admin.settings.modelWhitelistAutoSync.defaultIntervalHint": "范围 1–720 小时，作用于未单独指定周期的账号。",
+    "admin.settings.modelWhitelistAutoSync.applyToAll": "应用到已有账号",
+    "admin.settings.modelWhitelistAutoSync.applyToAllConfirm": "确认应用全局模型自动同步默认配置",
+    "admin.settings.modelWhitelistAutoSync.applyToAllSuccess": "已将全局模型自动同步默认配置应用到 {count} 个已有账号",
     "admin.settings.modelWhitelistAutoSync.saved": "上游模型自动同步设置已保存",
     "admin.settings.modelWhitelistAutoSync.saveFailed": "保存上游模型自动同步设置失败",
     "admin.settings.openaiFastPolicy.summaryTargetModels": "目标模型",
@@ -307,6 +354,7 @@ vi.mock("vue-i18n", async () => {
     "admin.settings.defaults.platformQuotaNotice": "月限额为 30 天滚动窗口，非自然月",
     "admin.settings.authSourceDefaults.platformQuotasOverride": "平台限额覆盖",
     "admin.settings.authSourceDefaults.platformQuotasOverrideHint": "留空的字段继承「系统默认平台限额」；填 0 表示禁止该窗口使用。",
+    "admin.settings.unsavedChangesCount": "有 {count} 项未保存修改",
   };
   return {
     ...actual,
@@ -427,6 +475,11 @@ const baseSettingsResponse = {
   registration_enabled: true,
   email_verify_enabled: false,
   registration_email_suffix_whitelist: [],
+  registration_email_domain_quota_enabled: false,
+  registration_email_alias_block_enabled: false,
+  registration_ip_limit_enabled: false,
+  registration_ip_limit_count: 3,
+  registration_ip_limit_window_hours: 24,
   promo_code_enabled: true,
   invitation_code_enabled: false,
   password_reset_enabled: false,
@@ -556,6 +609,8 @@ const baseSettingsResponse = {
   payment_cancel_rate_limit_window: 1,
   payment_cancel_rate_limit_unit: "day",
   payment_cancel_rate_limit_window_mode: "rolling",
+  payment_auto_refund_enabled: false,
+  payment_auto_refund_max_amount: 0,
   payment_visible_method_alipay_source: "alipay_direct",
   payment_visible_method_wxpay_source: "invalid-source",
   payment_visible_method_alipay_enabled: true,
@@ -779,18 +834,22 @@ describe("admin SettingsView email domain quota copy", () => {
     expect(enCommon.auth.emailDomainRegistrationLimit).toContain("mainstream email");
     expect(enCommon.auth.emailDomainRegistrationLimit).toContain("contact support");
 
-    // 白名单 hint 描述严格默认语义；额度语义移入独立开关的 hint。
+    // 白名单 hint 描述严格默认语义（含关闭邮箱验证也严格生效）；额度语义移入独立开关的 hint。
     const zhWhitelistHint = zhSettings.settings.registration.emailSuffixWhitelistHint;
     const enWhitelistHint = enSettings.settings.registration.emailSuffixWhitelistHint;
     expect(zhWhitelistHint).toContain("留空则不限制");
+    expect(zhWhitelistHint).toContain("关闭邮箱验证");
     expect(enWhitelistHint).toContain("leave empty for no restriction");
+    expect(enWhitelistHint).toContain("email verification is disabled");
 
     const zhQuotaHint = zhSettings.settings.registration.emailDomainQuotaHint;
     const enQuotaHint = enSettings.settings.registration.emailDomainQuotaHint;
     expect(zhQuotaHint).toContain("其他可注册主域名各限注册一个账户");
     expect(zhQuotaHint).toContain("关闭时非白名单域名直接拒绝");
+    expect(zhQuotaHint).toContain("关闭邮箱验证");
     expect(enQuotaHint).toContain("one account");
     expect(enQuotaHint).toContain("When disabled");
+    expect(enQuotaHint).toContain("email verification is off");
   });
 });
 
@@ -1071,6 +1130,95 @@ describe("admin SettingsView payment visible method controls", () => {
     wrapper.unmount();
   });
 
+  it("keeps backup and appearance panels mounted across tab switches with settings-tab-hidden so unsaved drafts and preview survive", async () => {
+    let backupMounts = 0;
+    let appearanceMounts = 0;
+    const BackupSpy = defineComponent({
+      name: "BackupSettings",
+      mounted() {
+        backupMounts += 1;
+      },
+      template: '<div data-testid="backup-spy">backup</div>',
+    });
+    const AppearanceSpy = defineComponent({
+      name: "ThemeCustomizer",
+      mounted() {
+        appearanceMounts += 1;
+      },
+      template: '<div data-testid="appearance-spy">appearance</div>',
+    });
+
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      global: {
+        plugins: [specRouter()],
+        stubs: {
+          teleport: true,
+          ThemeCustomizer: AppearanceSpy,
+          AppLayout: AppLayoutStub,
+          Select: SelectStub,
+          Toggle: ToggleStub,
+          Icon: true,
+          ConfirmDialog: true,
+          PaymentProviderList: true,
+          PaymentProviderDialog: true,
+          GroupBadge: true,
+          GroupOptionItem: true,
+          ProxySelector: true,
+          ImageUpload: ImageUploadStub,
+          BackupSettings: BackupSpy,
+          GatewayIPNoticeSettings: true,
+        },
+      },
+    });
+    await flushPromises();
+
+    // Neither tab mounts eagerly before first visit
+    expect(backupMounts).toBe(0);
+    expect(appearanceMounts).toBe(0);
+
+    const clickTab = async (tabKey: string) => {
+      const btn = wrapper
+        .findAll("button")
+        .find((node) => node.text().includes(`admin.settings.tabs.${tabKey}`));
+      expect(btn, `tab ${tabKey}`).toBeDefined();
+      await btn!.trigger("mousedown");
+      await flushPromises();
+    };
+
+    // Visit backup -> mounts once
+    await clickTab("backup");
+    expect(backupMounts).toBe(1);
+    expect(wrapper.get("#settings-backup").classes()).not.toContain("settings-tab-hidden");
+    expect(wrapper.get("#settings-backup").isVisible()).toBe(true);
+
+    // Visit appearance -> mounts once; backup stays mounted but hidden
+    await clickTab("appearance");
+    expect(appearanceMounts).toBe(1);
+    expect(backupMounts).toBe(1);
+    expect(wrapper.get("#settings-backup").classes()).toContain("settings-tab-hidden");
+    expect(wrapper.get("#settings-backup").isVisible()).toBe(false);
+    expect(wrapper.get('[data-testid="settings-appearance"]').classes()).not.toContain("settings-tab-hidden");
+    expect(wrapper.get('[data-testid="settings-appearance"]').isVisible()).toBe(true);
+
+    // Switch back to general, then back to backup and appearance -> zero remounts
+    await clickTab("general");
+    expect(wrapper.get('[data-testid="settings-appearance"]').classes()).toContain("settings-tab-hidden");
+    expect(wrapper.get('[data-testid="settings-appearance"]').isVisible()).toBe(false);
+
+    await clickTab("backup");
+    expect(backupMounts).toBe(1);
+    expect(wrapper.get("#settings-backup").classes()).not.toContain("settings-tab-hidden");
+    expect(wrapper.get("#settings-backup").isVisible()).toBe(true);
+
+    await clickTab("appearance");
+    expect(appearanceMounts).toBe(1);
+    expect(wrapper.get('[data-testid="settings-appearance"]').classes()).not.toContain("settings-tab-hidden");
+    expect(wrapper.get('[data-testid="settings-appearance"]').isVisible()).toBe(true);
+
+    wrapper.unmount();
+  });
+
   it("renders panel rate limit card and saves settings", async () => {
     getPanelRateLimitSettings.mockClear();
     updatePanelRateLimitSettings.mockClear();
@@ -1089,7 +1237,9 @@ describe("admin SettingsView payment visible method controls", () => {
 
     expect(getPanelRateLimitSettings).toHaveBeenCalled();
     expect(wrapper.text()).toContain("admin.settings.panelRateLimit.title");
-    expect(wrapper.text()).toContain("admin.settings.panelRateLimit.proxySafeNote");
+    await wrapper.get('[data-hint-trigger][aria-label="admin.settings.panelRateLimit.title"]').trigger("click");
+    await flushPromises();
+    expect(document.body.querySelector('[role="tooltip"]')?.textContent ?? wrapper.text()).toContain("admin.settings.panelRateLimit.proxySafeNote");
 
     const userRpmInput = wrapper.find('[data-testid="panel-rate-limit-user-rpm"]');
     expect(userRpmInput.exists()).toBe(true);
@@ -1874,15 +2024,53 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(card.find('[data-testid="model-whitelist-auto-sync-interval"]').exists()).toBe(false);
 
     await card.get('[data-testid="model-whitelist-auto-sync-enabled"]').setValue(true);
+    await card.get('[data-testid="model-whitelist-auto-sync-default-enabled"]').setValue(false);
     await card.get('[data-testid="model-whitelist-auto-sync-interval"]').setValue(12);
     await card.get('[data-testid="model-whitelist-auto-sync-save"]').trigger("click");
     await flushPromises();
 
     expect(updateModelWhitelistAutoSyncSettings).toHaveBeenCalledWith({
       enabled: true,
+      default_enabled: false,
       default_interval_hours: 12,
     });
     expect(showSuccess).toHaveBeenCalledWith("上游模型自动同步设置已保存");
+
+    // One-click apply global model auto-sync defaults to existing accounts.
+    confirmMock.mockResolvedValueOnce(true);
+    await card.get('[data-testid="model-whitelist-auto-sync-apply-defaults"]').trigger("click");
+    await flushPromises();
+    expect(applyModelWhitelistAutoSyncDefaults).toHaveBeenCalledWith({ reset_overrides: true });
+  });
+
+  it("loads and saves custom API-key account global create defaults and applies probe defaults (#1256)", async () => {
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openGatewayTab(wrapper);
+
+    const createDefaultsCard = wrapper.get('[data-testid="apikey-account-create-defaults-settings"]');
+    expect(createDefaultsCard.isVisible()).toBe(true);
+    expect(createDefaultsCard.text()).toContain("自定义上游账号全局默认配置");
+
+    await createDefaultsCard.get('[data-testid="apikey-create-default-pool-mode"]').setValue(false);
+    await createDefaultsCard.get('[data-testid="apikey-create-default-balance-threshold"]').setValue(25);
+    await createDefaultsCard.get('[data-testid="apikey-account-create-defaults-save"]').trigger("click");
+    await flushPromises();
+
+    expect(updateAPIKeyAccountCreateDefaults).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pool_mode_enabled: false,
+        upstream_balance_alert_threshold: 25,
+      }),
+    );
+    expect(showSuccess).toHaveBeenCalledWith("自定义上游账号全局默认配置已保存");
+
+    const probeCard = wrapper.get('[data-testid="upstream-billing-probe-settings"]');
+    confirmMock.mockResolvedValueOnce(true);
+    await probeCard.get('[data-testid="upstream-billing-probe-apply-defaults"]').trigger("click");
+    await flushPromises();
+    expect(applyUpstreamBillingProbeDefaults).toHaveBeenCalledWith({ reset_overrides: true });
   });
 
   it("loads and saves configurable Grok cross-client model mapping", async () => {
@@ -3230,6 +3418,7 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
 
     formOf(wrapper).subsite_enabled = false;
     await flushPromises();
+    expect(wrapper.find('a[href="/admin/subsites"]').exists()).toBe(false);
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
 
@@ -3322,12 +3511,12 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
     expect(wrapper.find("#settings-dingtalk").exists()).toBe(true);
     expect(wrapper.find("#settings-oidc").exists()).toBe(true);
 
-    // Expanding reveals them and shows warning
+    // Expanding reveals them without duplicating an inner warning banner
     await secToggle.trigger("click");
     await flushPromises();
     expect(secToggle.attributes("aria-expanded")).toBe("true");
     expect(secContent.isVisible()).toBe(true);
-    expect(secContent.text()).toContain("admin.settings.advancedEngineering.warning");
+    expect(secContent.text()).not.toContain("admin.settings.advancedEngineering.warning");
     // Collapse back before save check
     await secToggle.trigger("click");
     await flushPromises();
@@ -3377,6 +3566,297 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
     expect(formOf(wrapper).wechat_connect_enabled).toBe(true);
     expect(formOf(wrapper).oidc_connect_enabled).toBe(true);
     expect(formOf(wrapper).openai_advanced_scheduler_enabled).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("auto-commits uncommitted email suffix whitelist draft on save, renders blacklist editor as sibling, and saves same-IP registration limit settings", async () => {
+    const initialSettings = {
+      ...baseSettingsResponse,
+      email_verify_enabled: false,
+      registration_email_suffix_whitelist: [],
+      registration_ip_limit_enabled: false,
+      registration_ip_limit_count: 3,
+      registration_ip_limit_window_hours: 24,
+    };
+    getSettings.mockResolvedValueOnce(initialSettings);
+    updateSettings.mockImplementationOnce(async (payload) => ({
+      ...initialSettings,
+      ...payload,
+    }));
+
+    const wrapper = mountView({ attachTo: document.body });
+    await flushPromises();
+    await openSecurityTab(wrapper);
+
+    // RegistrationEmailBlacklistEditor must NOT be nested inside any SettingRow hint.
+    const blacklistEditor = wrapper.find('[data-testid="email-blacklist-editor"]');
+    expect(blacklistEditor.exists()).toBe(true);
+    expect(blacklistEditor.element.closest(".setting-row__hint")).toBeNull();
+
+    // Same-IP limit numeric inputs are hidden while disabled, then appear when enabled.
+    expect(wrapper.find('[data-testid="registration-ip-limit-toggle"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="registration-ip-limit-count-input"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="registration-ip-limit-window-hours-input"]').exists()).toBe(false);
+
+    formOf(wrapper).registration_ip_limit_enabled = true;
+    formOf(wrapper).registration_ip_limit_count = 5;
+    formOf(wrapper).registration_ip_limit_window_hours = 0;
+
+    // Type "@qq.com" into whitelist draft input WITHOUT pressing Enter or blur, then immediately save.
+    const draftInput = wrapper.get(
+      'input[placeholder="admin.settings.registration.emailSuffixWhitelistPlaceholder"]',
+    );
+    await draftInput.setValue("@qq.com");
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="registration-ip-limit-count-input"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="registration-ip-limit-window-hours-input"]').exists()).toBe(true);
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(settingsPayload()).toMatchObject({
+      registration_email_suffix_whitelist: ["@qq.com"],
+      registration_ip_limit_enabled: true,
+      registration_ip_limit_count: 5,
+      registration_ip_limit_window_hours: 0,
+    });
+    wrapper.unmount();
+  });
+
+  it("rejects empty IP limit numeric strings and invalid email whitelist drafts without wiping invalid input", async () => {
+    const initialSettings = {
+      ...baseSettingsResponse,
+      registration_email_suffix_whitelist: [],
+      registration_ip_limit_enabled: true,
+      registration_ip_limit_count: 3,
+      registration_ip_limit_window_hours: 24,
+    };
+    getSettings.mockResolvedValueOnce(initialSettings);
+
+    const wrapper = mountView({ attachTo: document.body });
+    await flushPromises();
+    await openSecurityTab(wrapper);
+
+    // Clearing window_hours to empty string must be rejected instead of passing Number("") === 0.
+    (formOf(wrapper) as unknown as Record<string, unknown>).registration_ip_limit_window_hours = "";
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).not.toHaveBeenCalled();
+
+    // Restore valid window_hours, enter an invalid whitelist draft "qq", and submit.
+    formOf(wrapper).registration_ip_limit_window_hours = 24;
+    const draftInput = wrapper.get(
+      'input[placeholder="admin.settings.registration.emailSuffixWhitelistPlaceholder"]',
+    );
+    await draftInput.setValue("qq");
+    await flushPromises();
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect((draftInput.element as HTMLInputElement).value).toBe("qq");
+    wrapper.unmount();
+  });
+
+  it("renders auto-refund switch with conditional risk warning when enabled, toggles optional max amount, and saves payload", async () => {
+    const initialSettings = {
+      ...baseSettingsResponse,
+      payment_enabled: true,
+      payment_auto_refund_enabled: false,
+      payment_auto_refund_max_amount: 0,
+    };
+    getSettings.mockResolvedValueOnce(initialSettings);
+    updateSettings.mockImplementationOnce(async (payload) => ({
+      ...initialSettings,
+      ...payload,
+    }));
+
+    const wrapper = mountView({ attachTo: document.body });
+    await flushPromises();
+    await openPaymentTab(wrapper);
+
+    // Toggle defaults to false; max amount row stays hidden while off, and risk warning is folded into row hint.
+    const toggle = wrapper.get('[data-testid="payment-auto-refund-toggle"]');
+    expect((toggle.element as HTMLInputElement).checked).toBe(false);
+    expect(wrapper.find('[data-testid="payment-auto-refund-warning"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="payment-auto-refund-max-amount-row"]').exists()).toBe(false);
+
+    // Enable auto-refund: optional per-order cap appears without an inline warning banner.
+    await toggle.setValue(true);
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="payment-auto-refund-warning"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="payment-auto-refund-row"]').text()).toContain("admin.settings.payment.autoRefundWarningDesc");
+    expect(wrapper.find('[data-testid="payment-auto-refund-max-amount-row"]').exists()).toBe(true);
+    formOf(wrapper).payment_auto_refund_max_amount = 120.5;
+    await flushPromises();
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(settingsPayload()).toMatchObject({
+      payment_auto_refund_enabled: true,
+      payment_auto_refund_max_amount: 120.5,
+    });
+    wrapper.unmount();
+  });
+
+  it("rejects negative auto-refund max amount before saving", async () => {
+    const initialSettings = {
+      ...baseSettingsResponse,
+      payment_enabled: true,
+      payment_auto_refund_enabled: true,
+      payment_auto_refund_max_amount: 50,
+    };
+    getSettings.mockResolvedValueOnce(initialSettings);
+
+    const wrapper = mountView({ attachTo: document.body });
+    await flushPromises();
+    await openPaymentTab(wrapper);
+
+    formOf(wrapper).payment_auto_refund_max_amount = -10;
+    await flushPromises();
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith("payment.errors.INVALID_AUTO_REFUND_MAX_AMOUNT");
+    wrapper.unmount();
+  });
+
+  it("gates panel rate limit save until loaded, exposes retry on load error, and preserves hydrated state on refresh error", async () => {
+    getPanelRateLimitSettings.mockReset();
+    updatePanelRateLimitSettings.mockReset();
+    getPanelRateLimitSettings.mockRejectedValueOnce(new Error("boom"));
+    updatePanelRateLimitSettings.mockImplementation(async (payload) => payload);
+
+    const wrapper = mountView();
+    await flushPromises();
+    await openSecurityTab(wrapper);
+
+    const saveButton = wrapper.find('[data-testid="panel-rate-limit-save"]');
+    expect(saveButton.exists()).toBe(true);
+    expect(saveButton.attributes("disabled")).toBeDefined();
+    expect(wrapper.find('[data-testid="panel-rate-limit-load-error"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="panel-rate-limit-user-rpm"]').exists()).toBe(false);
+
+    await saveButton.trigger("click");
+    await flushPromises();
+    expect(updatePanelRateLimitSettings).not.toHaveBeenCalled();
+
+    getPanelRateLimitSettings.mockResolvedValueOnce({
+      enabled: true,
+      user_rpm: 180,
+      heavy_rpm: 45,
+      exempt_admin: false,
+      public_ip_rpm: 200,
+    });
+    await wrapper.find('[data-testid="panel-rate-limit-retry"]').trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="panel-rate-limit-load-error"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="panel-rate-limit-user-rpm"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="panel-rate-limit-save"]').attributes("disabled")).toBeUndefined();
+
+    // Subsequent refresh failure keeps hydrated form visible and saveable while surfacing the alert.
+    getPanelRateLimitSettings.mockRejectedValueOnce(new Error("refresh failed"));
+    const vm = wrapper.findComponent({ name: "SecurityTab" }).vm as unknown as {
+      loadPanelRateLimitSettings: () => Promise<void>;
+    };
+    await vm.loadPanelRateLimitSettings();
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="panel-rate-limit-load-error"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="panel-rate-limit-user-rpm"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="panel-rate-limit-save"]').attributes("disabled")).toBeUndefined();
+    wrapper.unmount();
+  });
+
+  it("does not report false unsaved changes on load when smtp_relays and openai_fast_policy_settings contain undefined optional fields, and resets on discard", async () => {
+    const initialSettings = {
+      ...baseSettingsResponse,
+      site_name: "Sub2API",
+      smtp_dispatch_strategy: "weighted_round_robin" as const,
+      smtp_relays: [
+        {
+          id: "relay-configured-pw",
+          name: "Primary Relay",
+          provider: "smtp" as const,
+          enabled: true,
+          priority: 10,
+          weight: 3,
+          host: "smtp.example.test",
+          port: 587,
+          username: "mailer",
+          password_configured: true,
+          from: "noreply@example.test",
+          from_name: "Sub2API",
+          use_tls: true,
+          max_per_minute: 60,
+          max_per_hour: 600,
+        },
+      ],
+      openai_fast_policy_settings: {
+        rules: [
+          {
+            service_tier: "priority" as const,
+            action: "pass" as const,
+            scope: "all" as const,
+            user_ids: [],
+            model_whitelist: [],
+          },
+          {
+            service_tier: "ultrafast" as const,
+            action: "filter" as const,
+            scope: "all" as const,
+            model_whitelist: ["gpt-5.6-sol"],
+            fallback_action: "pass" as const,
+          },
+        ],
+      },
+    };
+    getSettings.mockResolvedValueOnce(initialSettings);
+    updateSettings.mockImplementationOnce(async (payload) => ({
+      ...initialSettings,
+      ...payload,
+    }));
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    const setupState = (wrapper.vm as unknown as { $?: { setupState?: { unsavedChangesCount?: number } } }).$?.setupState;
+    expect(setupState?.unsavedChangesCount).toBe(0);
+    expect(wrapper.find('[data-testid="settings-unsaved-bar"]').exists()).toBe(false);
+
+    // Editing a single unrelated field reports exactly 1 unsaved change.
+    formOf(wrapper).site_name = "Sub2API Edited";
+    await flushPromises();
+    expect(setupState?.unsavedChangesCount).toBe(1);
+    const bar = wrapper.get('[data-testid="settings-unsaved-bar"]');
+    expect(bar.text()).toContain("有 1 项未保存修改");
+
+    // Clicking Discard resets the form and hides the unsaved banner completely.
+    await wrapper.get('[data-testid="settings-discard-btn"]').trigger("click");
+    await flushPromises();
+    expect(formOf(wrapper).site_name).toBe("Sub2API");
+    expect(setupState?.unsavedChangesCount).toBe(0);
+    expect(wrapper.find('[data-testid="settings-unsaved-bar"]').exists()).toBe(false);
+
+    // Saving a single real change must not spuriously include smtp_relays or openai_fast_policy_settings.
+    formOf(wrapper).site_name = "Sub2API Saved";
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(settingsPayload()).toEqual({ site_name: "Sub2API Saved" });
+    expect(setupState?.unsavedChangesCount).toBe(0);
+    expect(wrapper.find('[data-testid="settings-unsaved-bar"]').exists()).toBe(false);
     wrapper.unmount();
   });
 });

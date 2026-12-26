@@ -3,9 +3,12 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import TicketsView from '../TicketsView.vue'
+import AdminTicketsView from '../admin/AdminTicketsView.vue'
 import type { TicketDetail, TicketStats } from '@/api/tickets'
 import zhTickets from '@/i18n/locales/zh/tickets'
 import enTickets from '@/i18n/locales/en/tickets'
+import zhAdminResources from '@/i18n/locales/zh/admin/resources'
+import enAdminResources from '@/i18n/locales/en/admin/resources'
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -124,8 +127,8 @@ async function mountTickets(options: {
     legacy: false,
     locale,
     messages: {
-      zh: { ...zhTickets, common: { email: '邮箱' } },
-      en: { ...enTickets, common: { email: 'Email' } },
+      zh: { ...zhTickets, admin: { tickets: zhAdminResources.tickets }, common: { email: '邮箱' } },
+      en: { ...enTickets, admin: { tickets: enAdminResources.tickets }, common: { email: 'Email' } },
     },
   })
   const router = createRouter({
@@ -138,8 +141,9 @@ async function mountTickets(options: {
   })
   await router.push(path)
   await router.isReady()
-  wrapper = mount(TicketsView, {
-    props: { admin },
+  const component = admin ? AdminTicketsView : TicketsView
+  wrapper = mount(component, {
+    props: admin ? undefined : { admin: false },
     global: {
       plugins: [router, i18n],
       stubs: {
@@ -520,5 +524,44 @@ describe('TicketsView minimum balance gate', () => {
     const emptyEl = view.get('.tickets-empty')
     expect(emptyEl.text()).toContain('前往充值')
     expect(emptyEl.text()).not.toContain('新建工单')
+  })
+
+  it('hides daily quota banner when daily_limit=0 and renders custom daily_limit progress (#1231)', async () => {
+    mocks.authState.user = { id: 9, role: 'user', balance: 50 }
+    mocks.stats.mockResolvedValue(statsFixture({
+      can_create: true,
+      daily_limit: 0,
+      today_created: 5,
+      min_create_balance: 0,
+      balance_insufficient: false,
+    }))
+    const unlimitedView = await mountTickets({ locale: 'zh' })
+    expect(unlimitedView.find('[data-testid="tickets-daily-quota"]').exists()).toBe(false)
+    expect(unlimitedView.get('[data-testid="tickets-new-button"]').attributes('disabled')).toBeUndefined()
+    unlimitedView.unmount()
+
+    mocks.stats.mockResolvedValue(statsFixture({
+      can_create: true,
+      daily_limit: 3,
+      today_created: 1,
+      min_create_balance: 0,
+      balance_insufficient: false,
+    }))
+    const progressView = await mountTickets({ locale: 'zh' })
+    expect(progressView.get('[data-testid="tickets-daily-quota"]').text()).toContain('今日已新建 1/3 条工单')
+    expect(progressView.get('[data-testid="tickets-new-button"]').attributes('disabled')).toBeUndefined()
+    progressView.unmount()
+
+    mocks.stats.mockResolvedValue(statsFixture({
+      can_create: false,
+      daily_limit: 3,
+      today_created: 3,
+      next_create_at: '2026-12-18T16:00:00Z',
+      min_create_balance: 0,
+      balance_insufficient: false,
+    }))
+    const reachedView = await mountTickets({ locale: 'zh' })
+    expect(reachedView.get('[data-testid="tickets-daily-quota"]').text()).toContain('3/3')
+    expect(reachedView.get('[data-testid="tickets-new-button"]').attributes('disabled')).toBeDefined()
   })
 })

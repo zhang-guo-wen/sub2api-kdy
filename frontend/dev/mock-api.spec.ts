@@ -385,20 +385,44 @@ describe('local demo API contracts', () => {
       expect(concurrency).toEqual({ queue_policy: { max_waiting: 8, timeout_seconds: 30 }, items: [] })
 
       // Legacy crypto { data: ... } envelope endpoints
+      const depositInfo = api.handle('GET', '/api/v1/crypto/deposit-info', query()) as {
+        data: { chains: Array<{ chain: string; address: string }>; rate_source?: string; rate_updated_at?: string }
+      }
+      expect(depositInfo.data.chains.map(c => c.chain)).toEqual(['bsc', 'ethereum', 'polygon', 'plasma', 'solana'])
+      expect(new Set(depositInfo.data.chains.slice(0, 4).map(c => c.address)).size).toBe(1)
+      expect(depositInfo.data.chains[4].address).not.toBe(depositInfo.data.chains[0].address)
+      expect(depositInfo.data.rate_source).toBe('okx_c2c')
+      expect(depositInfo.data.rate_updated_at).toBeTypeOf('string')
+
+      const userCreditRate = api.handle('GET', '/api/v1/crypto/credit-rate', query()) as {
+        data: { enabled: boolean; mode?: string; base_rate?: number; effective_rate?: number; observed_at?: string }
+      }
+      expect(userCreditRate.data.enabled).toBe(true)
+      expect(userCreditRate.data.mode).toBe('okx_c2c')
+      expect(userCreditRate.data.effective_rate).toBeGreaterThan(0)
+      expect(userCreditRate.data.observed_at).toBeTypeOf('string')
+
+      const adminCreditRate = api.handle('GET', '/api/v1/admin/crypto/rate', query('refresh=1')) as {
+        data: { mode: string; effective_rate?: number; cached: boolean }
+      }
+      expect(adminCreditRate.data.mode).toBe('okx_c2c')
+      expect(adminCreditRate.data.effective_rate).toBeGreaterThan(0)
+      expect(adminCreditRate.data.cached).toBe(false)
+
       const networkStatus = api.handle('GET', '/api/v1/crypto/deposit-network-status', query()) as { data: { networks: DepositNetworkStatus[] } }
-      expect(networkStatus.data.networks.map(n => n.chain)).toEqual(['ethereum', 'bsc', 'polygon'])
+      expect(networkStatus.data.networks.map(n => n.chain)).toEqual(['bsc', 'ethereum', 'polygon', 'plasma', 'solana'])
       for (const row of networkStatus.data.networks) {
         expect(row.expires_at).toBeTypeOf('string')
         expect(Date.parse(row.expires_at!)).toBeGreaterThan(Date.now())
       }
 
       const chainReport = api.handle('GET', '/api/v1/admin/crypto/chains/status', query()) as { data: ChainStatusReport }
-      expect(chainReport.data.summary).toEqual({ enabled: 3, lagging: 0, stalled: 0, error: 0 })
-      expect(chainReport.data.chains.map(c => c.chain)).toEqual(['ethereum', 'bsc', 'polygon'])
+      expect(chainReport.data.summary).toEqual({ enabled: 5, lagging: 0, stalled: 0, error: 0 })
+      expect(chainReport.data.chains.map(c => c.chain)).toEqual(['bsc', 'ethereum', 'polygon', 'plasma', 'solana'])
       expect(chainReport.data.chains.every(c => c.nodes.every(n => n.host.endsWith('.example.test')))).toBe(true)
 
       const cryptoCfg = api.handle('GET', '/api/v1/admin/crypto/config', query()) as { data: CryptoConfig }
-      expect(cryptoCfg.data).toMatchObject({ enabled: true, chains: ['ethereum', 'bsc', 'polygon'], hot_index: 0 })
+      expect(cryptoCfg.data).toMatchObject({ enabled: true, chains: ['bsc', 'ethereum', 'polygon', 'plasma', 'solana'], hot_index: 0 })
       expect(api.handle('GET', '/api/v1/admin/crypto/addresses', query('page=1&page_size=50'))).toEqual({
         data: { items: [], total: 0, summary: { address_count: 0, deposit_count: 0, credited_total: 0, swept_total: 0 } },
       })
@@ -417,10 +441,10 @@ describe('local demo API contracts', () => {
       })
       expect(api.handle('GET', '/api/v1/admin/crypto/scan/runs', query())).toEqual({ data: [] })
       expect((api.handle('GET', '/api/v1/admin/crypto/pool', query()) as { data: PoolStatus }).data).toEqual({
-        free: { evm: 20 }, low_watermark: 5,
+        free: { evm: 20, solana: 20 }, low_watermark: 5,
       })
       expect(api.handle('GET', '/api/v1/admin/crypto/hot-wallet/address', query())).toMatchObject({
-        data: { index: 0, evm: expect.stringMatching(/^0x[0-9a-f]{40}$/), solana: '' },
+        data: { index: 0, evm: expect.stringMatching(/^0x[0-9a-f]{40}$/), solana: expect.stringMatching(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/) },
       })
       expect(api.handle('GET', '/api/v1/admin/crypto/hot-wallet', query())).toEqual({ data: [] })
 
@@ -446,15 +470,28 @@ describe('local demo API contracts', () => {
         items: [], total: 0, page: 1, page_size: 20, pages: 0,
       })
 
-      // Upstream monitor (standard envelope)
-      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/overview', query()) as UpstreamMonitorOverview).toMatchObject({
-        generated_at: date.toISOString(), total_accounts: 0, open_alerts: 0, currencies: [],
-      })
-      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/accounts', query())).toMatchObject({ items: [], total: 0 })
-      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/rate-changes', query())).toMatchObject({ items: [], total: 0 })
-      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/trend', query('days=14'))).toEqual({ days: 14, points: [] })
-      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/alerts', query())).toMatchObject({ items: [], total: 0 })
-      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/alert-rules', query())).toEqual({ items: [] })
+      // Upstream monitor (stateful demo fixtures covering overview + all 4 managed site subpanels)
+      const umOverview = api.handle('GET', '/api/v1/admin/upstream-monitor/overview', query()) as UpstreamMonitorOverview
+      expect(umOverview.total_accounts).toBe(10)
+      expect(umOverview.unique_wallets).toBe(4)
+      expect(umOverview.dedup_mode).toBe('exact')
+      expect(umOverview.healthy + (umOverview.pending ?? 0) + umOverview.stale + umOverview.failed + umOverview.unsupported + (umOverview.unknown ?? 0)).toBe(umOverview.total_accounts)
+      expect(umOverview.open_alerts).toBe(5)
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/accounts', query())).toMatchObject({ total: 10 })
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/rate-changes', query())).toMatchObject({ total: 3 })
+      const umTrend = api.handle('GET', '/api/v1/admin/upstream-monitor/trend', query('days=14')) as { days: number; points: unknown[] }
+      expect(umTrend.days).toBe(14)
+      expect(umTrend.points.length).toBeGreaterThan(10)
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/alerts', query('days=90&status=open'))).toMatchObject({ total: 5 })
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/alert-rules', query())).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ account_id: 101 })]) })
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/channels', query())).toMatchObject({ total: 3 })
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/announcements', query())).toMatchObject({ total: 3 })
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/channels/1/api-keys', query())).toMatchObject({ total: 2 })
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/channels/2/api-key-groups', query())).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ name: 'vip' })]) })
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/channels/1/recharge', query())).toMatchObject({ min_amount: 10 })
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/channels/1/subscriptions', query())).toMatchObject({ plans: expect.arrayContaining([expect.objectContaining({ id: 'pro-200' })]) })
+      expect(api.handle('POST', '/api/v1/admin/upstream-monitor/alerts/ack-batch', query(), { kind: 'rate_jump' })).toEqual({ acked_count: 2 })
+      expect(api.handle('POST', '/api/v1/admin/upstream-monitor/probe-unhealthy', query(), {})).toMatchObject({ failed: 0 })
 
       // Remaining admin mount reads
       expect(api.handle('GET', '/api/v1/admin/excel-grants', query())).toEqual({ items: [] })
@@ -462,7 +499,23 @@ describe('local demo API contracts', () => {
         items: [], has_more: false, page: 2, page_size: 20, retention_days: 7,
       })
       expect(api.handle('GET', '/api/v1/admin/affiliates/invites', query())).toMatchObject({ items: [], total: 0 })
-      expect(api.handle('GET', '/api/v1/admin/affiliates/rebates', query())).toMatchObject({ items: [], total: 0 })
+      const adminRebates = api.handle('GET', '/api/v1/admin/affiliates/rebates', query()) as {
+        items: Array<{ action: string; source_type: string; order_id: number }>
+        total: number
+      }
+      expect(adminRebates.total).toBeGreaterThanOrEqual(4)
+      expect(adminRebates.items.some((item) => item.order_id === 0 && item.source_type === 'redeem_code')).toBe(true)
+      expect(
+        (api.handle('GET', '/api/v1/admin/affiliates/rebates', query('action=refund_reversal')) as { items: Array<{ action: string }> }).items.every(
+          (item) => item.action === 'refund_reversal',
+        ),
+      ).toBe(true)
+      for (const alias of ['order', 'inviter', 'invitee', 'order_id', 'inviter_id', 'invitee_id']) {
+        const sortedRebates = api.handle('GET', '/api/v1/admin/affiliates/rebates', query(`sort_by=${alias}&sort_order=asc`)) as {
+          items: Array<{ order_id: number }>
+        }
+        expect(sortedRebates.items.length).toBeGreaterThanOrEqual(4)
+      }
       expect(api.handle('GET', '/api/v1/admin/affiliates/transfers', query())).toMatchObject({ items: [], total: 0 })
 
       expect(fetchSpy).not.toHaveBeenCalled()
@@ -850,6 +903,18 @@ describe('local custom usage fixtures', () => {
       }),
     ).toMatchObject({ self_apply_enabled: true })
     expect(api.handle('GET', '/api/v1/settings/public', query())).toMatchObject({ subsite_self_apply_enabled: true })
+    expect(() =>
+      api.handle('PUT', '/api/v1/admin/subsites/config', query(), {
+        self_apply_enabled: false,
+        default_rebate_mode: 'spread_only',
+        default_commission_freeze_days: 366,
+      }),
+    ).toThrow()
+    expect(api.handle('GET', '/api/v1/admin/subsites/config', query())).toMatchObject({
+      self_apply_enabled: true,
+      default_rebate_mode: 'hybrid',
+      default_commission_freeze_days: 7,
+    })
     expect(api.handle('GET', '/api/v1/admin/subsites/applications', query('status=pending'))).toMatchObject({
       total: 1,
     })
@@ -1132,6 +1197,43 @@ describe('local custom usage fixtures', () => {
     expect(affCfg.enabled).toBe(true)
     expect(api.handle('PUT', '/api/v1/subsite-admin/affiliate-config', query(), { enabled: true, rate_percent: 6.5 })).toMatchObject({ rate_percent: 6.5 })
     expect(api.handle('PUT', '/api/v1/subsite-admin/users/910001/affiliate-rate', query(), { rate_percent: 9 })).toMatchObject({ rate_percent: 9 })
+    const subsiteRecords = api.handle('GET', '/api/v1/subsite-admin/affiliate-records', query()) as {
+      items: Array<{ id: number; action: string; platform_amount: number; subsite_owner_excess_amount: number; rebate_amount: number }>
+      total: number
+      summary: { total_accrued: number; total_reversed: number; platform_amount: number; subsite_owner_excess_amount: number }
+    }
+    expect(subsiteRecords.total).toBeGreaterThanOrEqual(5)
+    expect(JSON.stringify(subsiteRecords)).not.toMatch(/kedaya|sub2api/i)
+    for (const item of subsiteRecords.items) {
+      expect(Number((item.platform_amount + item.subsite_owner_excess_amount).toFixed(2))).toBe(
+        Number(item.rebate_amount.toFixed(2)),
+      )
+    }
+    expect(subsiteRecords.summary.total_accrued).toBeGreaterThan(0)
+    expect(subsiteRecords.summary.total_reversed).toBeGreaterThan(0)
+
+    const userRecords = api.handle('GET', '/api/v1/user/aff/records', query()) as {
+      items: Array<{ id: number; action: string; source_type: string; status: string; amount: number; source_user_id?: number | null }>
+      total: number
+      summary: { total_accrued: number; total_transferred: number; total_reversed: number }
+    }
+    expect(userRecords.total).toBeGreaterThanOrEqual(6)
+    expect(JSON.stringify(userRecords)).not.toMatch(/kedaya|sub2api|out_trade_no|pay_amount|platform_amount/i)
+    const filteredByInvitee = api.handle('GET', '/api/v1/user/aff/records', query('source_user_id=900101')) as {
+      items: Array<{ source_user_id?: number | null }>
+    }
+    expect(filteredByInvitee.items.length).toBeGreaterThan(0)
+    expect(filteredByInvitee.items.every((item) => item.source_user_id === 900101)).toBe(true)
+    expect(() => api.handle('GET', '/api/v1/user/aff/records', query('action=invalid_enum'))).toThrow()
+    const beforeTransferTotal = userRecords.total
+    api.handle('POST', '/api/v1/user/aff/transfer', query(), {})
+    const afterTransfer = api.handle('GET', '/api/v1/user/aff/records', query()) as {
+      items: Array<{ action: string; amount: number; snapshot_available: boolean }>
+      total: number
+    }
+    expect(afterTransfer.total).toBe(beforeTransferTotal + 1)
+    expect(afterTransfer.items[0]).toMatchObject({ action: 'transfer', snapshot_available: true })
+    expect(afterTransfer.items[0].amount).toBeLessThan(0)
 
     const createdAcc = api.handle('POST', '/api/v1/subsite-admin/self-operated/accounts', query(), {
       name: 'Mock Anthropic',
@@ -1947,6 +2049,36 @@ describe('local custom usage fixtures', () => {
       expect(accountsPage.items.length).toBeGreaterThan(0)
       expect(accountsPage.items[0].id).toBe(targetAccount.id)
     }
+
+    const byUrl = api.handle('GET', '/api/v1/admin/accounts', query('search=UPSTREAM.EXAMPLE.COM&page_size=50')) as PaginatedResponse<{ id: number; type: string }>
+    expect(byUrl.items.length).toBeGreaterThan(0)
+    expect(byUrl.items.length).toBeLessThan(allAccounts.items.length)
+    expect(byUrl.items.every(item => item.type === 'apikey')).toBe(true)
+
+    const noUrlMatch = api.handle('GET', '/api/v1/admin/accounts', query('search=nonexistent-relay.invalid')) as PaginatedResponse<{ id: number }>
+    expect(noUrlMatch.items).toHaveLength(0)
+
+    const upstreamHosts = api.handle('GET', '/api/v1/admin/accounts/upstream-hosts', query()) as {
+      items: Array<{ key: string; host: string; is_default: boolean; account_count: number }>
+      total: number
+    }
+    expect(upstreamHosts.total).toBe(allAccounts.total)
+    expect(upstreamHosts.items.length).toBeGreaterThan(0)
+    const customUpstream = upstreamHosts.items.find(item => !item.is_default)
+    expect(customUpstream).toBeTruthy()
+    const filteredByHost = api.handle(
+      'GET',
+      '/api/v1/admin/accounts',
+      query(`upstream_host=${encodeURIComponent(customUpstream!.key)}&page_size=50`)
+    ) as PaginatedResponse<{ id: number }>
+    expect(filteredByHost.total).toBe(customUpstream!.account_count)
+    // Listing upstream hosts ignores upstream_host so admins can switch directly between upstreams.
+    const hostsWhileFiltered = api.handle(
+      'GET',
+      '/api/v1/admin/accounts/upstream-hosts',
+      query(`upstream_host=${encodeURIComponent(customUpstream!.key)}`)
+    ) as { items: Array<{ key: string }>; total: number }
+    expect(hostsWhileFiltered.items.length).toBe(upstreamHosts.items.length)
   })
 
   it('serves zero-output profile, enriched diagnostic, ops correlation filters, and zero-output settings updates', () => {
@@ -2003,5 +2135,243 @@ describe('local custom usage fixtures', () => {
       zero_output_cancel_guard_hourly_threshold: 150,
       zero_output_cancel_guard_ratio_threshold: 0.75,
     })
+  })
+
+  it('supports self-service crypto deposit tx verification and syncs history and balance', () => {
+    const api = createMockApi(date)
+    const beforeBalance = (api.handle('GET', '/api/v1/auth/me', query()) as { balance: number }).balance
+    const validHash = '0x' + 'a9'.repeat(32)
+
+    expect(() => api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: 'bad-hash' }))
+      .toThrow(expect.objectContaining({ status: 400 }))
+    expect(() => api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'solana', tx_hash: validHash }))
+      .toThrow(expect.objectContaining({ status: 400 }))
+
+    expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: '0x' + 'ab'.repeat(30) + '0000' }))
+      .toMatchObject({ status: 'not_found_yet', chain: 'bsc' })
+    expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: '0x' + 'ab'.repeat(30) + '1111' }))
+      .toMatchObject({ status: 'below_min', chain: 'bsc', reason: 'below_min' })
+    expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: '0x' + 'ab'.repeat(30) + '2222' }))
+      .toMatchObject({ status: 'pending', chain: 'bsc', confirmations: 1, required_confirmations: 3 })
+    // Plasma shares the same 2222 fixture but advertises 5 confirmations in the preview config.
+    expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'plasma', tx_hash: '0x' + 'ab'.repeat(30) + '2222' }))
+      .toMatchObject({ status: 'pending', chain: 'plasma', confirmations: 1, required_confirmations: 5 })
+
+    const provisional = api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: validHash }) as {
+      status: string
+      credited: number
+      provisional: boolean
+    }
+    expect(provisional).toMatchObject({ status: 'provisional', provisional: true })
+    expect(provisional.credited).toBeGreaterThan(0)
+
+    const afterBalance = (api.handle('GET', '/api/v1/auth/me', query()) as { balance: number }).balance
+    expect(afterBalance).toBeCloseTo(beforeBalance + provisional.credited, 3)
+
+    const history = (api.handle('GET', '/api/v1/crypto/deposit-history', query()) as { data: Array<{ tx_hash: string; status: string }> }).data
+    expect(history[0]).toMatchObject({ tx_hash: validHash, status: 'provisional' })
+
+    const duplicate = api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: validHash })
+    expect(duplicate).toMatchObject({ status: 'already_credited', tx_hash: validHash })
+
+    // Seeded history entries are also deduplicated (no duplicate credit on already-seeded hashes).
+    const seededCreditedHash = '0x' + 'c3'.repeat(32)
+    expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'ethereum', tx_hash: seededCreditedHash }))
+      .toMatchObject({ status: 'already_credited', chain: 'ethereum', tx_hash: seededCreditedHash, credited: 670 })
+    const seededPendingHash = '0x' + 'b2'.repeat(32)
+    expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: seededPendingHash }))
+      .toMatchObject({ status: 'pending', chain: 'bsc', tx_hash: seededPendingHash, confirmations: 1, required_confirmations: 3 })
+    expect((api.handle('GET', '/api/v1/auth/me', query()) as { balance: number }).balance).toBeCloseTo(afterBalance, 3)
+
+    // Solana Base58 self-service verification preserves exact case and rejects EVM 0x hashes.
+    const solanaSig = '4ySo1anaMockSigAbCdEfGhJkMnPqRsTuVwXyZ123456789aBcDeFgHjKmNpQrStUvWxYz23456789AbCdEfGhJK'
+    expect(() => api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: solanaSig }))
+      .toThrow(expect.objectContaining({ status: 400 }))
+    const solanaCredited = api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'solana', tx_hash: `  ${solanaSig}  ` }) as {
+      status: string
+      chain: string
+      tx_hash: string
+      credited: number
+    }
+    expect(solanaCredited).toMatchObject({ status: 'credited', chain: 'solana', tx_hash: solanaSig })
+    expect(solanaCredited.tx_hash).not.toBe(solanaSig.toLowerCase())
+    expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'solana', tx_hash: solanaSig }))
+      .toMatchObject({ status: 'already_credited', chain: 'solana', tx_hash: solanaSig })
+  })
+
+  it('supports affiliate payout/withdrawals, unified admin withdrawals, ledger source_type filter, and affiliate withdrawal settings', () => {
+    const api = createMockApi(date)
+
+    // 1. Settings & public reflection
+    expect(api.handle('GET', '/api/v1/settings/public', query())).toMatchObject({
+      affiliate_withdrawal_enabled: true,
+    })
+    expect(api.handle('GET', '/api/v1/admin/settings', query())).toMatchObject({
+      affiliate_withdrawal_enabled: true,
+      affiliate_min_withdrawal_amount: 10,
+    })
+    expect(api.handle('PUT', '/api/v1/admin/settings', query(), {
+      affiliate_withdrawal_enabled: false,
+      affiliate_min_withdrawal_amount: 25,
+    })).toMatchObject({
+      affiliate_withdrawal_enabled: false,
+      affiliate_min_withdrawal_amount: 25,
+    })
+    expect(api.handle('GET', '/api/v1/user/aff', query())).toMatchObject({
+      withdrawal_enabled: false,
+      min_withdrawal_amount: 25,
+    })
+    expect(() =>
+      api.handle('POST', '/api/v1/user/aff/withdrawals', query(), {
+        amount: 10,
+        payout_method: 'usdt',
+        email_code: '123456',
+      }),
+    ).toThrow(expect.objectContaining({ status: 403, reason: 'AFFILIATE_WITHDRAWAL_DISABLED' }))
+
+    // Re-enable via unified withdrawals config endpoint
+    expect(api.handle('PUT', '/api/v1/admin/withdrawals/config', query(), {
+      affiliate_withdrawal_enabled: true,
+      affiliate_min_withdrawal_amount: 10,
+    })).toMatchObject({
+      affiliate_withdrawal_enabled: true,
+      affiliate_min_withdrawal_amount: 10,
+    })
+
+    // 2. Affiliate payout account & non-2FA email code withdrawal flow
+    const account = api.handle('GET', '/api/v1/user/aff/payout-account', query()) as {
+      usdt_configured: boolean
+      usdt_version: string
+      verification: { email_available: boolean; totp_enabled: boolean }
+    }
+    expect(account.usdt_configured).toBe(true)
+    expect(account.verification.email_available).toBe(true)
+    expect(api.handle('POST', '/api/v1/user/aff/payout-account/send-verify-code', query(), {
+      purpose: 'payout_withdraw',
+    })).toMatchObject({ cooldown_seconds: 60 })
+
+    // Missing email code rejected
+    expect(() =>
+      api.handle('POST', '/api/v1/user/aff/withdrawals', query(), {
+        amount: 10,
+        payout_method: 'usdt',
+        expected_payout_version: account.usdt_version,
+      }),
+    ).toThrow(expect.objectContaining({ status: 400, reason: 'PAYOUT_VERIFICATION_REQUIRED' }))
+
+    const createdRes = api.handle('POST', '/api/v1/user/aff/withdrawals', query(), {
+      amount: 10,
+      payout_method: 'usdt',
+      expected_payout_version: account.usdt_version,
+      email_code: '654321',
+      owner_note: '测试邀请返利提现',
+      idempotency_key: 'aff-idem-001',
+    }) as { withdrawal: { id: number; status: string; request_no: string }; wallet: { available_commission: number } }
+    expect(createdRes.withdrawal.status).toBe('pending')
+    expect(createdRes.withdrawal.request_no).toMatch(/^AW/)
+    expect(createdRes.wallet.available_commission).toBeCloseTo(8.64, 2)
+
+    // Cancel refunds back to affiliate quota
+    const cancelled = api.handle(
+      'POST',
+      `/api/v1/user/aff/withdrawals/${createdRes.withdrawal.id}/cancel`,
+      query(),
+      {},
+    ) as { withdrawal: { status: string }; wallet: { available_commission: number } }
+    expect(cancelled.withdrawal.status).toBe('cancelled')
+    expect(cancelled.wallet.available_commission).toBeCloseTo(18.64, 2)
+
+    // 3. Unified admin withdrawals mixed source filtering & debt block
+    const allAdmin = api.handle('GET', '/api/v1/admin/withdrawals', query()) as {
+      items: Array<{ id: number; source_type: string }>
+      summary: { subsite_pending_count: number; affiliate_pending_count: number }
+    }
+    expect(allAdmin.items.some(i => i.source_type === 'subsite')).toBe(true)
+    expect(allAdmin.items.some(i => i.source_type === 'affiliate')).toBe(true)
+    expect(allAdmin.summary.subsite_pending_count).toBeGreaterThanOrEqual(2)
+    expect(allAdmin.summary.affiliate_pending_count).toBeGreaterThanOrEqual(2)
+
+    const affOnly = api.handle('GET', '/api/v1/admin/withdrawals', query('source_type=affiliate')) as {
+      items: Array<{ id: number; source_type: string }>
+    }
+    expect(affOnly.items.length).toBeGreaterThan(0)
+    expect(affOnly.items.every(i => i.source_type === 'affiliate')).toBe(true)
+
+    // Live debt blocks approval on 7202
+    expect(() => api.handle('POST', '/api/v1/admin/withdrawals/7202/approve', query(), {})).toThrow(
+      expect.objectContaining({ status: 409, reason: 'WITHDRAWAL_DEBT_EXISTS' }),
+    )
+    // Approve -> mark-paid on 7201
+    expect(api.handle('POST', '/api/v1/admin/withdrawals/7201/approve', query(), { admin_note: '核对无误' }))
+      .toMatchObject({ id: 7201, status: 'approved' })
+    expect(api.handle('POST', '/api/v1/admin/withdrawals/7201/mark-paid', query(), { payout_reference: 'tx-aff-7201' }))
+      .toMatchObject({ id: 7201, status: 'paid', payout_reference: 'tx-aff-7201' })
+
+    // 4. Ledger source_type filtering on both subsite-admin and super-admin ledger routes
+    for (const src of ['main_site_invite_rebate', 'affiliate_wallet_merge', 'affiliate_rebate_reversal']) {
+      const subRes = api.handle('GET', '/api/v1/subsite-admin/commission-ledger', query(`source_type=${src}`)) as {
+        items: Array<{ source_type: string }>
+        total: number
+      }
+      expect(subRes.total).toBe(1)
+      expect(subRes.items[0].source_type).toBe(src)
+
+      const admRes = api.handle('GET', '/api/v1/admin/subsites/ledger', query(`source_type=${src}`)) as {
+        items: Array<{ source_type: string }>
+        total: number
+      }
+      expect(admRes.total).toBe(1)
+      expect(admRes.items[0].source_type).toBe(src)
+    }
+  })
+
+  it('expands user error retry attempts sharing request_id and serves ?attempt= details', () => {
+    const api = createMockApi(date)
+    const list = api.handle('GET', '/api/v1/usage/errors', query()) as {
+      items: Array<{
+        id: number
+        row_key: string
+        request_id: string
+        status_code: number
+        attempt_index?: number
+        attempt_total?: number
+      }>
+      total: number
+    }
+    const retryRows = list.items.filter(item => item.id === 9001)
+    expect(retryRows).toHaveLength(2)
+    expect(retryRows[0].request_id).toBe(retryRows[1].request_id)
+    expect(retryRows[0].row_key).toBe('9001:2')
+    expect(retryRows[0].status_code).toBe(400)
+    expect(retryRows[1].row_key).toBe('9001:1')
+    expect(retryRows[1].status_code).toBe(429)
+
+    const d1 = api.handle('GET', '/api/v1/usage/errors/9001', query('attempt=1')) as {
+      status_code: number
+      attempt_index: number
+      error_body: string
+    }
+    expect(d1.status_code).toBe(429)
+    expect(d1.attempt_index).toBe(1)
+    expect(d1.error_body).toContain('rate limit')
+
+    const d2 = api.handle('GET', '/api/v1/usage/errors/9001', query('attempt=2')) as {
+      status_code: number
+      attempt_index: number
+      error_body: string
+    }
+    expect(d2.status_code).toBe(400)
+    expect(d2.attempt_index).toBe(2)
+    expect(d2.error_body).toContain('invalid request')
+
+    expect(() => api.handle('GET', '/api/v1/usage/errors/9001', query('attempt=101'))).toThrow(
+      expect.objectContaining({ status: 404 }),
+    )
+    expect(() => api.handle('GET', '/api/v1/usage/errors/9001', query('attempt=999'))).toThrow(
+      expect.objectContaining({ status: 404 }),
+    )
+    expect(() => api.handle('GET', '/api/v1/usage/errors/9001', query('attempt=0'))).toThrow(
+      expect.objectContaining({ status: 400 }),
+    )
   })
 })

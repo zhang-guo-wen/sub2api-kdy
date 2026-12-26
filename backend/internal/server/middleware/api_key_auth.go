@@ -228,7 +228,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				AbortWithError(c, http.StatusForbidden, "TEAM_GROUP_NOT_SUPPORTED", "Team API keys are not supported on this group")
 				return
 			}
-			selfOperatedSnap = service.ResolveSubsiteSelfOperatedSnapshot(apiKey.Group, nil)
+			selfOperatedSnap = apiKeyService.ResolveSelfOperatedSnapshot(c.Request.Context(), apiKey)
 		}
 		ctx := context.WithValue(c.Request.Context(), ctxkey.UserID, apiKey.User.ID)
 		// 请求头覆写变量（{{user_id}} 等）的取值来源：只在此处由已认证的 Key 建立。
@@ -249,10 +249,18 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		c.Request = c.Request.WithContext(ctx)
 		// /v1/sub2api/billing and the key self-service endpoints (key, groups, usage, account): authentication only.
 		keySelfServiceRequest := isKeySelfServicePath(c.Request.URL.Path)
+		// Codex 0.178+ gateway usage endpoint (GET /v1/usage/me and /usage/me):
+		// requires valid, non-expired, non-disabled key authentication (including
+		// active-subsite tenant isolation) while skipping billing enforcement so
+		// exhausted/zero-balance keys can query reached=true without bumping last_used_at.
+		codexUsageMeRequest := isCodexUsageMeRequest(c.Request.Method, c.Request.URL.Path)
 		// Async image task polling only reads data that already belongs to the
 		// authenticated key and must remain available after the completed
-		// generation consumes the key's remaining balance.
-		skipBilling := isModelDiscoveryRequest(c.Request.Method, c.Request.URL.Path) || c.Request.URL.Path == "/v1/usage" || keySelfServiceRequest || isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path)
+		// generation consumes the key's remaining balance. OpenAI file deletes
+		// similarly allow zero-balance keys to clean up previously uploaded files,
+		// while still rejecting quota-exhausted keys and quota-exhausted team members.
+		openAIFileDeleteRequest := isOpenAIFileDeleteRequest(c.Request.Method, c.Request.URL.Path)
+		skipBilling := isModelDiscoveryRequest(c.Request.Method, c.Request.URL.Path) || c.Request.URL.Path == "/v1/usage" || codexUsageMeRequest || keySelfServiceRequest || isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path) || openAIFileDeleteRequest
 
 		// ── 4. SimpleMode → early return ─────────────────────────────
 
@@ -264,7 +272,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			})
 			c.Set(string(ContextKeyUserRole), apiKey.User.Role)
 			setGroupContext(c, apiKey.Group)
-			if !keySelfServiceRequest {
+			if !keySelfServiceRequest && !codexUsageMeRequest {
 				_ = apiKeyService.TouchLastUsed(c.Request.Context(), apiKey.ID)
 			}
 			nextWithAPIKeyAdmissionOwner(c, apiKeyService, apiKeyString, ip.GetClientIP(c), apiKey, false)
@@ -296,10 +304,20 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 
 		// 账号级信息面（/v1/sub2api/account、/v1/account、/v1/account/summary）暴露所属账号的钱包余额、
 		// 全部订阅与全账号当日消耗，配额已耗尽的 Key 不得继续读取全账号财务概览
-		// （仍可访问 /v1/sub2api/key、/v1/account/key 与 /v1/usage 查看自身状态）。
-		if isAccountSummarySelfServicePath(c.FullPath(), path.Clean(c.Request.URL.Path)) &&
+		// （仍可访问 /v1/sub2api/key、/v1/account/key 与 /v1/usage 查看自身状态）；
+		// DELETE /v1/files/:id 仅豁免 0 余额钱包，同样不得放行配额耗尽的 Key 或配额耗尽的团队成员，
+		// 防止已停用的子 Key 删除同用户/同团队其他活跃 Key 的文件。
+		if (isAccountSummarySelfServicePath(c.FullPath(), path.Clean(c.Request.URL.Path)) || openAIFileDeleteRequest) &&
 			(apiKey.Status == service.StatusAPIKeyQuotaExhausted || apiKey.IsQuotaExhausted()) {
 			abortWithAPIKeyQuotaError(c)
+			return
+		}
+		if openAIFileDeleteRequest && apiKey.TeamID != nil && *apiKey.TeamID > 0 && apiKey.TeamMember != nil && apiKey.TeamMember.IsQuotaExhausted() {
+			if isCodexOfficialClientRequest(c) {
+				abortWithCodexSpendLimitError(c, "Team member spend limit reached. Please contact your team administrator to adjust your quota.")
+				return
+			}
+			AbortWithError(c, http.StatusTooManyRequests, "TEAM_MEMBER_QUOTA_EXHAUSTED", "Team member quota exhausted")
 			return
 		}
 
@@ -318,14 +336,26 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 					return
 				}
 				if apiKey.TeamMember.IsQuotaExhausted() {
+					if isCodexOfficialClientRequest(c) {
+						abortWithCodexSpendLimitError(c, "Team member spend limit reached. Please contact your team administrator to adjust your quota.")
+						return
+					}
 					AbortWithError(c, http.StatusTooManyRequests, "TEAM_MEMBER_QUOTA_EXHAUSTED", "Team member quota exhausted")
 					return
 				}
 				if apiKey.Team == nil || apiKey.Team.IsBudgetExhausted() {
+					if isCodexOfficialClientRequest(c) {
+						abortWithCodexSpendLimitError(c, "Team spend budget limit reached. Please contact your team administrator to adjust the budget.")
+						return
+					}
 					AbortWithError(c, http.StatusTooManyRequests, "TEAM_BUDGET_EXHAUSTED", "Team budget limit exceeded")
 					return
 				}
 				if apiKeyBalanceBelowAuthThreshold(apiKey.Team.Balance, cfg) {
+					if isCodexOfficialClientRequest(c) {
+						abortWithCodexSpendLimitError(c, "Team balance exhausted. Please contact your team administrator to top up the team balance.")
+						return
+					}
 					AbortWithError(c, http.StatusTooManyRequests, "INSUFFICIENT_TEAM_BALANCE", "Insufficient team balance")
 					return
 				}
@@ -402,7 +432,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		})
 		c.Set(string(ContextKeyUserRole), apiKey.User.Role)
 		setGroupContext(c, apiKey.Group)
-		if !keySelfServiceRequest {
+		if !keySelfServiceRequest && !codexUsageMeRequest {
 			_ = apiKeyService.TouchLastUsed(c.Request.Context(), apiKey.ID)
 		}
 
@@ -429,6 +459,10 @@ func hasAPIKeyCredentialInput(c *gin.Context) bool {
 }
 
 func abortWithAPIKeyQuotaError(c *gin.Context) {
+	if isCodexOfficialClientRequest(c) && !isAccountSummarySelfServicePath(c.FullPath(), path.Clean(c.Request.URL.Path)) {
+		abortWithCodexSpendLimitError(c, "API key spend limit reached. Please increase this API key's quota limit or create a new API key in the console.")
+		return
+	}
 	const message = "API key 额度已用完"
 	if isOpenAICompatibleAPIKeyRequest(c) {
 		abortWithOpenAIQuotaError(c, http.StatusTooManyRequests, message)
@@ -452,6 +486,10 @@ func notifyBalanceExhausted(ctx context.Context, user *service.User) {
 }
 
 func abortWithInsufficientBalance(c *gin.Context) {
+	if isCodexOfficialClientRequest(c) {
+		abortWithCodexSpendLimitError(c, "Account balance exhausted. Please top up your balance in the console to continue.")
+		return
+	}
 	const message = "Insufficient account balance"
 	if isOpenAICompatibleAPIKeyRequest(c) || isOpenAIV1APIKeyRequest(c) {
 		abortWithOpenAIQuotaError(c, http.StatusTooManyRequests, message)
@@ -461,6 +499,10 @@ func abortWithInsufficientBalance(c *gin.Context) {
 }
 
 func abortWithInsufficientSubsiteBonus(c *gin.Context) {
+	if isCodexOfficialClientRequest(c) {
+		abortWithCodexSpendLimitError(c, "Account balance exhausted. Please top up your balance in the console to continue.")
+		return
+	}
 	const message = "Insufficient bonus balance"
 	if isOpenAICompatibleAPIKeyRequest(c) || isOpenAIV1APIKeyRequest(c) {
 		abortWithOpenAIQuotaError(c, http.StatusTooManyRequests, message)
@@ -563,6 +605,30 @@ func isAsyncImageTaskRead(method, path string) bool {
 		return false
 	}
 	return strings.HasPrefix(path, "/v1/images/tasks/") || strings.HasPrefix(path, "/images/tasks/")
+}
+
+// isOpenAIFileDeleteRequest reports whether the request deletes a previously
+// uploaded OpenAI file (DELETE /v1/files/:id, /openai/v1/files/:id, or
+// /files/:id), allowing zero-balance keys to clean up stored files.
+func isOpenAIFileDeleteRequest(method, rawPath string) bool {
+	if method != http.MethodDelete {
+		return false
+	}
+	clean := strings.TrimRight(path.Clean(rawPath), "/")
+	for _, prefix := range []string{"/v1/files/", "/openai/v1/files/", "/files/"} {
+		if rest, ok := strings.CutPrefix(clean, prefix); ok && rest != "" && !strings.Contains(rest, "/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isCodexUsageMeRequest(method, rawPath string) bool {
+	if method != http.MethodGet {
+		return false
+	}
+	clean := strings.TrimRight(path.Clean(rawPath), "/")
+	return clean == "/v1/usage/me" || clean == "/usage/me"
 }
 
 // GetAPIKeyFromContext 从上下文中获取API key

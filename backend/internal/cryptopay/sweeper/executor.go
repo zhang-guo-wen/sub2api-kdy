@@ -67,15 +67,40 @@ const nativeSweepGasLimit = 21000
 // remainder after the sweep and the planner ignores balances at or below it.
 const nativeSweepGasReserveFactor = 2
 
-// nativeSweepGasReserve is the native-coin amount a sweep must leave behind:
-// nativeSweepGasReserveFactor times the intrinsic fee at the signing gas price.
+// nativeSweepGasReserve is the native-coin amount a sweep must leave behind at
+// the intrinsic 21,000 gas limit.
 func nativeSweepGasReserve(gasPrice *big.Int) *big.Int {
+	return nativeSweepGasReserveFor("", gasPrice, nativeSweepGasLimit)
+}
+
+// nativeSweepGasReserveFor sizes the native-coin reserve for a sweep signed
+// with gasLimit at gasFeeCapWithHeadroom(gasPrice). It guarantees the reserve
+// covers at least both nativeSweepGasReserveFactor times the base fee quote
+// and the worst-case EIP-1559 maxFeePerGas cost plus any OP-Stack L1 fee.
+func nativeSweepGasReserveFor(chain string, gasPrice *big.Int, gasLimit uint64) *big.Int {
 	if gasPrice == nil || gasPrice.Sign() <= 0 {
 		return new(big.Int)
 	}
-	fee := new(big.Int).Mul(gasPrice, big.NewInt(nativeSweepGasLimit))
-	return fee.Mul(fee, big.NewInt(nativeSweepGasReserveFactor))
+	if gasLimit < nativeSweepGasLimit {
+		gasLimit = nativeSweepGasLimit
+	}
+	limitBig := new(big.Int).SetUint64(gasLimit)
+	reserve := new(big.Int).Mul(gasPrice, limitBig)
+	reserve.Mul(reserve, big.NewInt(nativeSweepGasReserveFactor))
+	signedMax := new(big.Int).Mul(gasFeeCapWithHeadroom(gasPrice), limitBig)
+	if signedMax.Cmp(reserve) > 0 {
+		reserve = signedMax
+	}
+	if l1 := opStackL1FeeReserve(chain); l1.Sign() > 0 {
+		reserve.Add(reserve, l1)
+	}
+	return reserve
 }
+
+// maxConsecutiveRevertedTransfers bounds how many confirmed reverted transfers
+// may be auto-released for replan on the same (chain, address, token) since its
+// last swept record before pausing in manual_review to stop gas-burn loops.
+const maxConsecutiveRevertedTransfers = 2
 
 // maxConsecutiveStorageFailures bounds how many persisted-state failures a
 // single run tolerates before giving up: one bad row must not abort the run,
@@ -106,15 +131,30 @@ type Executor struct {
 	// gasSequencer coordinates per-chain gas payer nonces across concurrent
 	// sweep workers and deposit auto-gas dispatchers.
 	gasSequencer *GasSequencer
+	// onSolanaSwept notifies the Solana HD scanner to invalidate its cached
+	// balance snapshot for address right after a sweep lands so an immediate
+	// equal-value redeposit is never skipped.
+	onSolanaSwept func(address string)
 	// Run-scoped caches (initialized in Run, nil outside Run).
-	boundMu    *sync.Mutex
-	boundPools map[string]*rpc.Pool
-	blockCache *runBlockCache
+	boundMu       *sync.Mutex
+	boundPools    map[string]*rpc.Pool
+	blockCache    *runBlockCache
+	verifiedHubMu *sync.Mutex
+	verifiedHubs  map[string]bool
+	// Optional CREATE2 forwarder runtime (nil = 100% legacy HD EOA + Solana).
+	forwarder     *ForwarderRuntime
+	forwarderOnly bool
 }
 
 // SetGasSequencer attaches a shared per-chain gas payer nonce sequencer.
 func (e *Executor) SetGasSequencer(seq *GasSequencer) {
 	e.gasSequencer = seq
+}
+
+// SetOnSolanaSwept registers a post-sweep callback used by SolanaWorker to
+// invalidate balance snapshots immediately after a sweep confirms.
+func (e *Executor) SetOnSolanaSwept(fn func(address string)) {
+	e.onSolanaSwept = fn
 }
 
 // WithChains restricts this executor to the given chains. Empty keeps the
@@ -176,6 +216,10 @@ type SweepEntry struct {
 	// job stopped and what kind of problem it was. Empty for a job that did not fail.
 	Step     string `json:"step,omitempty"`
 	Category string `json:"category,omitempty"`
+	// UnsignedDeferred marks an unsigned Mode 3 job cleanly released by preflight
+	// anti-gas-burn checks (profitability / estimateGas) so sibling tokens on the
+	// same deposit address are not blocked in the same run.
+	UnsignedDeferred bool `json:"-"`
 }
 
 // Add counts one outcome the way Run does. The manual drain uses it to rebuild
@@ -280,6 +324,8 @@ func (e *Executor) Run(ctx context.Context, dryRun bool) (summary *Summary, err 
 		}()
 		run.boundMu = &sync.Mutex{}
 		run.boundPools = make(map[string]*rpc.Pool)
+		run.verifiedHubMu = &sync.Mutex{}
+		run.verifiedHubs = make(map[string]bool)
 		if run.confirmationInterval >= time.Second {
 			ttl := run.confirmationInterval
 			if ttl > 3*time.Second {
@@ -292,6 +338,8 @@ func (e *Executor) Run(ctx context.Context, dryRun bool) (summary *Summary, err 
 		run := *e
 		run.boundMu = &sync.Mutex{}
 		run.boundPools = make(map[string]*rpc.Pool)
+		run.verifiedHubMu = &sync.Mutex{}
+		run.verifiedHubs = make(map[string]bool)
 		e = &run
 	}
 	// A stale balance reader must not re-plan the same address/token just
@@ -347,7 +395,7 @@ func (e *Executor) Run(ctx context.Context, dryRun bool) (summary *Summary, err 
 			job.promoteFromPreFund()
 		}
 		key := addressKey(job.Chain, job.Address)
-		seen[key+"|"+strings.ToLower(job.Token)] = true
+		seen[key+"|"+normalizeSweepToken(job.Chain, job.Token)] = true
 		before := markOf(job)
 		out, resumeErr := e.resume(ctx, job)
 		if out.Status != "swept" {
@@ -379,16 +427,18 @@ func (e *Executor) Run(ctx context.Context, dryRun bool) (summary *Summary, err 
 			storageFailures = 0
 		}
 	}
-	plan, planErr := NewPlanner(e.db, e.reader, e.config, e.pools).WithChains(e.chains).BuildPlan(ctx)
+	planner := NewPlanner(e.db, e.reader, e.config, e.pools).WithChains(e.chains)
+	planner.SetForwarder(e.forwarder)
+	plan, planErr := planner.BuildPlan(ctx)
 	plannedPairs := make(map[string]bool)
 	if planErr == nil && plan != nil {
 		for _, entry := range plan.Entries {
-			plannedPairs[addressKey(entry.Chain, entry.Address)+"|"+strings.ToLower(entry.Token)] = true
+			plannedPairs[addressKey(entry.Chain, entry.Address)+"|"+normalizeSweepToken(entry.Chain, entry.Token)] = true
 		}
 	}
 	for _, job := range preFundDeferred {
 		key := addressKey(job.Chain, job.Address)
-		pair := key + "|" + strings.ToLower(job.Token)
+		pair := key + "|" + normalizeSweepToken(job.Chain, job.Token)
 		seen[pair] = true
 		before := markOf(job)
 		var (
@@ -435,7 +485,7 @@ func (e *Executor) Run(ctx context.Context, dryRun bool) (summary *Summary, err 
 	summary.Planned = len(plan.Entries)
 	for _, entry := range plan.Entries {
 		key := addressKey(entry.Chain, entry.Address)
-		pair := key + "|" + strings.ToLower(entry.Token)
+		pair := key + "|" + normalizeSweepToken(entry.Chain, entry.Token)
 		if seen[pair] || blocked[key] {
 			// A silent skip is indistinguishable from a bug when the operator is
 			// asking why an address never got swept. Record which of the two it
@@ -453,7 +503,7 @@ func (e *Executor) Run(ctx context.Context, dryRun bool) (summary *Summary, err 
 			"amount", out.Amount, "status", out.Status,
 			"gas_tx", out.GasTxHash, "sweep_tx", out.SweepTxHash,
 			"error", out.Error)
-		if !dryRun && out.Status != "swept" {
+		if !dryRun && out.Status != "swept" && !out.UnsignedDeferred {
 			blocked[key] = true
 		}
 		summary.add(out)
@@ -490,7 +540,9 @@ type sweepWorkItem struct {
 }
 
 func (e *Executor) runConcurrent(ctx context.Context, summary *Summary, jobs []*sweepJob, runErrors error) (*Summary, error) {
-	plan, err := NewPlanner(e.db, e.reader, e.config, e.pools).WithChains(e.chains).BuildPlan(ctx)
+	planner := NewPlanner(e.db, e.reader, e.config, e.pools).WithChains(e.chains)
+	planner.SetForwarder(e.forwarder)
+	plan, err := planner.BuildPlan(ctx)
 	if err != nil {
 		// Still resume all unfinished jobs even if planning failed, then return
 		// the planning error alongside the resume results.
@@ -501,7 +553,7 @@ func (e *Executor) runConcurrent(ctx context.Context, summary *Summary, jobs []*
 
 	plannedPairs := make(map[string]bool, len(plan.Entries))
 	for _, entry := range plan.Entries {
-		plannedPairs[addressKey(entry.Chain, entry.Address)+"|"+strings.ToLower(entry.Token)] = true
+		plannedPairs[addressKey(entry.Chain, entry.Address)+"|"+normalizeSweepToken(entry.Chain, entry.Token)] = true
 	}
 
 	seen := make(map[string]bool)
@@ -513,7 +565,7 @@ func (e *Executor) runConcurrent(ctx context.Context, summary *Summary, jobs []*
 			lanes = make(map[string][]sweepWorkItem)
 			chainLanes[chain] = lanes
 		}
-		addrKey := strings.ToLower(address)
+		addrKey := normalizeSweepAddress(chain, address)
 		if _, exists := lanes[addrKey]; !exists {
 			chainLaneOrder[chain] = append(chainLaneOrder[chain], addrKey)
 		}
@@ -521,7 +573,7 @@ func (e *Executor) runConcurrent(ctx context.Context, summary *Summary, jobs []*
 	}
 
 	for _, job := range jobs {
-		pair := addressKey(job.Chain, job.Address) + "|" + strings.ToLower(job.Token)
+		pair := addressKey(job.Chain, job.Address) + "|" + normalizeSweepToken(job.Chain, job.Token)
 		seen[pair] = true
 		if job.isPreFundGas() && job.SweepRaw == "" && job.SweepHash == "" {
 			if !e.allowsChain(job.Chain) {
@@ -538,7 +590,7 @@ func (e *Executor) runConcurrent(ctx context.Context, summary *Summary, jobs []*
 	}
 	for i := range plan.Entries {
 		entry := plan.Entries[i]
-		pair := addressKey(entry.Chain, entry.Address) + "|" + strings.ToLower(entry.Token)
+		pair := addressKey(entry.Chain, entry.Address) + "|" + normalizeSweepToken(entry.Chain, entry.Token)
 		if seen[pair] {
 			slog.Info("[cryptopay] sweep entry skipped",
 				"chain", entry.Chain, "address", entry.Address,
@@ -659,7 +711,7 @@ func (e *Executor) runConcurrent(ctx context.Context, summary *Summary, jobs []*
 								"amount", out.Amount, "status", out.Status,
 								"gas_tx", out.GasTxHash, "sweep_tx", out.SweepTxHash,
 								"error", out.Error)
-							if out.Status != "swept" {
+							if out.Status != "swept" && !out.UnsignedDeferred {
 								addrBlocked = true
 							}
 							adv := !hasStorageFailure(sweepErr) && (out.Status == "swept" || out.GasTxHash != "" || out.SweepTxHash != "")
@@ -675,12 +727,33 @@ func (e *Executor) runConcurrent(ctx context.Context, summary *Summary, jobs []*
 	return summary, runErrors
 }
 
-func addressKey(chain, address string) string { return chain + "|" + strings.ToLower(address) }
+func addressKey(chain, address string) string {
+	return strings.ToLower(strings.TrimSpace(chain)) + "|" + normalizeSweepAddress(chain, address)
+}
 
 func (e *Executor) validateEntry(entry PlanEntry) (TokenSpec, *rpc.Pool, error) {
-	spec, ok := e.tokens[entry.Chain+"|"+strings.ToLower(entry.Token)]
+	spec, ok := e.tokens[tokenSpecKey(entry.Chain, entry.Token)]
 	if !ok || spec.Decimals != entry.Decimals {
 		return spec, nil, fmt.Errorf("no matching token/decimals configured for chain/contract")
+	}
+	if isSolanaChain(entry.Chain) {
+		if spec.Native {
+			if !isNativeToken(entry.Token) {
+				return spec, nil, fmt.Errorf("native asset identifier does not match the configured asset")
+			}
+		} else if !validSolanaPubkey(spec.Contract) || spec.Contract != strings.TrimSpace(entry.Token) {
+			return spec, nil, fmt.Errorf("no matching token/decimals configured for chain/contract")
+		}
+		if !validSolanaPubkey(entry.Address) ||
+			entry.RawAmount == nil || entry.RawAmount.Sign() <= 0 || !entry.RawAmount.IsUint64() ||
+			entry.Decimals < 0 || entry.Decimals > 18 {
+			return spec, nil, fmt.Errorf("invalid sweep plan")
+		}
+		pool := e.pools[entry.Chain]
+		if pool == nil {
+			return spec, nil, fmt.Errorf("no rpc pool for chain")
+		}
+		return spec, pool, nil
 	}
 	if spec.Native {
 		// The native coin has no contract, so the ERC-20 shape checks below
@@ -708,7 +781,7 @@ func (e *Executor) validateEntry(entry PlanEntry) (TokenSpec, *rpc.Pool, error) 
 // asset map is the authority, so a hand-edited token string cannot make a
 // signed ERC-20 transfer out of a native one.
 func (e *Executor) isNativeSweep(chain, token string) bool {
-	spec, ok := e.tokens[chain+"|"+strings.ToLower(token)]
+	spec, ok := e.tokens[tokenSpecKey(chain, token)]
 	return ok && spec.Native
 }
 
@@ -745,14 +818,37 @@ func (e *Executor) sweepOne(ctx context.Context, entry PlanEntry, dryRun bool) (
 		out.Status = "planned"
 		return out, nil
 	}
-	if !common.IsHexAddress(e.config.HotWalletEVM) || isZeroAddress(e.config.HotWalletEVM) ||
+	fwdMeta, isForwarder, fwdErr := e.resolveForwarderMeta(ctx, entry.Chain, entry.DerivationIndex, entry.Address, true, entry.AddressKind)
+	if fwdErr != nil {
+		return refuse(StepValidate, fwdErr)
+	}
+	if !isForwarder && e.forwarderOnly {
+		// Vault is locked in forwarder-only mode: leave legacy HD EOA / Solana untouched.
+		out.Status = "pending"
+		out.Error = ReasonLegacySweepDeferred
+		return out, nil
+	}
+	dest := e.destinationForChain(entry.Chain)
+	if isForwarder {
+		if fwdMeta == nil || fwdMeta.Treasury == (common.Address{}) ||
+			strings.EqualFold(fwdMeta.Treasury.Hex(), entry.Address) {
+			return refuse(StepValidate, fmt.Errorf("sweep refused: invalid forwarder treasury address"))
+		}
+		dest = fwdMeta.Treasury.Hex()
+		entry.AddressKind = "create2_forwarder"
+	} else if isSolanaChain(entry.Chain) {
+		dest = strings.TrimSpace(e.config.HotWalletSolana)
+		if !validSolanaPubkey(dest) || dest == strings.TrimSpace(entry.Address) {
+			return refuse(StepValidate, fmt.Errorf("sweep refused: invalid Solana receiving address"))
+		}
+	} else if !common.IsHexAddress(e.config.HotWalletEVM) || isZeroAddress(e.config.HotWalletEVM) ||
 		strings.EqualFold(e.config.HotWalletEVM, entry.Address) {
 		return refuse(StepValidate, fmt.Errorf("sweep refused: invalid receiving address"))
 	}
 	if e.config.Confirmations[entry.Chain] == 0 {
 		return refuse(StepValidate, fmt.Errorf("sweep refused: confirmation depth is not configured for %s", entry.Chain))
 	}
-	job, err := e.createJob(ctx, entry)
+	job, err := e.createJobWithDestination(ctx, entry, dest)
 	if err != nil {
 		if errors.Is(err, errAddressReserved) {
 			// A reserved address is back-pressure, not a failed payment and not
@@ -767,6 +863,9 @@ func (e *Executor) sweepOne(ctx context.Context, entry PlanEntry, dryRun bool) (
 			return out, nil
 		}
 		return refuse(StepPersist, err)
+	}
+	if isForwarder {
+		job.forwarderMeta = fwdMeta
 	}
 	return e.resume(ctx, job)
 }
@@ -784,7 +883,15 @@ func (e *Executor) verifiedPool(ctx context.Context, chain string) (*rpc.Pool, e
 			return cached, nil
 		}
 	}
-	verified, err := base.ForChain(ctx, uint64(ChainIDs[chain]))
+	var (
+		verified *rpc.Pool
+		err      error
+	)
+	if isSolanaChain(chain) {
+		verified, err = verifySolanaPool(ctx, base)
+	} else {
+		verified, err = base.ForChain(ctx, uint64(ChainIDs[chain]))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -889,21 +996,80 @@ func (e *Executor) reconcilePreFundedGas(ctx context.Context, job *sweepJob) (Sw
 	return out, false, nil
 }
 
-func (e *Executor) resume(ctx context.Context, job *sweepJob) (SweepEntry, error) {
-	out := job.outcome()
-	// A reverted transaction consumed its nonce and moved no tokens; keeping
-	// the row in manual_review reserves the address forever. Release it so the
-	// planner can build a fresh transfer from the current balance.
-	if job.Status == "manual_review" && strings.Contains(job.Error, "confirmed transaction reverted") {
-		job.Status = "failed"
-		job.Error = "stale pending released: reverted transfer released for replan"
-		if _, err := e.queries().ExecContext(ctx, `UPDATE sweep_records SET status='failed', error=$2, updated_at=NOW() WHERE id=$1`, job.ID, job.Error); err != nil {
+// revertedTransferPredicateSQL matches only confirmed on-chain transfer reverts
+// (and records released by handleRevertedManualReview), excluding pre-broadcast
+// estimateGas failures such as "sweep refused: native gas estimation reverted".
+const revertedTransferPredicateSQL = `(
+				COALESCE(error,'') LIKE '%confirmed transaction reverted%'
+				OR COALESCE(error,'') LIKE '%stale pending released: reverted transfer released for replan%'
+			  )`
+
+// handleRevertedManualReview bounds automatic release of confirmed reverted
+// transfers so a persistent revert (such as an under-gassed EIP-7702 hot
+// wallet) pauses in manual_review instead of replanning and burning gas forever.
+// Uses existing sweep_records columns only (no DDL).
+func (e *Executor) handleRevertedManualReview(ctx context.Context, job *sweepJob) (SweepEntry, error) {
+	var query string
+	if isSolanaChain(job.Chain) {
+		query = `SELECT COUNT(*) FROM sweep_records
+			WHERE chain=$1 AND from_address=$2 AND token=$3
+			  AND id <= $4
+			  AND id > COALESCE((
+				SELECT MAX(id) FROM sweep_records
+				WHERE chain=$1 AND from_address=$2 AND token=$3 AND status='swept' AND id < $4
+			  ), 0)
+			  AND status IN ('failed','manual_review')
+			  AND ` + revertedTransferPredicateSQL
+	} else {
+		query = `SELECT COUNT(*) FROM sweep_records
+			WHERE chain=$1 AND lower(from_address)=lower($2) AND lower(token)=lower($3)
+			  AND id <= $4
+			  AND id > COALESCE((
+				SELECT MAX(id) FROM sweep_records
+				WHERE chain=$1 AND lower(from_address)=lower($2) AND lower(token)=lower($3) AND status='swept' AND id < $4
+			  ), 0)
+			  AND status IN ('failed','manual_review')
+			  AND ` + revertedTransferPredicateSQL
+	}
+	var count int
+	if err := e.queries().QueryRowContext(ctx, query, job.Chain, job.Address, job.Token, job.ID).Scan(&count); err != nil {
+		// Fail closed: never auto-release a reverted transfer when we cannot verify its revert streak.
+		return pendingError(job, atStep(StepPersist, err))
+	}
+	if count >= maxConsecutiveRevertedTransfers {
+		pausedErr := fmt.Sprintf("sweep refused: paused after %d consecutive reverted transfers; manual review required before retry", count)
+		if _, err := e.queries().ExecContext(ctx,
+			`UPDATE sweep_records SET status='manual_review', error=$2, updated_at=NOW() WHERE id=$1 AND status='manual_review'`,
+			job.ID, pausedErr); err != nil {
 			return pendingError(job, atStep(StepPersist, err))
 		}
-		out = job.outcome()
-		out.Status = "failed"
-		out.Error = job.Error
+		job.Status = "manual_review"
+		job.Error = pausedErr
+		slog.Error("[cryptopay] sweep paused after repeated reverted transfers",
+			"job_id", job.ID, "chain", job.Chain, "address", job.Address, "reverted_count", count)
+		out := job.outcome()
+		out.Status = "manual_review"
+		out.Error = pausedErr
 		return out, nil
+	}
+	releasedErr := "stale pending released: reverted transfer released for replan"
+	if _, err := e.queries().ExecContext(ctx,
+		`UPDATE sweep_records SET status='failed', error=$2, updated_at=NOW() WHERE id=$1 AND status='manual_review'`,
+		job.ID, releasedErr); err != nil {
+		return pendingError(job, atStep(StepPersist, err))
+	}
+	job.Status = "failed"
+	job.Error = releasedErr
+	return job.outcome(), nil
+}
+
+func (e *Executor) resume(ctx context.Context, job *sweepJob) (SweepEntry, error) {
+	out := job.outcome()
+	// A reverted transaction consumed its nonce and moved no funds. Allow at
+	// most a bounded streak to release for replan; repeated reverts pause in
+	// manual_review with an error string that will not self-release.
+	if job.Status == "manual_review" && strings.Contains(job.Error, "confirmed transaction reverted") {
+		return e.handleRevertedManualReview(ctx, job)
 	}
 	if job.Version == 0 || job.Status == "manual_review" {
 		out.Status = "manual_review"
@@ -931,6 +1097,12 @@ func (e *Executor) resume(ctx context.Context, job *sweepJob) (SweepEntry, error
 		}
 		return e.jobError(ctx, job, atStep(StepValidate, err))
 	}
+	if isSolanaChain(job.Chain) {
+		if e.forwarderOnly {
+			return job.outcome(), nil
+		}
+		return e.resumeSolana(ctx, pool, job)
+	}
 	required := e.config.Confirmations[job.Chain]
 	if required == 0 {
 		var observeErr error
@@ -948,6 +1120,31 @@ func (e *Executor) resume(ctx context.Context, job *sweepJob) (SweepEntry, error
 		if err := e.saveJob(ctx, job); err != nil {
 			return pendingError(job, err)
 		}
+	}
+	// Route create2_forwarder EVM jobs to the Share-B-free gas-only operator path.
+	// Always checked (never bypassed when evm_forwarder is disabled or signer is nil)
+	// so forwarder rows fail closed rather than falling through into legacy HD EOA.
+	{
+		meta := job.forwarderMeta
+		isForwarder := meta != nil
+		var fwdErr error
+		if !isForwarder {
+			meta, isForwarder, fwdErr = e.resolveForwarderMeta(ctx, job.Chain, job.DerivationIndex, job.Address, true, job.AddressKind)
+		} else if e.forwarder == nil || !e.forwarder.Enabled || e.forwarder.Signer == nil || meta.Treasury == (common.Address{}) {
+			_, fwdErr = verifyForwarderMetaForChain(e.forwarder, job.Chain, job.DerivationIndex, job.Address, true, meta)
+		}
+		if fwdErr != nil {
+			return e.jobError(ctx, job, atStep(StepValidate, fwdErr))
+		}
+		if isForwarder {
+			job.AddressKind = "create2_forwarder"
+			job.forwarderMeta = meta
+			return e.resumeForwarder(ctx, pool, job, meta, required)
+		}
+	}
+	if e.forwarderOnly {
+		// Vault is locked in forwarder-only mode: leave legacy HD EOA jobs untouched.
+		return job.outcome(), nil
 	}
 	if job.Revision > 0 && job.SweepRaw == "" && job.SweepHash == "" && job.Status != "swept" && job.Status != "failed" {
 		// A newer job for the same chain/address/token already swept. Keeping
@@ -981,8 +1178,7 @@ func (e *Executor) resume(ctx context.Context, job *sweepJob) (SweepEntry, error
 				stuckGas = true
 			}
 		}
-		reverted := job.Status == "manual_review" && strings.Contains(job.Error, "confirmed transaction reverted")
-		if stuckGas || reverted {
+		if stuckGas {
 			job.Status = "failed"
 			job.Error = "stale pending released: stuck job made no token progress"
 			if _, err := e.queries().ExecContext(ctx, `UPDATE sweep_records SET status='failed', error=$2, updated_at=NOW() WHERE id=$1`, job.ID, job.Error); err != nil {
@@ -1092,7 +1288,10 @@ func (e *Executor) resume(ctx context.Context, job *sweepJob) (SweepEntry, error
 			"error", err.Error())
 		return e.deferJob(ctx, job, atStep(StepGasFund, err))
 	}
-	gasLimit := e.estimateSweepGasLimit(ctx, pool, job)
+	gasLimit, err := e.resolveSweepGasLimit(ctx, pool, job)
+	if err != nil {
+		return e.jobError(ctx, job, atStep(StepGasPrice, err))
+	}
 	requiredBudget := sweepRequiredGasBudgetForChain(job.Chain, price, gasLimit)
 	if requiredBudget.Cmp(cap) > 0 {
 		slog.Warn("[cryptopay] sweep deferred: gas quote above the configured budget",
@@ -1102,6 +1301,9 @@ func (e *Executor) resume(ctx context.Context, job *sweepJob) (SweepEntry, error
 	native, err := pool.Balance(ctx, job.Address)
 	if err != nil {
 		return e.jobError(ctx, job, atStep(StepBalanceRead, err))
+	}
+	if e.isNativeSweep(job.Chain, job.Token) && native.Cmp(nativeSweepGasReserveFor(job.Chain, price, gasLimit)) <= 0 {
+		return e.releaseUnsignedNativeBelowReserve(ctx, job)
 	}
 	if native.Cmp(requiredBudget) < 0 {
 		// A confirmed top-up that no longer covers the budget is not a reason to
@@ -1150,12 +1352,12 @@ func (e *Executor) resume(ctx context.Context, job *sweepJob) (SweepEntry, error
 	}
 	if e.isNativeSweep(job.Chain, job.Token) {
 		// A native sweep pays its own fee from the balance it empties, so the
-		// signed amount must leave the gas reserve behind.
-		if err := e.capNativeSweepAmount(ctx, pool, job, price); err != nil {
+		// signed amount must leave the gas reserve for the actual gasLimit behind.
+		if err := e.capNativeSweepAmountWithGasLimit(ctx, pool, job, price, gasLimit); err != nil {
 			if errors.Is(err, errNativeSweepBelowGasReserve) {
-				// Waiting for more native coin (or a cheaper quote) is not a
-				// failed payment: keep the bounded attempt counter untouched.
-				return e.deferJob(ctx, job, atStep(StepBalanceRead, err))
+				// Release unsigned native dust so it never reserves the address
+				// and blocks ERC-20 sweeps; jobs with gas/sweep hashes stay deferred.
+				return e.releaseUnsignedNativeBelowReserve(ctx, job)
 			}
 			return e.jobError(ctx, job, atStep(StepBalanceRead, err))
 		}
@@ -1164,6 +1366,38 @@ func (e *Executor) resume(ctx context.Context, job *sweepJob) (SweepEntry, error
 		return e.jobError(ctx, job, atStep(StepSign, err))
 	}
 	return e.finishSweep(ctx, pool, job, required)
+}
+
+// releaseUnsignedNativeBelowReserve frees an unsigned native sweep job whose
+// on-chain balance cannot exceed the dynamic sweep gas reserve so it never
+// keeps reserving the address and blocking ERC-20 sweeps on the same address.
+// Jobs that already carry any gas or sweep transaction stay deferred instead.
+func (e *Executor) releaseUnsignedNativeBelowReserve(ctx context.Context, job *sweepJob) (SweepEntry, error) {
+	if job.SweepRaw != "" || job.SweepHash != "" || job.GasRaw != "" || job.GasHash != "" {
+		return e.deferJob(ctx, job, atStep(StepBalanceRead, errNativeSweepBelowGasReserve))
+	}
+	releaseErr := staleReleasePrefix + "native balance does not exceed sweep gas reserve"
+	result, err := e.queries().ExecContext(ctx,
+		`UPDATE sweep_records SET status='failed', error=$2, updated_at=NOW()
+		 WHERE id=$1 AND job_version=1 AND status='planned'
+		   AND gas_raw_tx='' AND gas_tx_hash='' AND sweep_raw_tx='' AND sweep_tx_hash=''`,
+		job.ID, releaseErr)
+	if err == nil {
+		var changed int64
+		changed, err = result.RowsAffected()
+		if err == nil && changed != 1 {
+			err = fmt.Errorf("unsigned native sweep job changed before reserve release")
+		}
+	}
+	if err != nil {
+		return pendingError(job, atStep(StepPersist, err))
+	}
+	job.Status = "failed"
+	job.Error = releaseErr
+	out := job.outcome()
+	out.Status = "failed"
+	out.Error = releaseErr
+	return out, nil
 }
 
 func (e *Executor) finishSweep(ctx context.Context, pool *rpc.Pool, job *sweepJob, required uint64) (SweepEntry, error) {
@@ -1290,7 +1524,9 @@ func pendingError(job *sweepJob, err error) (SweepEntry, error) {
 	// already did (the limiter keys on job, step and category, not on the message).
 	logJobFailure("[cryptopay] sweep job could not advance", job, err)
 	out := job.outcome()
-	if out.Status == "swept" { // final persistence may have failed
+	if out.Status == "swept" || (out.Status == "failed" && (hasStorageFailure(err) || stepOf(err) == StepPersist)) {
+		// Persistence of a terminal transition may have failed; keep the entry
+		// pending so callers do not assume the transition was durably saved.
 		out.Status = "pending"
 	}
 	out.Error = rpc.SafeError(err)

@@ -110,8 +110,14 @@ func sseEventIndex(event map[string]any) (int, bool) {
 // mappedModel 用于按 thinking 协议族分流：passback-required (DeepSeek/Kimi/GLM 等) 上游
 // 的 400 不是签名缺失问题，retry 任何 thinking 变形都会破坏「原样回传」契约——直接透传
 // 错误给客户端。详见 thinking_protocol.go。
+//
+// Anthropic 平台账号保持官方签名校验语义：转发前不预过滤、400 后也不降级重试，
+// 空/缺失签名错误原样返回客户端。
 func (s *GatewayService) shouldRectifySignatureError(ctx context.Context, account *Account, respBody []byte, mappedModel string) bool {
 	if !ShouldRectifyThinkingSignatureError(mappedModel) {
+		return false
+	}
+	if account != nil && account.Platform == PlatformAnthropic {
 		return false
 	}
 	if account.Type == AccountTypeAPIKey {
@@ -877,13 +883,17 @@ type streamingResult struct {
 // 计费的动作：流在终帧前断掉时，只要它已经上报过，就必须保留按次费用
 // （issue #491 边际审查项：流式中断不得漏收）。
 func (u *ClaudeUsage) hasObservedTokens() bool {
+	return u.hasObservedTokensForAccount(nil)
+}
+
+func (u *ClaudeUsage) hasObservedTokensForAccount(account *Account) bool {
 	if u == nil {
 		return false
 	}
 	return u.InputTokens > 0 || u.OutputTokens > 0 ||
 		u.CacheCreationInputTokens > 0 || u.CacheReadInputTokens > 0 ||
 		u.CacheCreation5mTokens > 0 || u.CacheCreation1hTokens > 0 ||
-		u.ImageOutputTokens > 0 || u.WebSearchRequests > 0
+		u.ImageOutputTokens > 0 || anthropicNativeSearchCount(account, u.WebSearchRequests) > 0
 }
 
 // partialStreamUsageResult 在流式转发中途出错时，把已观测到 usage 的部分结果包装为
@@ -899,6 +909,10 @@ func (u *ClaudeUsage) hasObservedTokens() bool {
 // usage，actual=0 会释放整笔预扣；不得把预扣额写成实际消费。failover
 // 仍恒返回 nil，避免重试成功后双重计费。
 func partialStreamUsageResult(c *gin.Context, resp *http.Response, streamResult *streamingResult, model, upstreamModel string, startTime time.Time, err error) *ForwardResult {
+	return partialStreamUsageResultForAccount(c, resp, nil, streamResult, model, upstreamModel, startTime, err)
+}
+
+func partialStreamUsageResultForAccount(c *gin.Context, resp *http.Response, account *Account, streamResult *streamingResult, model, upstreamModel string, startTime time.Time, err error) *ForwardResult {
 	if streamResult == nil {
 		return nil
 	}
@@ -906,7 +920,7 @@ func partialStreamUsageResult(c *gin.Context, resp *http.Response, streamResult 
 	if errors.As(err, &failoverErr) {
 		return nil
 	}
-	if !streamResult.usage.hasObservedTokens() && !isBalanceHoldTopUpError(err) {
+	if !streamResult.usage.hasObservedTokensForAccount(account) && !isBalanceHoldTopUpError(err) {
 		return nil
 	}
 	var streamErr *AnthropicPassthroughStreamError
@@ -927,7 +941,7 @@ func partialStreamUsageResult(c *gin.Context, resp *http.Response, streamResult 
 		FirstTokenMs:                  streamResult.firstTokenMs,
 		ClientDisconnect:              streamResult.clientDisconnect,
 		IncompleteStream:              streamResult.incompleteStream && !nonBillable,
-		SearchCount:                   streamResult.usage.WebSearchRequests,
+		SearchCount:                   anthropicNativeSearchCount(account, streamResult.usage.WebSearchRequests),
 	}
 }
 
@@ -1230,7 +1244,8 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 						sawTerminalEvent = true
 						directOutcome.MarkCompleted()
 					}
-					return formatSSEBlock(eventName, dataLine), true, false, usagePatch, nil
+					outData := sanitizeAnthropicMessagesUsageSSEData(dataBytes)
+					return formatSSEBlock(eventName, jsonView(outData)), true, false, usagePatch, nil
 				}
 			}
 		}
@@ -1344,15 +1359,18 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			directOutcome.MarkCompleted()
 		}
 		if !eventChanged {
-			return formatSSEBlock(eventName, dataLine), true, false, usagePatch, nil
+			outData := sanitizeAnthropicMessagesUsageSSEData(dataBytes)
+			return formatSSEBlock(eventName, jsonView(outData)), true, false, usagePatch, nil
 		}
 
 		newData, err := json.Marshal(event)
 		if err != nil {
 			// 序列化失败，直接透传原始数据
-			return formatSSEBlock(eventName, dataLine), true, false, usagePatch, nil
+			outData := sanitizeAnthropicMessagesUsageSSEData(dataBytes)
+			return formatSSEBlock(eventName, jsonView(outData)), true, false, usagePatch, nil
 		}
 
+		newData = sanitizeAnthropicMessagesUsageSSEData(newData)
 		return formatSSEBlock(eventName, jsonView(newData)), true, false, usagePatch, nil
 	}
 
@@ -2111,6 +2129,9 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	}
 
 	body = reverseToolNamesIfPresent(c, body)
+	if !nonBillable {
+		body = sanitizeAnthropicMessagesUsageJSON(body)
+	}
 
 	// 写入响应
 	c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))

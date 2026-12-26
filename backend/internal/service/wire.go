@@ -68,8 +68,15 @@ func ProvidePricingService(cfg *config.Config, remoteClient PricingRemoteClient)
 }
 
 // ProvideUpdateService creates UpdateService with BuildInfo
-func ProvideUpdateService(cache UpdateCache, githubClient GitHubReleaseClient, buildInfo BuildInfo) *UpdateService {
-	return NewUpdateService(cache, githubClient, buildInfo.Version, buildInfo.BuildType)
+func ProvideUpdateService(cache UpdateCache, githubClient GitHubReleaseClient, buildInfo BuildInfo, cfg *config.Config, backupDatabase UpdateBackupDumper) *UpdateService {
+	svc := NewUpdateService(cache, githubClient, buildInfo.Version, buildInfo.BuildType)
+	svc.migrationMode = cfg.Database.MigrationMode
+	svc.databaseConfig = cfg.Database
+	svc.databaseConfigConfigured = true
+	svc.loadDatabaseConfig = config.LoadCurrentDatabaseConfig
+	svc.backupDatabase = backupDatabase
+	svc.backupConfig = cfg.Backup
+	return svc
 }
 
 // ProvideEmailQueueService creates EmailQueueService with default worker count
@@ -181,6 +188,7 @@ func ProvideOpenAIGatewayService(
 	balancePreauthorization *BalancePreauthorizationService,
 	subsiteService *SubsiteService,
 	teamRepo TeamRepository,
+	videoStageStore OpenAIVideoStageStore,
 ) *OpenAIGatewayService {
 	svc := NewOpenAIGatewayService(
 		accountRepo,
@@ -208,6 +216,10 @@ func ProvideOpenAIGatewayService(
 	)
 	svc.SetBalancePreauthorizationService(balancePreauthorization)
 	svc.SetSubsiteService(subsiteService)
+	svc.SetVideoStageStore(videoStageStore)
+	if expander := NewLocalFFmpegVideoBridgeExpander(cfg, videoStageStore); expander != nil {
+		svc.SetVideoBridgeExpander(expander)
+	}
 	if rec, ok := any(teamRepo).(TeamUsageDailyRecorder); ok {
 		svc.SetTeamUsageDailyRecorder(rec)
 	}
@@ -439,6 +451,7 @@ func ProvideAccountUsageService(
 	identityCache IdentityCache,
 	tlsFPProfileService *TLSFingerprintProfileService,
 	openAIGatewayService *OpenAIGatewayService,
+	cfg *config.Config,
 ) *AccountUsageService {
 	service := NewAccountUsageService(
 		accountRepo,
@@ -453,6 +466,7 @@ func ProvideAccountUsageService(
 		identityCache,
 		tlsFPProfileService,
 	)
+	service.SetConfig(cfg)
 	service.agentIdentityWS = openAIGatewayService
 	if openAIGatewayService != nil {
 		service.SetCodexQuotaOverdraftCoordinator(openAIGatewayService.codexQuotaOverdraftCoordinator(tlsFPProfileService))
@@ -462,6 +476,7 @@ func ProvideAccountUsageService(
 
 func ProvideAccountTestService(
 	accountRepo AccountRepository,
+	groupRepo GroupRepository,
 	geminiTokenProvider *GeminiTokenProvider,
 	claudeTokenProvider *ClaudeTokenProvider,
 	grokTokenProvider *GrokTokenProvider,
@@ -482,6 +497,7 @@ func ProvideAccountTestService(
 		cfg,
 		tlsFPProfileService,
 	)
+	service.SetGroupRepository(groupRepo)
 	service.agentIdentityWS = openAIGatewayService
 	service.SetOpenAIGatewayService(openAIGatewayService)
 	service.SetSettingService(settingService)
@@ -904,8 +920,13 @@ func ProvideIdempotencyCleanupService(repo IdempotencyRepository, cfg *config.Co
 func ProvideScheduledTestService(
 	planRepo ScheduledTestPlanRepository,
 	resultRepo ScheduledTestResultRepository,
+	accountRepo AccountRepository,
 ) *ScheduledTestService {
-	return NewScheduledTestService(planRepo, resultRepo)
+	svc := NewScheduledTestService(planRepo, resultRepo)
+	if releaser, ok := accountRepo.(ScheduledChanshuiPauseReleaser); ok {
+		svc.SetChanshuiPauseReleaser(releaser)
+	}
+	return svc
 }
 
 // ProvideScheduledTestRunnerService creates and starts ScheduledTestRunnerService.
@@ -914,11 +935,13 @@ func ProvideScheduledTestRunnerService(
 	scheduledSvc *ScheduledTestService,
 	accountTestSvc *AccountTestService,
 	rateLimitSvc *RateLimitService,
+	subsiteRepo SubsiteRepository,
 	cfg *config.Config,
 	lockCache LeaderLockCache,
 	db *sql.DB,
 ) *ScheduledTestRunnerService {
 	svc := NewScheduledTestRunnerService(planRepo, scheduledSvc, accountTestSvc, rateLimitSvc, cfg)
+	svc.SetSubsiteRepo(subsiteRepo)
 	svc.SetLeaderLock(lockCache, db)
 	startBackgroundJob(svc.Start)
 	return svc
@@ -1053,12 +1076,13 @@ func ProvideOpsIngressRejectAggregator(opsRepo OpsRepository, opsService *OpsSer
 	return aggregator
 }
 
-// ProvideSettingService wires SettingService with group reader and proxy repo.
-func ProvideSettingService(scopedKeys ScopedAdminKeyRepository, settingRepo SettingRepository, groupRepo GroupRepository, proxyRepo ProxyRepository, cfg *config.Config, settingsInvalidationBus SettingCacheInvalidationBus) *SettingService {
+// ProvideSettingService wires SettingService with group reader, proxy repo, and GitHub release client.
+func ProvideSettingService(scopedKeys ScopedAdminKeyRepository, settingRepo SettingRepository, groupRepo GroupRepository, proxyRepo ProxyRepository, cfg *config.Config, settingsInvalidationBus SettingCacheInvalidationBus, githubClient GitHubReleaseClient) *SettingService {
 	svc := NewSettingService(settingRepo, cfg)
 	svc.scopedAdminKeyRepo = scopedKeys
 	svc.SetDefaultSubscriptionGroupReader(groupRepo)
 	svc.SetProxyRepository(proxyRepo)
+	svc.SetGitHubReleaseClient(githubClient)
 	// Keep every replica's public-settings / injected-HTML caches in step with
 	// writes made on any other replica. Without this, a settings change only
 	// refreshed the process that handled the request.
@@ -1248,10 +1272,7 @@ var ProviderSet = wire.NewSet(
 	wire.Bind(new(KeyRotationRiskAckSettingsProvider), new(*SettingService)),
 	ProvideAPIKeyAuthCacheInvalidator,
 	ProvideAuthCacheInvalidationWorker,
-	NewGroupService,
 	ProvideCompositeRouteResolver,
-	NewAccountService,
-	NewProxyService,
 	ProvideRedeemService,
 	NewPromoService,
 	NewUsageService,
@@ -1300,6 +1321,7 @@ var ProviderSet = wire.NewSet(
 	ProvideAccountUsageService,
 	ProvideAccountTestService,
 	ProvideUpstreamBillingProbeService,
+	NewPricingIntegrityService,
 	ProvideModelWhitelistAutoSyncService,
 	ProvideOllamaCloudUsageService,
 	ProvideSettingService,
@@ -1478,6 +1500,7 @@ func ProvideSubsiteSecurityService(
 	repo SubsiteSecurityRepository,
 	subsiteService *SubsiteService,
 	settingService *SettingService,
+	userService *UserService,
 	emailService *subemail.EmailService,
 	turnstileService *captcha.TurnstileService,
 	aliyunCaptchaService *captcha.AliyunCaptchaService,
@@ -1487,6 +1510,9 @@ func ProvideSubsiteSecurityService(
 	svc.SetVersionStore(versionStore)
 	if settingService != nil {
 		settingService.SetSubsiteSecurityReader(svc)
+	}
+	if userService != nil {
+		userService.SetSubsiteSecurityReader(svc)
 	}
 	if emailService != nil {
 		emailService.SetSubsiteSecurityReader(svc)
@@ -1538,6 +1564,8 @@ func ProvideSubsiteConsoleService(
 	rateLimitSvc *RateLimitService,
 	paymentService *PaymentService,
 	concurrencyService *ConcurrencyService,
+	proxyRepo ProxyRepository,
+	proxyProber ProxyExitInfoProber,
 ) *SubsiteConsoleService {
 	svc := NewSubsiteConsoleService(subsiteService, userRepo, apiKeyRepo, announcementSvc, authService, emailService, totpService, billingCache, authCache, settingService)
 	svc.SetSecurityService(securityService)
@@ -1554,6 +1582,10 @@ func ProvideSubsiteConsoleService(
 	svc.SetSelfOperatedR4Deps(accountTestSvc, upstreamBillingProbeSvc, rateLimitSvc)
 	svc.SetPaymentService(paymentService)
 	svc.SetConcurrencyService(concurrencyService)
+	svc.SetSelfOperatedProxyDeps(proxyRepo, proxyProber)
+	if subsiteService != nil {
+		svc.SetAffiliateService(subsiteService.AffiliateService())
+	}
 	return svc
 }
 
@@ -1602,11 +1634,12 @@ func ProvideNotificationEmailService(settingRepo SettingRepository, emailService
 }
 
 // ProvidePaymentService creates PaymentService and attaches notification email delivery.
-func ProvidePaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService, notificationEmailService *NotificationEmailService, subsiteService *SubsiteService, invoiceService *subinvoice.InvoiceService, cfg *config.Config) *PaymentService {
+func ProvidePaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService, notificationEmailService *NotificationEmailService, subsiteService *SubsiteService, invoiceService *subinvoice.InvoiceService, concurrencySvc *ConcurrencyService, cfg *config.Config) *PaymentService {
 	svc := NewPaymentService(entClient, registry, loadBalancer, redeemService, subscriptionSvc, configService, userRepo, groupRepo, affiliateService)
 	svc.SetNotificationEmailService(notificationEmailService)
 	svc.SetSubsiteService(subsiteService)
 	svc.SetInvoiceChecker(invoiceService)
+	svc.SetConcurrencyService(concurrencySvc)
 	svc.SetConfig(cfg)
 	return svc
 }

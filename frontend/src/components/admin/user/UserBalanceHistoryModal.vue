@@ -25,6 +25,13 @@
           </p>
           <p class="shrink-0">
             {{ t('admin.users.totalRecharged') }}: <span class="font-semibold tabular-nums text-success">${{ totalRecharged.toFixed(2) }}</span>
+            <span
+              v-if="refundedAmount > 0"
+              class="ml-1.5 inline-flex items-center rounded bg-error/10 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-error"
+              data-testid="balance-history-refunded-badge"
+            >
+              {{ t('admin.users.refundedDeducted', { amount: `$${refundedAmount.toFixed(2)}` }) }}
+            </span>
           </p>
         </div>
       </div>
@@ -32,12 +39,12 @@
       <!-- Type filter + actions -->
       <div class="flex flex-wrap items-center gap-1.5">
         <Select v-model="typeFilter" :options="typeOptions" class="w-full sm:w-56" @change="loadHistory(1)" />
-        <UButton v-if="!hideActions" color="neutral" variant="outline" icon="i-lucide-circle-plus" :label="t('admin.users.deposit')" @click="emit('deposit')" />
-        <UButton v-if="!hideActions" color="neutral" variant="outline" icon="i-lucide-circle-minus" :label="t('admin.users.withdraw')" @click="emit('withdraw')" />
+        <UButton v-if="!hideActions" color="neutral" variant="outline" icon="i-kubai-circle-plus" :label="t('admin.users.deposit')" @click="emit('deposit')" />
+        <UButton v-if="!hideActions" color="neutral" variant="outline" icon="i-kubai-circle-minus" :label="t('admin.users.withdraw')" @click="emit('withdraw')" />
       </div>
 
       <div v-if="loading" class="flex justify-center py-8">
-        <UIcon name="i-lucide-loader-circle" class="size-8 animate-spin text-dimmed" />
+        <UIcon name="i-kubai-loader-circle" class="size-8 animate-spin text-dimmed" />
       </div>
       <p v-else-if="history.length === 0" class="py-8 text-center text-sm text-muted">{{ t('admin.users.noBalanceHistory') }}</p>
 
@@ -74,6 +81,7 @@ const loading = ref(false)
 const currentPage = ref(1)
 const total = ref(0)
 const totalRecharged = ref(0)
+const refundedAmount = ref(0)
 const pageSize = 15
 const typeFilter = ref('')
 let requestVersion = 0
@@ -109,6 +117,7 @@ const loadHistory = async (page: number) => {
     history.value = res.items || []
     total.value = res.total || 0
     totalRecharged.value = res.total_recharged || 0
+    refundedAmount.value = res.refunded_amount || 0
   } catch (error) {
     if (version !== requestVersion) return
     console.error('Failed to load balance history:', error)
@@ -125,6 +134,7 @@ watch(
     history.value = []
     total.value = 0
     totalRecharged.value = 0
+    refundedAmount.value = 0
     if (show && props.user) {
       typeFilter.value = ''
       loadHistory(1)
@@ -147,9 +157,9 @@ const isSubscriptionType = (type: string) => type === 'subscription'
 
 // Icon name based on type
 const getIconName = (item: BalanceHistoryItem) => {
-  if (isBalanceType(item.type)) return 'i-lucide-circle-dollar-sign'
-  if (isSubscriptionType(item.type)) return 'i-lucide-badge-check'
-  return 'i-lucide-zap' // concurrency
+  if (isBalanceType(item.type)) return 'i-kubai-currency-dollar'
+  if (isSubscriptionType(item.type)) return 'i-kubai-badge-verified'
+  return 'i-kubai-zap' // concurrency
 }
 
 // Item title

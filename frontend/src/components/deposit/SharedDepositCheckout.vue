@@ -4,8 +4,8 @@
     <div v-if="initializing" class="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_20rem]" role="status" aria-busy="true" data-testid="shared-checkout-skeleton">
       <div class="space-y-4 rounded-2xl border border-default bg-default p-5">
         <div class="h-5 w-44 animate-pulse rounded bg-elevated/60 motion-reduce:animate-none" />
-        <div class="grid grid-cols-2 gap-2.5">
-          <div v-for="i in 4" :key="i" class="h-14 animate-pulse rounded-xl bg-elevated/60 motion-reduce:animate-none" />
+        <div class="flex flex-wrap gap-2">
+          <div v-for="i in 4" :key="i" class="h-9 w-24 animate-pulse rounded-xl bg-elevated/60 motion-reduce:animate-none" />
         </div>
         <div class="h-12 animate-pulse rounded-xl bg-elevated/60 motion-reduce:animate-none" />
       </div>
@@ -42,7 +42,7 @@
             size="xs"
             color="primary"
             variant="outline"
-            :icon="creatingAdditional ? 'i-lucide-arrow-left' : 'i-lucide-plus'"
+            :icon="creatingAdditional ? 'i-kubai-arrow-left' : 'i-kubai-plus'"
             :data-testid="creatingAdditional ? 'shared-back-to-active' : 'shared-create-another-active'"
             @click="toggleCreateAdditional"
           >
@@ -69,7 +69,7 @@
             v-if="balanceDisabled"
             color="warning"
             variant="subtle"
-            icon="i-lucide-snowflake"
+            icon="i-kubai-snowflake"
             :title="t('deposit.shared.balanceDisabledTitle')"
             :description="t('deposit.shared.balanceDisabledNotice')"
             data-testid="shared-balance-disabled-alert"
@@ -83,34 +83,50 @@
                   <span class="font-mono text-xs text-muted">01</span>
                   <h2 class="text-sm font-semibold text-highlighted">{{ t('deposit.chooseNetwork') }}</h2>
                 </div>
-                <UButton color="neutral" variant="outline" size="xs" icon="i-lucide-refresh-cw" @click="emit('refresh-networks')">
+                <UButton color="neutral" variant="outline" size="xs" icon="i-kubai-rotate-cw" @click="emit('refresh-networks')">
                   {{ t('deposit.refreshNetworkStatus') }}
                 </UButton>
               </div>
-              <div class="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap" role="group" :aria-label="t('deposit.chain')">
+              <div class="flex flex-wrap items-center gap-2" role="group" :aria-label="t('deposit.chain')">
                 <button
                   v-for="item in chainOptions"
                   :key="item.chain"
                   type="button"
                   :data-testid="`shared-chain-chip-${item.chain}`"
                   :aria-pressed="selectedChain === item.chain"
-                  class="flex min-h-11 flex-col items-start justify-center gap-1 rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+                  :data-network-state="item.state"
+                  :title="item.label"
+                  class="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 sm:min-h-9 sm:text-[13px]"
                   :class="selectedChain === item.chain ? 'border-primary bg-primary/[0.08] font-semibold text-highlighted' : 'border-default bg-default text-toned hover:border-accented hover:bg-elevated/40'"
                   @click="selectChain(item.chain)"
                 >
-                  <span class="flex flex-wrap items-center gap-1.5 text-xs sm:text-[13px]">
-                    <span class="size-1.5 shrink-0 rounded-full" :class="selectedChain === item.chain ? 'bg-primary' : 'bg-muted'" aria-hidden="true" />
-                    <span>{{ item.label }}</span>
-                    <UBadge :color="item.badge.color" variant="subtle" size="xs">{{ item.badge.text }}</UBadge>
-                  </span>
-                  <span v-if="item.eta" class="text-[11px] font-normal text-muted">{{ item.eta }}</span>
+                  <span
+                    class="size-1.5 shrink-0 rounded-full"
+                    :class="item.state === 'available' ? 'bg-success' : (item.state === 'slow' || item.state === 'delayed') ? 'bg-warning' : (item.state === 'paused' || item.state === 'stalled') ? 'bg-error' : 'bg-muted'"
+                    aria-hidden="true"
+                  />
+                  <span>{{ item.shortLabel }}</span>
+                  <span
+                    v-if="item.chipAlert"
+                    class="rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+                    :class="item.chipAlert.tone === 'error' ? 'bg-error/12 text-error' : item.chipAlert.tone === 'warning' ? 'bg-warning/15 text-warning' : 'bg-muted/15 text-toned'"
+                    data-testid="shared-chain-chip-alert"
+                  >{{ item.chipAlert.text }}</span>
                 </button>
+              </div>
+              <div
+                v-if="selectedChainOption"
+                class="flex flex-wrap items-center gap-2"
+                data-testid="shared-selected-network-status"
+              >
+                <span class="text-xs font-semibold text-toned">{{ selectedChainOption.label }}</span>
+                <UBadge :color="selectedChainOption.badge.color" variant="subtle" size="xs">{{ selectedChainOption.badge.text }}</UBadge>
               </div>
               <UAlert
                 v-if="selectedChainBlocked"
                 color="warning"
                 variant="subtle"
-                icon="i-lucide-triangle-alert"
+                icon="i-kubai-triangle-alert"
                 :description="t('deposit.networkStatusHint.' + selectedNetworkState, { network: sharedChainLabel(selectedChain) })"
               />
             </div>
@@ -140,7 +156,10 @@
               <div class="flex flex-wrap items-baseline justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <span class="font-mono text-xs text-muted">03</span>
-                  <h2 class="text-sm font-semibold text-highlighted">{{ t('deposit.shared.amountStepTitle') }}</h2>
+                  <h2 class="inline-flex items-center text-sm font-semibold text-highlighted">
+                    <span>{{ t('deposit.shared.amountStepTitle') }}</span>
+                    <HelpTooltip trigger="auto" width-class="w-72" :content="t('deposit.shared.uniqueDecimalNotice')" :aria-label="t('deposit.shared.amountStepTitle')" />
+                  </h2>
                 </div>
                 <span class="text-xs tabular-nums text-muted">
                   {{ t('deposit.shared.amountRangeHint', { min: sharedInfo.min_amount, max: sharedInfo.max_amount, token: selectedToken }) }}
@@ -178,7 +197,7 @@
               </div>
 
               <p v-if="amountValidationError" class="text-xs text-error" role="alert" data-testid="shared-amount-error">{{ amountValidationError }}</p>
-              <UAlert v-if="createError" role="alert" color="error" variant="subtle" icon="i-lucide-circle-alert" :description="createError" data-testid="shared-create-error" />
+              <UAlert v-if="createError" role="alert" color="error" variant="subtle" icon="i-kubai-circle-alert" :description="createError" data-testid="shared-create-error" />
 
               <!-- Compact inline estimated-credit bar for mobile (<1280px) right above CTA -->
               <div
@@ -193,7 +212,7 @@
               <UButton
                 block
                 size="lg"
-                icon="i-lucide-qr-code"
+                icon="i-kubai-qr-code"
                 class="min-h-11 justify-center font-semibold"
                 data-testid="shared-create-submit"
                 :loading="creating"
@@ -202,7 +221,6 @@
               >
                 {{ creating ? t('deposit.shared.creatingOrder') : t('deposit.shared.createOrderCta', { token: selectedToken }) }}
               </UButton>
-              <p class="text-xs leading-relaxed text-muted">{{ t('deposit.shared.uniqueDecimalNotice') }}</p>
             </div>
           </template>
         </section>
@@ -210,14 +228,25 @@
 
       <!-- Unified Sidebar (adapts seamlessly between active order settlement and create preview) -->
       <aside class="space-y-4 rounded-2xl border border-default bg-default p-4 shadow-xs sm:p-5">
-        <div>
-          <h3 class="text-sm font-semibold text-highlighted">
-            {{ showingPayCard && activeOrder ? t('deposit.shared.orderGuideTitle') : t('deposit.shared.previewTitle') }}
-          </h3>
-          <p class="mt-0.5 text-xs text-muted">
-            {{ showingPayCard && activeOrder ? t('deposit.shared.orderGuideSubtitle') : t('deposit.creditDetailsHint') }}
-          </p>
-        </div>
+        <h3 class="inline-flex items-center text-sm font-semibold text-highlighted">
+          <span>{{ showingPayCard && activeOrder ? t('deposit.shared.orderGuideTitle') : t('deposit.shared.previewTitle') }}</span>
+          <HelpTooltip
+            trigger="auto"
+            width-class="w-72"
+            :aria-label="showingPayCard && activeOrder ? t('deposit.shared.orderGuideTitle') : t('deposit.shared.previewTitle')"
+          >
+            <template v-if="showingPayCard">
+              <span class="mb-1 block font-medium text-highlighted">{{ t('deposit.shared.autoCheckTitle') }}</span>
+              <span class="block">{{ t('deposit.shared.autoCheckHint') }}</span>
+            </template>
+            <ol v-else class="space-y-1.5 text-xs">
+              <li v-for="(key, idx) in GUIDE_STEP_KEYS" :key="key" class="flex gap-1.5">
+                <span class="font-semibold text-primary">{{ idx + 1 }}.</span>
+                <span>{{ t(key) }}</span>
+              </li>
+            </ol>
+          </HelpTooltip>
+        </h3>
 
         <div v-if="!showingPayCard" class="space-y-1.5 rounded-xl border border-primary/25 bg-primary/[0.05] p-3.5" data-testid="shared-credit-preview">
           <p class="text-xs text-muted">{{ t('deposit.shared.estimatedCredit') }}</p>
@@ -231,8 +260,13 @@
               {{ t('deposit.rateBonusBadge', { percent: formatBonusPercent(bonusPercent) }) }}
             </UBadge>
           </div>
-          <p v-if="sharedInfo.rate_source === 'okx_c2c'" class="text-[11px] text-muted">
-            {{ sharedInfo.rate_updated_at ? t('deposit.rateSourceOkxUpdated', { time: fmtCryptoTime(sharedInfo.rate_updated_at) }) : t('deposit.rateSourceOkx') }}
+          <p
+            v-if="sharedInfo.rate_source === 'okx_c2c'"
+            class="truncate whitespace-nowrap text-[11px] tabular-nums text-muted"
+            :title="sharedRateSourceCaption"
+            data-testid="shared-rate-source-note"
+          >
+            {{ sharedRateSourceCaption }}
           </p>
         </div>
 
@@ -242,17 +276,6 @@
             <dd class="font-semibold tabular-nums" :class="row.valueClass ?? 'text-highlighted'">{{ row.value }}</dd>
           </div>
         </dl>
-
-        <div v-if="showingPayCard" class="space-y-1.5 rounded-xl border border-primary/25 bg-primary/[0.05] p-3.5 text-xs leading-relaxed">
-          <p class="font-semibold text-highlighted">{{ t('deposit.shared.autoCheckTitle') }}</p>
-          <p class="text-muted">{{ t('deposit.shared.autoCheckHint') }}</p>
-        </div>
-        <ol v-else class="space-y-2 rounded-xl border border-default bg-elevated/35 p-3.5 text-xs text-muted">
-          <li v-for="(key, idx) in GUIDE_STEP_KEYS" :key="key" class="flex gap-2">
-            <span class="flex size-4 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[10px] font-bold text-primary">{{ idx + 1 }}</span>
-            <span>{{ t(key) }}</span>
-          </li>
-        </ol>
       </aside>
     </div>
 
@@ -269,6 +292,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import SharedDepositPayCard from '@/components/deposit/SharedDepositPayCard.vue'
 import SharedDepositOrderList from '@/components/deposit/SharedDepositOrderList.vue'
 import {
@@ -280,21 +304,26 @@ import {
   type DepositNetworkState,
   type DepositNetworkStatus,
   type SharedDepositInfo,
-  type SharedDepositOrder
+  type SharedDepositOrder,
+  type SharedDepositOrderStatus
 } from '@/api/crypto'
 import { isKeyRotationRequiredError } from '@/api/keyRotationGate'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { formatBonusPercent, formatCreditRate, normalizeCreditBonusPercent } from '@/utils/cryptoRate'
-import { fmtCryptoTime, sharedChainLabel } from '@/utils/cryptoSharedConfig'
-import { cardEtaText, networkBadge, networkStateOf, parseEtaSeconds } from '@/utils/depositNetwork'
+import { sharedChainLabel } from '@/utils/cryptoSharedConfig'
+import { compactChainLabel, formatCompactRateTime, networkBadge, networkChipAlert, networkStateOf, parseEtaSeconds } from '@/utils/depositNetwork'
+import { invalidateViewCache } from '@/utils/viewCache'
 
 const PRESET_AMOUNTS = [10, 20, 50, 100, 200, 500] as const
 const GUIDE_STEP_KEYS = ['deposit.shared.howStep1', 'deposit.shared.howStep2', 'deposit.shared.howStep3'] as const
-const ORDER_POLL_MS = 4000
+const ORDER_POLL_PENDING_MS = 2000
+const ORDER_POLL_CONFIRMING_MS = 1500
+const ORDER_POLL_ERROR_BACKOFF_MS = [5_000, 10_000, 20_000, 30_000] as const
 const GRACE_POLL_MS = 15_000
 const GRACE_MAX_ATTEMPTS = 3
+const INITIAL_PAID_REFRESH_WINDOW_MS = 15 * 60_000
 
 const props = defineProps<{ sharedInfo: SharedDepositInfo; networkStatuses: DepositNetworkStatus[] }>()
 const emit = defineEmits<{ 'refresh-networks': []; 'key-rotation-denied': []; paid: [order: SharedDepositOrder] }>()
@@ -312,6 +341,7 @@ const createError = ref('')
 const creatingAdditional = ref(false)
 const graceRechecking = ref(false)
 const graceRemaining = ref(0)
+const keyRotationBlocked = ref(false)
 
 const selectedChain = ref(props.sharedInfo.chains[0]?.chain ?? '')
 const selectedToken = ref(props.sharedInfo.chains[0]?.tokens[0] ?? 'USDT')
@@ -323,6 +353,12 @@ const serverOffsetMs = ref(0)
 let disposed = false
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let pollController: AbortController | null = null
+let pollInFlightOrderId: number | null = null
+let pollInFlightIsGrace = false
+let pollSeq = 0
+let pollConsecutiveErrors = 0
+const announcedPaidOrderIds = new Set<number>()
+const knownOrderStatuses = new Map<number, SharedDepositOrderStatus>()
 
 const balanceDisabled = computed(() => Boolean(authStore.user?.balance_disabled))
 const networkStatusByChain = computed(() => new Map(props.networkStatuses.map(row => [row.chain, row])))
@@ -340,8 +376,27 @@ const chainOptions = computed(() =>
     const fallbackEta = netRow && netRow.instant_credit !== true && netRow.required_confirmations !== 0 ? parseEtaSeconds(netRow.eta_seconds) : null
     const etaSeconds = parseEtaSeconds(c.eta_seconds) ?? fallbackEta
     const view = { state, etaSeconds, instantCredit: false }
-    return { chain: c.chain, tokens: c.tokens, label: sharedChainLabel(c.chain), badge: networkBadge(view, t), eta: cardEtaText(view, t) }
+    const label = sharedChainLabel(c.chain)
+    return {
+      chain: c.chain,
+      tokens: c.tokens,
+      label,
+      shortLabel: compactChainLabel(c.chain, label),
+      state,
+      badge: networkBadge(view, t),
+      chipAlert: networkChipAlert(state, t),
+    }
   })
+)
+
+const selectedChainOption = computed(() =>
+  chainOptions.value.find(c => c.chain === selectedChain.value) ?? null
+)
+
+const sharedRateSourceCaption = computed(() =>
+  props.sharedInfo.rate_updated_at
+    ? t('deposit.rateSourceOkxUpdated', { time: formatCompactRateTime(props.sharedInfo.rate_updated_at) })
+    : t('deposit.rateSourceOkx')
 )
 
 const availableTokens = computed(() => (props.sharedInfo.chains ?? []).find(c => c.chain === selectedChain.value)?.tokens ?? props.sharedInfo.chains[0]?.tokens ?? [])
@@ -420,10 +475,13 @@ function upsertRecentOrder(order: SharedDepositOrder) {
 }
 
 function stopPoll() {
+  pollSeq += 1
   if (pollTimer) clearTimeout(pollTimer)
   pollTimer = null
   pollController?.abort()
   pollController = null
+  pollInFlightOrderId = null
+  pollInFlightIsGrace = false
 }
 
 function resetGrace() {
@@ -431,35 +489,67 @@ function resetGrace() {
   graceRemaining.value = 0
 }
 
-function schedulePoll(delayMs = ORDER_POLL_MS) {
+function nextOrderPollDelayMs(): number {
+  if (graceRechecking.value) return GRACE_POLL_MS
+  if (pollConsecutiveErrors > 0) {
+    return ORDER_POLL_ERROR_BACKOFF_MS[Math.min(pollConsecutiveErrors - 1, ORDER_POLL_ERROR_BACKOFF_MS.length - 1)]
+  }
+  return activeOrder.value?.status === 'confirming' ? ORDER_POLL_CONFIRMING_MS : ORDER_POLL_PENDING_MS
+}
+
+function isRecentlyPaidOrder(order: SharedDepositOrder): boolean {
+  if (order.status !== 'paid') return false
+  if (!order.paid_at) return true
+  const paidAtMs = Date.parse(order.paid_at)
+  if (!Number.isFinite(paidAtMs)) return true
+  return Date.now() - paidAtMs <= INITIAL_PAID_REFRESH_WINDOW_MS
+}
+
+function handleOrderPaid(order: SharedDepositOrder, options: { silent?: boolean } = {}) {
+  invalidateViewCache('user:billing')
+  invalidateViewCache('user:dashboard')
+  void authStore.refreshUser({ force: true, bypassInflight: true }).catch(() => undefined)
+  if (options.silent || announcedPaidOrderIds.has(order.id)) return
+  announcedPaidOrderIds.add(order.id)
+  appStore.showSuccess(t('deposit.creditedToast', { amount: order.expected_credit }))
+  emit('paid', order)
+}
+
+function schedulePoll(delayMs = nextOrderPollDelayMs()) {
   stopPoll()
   const o = activeOrder.value
   const wantNormal = Boolean(o && (o.status === 'pending' || o.status === 'confirming') && !graceRechecking.value)
   const wantGrace = Boolean(o && graceRechecking.value && graceRemaining.value > 0 && (o.status === 'pending' || o.status === 'expired'))
-  if (disposed || document.visibilityState === 'hidden' || (!wantNormal && !wantGrace)) return
+  if (disposed || keyRotationBlocked.value || document.visibilityState === 'hidden' || (!wantNormal && !wantGrace)) return
   pollTimer = setTimeout(() => { void pollActiveOrder(wantGrace) }, delayMs)
 }
 
 async function pollActiveOrder(isGrace = false) {
   const current = activeOrder.value
-  if (disposed || !current) return
+  if (disposed || keyRotationBlocked.value || !current) return
+  if (pollController && pollInFlightOrderId === current.id && pollInFlightIsGrace === isGrace) {
+    return
+  }
   stopPoll()
+  const seq = ++pollSeq
   const controller = new AbortController()
   pollController = controller
+  pollInFlightOrderId = current.id
+  pollInFlightIsGrace = isGrace
   const prevStatus = current.status
   try {
     const fresh = await getSharedDepositOrder(current.id, controller.signal)
-    if (disposed || controller.signal.aborted) return
+    if (disposed || keyRotationBlocked.value || controller.signal.aborted || seq !== pollSeq) return
+    pollConsecutiveErrors = 0
     syncServerClock(fresh.server_time)
     if (activeOrder.value?.id === fresh.id) activeOrder.value = fresh
     upsertRecentOrder(fresh)
+    knownOrderStatuses.set(fresh.id, fresh.status)
 
-    if (fresh.status === 'paid' && prevStatus !== 'paid') {
+    if (fresh.status === 'paid') {
       resetGrace()
-      appStore.showSuccess(t('deposit.creditedToast', { amount: fresh.expected_credit }))
-      void authStore.refreshUser({ force: true }).catch(() => undefined)
-      emit('paid', fresh)
-      void refreshRecentOrders()
+      handleOrderPaid(fresh, { silent: prevStatus === 'paid' })
+      if (prevStatus !== 'paid') void refreshRecentOrders()
       return
     }
     if (fresh.status === 'confirming') {
@@ -469,31 +559,43 @@ async function pollActiveOrder(isGrace = false) {
       if (graceRemaining.value === 0) graceRechecking.value = false
     }
   } catch (error) {
-    if (disposed || controller.signal.aborted) return
+    if (disposed || controller.signal.aborted || seq !== pollSeq) return
     if (isKeyRotationRequiredError(error)) {
+      keyRotationBlocked.value = true
+      stopPoll()
       emit('key-rotation-denied')
       return
     }
     if (isGrace) {
       graceRemaining.value = Math.max(0, graceRemaining.value - 1)
       if (graceRemaining.value === 0) graceRechecking.value = false
+    } else {
+      pollConsecutiveErrors = Math.min(pollConsecutiveErrors + 1, ORDER_POLL_ERROR_BACKOFF_MS.length)
     }
   } finally {
-    if (pollController === controller) pollController = null
-    if (!disposed) schedulePoll(graceRechecking.value ? GRACE_POLL_MS : ORDER_POLL_MS)
+    if (pollController === controller) {
+      pollController = null
+      pollInFlightOrderId = null
+      pollInFlightIsGrace = false
+      if (!disposed && !keyRotationBlocked.value && seq === pollSeq) {
+        schedulePoll(nextOrderPollDelayMs())
+      }
+    }
   }
 }
 
 // M3: Never immediately mark expired on local 00:00 — verify with server first, then run 3 grace checks (45s).
 function handleCountdownExpired(order: SharedDepositOrder) {
-  if (activeOrder.value?.id !== order.id || activeOrder.value.status !== 'pending') return
+  if (keyRotationBlocked.value || activeOrder.value?.id !== order.id || activeOrder.value.status !== 'pending') return
+  pollConsecutiveErrors = 0
   graceRechecking.value = true
   graceRemaining.value = GRACE_MAX_ATTEMPTS
   void pollActiveOrder(true)
 }
 
 async function manualRefreshActiveOrder() {
-  if (!activeOrder.value || manualRefreshing.value) return
+  if (keyRotationBlocked.value || !activeOrder.value || manualRefreshing.value) return
+  pollConsecutiveErrors = 0
   manualRefreshing.value = true
   try {
     await pollActiveOrder(false)
@@ -510,40 +612,77 @@ async function loadInitial() {
     if (disposed) return
     syncServerClock(listRes.server_time)
     recentOrders.value = listRes.items
+    knownOrderStatuses.clear()
+    announcedPaidOrderIds.clear()
+    let hasRecentPaidOnInit = false
+    for (const item of listRes.items) {
+      knownOrderStatuses.set(item.id, item.status)
+      if (item.status === 'paid') {
+        announcedPaidOrderIds.add(item.id)
+        if (isRecentlyPaidOrder(item)) hasRecentPaidOnInit = true
+      }
+    }
     let first = listRes.items.find(o => o.status === 'pending' || o.status === 'confirming') ?? null
     if (!first && listRes.total > listRes.items.length) {
       const activeRes = await getActiveSharedDepositOrders()
       if (disposed) return
       syncServerClock(activeRes.server_time)
       first = activeRes.orders.find(o => o.status === 'pending' || o.status === 'confirming') ?? null
-      if (first) upsertRecentOrder(first)
+      if (first) {
+        upsertRecentOrder(first)
+        knownOrderStatuses.set(first.id, first.status)
+      }
     }
     if (first) {
       syncServerClock(first.server_time)
       activeOrder.value = first
     }
+    if (hasRecentPaidOnInit || activeOrder.value?.status === 'paid') {
+      invalidateViewCache('user:billing')
+      invalidateViewCache('user:dashboard')
+      void authStore.refreshUser({ force: true, bypassInflight: true }).catch(() => undefined)
+    }
   } catch (error) {
     if (isKeyRotationRequiredError(error)) {
+      keyRotationBlocked.value = true
+      stopPoll()
       emit('key-rotation-denied')
       return
     }
   } finally {
     if (!disposed) {
       initializing.value = false
-      schedulePoll()
+      if (!keyRotationBlocked.value) schedulePoll()
     }
   }
 }
 
 async function refreshRecentOrders() {
-  if (loadingOrders.value) return
+  if (loadingOrders.value || keyRotationBlocked.value) return
   loadingOrders.value = true
   try {
     const res = await listSharedDepositOrders({ limit: 20, offset: 0 })
-    if (disposed) return
+    if (disposed || keyRotationBlocked.value) return
     syncServerClock(res.server_time)
     recentOrders.value = res.items
-  } catch {
+    for (const item of res.items) {
+      const prevStatus = knownOrderStatuses.get(item.id)
+      knownOrderStatuses.set(item.id, item.status)
+      if (item.status === 'paid' && prevStatus && prevStatus !== 'paid') {
+        if (activeOrder.value?.id === item.id) {
+          stopPoll()
+          resetGrace()
+          activeOrder.value = item
+        }
+        handleOrderPaid(item)
+      }
+    }
+  } catch (error) {
+    if (!disposed && isKeyRotationRequiredError(error)) {
+      keyRotationBlocked.value = true
+      stopPoll()
+      emit('key-rotation-denied')
+    }
     // Keep last visible rows on transient failure.
   } finally {
     loadingOrders.value = false
@@ -551,20 +690,24 @@ async function refreshRecentOrders() {
 }
 
 async function handleCreateOrder() {
-  if (!canSubmitCreate.value || creating.value) return
+  if (!canSubmitCreate.value || creating.value || keyRotationBlocked.value) return
   creating.value = true
   createError.value = ''
   try {
     const created = await createSharedDepositOrder({ chain: selectedChain.value, token: selectedToken.value, amount: amountInput.value.trim() })
     if (disposed) return
     syncServerClock(created.server_time)
+    pollConsecutiveErrors = 0
     resetGrace()
     creatingAdditional.value = false
     activeOrder.value = created
     upsertRecentOrder(created)
+    knownOrderStatuses.set(created.id, created.status)
     schedulePoll()
   } catch (error) {
     if (isKeyRotationRequiredError(error)) {
+      keyRotationBlocked.value = true
+      stopPoll()
       emit('key-rotation-denied')
       return
     }
@@ -595,6 +738,7 @@ async function handleCancelOrder(order: SharedDepositOrder) {
 }
 
 function selectActiveOrder(order: SharedDepositOrder) {
+  pollConsecutiveErrors = 0
   resetGrace()
   creatingAdditional.value = false
   activeOrder.value = order
@@ -611,17 +755,30 @@ function toggleCreateAdditional() {
 
 function startNewOrder() {
   stopPoll()
+  pollConsecutiveErrors = 0
   resetGrace()
   creatingAdditional.value = false
   activeOrder.value = null
   createError.value = ''
 }
 
-function onVisibilityChange() {
-  if (document.visibilityState === 'hidden') { stopPoll(); return }
+function refreshOnForeground() {
+  if (disposed || keyRotationBlocked.value || document.visibilityState === 'hidden') return
   if (activeOrder.value && (activeOrder.value.status === 'pending' || activeOrder.value.status === 'confirming' || graceRechecking.value)) {
     void pollActiveOrder(graceRechecking.value)
   }
+  if (activeOrders.value.length > 1 || !activeOrder.value) {
+    void refreshRecentOrders()
+  }
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'hidden') { stopPoll(); return }
+  refreshOnForeground()
+}
+
+function onWindowFocus() {
+  refreshOnForeground()
 }
 
 watch(() => props.sharedInfo.chains, (chains) => {
@@ -633,6 +790,7 @@ watch(() => props.sharedInfo.chains, (chains) => {
 
 onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener('focus', onWindowFocus)
   if (quickPresets.value[0] && !amountInput.value) amountInput.value = String(quickPresets.value[0])
   void loadInitial()
 })
@@ -640,6 +798,7 @@ onMounted(() => {
 onUnmounted(() => {
   disposed = true
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('focus', onWindowFocus)
   stopPoll()
 })
 </script>

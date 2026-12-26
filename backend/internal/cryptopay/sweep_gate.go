@@ -49,8 +49,9 @@ const (
 // single blocking prerequisite and the console renders that reason next to a
 // prominent unlock/configure action instead of leaving a dead disabled button.
 type SweepGate struct {
-	Ready  bool   `json:"ready"`
-	Reason string `json:"reason,omitempty"`
+	Ready         bool   `json:"ready"`
+	Reason        string `json:"reason,omitempty"`
+	ForwarderOnly bool   `json:"forwarder_only,omitempty"`
 
 	ChannelEnabled        bool `json:"channel_enabled"`
 	WalletOK              bool `json:"wallet_ok"`
@@ -79,6 +80,9 @@ type SweepGateInput struct {
 	// DestinationError is CryptoConfig.ValidateSweepReady(): nil when the
 	// destination is present, well formed and still matches the lock.
 	DestinationError error
+	// ForwarderSweepAvailable reports whether Mode 3 CREATE2 forwarder sweeping
+	// is enabled with an active gas-only operator signer (needs no Share B).
+	ForwarderSweepAvailable bool
 }
 
 // EvaluateSweepGate is the only place that decides whether the sweep button may
@@ -104,14 +108,24 @@ func EvaluateSweepGate(in SweepGateInput) SweepGate {
 		gate.Reason = SweepGateDestinationMismatch
 	case in.DestinationError != nil:
 		gate.Reason = SweepGateDestinationInvalid
-	case !in.ChannelEnabled:
-		gate.Reason = SweepGateChannelDisabled
 	case in.SecurityLocked:
 		gate.Reason = SweepGateSecurityLocked
+	case !in.ChannelEnabled:
+		gate.Reason = SweepGateChannelDisabled
 	case in.SignerLocked:
-		gate.Reason = SweepGateSignerLocked
+		if in.ForwarderSweepAvailable {
+			gate.Ready = true
+			gate.ForwarderOnly = true
+		} else {
+			gate.Reason = SweepGateSignerLocked
+		}
 	case !in.WalletReady:
-		gate.Reason = SweepGateWalletNotReady
+		if in.ForwarderSweepAvailable {
+			gate.Ready = true
+			gate.ForwarderOnly = true
+		} else {
+			gate.Reason = SweepGateWalletNotReady
+		}
 	default:
 		gate.Ready = true
 	}
@@ -123,14 +137,32 @@ func EvaluateSweepGate(in SweepGateInput) SweepGate {
 // needs to render, and "wallet_unavailable" is the honest answer.
 func (s *Service) SweepGate(ctx context.Context) (*SweepGate, error) {
 	cfg := s.Config()
+	destConfigured := strings.TrimSpace(cfg.HotWalletEVM) != ""
+	if !destConfigured && cfg.EVMForwarderEnabled() && validEVMAddress(cfg.EVMForwarder.Treasury) {
+		destConfigured = true
+	}
+	if !destConfigured {
+		hasEVM, hasSolana := false, false
+		for _, ch := range cfg.Chains {
+			if IsEVMChain(ch) {
+				hasEVM = true
+			} else if ch == ChainSolana {
+				hasSolana = true
+			}
+		}
+		if !hasEVM && hasSolana {
+			destConfigured = strings.TrimSpace(cfg.HotWalletSolana) != ""
+		}
+	}
 	gate := &SweepGate{
-		DestinationConfigured: strings.TrimSpace(cfg.HotWalletEVM) != "",
+		DestinationConfigured: destConfigured,
 		DestinationLocked:     cfg.SweepDestinationLock.Active(),
 	}
 	in := SweepGateInput{
-		DestinationConfigured: gate.DestinationConfigured,
-		DestinationLocked:     gate.DestinationLocked,
-		DestinationError:      cfg.ValidateSweepReady(),
+		DestinationConfigured:   gate.DestinationConfigured,
+		DestinationLocked:       gate.DestinationLocked,
+		DestinationError:        cfg.ValidateSweepReady(),
+		ForwarderSweepAvailable: s.forwarderSweepAvailable(),
 	}
 	status, err := s.WalletStatus(ctx)
 	if err != nil {

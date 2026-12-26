@@ -72,6 +72,10 @@ func (r *routeTestSubsiteRepo) ListGroupConfigsBySubsiteID(_ context.Context, _ 
 	return nil, nil
 }
 
+func (r *routeTestSubsiteRepo) ListSubsiteGroupToggleHistory(_ context.Context, _ int64, _ service.SubsiteGroupToggleHistoryFilter) ([]service.SubsiteGroupToggleHistoryEntry, *pagination.PaginationResult, error) {
+	return []service.SubsiteGroupToggleHistoryEntry{}, &pagination.PaginationResult{}, nil
+}
+
 func (r *routeTestSubsiteRepo) ListCommissionLedger(_ context.Context, _ int64, _ service.SubsiteLedgerFilter) ([]service.SubsiteCommissionLedgerEntry, *pagination.PaginationResult, error) {
 	return nil, &pagination.PaginationResult{}, nil
 }
@@ -196,7 +200,7 @@ func TestSubsiteAdminSecurityRoutes_StepUpRateLimitAndRedaction(t *testing.T) {
 			SiteName:    "Route Sub",
 		},
 	}
-	subSvc := service.NewSubsiteService(subRepo, cfg, nil, nil, nil, nil)
+	subSvc := service.NewSubsiteService(subRepo, cfg, newRouteTestSubsiteEnabledSettingService(cfg), nil, nil, nil)
 	secRepo := &routeTestSecurityRepo{}
 	secSvc := service.NewSubsiteSecurityService(secRepo, subSvc, nil, nil, nil)
 	consoleSvc := service.NewSubsiteConsoleService(subSvc, userRepo, nil, nil, nil, nil, nil, nil, nil, nil)
@@ -354,6 +358,8 @@ func TestSubsiteAdminSecurityRoutes_StepUpRateLimitAndRedaction(t *testing.T) {
 		`selfAccounts.POST("/models/sync-upstream-preview", stepUp, heavy,`,
 		`selfAccounts.POST("/upstream-billing-probe/batch", heavy,`,
 		`selfAccounts.POST("/:id/test", heavy,`,
+		`selfAccounts.POST("/:id/models/sync-upstream", heavy, stepUp,`,
+		`selfAccounts.POST("/:id/upstream-request-id-header/detect", stepUp, heavy,`,
 		`selfAccounts.POST("/:id/upstream-billing-probe", heavy,`,
 	} {
 		require.Contains(t, routeSrc, needle)
@@ -363,6 +369,8 @@ func TestSubsiteAdminSecurityRoutes_StepUpRateLimitAndRedaction(t *testing.T) {
 	require.NotEqual(t, http.StatusTooManyRequests, wProbe.Code)
 	wProbeLimit := doReq(http.MethodPost, "/api/v1/subsite-admin/self-operated/accounts/1/test", map[string]any{})
 	require.Equal(t, http.StatusTooManyRequests, wProbeLimit.Code, "second Heavy() probe should hit heavy_rpm=1 rate limit")
+	wSyncLimit := doReq(http.MethodPost, "/api/v1/subsite-admin/self-operated/accounts/1/models/sync-upstream", map[string]any{})
+	require.Equal(t, http.StatusTooManyRequests, wSyncLimit.Code, "sync-upstream must share Heavy() rate limit bucket")
 	heavyKeys, keyErr := rdb.Keys(context.Background(), "*heavy*").Result()
 	require.NoError(t, keyErr)
 	require.NotEmpty(t, heavyKeys, "self-operated outbound probes must hit panelRateLimiter.Heavy()")
@@ -483,9 +491,12 @@ func TestSubsiteAdminRoutes_HeavyRateLimiterCoversAggregationAndDomainProbes(t *
 		{http.MethodGet, "/api/v1/subsite-admin/orders"},
 		{http.MethodGet, "/api/v1/subsite-admin/commission-ledger"},
 		{http.MethodGet, "/api/v1/subsite-admin/audit-logs"},
+		{http.MethodGet, "/api/v1/subsite-admin/groups/toggle-history"},
+		{http.MethodPost, "/api/v1/subsite-admin/domains/wildcard"},
 		{http.MethodPost, "/api/v1/subsite-admin/domains/1/verify-dns"},
 		{http.MethodPost, "/api/v1/subsite-admin/domains/1/check-cname"},
 		{http.MethodPost, "/api/v1/subsite-admin/domains/1/check-https"},
+		{http.MethodDelete, "/api/v1/subsite-admin/domains/1"},
 	}
 
 	for _, tc := range cases {

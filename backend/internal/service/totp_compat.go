@@ -201,6 +201,7 @@ func toTotpUserAccount(u *User) *subtotp.UserAccount {
 		Admin:               u.IsAdmin(),
 		Deleted:             u.DeletedAt != nil,
 		SubsiteID:           u.SubsiteID,
+		OAuthVerifiedEmail:  IsOAuthVerifiedEmailUser(u),
 		TotpEnabled:         u.TotpEnabled,
 		TotpEnabledAt:       u.TotpEnabledAt,
 		TotpSecretEncrypted: u.TotpSecretEncrypted,
@@ -457,6 +458,11 @@ type TotpService struct {
 	personalAPIKeyRevoker PersonalAPIKeyRevoker
 	// subsiteService 用于在 TOTP 绑定二维码与验证码邮件中解析分站品牌与发信路由。
 	subsiteService *SubsiteService
+	// sessionFamilyLister 枚举用户活跃会话族 ID，供 TOTP 关闭/重置/重绑时同步撤销各会话 step-up 授权。
+	sessionFamilyLister func(ctx context.Context, userID int64) []string
+	// passwordLimiter 为 POST /user/totp/setup 的密码校验分支提供独立按用户失败预算
+	// （totp_setup_password:verify:user:），严禁与 2fa:verify:user: 共用。
+	passwordLimiter subtotp.PasswordAttemptLimiter
 }
 
 // NewTotpService creates a new TOTP service backed by internal/service/totp.
@@ -511,6 +517,9 @@ func (s *TotpService) core() *subtotp.TotpService {
 	if subSvc := s.resolveSubsiteService(); subSvc != nil {
 		inner.SetSubsiteResolver(&totpSubsiteResolverAdapter{svc: subSvc})
 	}
+	if s.passwordLimiter != nil {
+		inner.SetPasswordAttemptLimiter(s.passwordLimiter)
+	}
 	inner.SetRuntimeHooks(subtotp.RuntimeHooks{
 		SubsiteTenantFromContext: func(ctx context.Context) (*subtotp.SubsiteTenantInfo, bool) {
 			tenant, ok := SubsiteTenantFromContext(ctx)
@@ -521,6 +530,7 @@ func (s *TotpService) core() *subtotp.TotpService {
 		},
 		WithoutSubsiteTenant:         WithoutSubsiteTenant,
 		RevokeTwoFactorGrantsQuietly: s.revokeTwoFactorGrantsQuietly,
+		ActiveSessionFamilyIDs:       s.sessionFamilyLister,
 		ConsumeAdminApproval: func(ctx context.Context, userID int64, code string) (*subtotp.UserAccount, error) {
 			if s.userRepo == nil || s.cache == nil {
 				return nil, ErrAdmin2FAApprovalUnavailable
@@ -570,6 +580,22 @@ func (s *TotpService) SetPersonalAPIKeyRevoker(revoker PersonalAPIKeyRevoker) {
 		return
 	}
 	s.personalAPIKeyRevoker = revoker
+}
+
+// SetSessionFamilyLister 注入活跃会话族列举器，供 TOTP 关闭/恢复码重置/重绑时撤销全部会话的 step-up 授权。
+func (s *TotpService) SetSessionFamilyLister(lister func(ctx context.Context, userID int64) []string) {
+	if s == nil {
+		return
+	}
+	s.sessionFamilyLister = lister
+}
+
+// SetPasswordAttemptLimiter 注入 TOTP 绑定密码校验的独立按用户失败预算器。
+func (s *TotpService) SetPasswordAttemptLimiter(limiter APIKeyPasswordAttemptLimiter) {
+	if s == nil {
+		return
+	}
+	s.passwordLimiter = limiter
 }
 
 func (s *TotpService) revokePersonalAPIKeyQuietly(ctx context.Context, userID int64, reason string) {

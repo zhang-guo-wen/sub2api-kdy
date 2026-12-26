@@ -11,6 +11,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
 	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/Wei-Shaw/sub2api/internal/service/invoice"
+	"github.com/Wei-Shaw/sub2api/internal/service/ticket"
 	"github.com/google/wire"
 )
 
@@ -62,16 +63,21 @@ func ProvideAdminHandlers(
 	totpService *service.TotpService,
 	userService *service.UserService,
 	admin2FAReset *service.Admin2FAResetService,
+	authService *service.AuthService,
 	usageExportService *service.UsageExportService,
+	pricingIntegrityService *service.PricingIntegrityService,
 ) *AdminHandlers {
 	accountHandler.SetUpstreamBillingProbeService(upstreamBillingProbe)
 	channelHandler.SetUpstreamBillingProbeService(upstreamBillingProbe)
+	channelHandler.SetPricingIntegrityService(pricingIntegrityService)
 	accountHandler.SetOllamaCloudUsageService(ollamaCloudUsage)
 	accountHandler.SetCodexTicketSettings(settingService)
 	accountHandler.SetClaudeResetCreditService(claudeResetCredits)
 	accountHandler.SetStepUpDependencies(totpService, userService, settingService)
 	// 破玻璃重置 2FA：装配在用户 handler 上，路由 POST /users/:id/reset-2fa。
 	userHandler.SetAdmin2FAResetService(admin2FAReset)
+	userHandler.SetAuthService(authService)
+	userHandler.SetOnUserBalanceChanged(InvalidateCurrentUserCacheForUser)
 	usageHandler.SetExportService(usageExportService)
 	return &AdminHandlers{
 		DebugDump:             admin.NewDebugDumpHandler(),
@@ -234,6 +240,18 @@ func ProvideAdminAnnouncementHandler(
 	return h
 }
 
+// ProvideTicketHandler creates TicketHandler and attaches subsite metadata
+// lookup for super-admin ticket isolation without changing NewTicketHandler's
+// 1-argument constructor used across unit tests.
+func ProvideTicketHandler(
+	ticketService *ticket.TicketService,
+	subsiteConsoleService *service.SubsiteConsoleService,
+) *TicketHandler {
+	h := NewTicketHandler(ticketService)
+	h.SetSubsiteMetaResolver(subsiteConsoleService)
+	return h
+}
+
 // ProvideAdminGroupHandler creates the admin group handler and injects step-up
 // dependencies (分组改价 / search_provider_api_key 写入需要 2FA)。
 func ProvideAdminGroupHandler(
@@ -266,16 +284,24 @@ func ProvideSubsiteAdminHandler(
 func ProvideSubsiteAdminHandlerWithDeps(
 	consoleSvc *service.SubsiteConsoleService,
 	usageSvc *service.UsageService,
+	opsSvc *service.OpsService,
 	channelSvc *service.ChannelService,
 	billingSvc *service.BillingService,
 	pricingSvc *service.PricingService,
 	channelMonitorV2Svc *service.ChannelMonitorV2Service,
 	settingSvc *service.SettingService,
+	scheduledTestSvc *service.ScheduledTestService,
+	groupQualityCheckSvc *service.GroupQualityCheckService,
+	totpSvc *service.TotpService,
+	userSvc *service.UserService,
 ) *SubsiteAdminHandler {
 	h := NewSubsiteAdminHandler(consoleSvc)
 	h.SetUsageService(usageSvc)
+	h.SetOpsService(opsSvc)
 	h.SetChannelDeps(channelSvc, billingSvc, pricingSvc)
 	h.SetChannelMonitorV2Deps(channelMonitorV2Svc, settingSvc)
+	h.SetScheduledQualityDeps(scheduledTestSvc, groupQualityCheckSvc)
+	h.SetStepUpDependencies(totpSvc, userSvc)
 	return h
 }
 
@@ -367,9 +393,16 @@ func ProvideUserHandler(
 	affiliateService *service.AffiliateService,
 	userPlatformQuotaRepo service.UserPlatformQuotaRepository,
 	totpService *service.TotpService,
+	subsiteConsoleSvc *service.SubsiteConsoleService,
+	balanceNotifyService *service.BalanceNotifyService,
 ) *UserHandler {
 	h := NewUserHandler(userService, authService, emailService, emailCache, affiliateService, userPlatformQuotaRepo)
+	if affiliateService != nil {
+		affiliateService.SetOnUserBalanceChanged(InvalidateCurrentUserCacheForUser)
+	}
 	h.SetTotpService(totpService)
+	h.SetSubsiteConsoleService(subsiteConsoleSvc)
+	h.SetBalanceNotifyService(balanceNotifyService)
 	return h
 }
 
@@ -451,6 +484,9 @@ func ProvidePaymentHandler(
 	cfg *config.Config,
 ) *PaymentHandler {
 	h := NewPaymentHandler(paymentService, configService)
+	if paymentService != nil {
+		paymentService.SetOnUserBalanceChanged(InvalidateCurrentUserCacheForUser)
+	}
 	h.SetConfig(cfg)
 	h.SetInvoiceService(invoiceService)
 	return h
@@ -474,6 +510,10 @@ func ProvideAdminPaymentHandler(
 	invoiceService *invoice.InvoiceService,
 ) *admin.PaymentHandler {
 	h := admin.NewPaymentHandler(paymentService, configService)
+	if paymentService != nil {
+		paymentService.SetOnUserBalanceChanged(InvalidateCurrentUserCacheForUser)
+	}
+	h.SetOnUserBalanceChanged(InvalidateCurrentUserCacheForUser)
 	h.SetInvoiceService(invoiceService)
 	return h
 }
@@ -558,7 +598,7 @@ var ProviderSet = wire.NewSet(
 	ProvideRedeemHandler,
 	NewSubscriptionHandler,
 	NewAnnouncementHandler,
-	NewTicketHandler,
+	ProvideTicketHandler,
 	NewChannelMonitorV2Handler,
 	NewVendorStatusHandler,
 	NewGroupWatchHandler,

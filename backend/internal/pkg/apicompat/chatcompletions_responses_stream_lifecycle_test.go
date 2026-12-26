@@ -45,30 +45,21 @@ func TestStream_ReasoningOpensItemBeforeDelta(t *testing.T) {
 	}
 }
 
-func TestStream_ReasoningOnlySynthesizesVisibleText(t *testing.T) {
+func TestStream_ReasoningOnlyDoesNotSynthesizeVisibleText(t *testing.T) {
 	events := collectStreamEvents(t, []string{
 		`{"choices":[{"index":0,"delta":{"role":"assistant","content":null,"reasoning_content":""}}]}`,
 		`{"choices":[{"index":0,"delta":{"reasoning_content":"thinking before final"}}]}`,
 		`{"choices":[{"index":0,"delta":{"content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`,
 	})
 
-	open := map[int]string{}
-	var sawTextDelta, sawTextDone, sawMessageDone, sawIncomplete bool
+	var sawReasoningDone, sawIncomplete bool
 	for _, e := range events {
 		switch e.Type {
-		case "response.output_item.added":
-			require.NotNil(t, e.Item)
-			open[e.OutputIndex] = e.Item.Type
-		case "response.output_text.delta":
-			sawTextDelta = true
-			require.Equalf(t, "message", open[e.OutputIndex], "fallback text delta before its item was opened")
-			require.Equal(t, "thinking before final", e.Delta)
-		case "response.output_text.done":
-			sawTextDone = true
-			require.Equal(t, "thinking before final", e.Text)
+		case "response.output_text.delta", "response.output_text.done":
+			t.Fatalf("reasoning-only stream must not duplicate reasoning into visible text event %s (delta=%q text=%q)", e.Type, e.Delta, e.Text)
 		case "response.output_item.done":
-			if e.Item != nil && e.Item.Type == "message" {
-				sawMessageDone = true
+			if e.Item != nil && e.Item.Type == "reasoning" {
+				sawReasoningDone = true
 				require.Equal(t, "thinking before final", e.Item.Content[0].Text)
 			}
 		case "response.completed":
@@ -81,13 +72,15 @@ func TestStream_ReasoningOnlySynthesizesVisibleText(t *testing.T) {
 			require.Equal(t, "max_output_tokens", e.Response.IncompleteDetails.Reason)
 			require.Len(t, e.Response.Output, 2)
 			require.Equal(t, "reasoning", e.Response.Output[0].Type)
+			require.Equal(t, "thinking before final", e.Response.Output[0].Content[0].Text)
 			require.Equal(t, "message", e.Response.Output[1].Type)
-			require.Equal(t, "thinking before final", e.Response.Output[1].Content[0].Text)
+			require.Equal(t, "", e.Response.Output[1].Content[0].Text)
+			wire, err := json.Marshal(e)
+			require.NoError(t, err)
+			require.Contains(t, string(wire), `"type":"output_text","text":""`)
 		}
 	}
-	require.True(t, sawTextDelta, "reasoning-only stream must produce visible text delta")
-	require.True(t, sawTextDone, "reasoning-only stream must close visible text part")
-	require.True(t, sawMessageDone, "reasoning-only stream must close synthesized message item")
+	require.True(t, sawReasoningDone, "reasoning-only stream must close reasoning item")
 	require.True(t, sawIncomplete, "length-truncated stream must emit a response.incomplete terminal event")
 }
 
@@ -105,6 +98,9 @@ func TestStream_ReasoningOnlyBlankDoesNotSynthesizeVisibleText(t *testing.T) {
 			require.Equal(t, "reasoning", e.Response.Output[0].Type)
 			require.Equal(t, "message", e.Response.Output[1].Type)
 			require.Equal(t, "", e.Response.Output[1].Content[0].Text)
+			wire, err := json.Marshal(e)
+			require.NoError(t, err)
+			require.Contains(t, string(wire), `"type":"output_text","text":""`)
 		}
 	}
 }
@@ -313,4 +309,140 @@ func TestStream_SSEWireComplete(t *testing.T) {
 	// The function_call added event must carry arguments:"" on the wire.
 	require.True(t, strings.Contains(addedLine, `"arguments":""`), "added line missing arguments: %s", addedLine)
 	require.Contains(t, addedLine, `"call_id":"call_a"`)
+}
+
+// TestStream_PostReasoningDoneInlineThinkDoesNotLeakIntoText guards F1:
+// an inline <think> block arriving after the first reasoning item closed must
+// open a fresh reasoning item instead of concatenating into visible output_text.
+func TestStream_PostReasoningDoneInlineThinkDoesNotLeakIntoText(t *testing.T) {
+	events := collectStreamEvents(t, []string{
+		`{"choices":[{"index":0,"delta":{"reasoning_content":"first thought"}}]}`,
+		`{"choices":[{"index":0,"delta":{"content":"hello "}}]}`,
+		`{"choices":[{"index":0,"delta":{"content":"<think>second thought</think>world"}}]}`,
+		`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+	})
+
+	openReasoning := map[string]int{} // item_id -> output_index (currently open)
+	closedReasoning := map[string]string{}
+	var visibleText strings.Builder
+	var completed *ResponsesResponse
+
+	for _, e := range events {
+		switch e.Type {
+		case "response.output_item.added":
+			if e.Item != nil && e.Item.Type == "reasoning" {
+				_, alreadyClosed := closedReasoning[e.Item.ID]
+				require.False(t, alreadyClosed, "new reasoning item must have a unique ID")
+				openReasoning[e.Item.ID] = e.OutputIndex
+			}
+		case "response.reasoning_summary_text.delta":
+			idx, isOpen := openReasoning[e.ItemID]
+			require.True(t, isOpen, "reasoning delta must never target a closed or unopened item %q", e.ItemID)
+			require.Equal(t, idx, e.OutputIndex)
+		case "response.output_item.done":
+			if e.Item != nil && e.Item.Type == "reasoning" {
+				_, isOpen := openReasoning[e.Item.ID]
+				require.True(t, isOpen, "reasoning item_done must close an open item")
+				delete(openReasoning, e.Item.ID)
+				require.NotEmpty(t, e.Item.Content)
+				closedReasoning[e.Item.ID] = e.Item.Content[0].Text
+			}
+		case "response.output_text.delta":
+			_, _ = visibleText.WriteString(e.Delta)
+		case "response.completed":
+			completed = e.Response
+		}
+	}
+
+	require.Empty(t, openReasoning, "all reasoning items must be closed by finalize")
+	require.Len(t, closedReasoning, 2, "must emit two distinct reasoning items")
+	require.Equal(t, "hello world", visibleText.String(), "post-ReasoningDone inline thinking must never leak into visible text")
+	require.NotNil(t, completed)
+	require.Len(t, completed.Output, 3)
+	require.Equal(t, "reasoning", completed.Output[0].Type)
+	require.Equal(t, "first thought", completed.Output[0].Content[0].Text)
+	require.Equal(t, "message", completed.Output[1].Type)
+	require.Equal(t, "hello world", completed.Output[1].Content[0].Text)
+	require.Equal(t, "reasoning", completed.Output[2].Type)
+	require.Equal(t, "second thought", completed.Output[2].Content[0].Text)
+	require.NotEqual(t, completed.Output[0].ID, completed.Output[2].ID)
+}
+
+// TestStream_InterleavedReasoningContentAfterCloseOpensNewReasoningItem guards
+// F1 part 2: late delta.reasoning_content arriving after a reasoning item
+// closed must open and close a fresh reasoning item instead of emitting deltas
+// onto an already-closed reasoning item.
+func TestStream_InterleavedReasoningContentAfterCloseOpensNewReasoningItem(t *testing.T) {
+	events := collectStreamEvents(t, []string{
+		`{"choices":[{"index":0,"delta":{"reasoning_content":"r1"}}]}`,
+		`{"choices":[{"index":0,"delta":{"content":"mid"}}]}`,
+		`{"choices":[{"index":0,"delta":{"reasoning_content":"r2"}}]}`,
+		`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+	})
+
+	openReasoning := map[string]int{}
+	closedIDs := map[string]bool{}
+	var doneTexts []string
+	var completed *ResponsesResponse
+
+	for _, e := range events {
+		switch e.Type {
+		case "response.output_item.added":
+			if e.Item != nil && e.Item.Type == "reasoning" {
+				require.False(t, closedIDs[e.Item.ID])
+				openReasoning[e.Item.ID] = e.OutputIndex
+			}
+		case "response.reasoning_summary_text.delta":
+			require.False(t, closedIDs[e.ItemID], "must never emit delta onto already-closed reasoning item")
+			idx, ok := openReasoning[e.ItemID]
+			require.True(t, ok, "delta must belong to an open reasoning item")
+			require.Equal(t, idx, e.OutputIndex)
+		case "response.output_item.done":
+			if e.Item != nil && e.Item.Type == "reasoning" {
+				delete(openReasoning, e.Item.ID)
+				closedIDs[e.Item.ID] = true
+				doneTexts = append(doneTexts, e.Item.Content[0].Text)
+			}
+		case "response.completed":
+			completed = e.Response
+		}
+	}
+
+	require.Empty(t, openReasoning)
+	require.Equal(t, []string{"r1", "r2"}, doneTexts)
+	require.NotNil(t, completed)
+	require.Len(t, completed.Output, 3)
+	require.Equal(t, "r1", completed.Output[0].Content[0].Text)
+	require.Equal(t, "mid", completed.Output[1].Content[0].Text)
+	require.Equal(t, "r2", completed.Output[2].Content[0].Text)
+}
+
+// TestStream_InterleavedInlineThinkTruncatedByLengthStaysInReasoning guards
+// that an unclosed inline <think> after an earlier reasoning item + text stays
+// in a reasoning item on finish_reason="length" rather than leaking into text.
+func TestStream_InterleavedInlineThinkTruncatedByLengthStaysInReasoning(t *testing.T) {
+	events := collectStreamEvents(t, []string{
+		`{"choices":[{"index":0,"delta":{"reasoning_content":"step1"}}]}`,
+		`{"choices":[{"index":0,"delta":{"content":"answer so far"}}]}`,
+		`{"choices":[{"index":0,"delta":{"content":"<think>cut off thought"}}]}`,
+		`{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}`,
+	})
+
+	var visibleText strings.Builder
+	var incomplete *ResponsesResponse
+	for _, e := range events {
+		if e.Type == "response.output_text.delta" {
+			_, _ = visibleText.WriteString(e.Delta)
+		}
+		if e.Type == "response.incomplete" {
+			incomplete = e.Response
+		}
+	}
+	require.Equal(t, "answer so far", visibleText.String())
+	require.NotNil(t, incomplete)
+	require.Equal(t, "incomplete", incomplete.Status)
+	require.Len(t, incomplete.Output, 3)
+	require.Equal(t, "step1", incomplete.Output[0].Content[0].Text)
+	require.Equal(t, "answer so far", incomplete.Output[1].Content[0].Text)
+	require.Equal(t, "cut off thought", incomplete.Output[2].Content[0].Text)
 }

@@ -24,14 +24,17 @@ type dashboardAggregationRepository struct {
 }
 
 const (
-	usageLogsCleanupBatchSize         = 10000
-	usageBillingDedupCleanupBatchSize = 10000
-	defaultRetentionCleanupMaxBatches = 2
-	defaultRetentionCleanupBatchPause = 300 * time.Millisecond
-	defaultDirtyRollupHealBatchLimit  = 6
-	defaultDirtyRollupPerBucketMax    = 30 * time.Second
-	defaultDirtyRollupPerBucketMin    = 5 * time.Second
-	defaultDirtyRollupDeferTimeout    = 3 * time.Second
+	usageLogsCleanupBatchSize                          = 10000
+	usageBillingDedupCleanupBatchSize                  = 10000
+	usageBillingDedupArchiveCleanupBatchSize           = 10000
+	usageBillingDedupArchiveCleanupStatementTimeout    = 15 * time.Second
+	usageBillingDedupArchiveCleanupStatementTimeoutSQL = "SET LOCAL statement_timeout = '15s'"
+	defaultRetentionCleanupMaxBatches                  = 2
+	defaultRetentionCleanupBatchPause                  = 300 * time.Millisecond
+	defaultDirtyRollupHealBatchLimit                   = 6
+	defaultDirtyRollupPerBucketMax                     = 30 * time.Second
+	defaultDirtyRollupPerBucketMin                     = 5 * time.Second
+	defaultDirtyRollupDeferTimeout                     = 3 * time.Second
 )
 
 // NewDashboardAggregationRepository 创建仪表盘预聚合仓储。
@@ -183,6 +186,11 @@ func (r *dashboardAggregationRepository) closedHourEnd(hourEnd time.Time) time.T
 }
 
 func (r *dashboardAggregationRepository) aggregateRangeInTx(ctx context.Context, hourStart, hourEnd, dayStart, dayEnd time.Time, skipCoveredClosedHours bool) error {
+	// Raise work_mem for this background rollup transaction only (reverted on COMMIT/ROLLBACK)
+	// so hourly user/dimension/account/group GROUP BY CTEs avoid spilling temp files.
+	if _, err := r.sql.ExecContext(ctx, dashboardRollupWorkMemSQL); err != nil {
+		return err
+	}
 	// 以桶边界聚合，允许覆盖 end 所在桶的剩余区间。
 	if err := r.insertHourlyActiveUsers(ctx, hourStart, hourEnd); err != nil {
 		return err
@@ -213,7 +221,7 @@ func (r *dashboardAggregationRepository) aggregateRangeInTx(ctx context.Context,
 				if err := r.lockSubsiteHourlyMembership(ctx); err != nil {
 					return err
 				}
-				if err := r.upsertDimensionAggregatesChunks(ctx, chunks, coveredRanges); err != nil {
+				if err := r.upsertDimensionAggregatesChunksBody(ctx, chunks, coveredRanges); err != nil {
 					return err
 				}
 				if err := r.lockAPIKeyDailyDatesForRanges(ctx, coveredRanges); err != nil {
@@ -342,6 +350,9 @@ func (r *dashboardAggregationRepository) recomputeRangeInTx(ctx context.Context,
 		return err
 	}
 
+	if _, err := r.sql.ExecContext(ctx, dashboardRollupWorkMemSQL); err != nil {
+		return err
+	}
 	if err := r.insertHourlyActiveUsers(ctx, hourStart, hourEnd); err != nil {
 		return err
 	}
@@ -353,8 +364,9 @@ func (r *dashboardAggregationRepository) recomputeRangeInTx(ctx context.Context,
 	}
 	if r.dimensionRollupsEnabled.Load() {
 		closedEnd := r.closedHourEnd(hourEnd)
-		if closedEnd.After(hourStart) && len(filterCompleteDimensionRollupChunks(hourStart, closedEnd)) > 0 {
-			if err := r.upsertDimensionAggregates(ctx, hourStart, closedEnd); err != nil {
+		chunks := filterCompleteDimensionRollupChunks(hourStart, closedEnd)
+		if closedEnd.After(hourStart) && len(chunks) > 0 {
+			if err := r.upsertDimensionAggregatesChunksBody(ctx, chunks, coalesceTimeRanges(chunks)); err != nil {
 				return err
 			}
 			if err := r.upsertHighROIClosedHourRollupsLocked(ctx, hourStart, closedEnd); err != nil {
@@ -854,6 +866,81 @@ func (r *dashboardAggregationRepository) CleanupUsageBillingDedupBounded(ctx con
 		}
 		cursor = maxBatchID
 	}
+}
+
+const usageBillingDedupArchiveCleanupSQL = `
+	WITH victims AS (
+		SELECT ctid
+		FROM usage_billing_dedup_archive
+		WHERE created_at < $1
+		LIMIT $2
+	)
+	DELETE FROM usage_billing_dedup_archive
+	WHERE ctid IN (SELECT ctid FROM victims)
+`
+
+// CleanupUsageBillingDedupArchiveBounded 按 ctid + BRIN 时间范围分批删除过期冷归档记录，
+// 避免 ORDER BY 全量排序与长事务锁阻塞。每批使用独立 15s statement_timeout 事务，
+// 批间按 cleanupBatchPause 休眠并响应 ctx.Done()。返回 moreRemaining 表示是否仍有未排空积压。
+func (r *dashboardAggregationRepository) CleanupUsageBillingDedupArchiveBounded(ctx context.Context, cutoff time.Time, maxBatches int) (bool, error) {
+	if maxBatches <= 0 {
+		maxBatches = defaultRetentionCleanupMaxBatches
+	}
+	batchesDone := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		affected, err := r.cleanupUsageBillingDedupArchiveBatch(ctx, cutoff)
+		if err != nil {
+			return true, err
+		}
+		if affected < usageBillingDedupArchiveCleanupBatchSize {
+			return false, nil
+		}
+		batchesDone++
+		if batchesDone >= maxBatches {
+			return true, nil
+		}
+		if err := r.sleepBetweenCleanupBatches(ctx); err != nil {
+			return true, err
+		}
+	}
+}
+
+func (r *dashboardAggregationRepository) cleanupUsageBillingDedupArchiveBatch(ctx context.Context, cutoff time.Time) (int64, error) {
+	batchCtx, cancel := context.WithTimeout(ctx, usageBillingDedupArchiveCleanupStatementTimeout)
+	defer cancel()
+	if db, transactional := r.sql.(*sql.DB); transactional {
+		tx, err := db.BeginTx(batchCtx, nil)
+		if err != nil {
+			return 0, err
+		}
+		rollback := func(err error) (int64, error) {
+			_ = tx.Rollback()
+			return 0, err
+		}
+		if _, err := tx.ExecContext(batchCtx, usageBillingDedupArchiveCleanupStatementTimeoutSQL); err != nil {
+			return rollback(err)
+		}
+		res, err := tx.ExecContext(batchCtx, usageBillingDedupArchiveCleanupSQL, cutoff.UTC(), usageBillingDedupArchiveCleanupBatchSize)
+		if err != nil {
+			return rollback(err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return rollback(err)
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		return affected, nil
+	}
+	res, err := r.sql.ExecContext(batchCtx, usageBillingDedupArchiveCleanupSQL, cutoff.UTC(), usageBillingDedupArchiveCleanupBatchSize)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (r *dashboardAggregationRepository) EnsureUsageLogsPartitions(ctx context.Context, now time.Time) error {
@@ -1413,13 +1500,13 @@ func coalesceTimeRanges(ranges []timeRange) []timeRange {
 	return out
 }
 
-const dashboardRollupWorkMemSQL = `SET LOCAL work_mem = '128MB'`
+const dashboardRollupWorkMemSQL = `SET LOCAL work_mem = '256MB'`
 
 // upsertDimensionAggregates materializes the dimensions used by dashboard and
 // user usage reports in bounded per-hour scans. Pre-grouping usage_logs by the 7
 // finest dimension keys inside a MATERIALIZED CTE, hierarchically rolling up
 // the 15 dimension projections (3 base scans instead of 15), raising tx-local
-// work_mem to 128MB, and skipping the 6-column LEFT JOIN on freshly closed hours
+// work_mem to 256MB, and skipping the 6-column LEFT JOIN on freshly closed hours
 // eliminates temp-file spills and no-op row rewrites / WAL bloat.
 func (r *dashboardAggregationRepository) upsertDimensionAggregates(ctx context.Context, start, end time.Time) error {
 	chunks := filterCompleteDimensionRollupChunks(start, end)
@@ -1436,6 +1523,10 @@ func (r *dashboardAggregationRepository) upsertDimensionAggregatesChunks(ctx con
 	if _, err := r.sql.ExecContext(ctx, dashboardRollupWorkMemSQL); err != nil {
 		return err
 	}
+	return r.upsertDimensionAggregatesChunksBody(ctx, chunks, coveredRanges)
+}
+
+func (r *dashboardAggregationRepository) upsertDimensionAggregatesChunksBody(ctx context.Context, chunks, coveredRanges []timeRange) error {
 	tzName := timezone.Name()
 	for _, chunk := range chunks {
 		var covered bool

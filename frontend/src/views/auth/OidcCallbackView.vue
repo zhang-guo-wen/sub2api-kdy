@@ -31,14 +31,9 @@
             class="rounded-xl border border-default bg-muted p-4"
           >
             <div class="space-y-3">
-              <div class="space-y-1">
-                <p class="text-sm font-medium text-highlighted">
-                  {{ t('auth.oauthFlow.profileDetailsTitle', { providerName }) }}
-                </p>
-                <p class="text-xs text-muted">
-                  {{ t('auth.oauthFlow.profileDetailsDescription', { providerName }) }}
-                </p>
-              </div>
+              <p class="text-sm font-medium text-highlighted">
+                {{ t('auth.oauthFlow.profileDetailsTitle', { providerName }) }}
+              </p>
 
               <label
                 v-if="suggestedDisplayName"
@@ -121,12 +116,8 @@
                   <p class="text-sm font-medium text-highlighted">
                     {{ t('auth.oauthFlow.chooseHowToContinue') }}
                   </p>
-                  <p class="text-xs text-muted">
-                    {{
-                      pendingAccountEmail
-                        ? t('auth.oauthFlow.suggestedEmail', { email: pendingAccountEmail })
-                        : t('auth.oauthFlow.chooseAccountActionHint')
-                    }}
+                  <p v-if="pendingAccountEmail" class="text-xs text-muted">
+                    {{ t('auth.oauthFlow.suggestedEmail', { email: pendingAccountEmail }) }}
                   </p>
                 </div>
 
@@ -316,6 +307,7 @@ import {
   hasSubsiteHandoffTarget,
   maybePerformSubsiteHandoff
 } from '@/utils/oauthCallback'
+import { extractApiErrorCode } from '@/utils/apiError'
 import { resolveOAuthFragmentSecurityError } from '@/utils/subsiteSecurityErrors'
 
 const route = useRoute()
@@ -707,7 +699,22 @@ function switchToCreateAccountMode() {
   accountActionError.value = ''
 }
 
+function localizeOAuthRegistrationError(code: string | undefined): string | null {
+  const normalized = (code || '').trim().toUpperCase()
+  if (normalized === 'REGISTRATION_IP_LIMIT_EXCEEDED') {
+    return t('auth.registrationIpLimitExceeded')
+  }
+  if (normalized === 'EMAIL_SUFFIX_NOT_ALLOWED') {
+    return t('auth.errors.EMAIL_SUFFIX_NOT_ALLOWED')
+  }
+  return null
+}
+
 function getRequestErrorMessage(error: unknown, fallback: string): string {
+  const localized = localizeOAuthRegistrationError(extractApiErrorCode(error))
+  if (localized) {
+    return localized
+  }
   const err = error as { message?: string; response?: { data?: { detail?: string; message?: string } } }
   return err.response?.data?.detail || err.response?.data?.message || err.message || fallback
 }
@@ -842,9 +849,7 @@ async function handleSubmitInvitation() {
         : await completeOIDCOAuthRegistration(invitationCode.value.trim(), decision)
     await finalizePendingAccountResponse(completion)
   } catch (e: unknown) {
-    const err = e as { message?: string; response?: { data?: { message?: string } } }
-    invitationError.value =
-      err.response?.data?.message || err.message || t('auth.oidc.completeRegistrationFailed')
+    invitationError.value = getRequestErrorMessage(e, t('auth.oidc.completeRegistrationFailed'))
   } finally {
     isSubmitting.value = false
   }
@@ -1115,7 +1120,11 @@ onMounted(async () => {
 
     if (error) {
       errorMessage.value =
-        resolveOAuthFragmentSecurityError(error, errorDesc, t) || errorDesc || error
+        resolveOAuthFragmentSecurityError(error, errorDesc, t) ||
+        localizeOAuthRegistrationError(error) ||
+        localizeOAuthRegistrationError(errorDesc) ||
+        errorDesc ||
+        error
       isProcessing.value = false
       return
     }

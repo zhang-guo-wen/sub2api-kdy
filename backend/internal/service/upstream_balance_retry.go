@@ -27,20 +27,36 @@ const (
 	// upstreamBalanceRetryAttempts bounds the reads one round spends on an
 	// identified upstream before the account is handed back to the scheduler.
 	upstreamBalanceRetryAttempts = 3
+	// upstreamBalanceRetrySurfaceFailureAfter is the number of consecutive failed
+	// balance probe rounds before a recognised Sub2API upstream surfaces
+	// status="failed" (while preserving its last successful data/timestamps)
+	// instead of masking prolonged outages as "ok" or "pending".
+	upstreamBalanceRetrySurfaceFailureAfter = 3
 )
 
 // The delays are variables so tests can shrink them; production always uses
-// 1s, 3s, 9s.
+// 1s, 3s, 9s for quick transient recovery, then steps up across sustained
+// failed rounds so a permanently broken upstream never hogs every 1-minute
+// due-scan cycle.
 var (
 	// upstreamBalanceRetryBaseDelay is the first back-off (1s, then 3s, 9s).
 	upstreamBalanceRetryBaseDelay = time.Second
-	// upstreamBalanceRetryMaxDelay caps a single back-off so a permanently
-	// broken upstream is retried at a calm cadence instead of being hammered.
+	// upstreamBalanceRetryMaxDelay caps the fast in-round retry back-off.
 	upstreamBalanceRetryMaxDelay = 9 * time.Second
-	// upstreamBalanceRejectedKeyDelay is used when the upstream answered 401,
-	// 403 or 429. A rejected key is retried as well — the operator asked for
-	// "until it succeeds" — but at a slow cadence, because a relay commonly
-	// counts failed authentication attempts against the caller's IP.
+	// upstreamBalanceSustainedRetryDelays bounds inter-round retries once an
+	// upstream fails more than upstreamBalanceRetrySurfaceFailureAfter rounds
+	// in a row (1m -> 5m -> 15m -> 30m -> 1h).
+	upstreamBalanceSustainedRetryDelays = []time.Duration{
+		time.Minute,
+		5 * time.Minute,
+		15 * time.Minute,
+		30 * time.Minute,
+		time.Hour,
+	}
+	// upstreamBalanceRejectedKeyDelay is the initial back-off when the upstream
+	// answered 401, 403 or 429; repeated rejections step up via
+	// upstreamNewAPIAuthFailureBackoff (30m -> 2h -> 6h -> 24h) so rejected keys
+	// do not trigger upstream IP bans.
 	upstreamBalanceRejectedKeyDelay = time.Minute
 )
 
@@ -116,9 +132,87 @@ func upstreamBalanceReadResult(
 	return parse(result.body)
 }
 
+// upstreamProbeTransientRetryable reports whether an HTTP probe result is a
+// transient transport, gateway, or short burst rate-limit fault that is safe
+// to retry inside a scheduled round, plus any explicit Retry-After delay the
+// upstream requested when it fits within the in-round retry budget.
+func upstreamProbeTransientRetryable(result upstreamBillingProbeHTTPResult, now time.Time) (bool, time.Duration) {
+	if result.failure != "" {
+		switch result.failure {
+		case "timeout", "request_failed", "empty_response", "response_read_failed":
+			return true, 0
+		default:
+			// Deterministic policy/local errors (blocked_host, request_build_failed,
+			// response_too_large) must never be retried.
+			return false, 0
+		}
+	}
+	switch result.statusCode {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		520, 521, 522, 523, 524:
+		// If the upstream explicitly asked for a Retry-After longer than our
+		// in-round retry cap, honor it immediately instead of retrying now.
+		ra := retryAfter(result.header, now)
+		if ra > upstreamBalanceRetryMaxDelay {
+			return false, 0
+		}
+		return true, ra
+	default:
+		return false, 0
+	}
+}
+
+// upstreamProbeFetchWithTransientRetry executes fetch once on interactive/manual
+// rounds and up to upstreamBalanceRetryAttempts times with bounded cancellable
+// backoff on scheduled rounds (when upstreamBalanceRetryAllowed(ctx) is true).
+// Deterministic responses (2xx, 3xx, 400/401/403/404/405, blocked_host, or
+// 429/5xx carrying a Retry-After beyond the in-round cap) return on attempt 1.
+func upstreamProbeFetchWithTransientRetry(
+	ctx context.Context,
+	nowFn func() time.Time,
+	fetch func() upstreamBillingProbeHTTPResult,
+) upstreamBillingProbeHTTPResult {
+	maxAttempts := 1
+	if upstreamBalanceRetryAllowed(ctx) {
+		maxAttempts = upstreamBalanceRetryAttempts
+	}
+	var result upstreamBillingProbeHTTPResult
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		result = fetch()
+		if attempt >= maxAttempts || ctx.Err() != nil {
+			return result
+		}
+		now := time.Now()
+		if nowFn != nil {
+			now = nowFn()
+		}
+		retryable, waitHint := upstreamProbeTransientRetryable(result, now)
+		if !retryable {
+			return result
+		}
+		delay := upstreamBalanceRetryDelay(attempt)
+		if waitHint > delay {
+			delay = waitHint
+		}
+		if delay > upstreamBalanceRetryMaxDelay {
+			delay = upstreamBalanceRetryMaxDelay
+		}
+		if !upstreamBalanceWait(ctx, delay) {
+			return result
+		}
+	}
+	return result
+}
+
 // upstreamBalanceRead retries one recognised balance endpoint until it parses
-// or the round budget is spent. A rejected key ends the round immediately: the
-// upstream already answered, and repeating it is what gets an IP rate limited.
+// or the round budget is spent. Auth rejections (401/403), deterministic
+// unsupported/policy errors, and 429s with Retry-After exceeding the in-round
+// cap end the round immediately so repeating a rejected key never triggers
+// upstream IP bans.
 //
 // attempts <= 1 performs a single read, which is what a manual probe uses so it
 // never blocks the request thread. The caller must gate the retry on
@@ -126,6 +220,16 @@ func upstreamBalanceReadResult(
 func upstreamBalanceRead(
 	ctx context.Context,
 	attempts int,
+	fetch func() upstreamBillingProbeHTTPResult,
+	parse func([]byte) (map[string]any, error),
+) (upstreamBillingProbeHTTPResult, map[string]any, bool) {
+	return upstreamBalanceReadWithClock(ctx, attempts, time.Now, fetch, parse)
+}
+
+func upstreamBalanceReadWithClock(
+	ctx context.Context,
+	attempts int,
+	nowFn func() time.Time,
 	fetch func() upstreamBillingProbeHTTPResult,
 	parse func([]byte) (map[string]any, error),
 ) (upstreamBillingProbeHTTPResult, map[string]any, bool) {
@@ -137,15 +241,39 @@ func upstreamBalanceRead(
 	}
 	var result upstreamBillingProbeHTTPResult
 	for attempt := 1; attempt <= attempts; attempt++ {
-		if attempt > 1 && !upstreamBalanceWait(ctx, upstreamBalanceRetryDelay(attempt-1)) {
-			return result, nil, false
-		}
 		result = fetch()
-		if upstreamProbeRejectedKey(result) {
+		if result.statusCode == http.StatusUnauthorized || result.statusCode == http.StatusForbidden {
 			return result, nil, false
 		}
 		if data, err := upstreamBalanceReadResult(result, parse); err == nil {
 			return result, data, true
+		}
+		if attempt >= attempts || ctx.Err() != nil {
+			return result, nil, false
+		}
+		switch result.failure {
+		case "blocked_host", "request_build_failed", "response_too_large":
+			return result, nil, false
+		}
+		if result.statusCode == http.StatusNotFound || result.statusCode == http.StatusMethodNotAllowed {
+			return result, nil, false
+		}
+		delay := upstreamBalanceRetryDelay(attempt)
+		if result.statusCode == http.StatusTooManyRequests || (result.statusCode >= 500 && result.statusCode < 600) {
+			now := time.Now()
+			if nowFn != nil {
+				now = nowFn()
+			}
+			ra := retryAfter(result.header, now)
+			if ra > upstreamBalanceRetryMaxDelay {
+				return result, nil, false
+			}
+			if ra > delay {
+				delay = ra
+			}
+		}
+		if !upstreamBalanceWait(ctx, delay) {
+			return result, nil, false
 		}
 	}
 	return result, nil, false
@@ -161,6 +289,12 @@ func upstreamBalanceReadReason(result upstreamBillingProbeHTTPResult) string {
 	switch {
 	case result.statusCode == http.StatusNotFound || result.statusCode == http.StatusMethodNotAllowed:
 		return "unsupported"
+	case result.statusCode >= 300 && result.statusCode < 400:
+		// fetchUpstreamProbeBodyFollowingRedirects only returns a 3xx response
+		// when a redirect hop was refused (login page, cross-origin, scheme
+		// downgrade, missing Location, or redirect limit exceeded), meaning the
+		// endpoint is not serving a key-scoped JSON balance document.
+		return "unsupported"
 	case result.statusCode < 200 || result.statusCode >= 300:
 		return "http_error"
 	}
@@ -168,24 +302,31 @@ func upstreamBalanceReadReason(result upstreamBillingProbeHTTPResult) string {
 }
 
 // upstreamBalanceRetryPendingSnapshot records a failed read of an identified
-// Sub2API / New API upstream without surfacing it as a failure.
+// Sub2API / New API upstream.
 //
-// When an earlier read succeeded its data is kept together with its own
-// timestamps and the status stays "ok", so the account list keeps showing the
-// last known balance (the stale marker is derived from fresh_until). When
-// nothing was ever read the status is "pending", which the UI renders as a
-// read in progress rather than "读取失败".
+// For the first transient rounds (< upstreamBalanceRetrySurfaceFailureAfter),
+// an earlier successful read stays "ok" (and a never-read account stays
+// "pending") so short blips do not flash red in the account table. Once
+// failures persist for >= upstreamBalanceRetrySurfaceFailureAfter consecutive
+// rounds (or previous was already "failed"), the status surfaces as "failed"
+// while still retaining the last successful data and timestamps so operators
+// see both the retained value and the exact failure reason / last attempt time.
 func upstreamBalanceRetryPendingSnapshot(
 	previous *UpstreamBalanceSnapshot,
 	now time.Time,
 	statusCode int,
 	reason string,
 ) *UpstreamBalanceSnapshot {
+	retryCount := 1
+	if previous != nil && previous.RetryCount > 0 {
+		retryCount = previous.RetryCount + 1
+	}
 	snapshot := &UpstreamBalanceSnapshot{
 		Status:        UpstreamBillingProbeStatusPending,
 		LastAttemptAt: now,
 		HTTPStatus:    statusCode,
 		LastError:     reason,
+		RetryCount:    retryCount,
 	}
 	if previous == nil {
 		return snapshot
@@ -194,22 +335,39 @@ func upstreamBalanceRetryPendingSnapshot(
 	snapshot.ReceivedAt = previous.ReceivedAt
 	snapshot.FreshUntil = previous.FreshUntil
 	snapshot.Source = previous.Source
-	snapshot.RetryCount = previous.RetryCount + 1
-	if previous.Status == UpstreamBillingProbeStatusOK {
+	if previous.Status == UpstreamBillingProbeStatusFailed || retryCount >= upstreamBalanceRetrySurfaceFailureAfter {
+		snapshot.Status = UpstreamBillingProbeStatusFailed
+	} else if previous.Status == UpstreamBillingProbeStatusOK {
 		snapshot.Status = UpstreamBillingProbeStatusOK
 	}
 	return snapshot
 }
 
 // upstreamBalanceRetryNextDelay is the cadence the next scheduled round should
-// use for an account whose balance read is still failing.
+// use for an account whose balance read is still failing. Early transient
+// rounds retry quickly (1s, 3s, 9s); sustained failures back off up to 1h (or
+// 24h for repeated 401/403/429 rejections) so broken upstreams do not starve
+// the bounded due-probe queue or trigger upstream IP bans.
 func upstreamBalanceRetryNextDelay(previous *UpstreamBalanceSnapshot, rejectedKey bool) time.Duration {
-	if rejectedKey {
-		return upstreamBalanceRejectedKeyDelay
-	}
 	attempt := 1
 	if previous != nil && previous.RetryCount > 0 {
 		attempt = previous.RetryCount + 1
 	}
-	return upstreamBalanceRetryDelay(attempt)
+	if rejectedKey {
+		if attempt <= 1 {
+			return upstreamBalanceRejectedKeyDelay
+		}
+		return upstreamNewAPIAuthFailureBackoff(attempt - 1)
+	}
+	if attempt <= upstreamBalanceRetrySurfaceFailureAfter {
+		return upstreamBalanceRetryDelay(attempt)
+	}
+	tier := attempt - upstreamBalanceRetrySurfaceFailureAfter - 1
+	if tier < 0 {
+		tier = 0
+	}
+	if tier >= len(upstreamBalanceSustainedRetryDelays) {
+		tier = len(upstreamBalanceSustainedRetryDelays) - 1
+	}
+	return upstreamBalanceSustainedRetryDelays[tier]
 }

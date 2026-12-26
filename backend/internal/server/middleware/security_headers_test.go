@@ -180,6 +180,7 @@ func TestSecurityHeaders(t *testing.T) {
 			{http.MethodPost, "/anthropic/v1/messages"},
 			{http.MethodPost, "/embeddings"},
 			{http.MethodPost, "/web_search"},
+			{http.MethodGet, "/usage/me"},
 		} {
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
@@ -194,6 +195,12 @@ func TestSecurityHeaders(t *testing.T) {
 			assert.Equal(t, "default-src 'none'; frame-ancestors 'none'", w.Header().Get("Content-Security-Policy"), tc.path)
 			assert.Empty(t, GetNonceFromContext(c), tc.path)
 		}
+
+		// Frontend SPA /usage route must still be treated as a page route, not an API route.
+		wPage := httptest.NewRecorder()
+		cPage, _ := gin.CreateTestContext(wPage)
+		cPage.Request = httptest.NewRequest(http.MethodGet, "/usage", nil)
+		assert.False(t, isAPIRoutePath(cPage))
 	})
 
 	t.Run("api_route_omits_csp_when_disabled", func(t *testing.T) {
@@ -712,11 +719,94 @@ func TestSecurityHeaders_SkipsMainSiteFrameSrcOriginsOnSubsites(t *testing.T) {
 	require.NotContains(t, subCSP, "https://docs.main-site.test")
 }
 
-func TestSecurityHeaders_CanvasEmbedDeniedOnSubsiteAndWhenAIToolsDisabled(t *testing.T) {
+func TestSecurityHeaders_FrameSrcEnvAllowlist(t *testing.T) {
+	cfg := config.CSPConfig{
+		Enabled: true,
+		Policy:  "default-src 'self'; script-src 'self' __CSP_NONCE__; frame-src 'self'",
+	}
+	dbOrigins := func() []string {
+		return []string{
+			"https://pay.main-site.test",
+			"https://docs.main-site.test",
+			"https://evil.attacker.test",
+		}
+	}
+
+	t.Run("none_blocks_all_dynamic_db_origins", func(t *testing.T) {
+		t.Setenv(CSPAllowedFrameOriginsEnv, "none")
+		called := false
+		mw := SecurityHeaders(cfg, func() []string {
+			called = true
+			return dbOrigins()
+		})
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+		mw(c)
+
+		csp := w.Header().Get("Content-Security-Policy")
+		require.False(t, called, "provider should not be invoked when CSP_ALLOWED_FRAME_ORIGINS=none")
+		require.NotContains(t, csp, "https://pay.main-site.test")
+		require.NotContains(t, csp, "https://docs.main-site.test")
+		require.NotContains(t, csp, "https://evil.attacker.test")
+		// Static baseline frame-src entries remain intact.
+		require.Equal(t, 1, countDirectiveValue(csp, "frame-src", "'self'"))
+	})
+
+	t.Run("allowlist_permits_only_exact_origins", func(t *testing.T) {
+		t.Setenv(CSPAllowedFrameOriginsEnv, "https://pay.main-site.test:443, https://other.allowed.test")
+		mw := SecurityHeaders(cfg, dbOrigins)
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+		mw(c)
+
+		csp := w.Header().Get("Content-Security-Policy")
+		require.Equal(t, 1, countDirectiveValue(csp, "frame-src", "https://pay.main-site.test"))
+		require.NotContains(t, csp, "https://docs.main-site.test")
+		require.NotContains(t, csp, "https://evil.attacker.test")
+	})
+
+	t.Run("wildcard_or_malformed_allowlist_fails_closed", func(t *testing.T) {
+		t.Setenv(CSPAllowedFrameOriginsEnv, "https://*.main-site.test, *")
+		mw := SecurityHeaders(cfg, dbOrigins)
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+		mw(c)
+
+		csp := w.Header().Get("Content-Security-Policy")
+		require.NotContains(t, csp, "https://pay.main-site.test")
+		require.NotContains(t, csp, "https://docs.main-site.test")
+		require.NotContains(t, csp, "https://evil.attacker.test")
+	})
+
+	t.Run("rejects_csp_injection_characters_even_when_env_unset", func(t *testing.T) {
+		t.Setenv(CSPAllowedFrameOriginsEnv, "")
+		mw := SecurityHeaders(cfg, func() []string {
+			return []string{"https://ok.example.test", "https://bad.test; script-src 'unsafe-inline'"}
+		})
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+		mw(c)
+
+		csp := w.Header().Get("Content-Security-Policy")
+		require.Equal(t, 1, countDirectiveValue(csp, "frame-src", "https://ok.example.test"))
+		require.NotContains(t, csp, "bad.test")
+		require.NotContains(t, csp, "'unsafe-inline';")
+	})
+}
+
+func TestSecurityHeaders_CanvasEmbedAllowedOnSubsiteAndDeniedWhenAIToolsDisabled(t *testing.T) {
 	cfg := config.CSPConfig{Enabled: true, Policy: ""}
 
-	t.Run("active_subsite_keeps_deny_on_canvas", func(t *testing.T) {
-		mw := SecurityHeaders(cfg, nil)
+	t.Run("active_subsite_allows_sameorigin_on_canvas_without_main_frame_src", func(t *testing.T) {
+		mw := SecurityHeaders(cfg, func() []string { return []string{"https://pay.main-site.test"} })
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		req := httptest.NewRequest(http.MethodGet, "/canvas/", nil)
@@ -731,23 +821,37 @@ func TestSecurityHeaders_CanvasEmbedDeniedOnSubsiteAndWhenAIToolsDisabled(t *tes
 		c.Set(SubsiteTenantContextKey, tenant)
 
 		mw(c)
-		require.Equal(t, "DENY", w.Header().Get("X-Frame-Options"))
+		require.Equal(t, "SAMEORIGIN", w.Header().Get("X-Frame-Options"))
 		csp := w.Header().Get("Content-Security-Policy")
-		require.Equal(t, 1, countDirectiveValue(csp, "frame-ancestors", "'none'"))
-		require.Equal(t, 0, countDirectiveValue(csp, "frame-ancestors", "'self'"))
+		require.Equal(t, 1, countDirectiveValue(csp, "frame-ancestors", "'self'"))
+		require.Equal(t, 0, countDirectiveValue(csp, "frame-ancestors", "'none'"))
+		require.NotContains(t, csp, "https://pay.main-site.test")
 	})
 
-	t.Run("ai_tools_disabled_keeps_deny_on_canvas", func(t *testing.T) {
+	t.Run("ai_tools_disabled_keeps_deny_on_canvas_for_main_and_subsite", func(t *testing.T) {
 		mw := SecurityHeaders(cfg, nil, WithAIToolsEnabledCheck(func(context.Context) bool { return false }))
-		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest(http.MethodGet, "/canvas/", nil)
+		for _, withSubsite := range []bool{false, true} {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			req := httptest.NewRequest(http.MethodGet, "/canvas/", nil)
+			if withSubsite {
+				tenant := &service.SubsiteTenant{
+					ID:           15,
+					Status:       service.SubsiteStatusActive,
+					Domain:       "sub.example.test",
+					DomainStatus: service.SubsiteDomainStatusActive,
+				}
+				req = req.WithContext(service.WithSubsiteTenant(req.Context(), tenant))
+				c.Set(SubsiteTenantContextKey, tenant)
+			}
+			c.Request = req
 
-		mw(c)
-		require.Equal(t, "DENY", w.Header().Get("X-Frame-Options"))
-		csp := w.Header().Get("Content-Security-Policy")
-		require.Equal(t, 1, countDirectiveValue(csp, "frame-ancestors", "'none'"))
-		require.Equal(t, 0, countDirectiveValue(csp, "frame-ancestors", "'self'"))
+			mw(c)
+			require.Equal(t, "DENY", w.Header().Get("X-Frame-Options"))
+			csp := w.Header().Get("Content-Security-Policy")
+			require.Equal(t, 1, countDirectiveValue(csp, "frame-ancestors", "'none'"))
+			require.Equal(t, 0, countDirectiveValue(csp, "frame-ancestors", "'self'"))
+		}
 	})
 }
 

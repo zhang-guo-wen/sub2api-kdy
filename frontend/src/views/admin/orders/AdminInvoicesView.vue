@@ -11,6 +11,7 @@
             @change="handlePageChange(1)"
           />
           <Select
+            v-if="appStore.subsiteEnabled"
             v-model="sourceFilter"
             :options="sourceFilterOptions"
             class="w-full sm:w-36"
@@ -18,7 +19,7 @@
           />
           <UInput
             v-model="searchQuery"
-            icon="i-lucide-search"
+            icon="i-kubai-search"
             class="w-full sm:w-72"
             :ui="{ base: 'h-10 rounded-xl' }"
             :placeholder="t('admin.settings.invoice.searchPlaceholderWithSource')"
@@ -40,7 +41,7 @@
           <UButton
             color="neutral"
             variant="outline"
-            icon="i-lucide-refresh-cw"
+            icon="i-kubai-rotate-cw"
             class="h-10 rounded-xl px-3.5"
             :loading="loading"
             @click="refreshAll()"
@@ -108,7 +109,19 @@
           </template>
           <template #cell-invoice_amount_cny="{ row }">
             <div class="whitespace-nowrap text-sm tabular-nums">
-              <div class="font-semibold text-highlighted">¥{{ Number(row.invoice_amount_cny || 0).toFixed(2) }}</div>
+              <div class="flex items-center gap-1.5">
+                <span class="font-semibold text-highlighted">¥{{ Number(row.invoice_amount_cny || 0).toFixed(2) }}</span>
+                <UBadge
+                  v-if="isIncludeFeeInvoice(row)"
+                  color="primary"
+                  variant="subtle"
+                  size="xs"
+                  data-testid="invoice-include-fee-badge"
+                  class="rounded-full dark:bg-blue-500/15 dark:text-blue-300"
+                >
+                  {{ t('invoice.admin.includesFeeTag') }}
+                </UBadge>
+              </div>
               <div class="max-w-[110px] truncate text-xs text-muted" :title="row.item_name">{{ row.item_name }}</div>
             </div>
           </template>
@@ -137,7 +150,7 @@
           </template>
           <template #cell-actions="{ row }">
             <div class="flex items-center gap-1 whitespace-nowrap">
-              <UButton color="neutral" variant="ghost" size="xs" icon="i-lucide-eye" :title="t('invoice.actions.details')" @click="openDetail(row)">
+              <UButton color="neutral" variant="ghost" size="xs" icon="i-kubai-eye" :title="t('invoice.actions.details')" @click="openDetail(row)">
                 {{ t('invoice.actions.details') }}
               </UButton>
               <UButton
@@ -145,7 +158,7 @@
                 color="primary"
                 variant="soft"
                 size="xs"
-                icon="i-lucide-check"
+                icon="i-kubai-check"
                 class="dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
                 @click="approveTarget = row"
               >
@@ -156,7 +169,7 @@
                 color="error"
                 variant="soft"
                 size="xs"
-                icon="i-lucide-x"
+                icon="i-kubai-x"
                 class="dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
                 @click="openRejectDialog(row)"
               >
@@ -167,7 +180,7 @@
                 color="neutral"
                 variant="outline"
                 size="xs"
-                icon="i-lucide-refresh-cw"
+                icon="i-kubai-rotate-cw"
                 :loading="syncingId === row.id"
                 :title="t('invoice.actions.sync')"
                 :aria-label="t('invoice.actions.sync')"
@@ -178,7 +191,7 @@
                 color="warning"
                 variant="soft"
                 size="xs"
-                icon="i-lucide-ban"
+                icon="i-kubai-ban"
                 class="dark:bg-amber-500/15 dark:text-amber-300 dark:hover:bg-amber-500/25"
                 @click="openCancelDialog(row)"
               >
@@ -189,7 +202,7 @@
                 color="primary"
                 variant="soft"
                 size="xs"
-                icon="i-lucide-download"
+                icon="i-kubai-download"
                 class="dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
                 :loading="downloadingKey === `${row.id}:pdf`"
                 @click="handleDownload(row.id, 'pdf')"
@@ -214,7 +227,6 @@
     <!-- Approve Confirmation Dialog -->
     <BaseDialog :show="!!approveTarget" :title="t('invoice.admin.approveConfirmTitle')" width="narrow" @close="approveTarget = null">
       <div v-if="approveTarget" class="space-y-3 text-sm">
-        <p class="text-muted">{{ t('invoice.admin.approveConfirmDesc') }}</p>
         <div class="space-y-2 rounded-xl border border-default bg-elevated/60 p-3.5 text-xs">
           <div class="flex justify-between gap-2">
             <span class="text-muted">{{ t('invoice.detail.invoiceNo') }}</span>
@@ -232,7 +244,18 @@
           </div>
           <div class="flex justify-between gap-2">
             <span class="text-muted">{{ t('invoice.applyModal.mergedAmount') }}</span>
-            <span class="font-semibold tabular-nums text-highlighted">¥{{ Number(approveTarget.invoice_amount_cny || 0).toFixed(2) }}</span>
+            <span class="inline-flex items-center gap-1.5 font-semibold tabular-nums text-highlighted">
+              ¥{{ Number(approveTarget.invoice_amount_cny || 0).toFixed(2) }}
+              <UBadge
+                v-if="isIncludeFeeInvoice(approveTarget)"
+                color="primary"
+                variant="subtle"
+                size="xs"
+                class="rounded-full dark:bg-blue-500/15 dark:text-blue-300"
+              >
+                {{ t('invoice.admin.includesFeeTag') }}
+              </UBadge>
+            </span>
           </div>
           <div class="flex justify-between gap-2">
             <span class="text-muted">{{ t('invoice.detail.categoryAndRate') }}</span>
@@ -245,7 +268,7 @@
       <template #footer>
         <div class="flex flex-wrap justify-end gap-2">
           <UButton color="neutral" variant="outline" class="h-10 rounded-xl px-4" :disabled="actionLoading" @click="approveTarget = null">{{ t('common.cancel') }}</UButton>
-          <UButton color="primary" icon="i-lucide-send" class="h-10 rounded-xl px-4" :loading="actionLoading" @click="confirmApprove">
+          <UButton color="primary" icon="i-kubai-send" class="h-10 rounded-xl px-4" :loading="actionLoading" @click="confirmApprove">
             {{ t('invoice.admin.approveSubmitBtn') }}
           </UButton>
         </div>
@@ -363,15 +386,30 @@
           </div>
           <div class="min-w-0">
             <span class="text-xs text-muted">{{ t('invoice.applyModal.mergedAmount') }}</span>
-            <div class="mt-0.5 font-semibold tabular-nums text-highlighted">¥{{ Number(detailTarget.invoice_amount_cny || 0).toFixed(2) }}</div>
+            <div class="mt-0.5 flex flex-wrap items-center gap-1.5 font-semibold tabular-nums text-highlighted">
+              <span>¥{{ Number(detailTarget.invoice_amount_cny || 0).toFixed(2) }}</span>
+              <UBadge
+                v-if="isIncludeFeeInvoice(detailTarget)"
+                color="primary"
+                variant="subtle"
+                size="xs"
+                data-testid="detail-include-fee-badge"
+                class="rounded-full dark:bg-blue-500/15 dark:text-blue-300"
+              >
+                {{ t('invoice.admin.includesFeeTag') }}
+              </UBadge>
+            </div>
+            <div v-if="isIncludeFeeInvoice(detailTarget)" class="mt-0.5 text-xs tabular-nums text-muted">
+              {{ t('invoice.admin.amountBreakdown', { base: getInvoiceBaseAmountCNY(detailTarget).toFixed(2), fee: Number(detailTarget.fee_amount_cny || 0).toFixed(2) }) }}
+            </div>
           </div>
           <div class="min-w-0 sm:col-span-2">
             <span class="text-xs text-muted">{{ t('invoice.admin.feeBreakdown') }}</span>
             <div class="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums text-default">
               <span>{{ t('invoice.admin.rateDetail', { up: detailTarget.upstream_fee_rate, sur: detailTarget.surcharge_fee_rate, total: detailTarget.user_fee_rate }) }}</span>
-              <span>· CNY ¥{{ Number(detailTarget.fee_amount_cny || 0).toFixed(2) }}</span>
-              <span>· Balance ${{ formatBalance(detailTarget.fee_balance_amount) }}</span>
-              <span>· Ratio {{ Number(detailTarget.cny_to_balance_rate || 0).toFixed(4) }}</span>
+              <span>· {{ t('invoice.admin.feeCnyValue', { amount: Number(detailTarget.fee_amount_cny || 0).toFixed(2) }) }}</span>
+              <span>· {{ t('invoice.admin.feeBalanceValue', { amount: formatBalance(detailTarget.fee_balance_amount) }) }}</span>
+              <span>· {{ t('invoice.admin.feeRatioValue', { ratio: Number(detailTarget.cny_to_balance_rate || 0).toFixed(4) }) }}</span>
               <UBadge v-if="detailTarget.fee_refunded" color="success" variant="subtle" size="xs">{{ t('invoice.feeRefunded') }}</UBadge>
             </div>
           </div>
@@ -432,7 +470,7 @@
           <UButton
             v-if="detailTarget && canDownload(detailTarget)"
             color="primary"
-            icon="i-lucide-download"
+            icon="i-kubai-download"
             class="h-10 rounded-xl px-4"
             :loading="downloadingKey === `${detailTarget.id}:pdf`"
             @click="handleDownload(detailTarget.id, 'pdf')"
@@ -443,7 +481,7 @@
             v-if="detailTarget && canDownload(detailTarget)"
             color="neutral"
             variant="outline"
-            icon="i-lucide-file-down"
+            icon="i-kubai-file-down"
             class="h-10 rounded-xl px-4"
             :loading="downloadingKey === `${detailTarget.id}:original`"
             @click="handleDownload(detailTarget.id, 'original')"
@@ -458,7 +496,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores'
 import { adminInvoicesAPI } from '@/api/admin/invoices'
@@ -516,22 +554,53 @@ const detailTarget = ref<InvoiceRequest | null>(null)
 const reasonInput = ref('')
 
 const statusFilterOptions = computed(() => [
-  { value: '', label: t('common.all'), icon: 'i-lucide-layers' },
-  { value: 'PENDING_REVIEW', label: t('invoice.status.pendingReview'), icon: 'i-lucide-clock', iconClass: 'text-amber-500' },
-  { value: 'PROCESSING', label: t('invoice.status.processing'), icon: 'i-lucide-loader-circle', iconClass: 'text-sky-500' },
-  { value: 'COMPLETED', label: t('invoice.status.completed'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'REJECTED', label: t('invoice.status.rejected'), icon: 'i-lucide-circle-x', iconClass: 'text-error' },
-  { value: 'CANCELLED', label: t('invoice.status.cancelled'), icon: 'i-lucide-ban', iconClass: 'text-muted' },
+  { value: '', label: t('common.all'), icon: 'i-kubai-layers' },
+  { value: 'PENDING_REVIEW', label: t('invoice.status.pendingReview'), icon: 'i-kubai-clock', iconClass: 'text-amber-500' },
+  { value: 'PROCESSING', label: t('invoice.status.processing'), icon: 'i-kubai-loader-circle', iconClass: 'text-sky-500' },
+  { value: 'COMPLETED', label: t('invoice.status.completed'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'REJECTED', label: t('invoice.status.rejected'), icon: 'i-kubai-circle-x', iconClass: 'text-error' },
+  { value: 'CANCELLED', label: t('invoice.status.cancelled'), icon: 'i-kubai-ban', iconClass: 'text-muted' },
 ])
 
 const sourceFilterOptions = computed(() => [
-  { value: '', label: t('admin.settings.invoice.sourceFilterAll'), icon: 'i-lucide-globe' },
-  { value: 'main', label: t('admin.settings.invoice.sourceFilterMain'), icon: 'i-lucide-home', iconClass: 'text-sky-500' },
-  { value: 'subsite', label: t('admin.settings.invoice.sourceFilterSubsite'), icon: 'i-lucide-network', iconClass: 'text-indigo-500' },
+  { value: '', label: t('admin.settings.invoice.sourceFilterAll'), icon: 'i-kubai-globe' },
+  { value: 'main', label: t('admin.settings.invoice.sourceFilterMain'), icon: 'i-kubai-home', iconClass: 'text-sky-500' },
+  { value: 'subsite', label: t('admin.settings.invoice.sourceFilterSubsite'), icon: 'i-kubai-network', iconClass: 'text-indigo-500' },
 ])
 
 function isSubsiteInvoice(row: InvoiceRequest): boolean {
   return Boolean(row.subsite_id && row.subsite_id > 0)
+}
+
+function getInvoiceBaseAmountCNY(row: InvoiceRequest): number {
+  if (typeof row.base_amount_cny === 'number' && row.base_amount_cny > 0) {
+    return row.base_amount_cny
+  }
+  const orderSum = (row.orders || []).reduce((sum, ord) => sum + Number(ord.order_pay_amount_cny || 0), 0)
+  const redeemSum = (row.redeem_items || []).reduce((sum, rdm) => sum + Number(rdm.item_pay_amount_cny || 0), 0)
+  const itemSum = orderSum + redeemSum
+  if (itemSum > 0) return itemSum
+  const inv = Number(row.invoice_amount_cny || 0)
+  const fee = Number(row.fee_amount_cny || 0)
+  if (row.include_fee && fee > 0 && inv > fee) {
+    return Math.round((inv - fee) * 100) / 100
+  }
+  return inv
+}
+
+function isIncludeFeeInvoice(row: InvoiceRequest): boolean {
+  if (row.include_fee === true) return true
+  if (row.include_fee === false) return false
+  const fee = Number(row.fee_amount_cny || 0)
+  if (fee <= 0) return false
+  const inv = Number(row.invoice_amount_cny || 0)
+  if (typeof row.base_amount_cny === 'number' && row.base_amount_cny > 0) {
+    return inv > row.base_amount_cny + 0.005
+  }
+  const orderSum = (row.orders || []).reduce((sum, ord) => sum + Number(ord.order_pay_amount_cny || 0), 0)
+  const redeemSum = (row.redeem_items || []).reduce((sum, rdm) => sum + Number(rdm.item_pay_amount_cny || 0), 0)
+  const itemSum = orderSum + redeemSum
+  return itemSum > 0 && inv > itemSum + 0.005
 }
 
 function formatInvoiceSourceLabel(row: InvoiceRequest): string {
@@ -632,7 +701,7 @@ async function fetchList(silent = false) {
       page: pagination.page,
       page_size: pagination.page_size,
       status: statusFilter.value || undefined,
-      source: sourceFilter.value || undefined,
+      source: appStore.subsiteEnabled ? (sourceFilter.value || undefined) : undefined,
       search: searchQuery.value.trim() || undefined,
     })
     if (seq !== listRequestSeq || !isViewCacheGenerationCurrent(cacheGen)) return
@@ -680,6 +749,17 @@ function handlePageSizeChange(size: number) {
   pagination.page = 1
   void fetchList()
 }
+
+watch(
+  () => appStore.subsiteEnabled,
+  (enabled) => {
+    if (!enabled && sourceFilter.value) {
+      sourceFilter.value = ''
+      pagination.page = 1
+      void fetchList()
+    }
+  },
+)
 
 async function openDetail(row: InvoiceRequest) {
   const seq = ++detailRequestSeq

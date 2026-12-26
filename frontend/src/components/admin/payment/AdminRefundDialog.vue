@@ -5,13 +5,13 @@
     width="normal"
     @close="emit('cancel')"
   >
-    <UForm id="refund-form" :state="form" class="space-y-4" @submit="handleSubmit">
+    <UForm id="refund-form" :state="form" class="space-y-3" @submit="handleSubmit">
       <!-- Refund request info -->
       <UAlert
         v-if="order?.refund_requested_at || order?.refund_request_reason"
         color="info"
         variant="subtle"
-        icon="i-lucide-info"
+        icon="i-kubai-info"
         :title="t('payment.admin.refundRequestInfo')"
       >
         <template #description>
@@ -52,13 +52,12 @@
           v-model="form.deduct_balance"
           :disabled="!allowSkipDeduct"
           :label="t('payment.admin.deductBalance')"
-          :description="t('payment.admin.deductBalanceHint')"
         />
         <UAlert
           v-if="clawbackNote"
           color="info"
           variant="subtle"
-          icon="i-lucide-shield-alert"
+          icon="i-kubai-shield-alert"
           :description="clawbackNote"
           data-testid="refund-clawback-note"
         />
@@ -71,16 +70,27 @@
             <dt class="text-muted">{{ t('payment.admin.orderAmount') }}</dt>
             <dd class="mt-0.5 font-semibold tabular-nums text-highlighted">{{ creditedAmountSymbol }}{{ order?.amount?.toFixed(2) }}</dd>
           </div>
+          <div v-if="heldBalanceAmount > 0" class="col-span-2" data-testid="refund-held-balance-alert">
+            <dt class="inline-flex items-center text-muted">
+              <span>{{ t('payment.admin.heldRefundBalance') }}</span>
+              <HelpTooltip
+                trigger="auto"
+                width-class="w-72"
+                :content="t('payment.admin.heldRefundBalanceHint', { amount: `${creditedAmountSymbol}${heldBalanceAmount.toFixed(2)}` })"
+                :aria-label="t('payment.admin.heldRefundBalance')"
+              />
+            </dt>
+            <dd class="mt-0.5 font-semibold tabular-nums text-warning" data-testid="refund-held-balance-value">{{ creditedAmountSymbol }}{{ heldBalanceAmount.toFixed(2) }}</dd>
+          </div>
         </dl>
         <UAlert
-          v-if="form.deduct_balance && balanceInsufficient"
+          v-if="form.deduct_balance && balanceInsufficient && !(!allowForce && requireForce && !warning)"
           :color="allowForce ? 'warning' : 'error'"
           variant="subtle"
-          :icon="allowForce ? 'i-lucide-triangle-alert' : 'i-lucide-ban'"
+          :icon="allowForce ? 'i-kubai-triangle-alert' : 'i-kubai-ban'"
           :description="t('payment.admin.insufficientBalance')"
           data-testid="refund-insufficient-balance-alert"
         />
-        <UAlert v-if="allowSkipDeduct && !form.deduct_balance" color="info" variant="subtle" icon="i-lucide-info" :description="t('payment.admin.noDeduction')" />
       </div>
 
       <UFormField
@@ -97,14 +107,14 @@
         <UTextarea v-model="form.reason" :rows="3" required class="w-full" :placeholder="t('payment.admin.refundReasonPlaceholder')" />
       </UFormField>
 
-      <UAlert v-if="warning" :color="allowForce ? 'warning' : 'error'" variant="subtle" icon="i-lucide-triangle-alert" :description="warning" data-testid="refund-warning-alert" />
+      <UAlert v-if="warning" :color="allowForce ? 'warning' : 'error'" variant="subtle" icon="i-kubai-triangle-alert" :description="warning" data-testid="refund-warning-alert" />
 
       <UCheckbox v-if="allowForce && requireForce" id="force-refund" v-model="form.force" color="error" :label="t('payment.admin.forceRefund')" />
       <UAlert
         v-else-if="!allowForce && requireForce && !warning"
         color="error"
         variant="subtle"
-        icon="i-lucide-ban"
+        icon="i-kubai-ban"
         :description="t('payment.admin.insufficientBalance')"
         data-testid="refund-force-blocked"
       />
@@ -130,6 +140,7 @@
 import { reactive, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import type { PaymentOrder } from '@/types/payment'
 import { formatOrderDateTime } from '@/components/payment/orderUtils'
 import { currencySymbol } from '@/components/payment/currency'
@@ -186,9 +197,15 @@ const maxRefundable = computed(() => {
   return Math.max(0, Number((props.order.amount - actuallyRefunded.value).toFixed(2)))
 })
 
+const heldBalanceAmount = computed(() => {
+  if (!props.order || props.order.order_type !== 'balance') return 0
+  const held = Number(props.order.held_balance_amount ?? 0)
+  return Number.isFinite(held) && held > 0 ? held : 0
+})
+
 const balanceInsufficient = computed(() => {
   if (props.userBalance == null || !props.order) return false
-  return props.userBalance < form.amount
+  return props.userBalance + heldBalanceAmount.value + 1e-6 < form.amount
 })
 
 const submitDisabled = computed(() => {

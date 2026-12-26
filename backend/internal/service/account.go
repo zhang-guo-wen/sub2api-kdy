@@ -17,6 +17,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
@@ -65,6 +66,7 @@ type Account struct {
 	CreatedBy       *int64 // 上传这只号的管理员；空表示功能上线前的历史号
 	QuotaDimension  string // 用量维度："" / "global" / "spark"
 	SubsiteID       *int64 // non-nil → 分站自营账号归属 subsite_id
+	UpstreamHost    string // 非持久化展示字段：由用量列表 compact 投影填充的规范化上游主机名（不含敏感凭据/路径）
 
 	Proxy         *Proxy
 	AccountGroups []AccountGroup
@@ -169,6 +171,36 @@ const (
 	// credentials["openai_capabilities"] 配置集。仅用于生图意图的 /v1/responses
 	// 调度，避免把请求调度到会在 forward 阶段被降级为 Chat Completions 的账号（#4417）。
 	OpenAIEndpointCapabilityResponses OpenAIEndpointCapability = "responses"
+	// OpenAIEndpointCapabilityFiles requires an OpenAI API-key account capable of
+	// serving the public /v1/files API (excluding ChatGPT OAuth/SIWC & Copilot SDK).
+	OpenAIEndpointCapabilityFiles OpenAIEndpointCapability = "files"
+	// OpenAIEndpointCapabilityFilesResponses requires an OpenAI API-key account that
+	// supports both /v1/files and native /v1/responses (used for video uploads and
+	// server-side video_read execution:"server").
+	OpenAIEndpointCapabilityFilesResponses OpenAIEndpointCapability = "files_responses"
+	// OpenAIEndpointCapabilityCodexVideoRead requires either a direct OpenAI OAuth
+	// credential with chatgpt_account_id (excluding PAT, Agent Identity, passthrough,
+	// and shadow accounts) or an OpenAI API-key account that explicitly opted into
+	// codex_video_read_bridge (true / force_on) and supports /v1/responses.
+	OpenAIEndpointCapabilityCodexVideoRead OpenAIEndpointCapability = "codex_video_read"
+)
+
+const (
+	// CodexVideoReadBridgeExtraKey is the canonical account.extra key for per-account
+	// OpenAI server-side video_read bridge overrides ("auto" / "force_on" / "force_off"
+	// or legacy boolean true / false).
+	CodexVideoReadBridgeExtraKey = "codex_video_read_bridge"
+	// CodexVideoReadBridgeLegacyExtraKey is the legacy boolean alias for
+	// CodexVideoReadBridgeExtraKey.
+	CodexVideoReadBridgeLegacyExtraKey = "codex_video_read_bridge_enabled"
+	// OpenAIVideoReadBridgeModeExtraKey selects per-account video_read execution mode:
+	// "auto" (default), "local_ffmpeg", "upstream_relay", or "oauth_mcp".
+	OpenAIVideoReadBridgeModeExtraKey = "video_read_bridge_mode"
+
+	OpenAIVideoReadBridgeModeAuto          = "auto"
+	OpenAIVideoReadBridgeModeLocalFFmpeg   = "local_ffmpeg"
+	OpenAIVideoReadBridgeModeUpstreamRelay = "upstream_relay"
+	OpenAIVideoReadBridgeModeOAuthMCP      = "oauth_mcp"
 )
 
 const openAIEndpointCapabilitiesCredentialKey = "openai_capabilities"
@@ -692,6 +724,22 @@ const (
 	OpenAICompactModeForceOn = "force_on"
 	// OpenAICompactModeForceOff always treats the account as compact-unsupported.
 	OpenAICompactModeForceOff = "force_off"
+
+	// OpenAIMultimodalModeAuto follows passive detection and active multimodal probe results.
+	OpenAIMultimodalModeAuto = "auto"
+	// OpenAIMultimodalModeForceOn always treats the account as multimodal-supported.
+	OpenAIMultimodalModeForceOn = "force_on"
+	// OpenAIMultimodalModeForceOff always treats the account as multimodal-unsupported.
+	OpenAIMultimodalModeForceOff = "force_off"
+
+	OpenAIMultimodalModeExtraKey          = "openai_multimodal_mode"
+	OpenAIMultimodalAutoProbeExtraKey     = "openai_multimodal_auto_probe"
+	OpenAIMultimodalSupportedExtraKey     = "openai_multimodal_supported"
+	OpenAIMultimodalCheckedAtExtraKey     = "openai_multimodal_checked_at"
+	OpenAIMultimodalLastStatusExtraKey    = "openai_multimodal_last_status"
+	OpenAIMultimodalLastErrorExtraKey     = "openai_multimodal_last_error"
+	OpenAIMultimodalNextProbeAtExtraKey   = "openai_multimodal_next_probe_at"
+	OpenAIMultimodalProbeFailuresExtraKey = "openai_multimodal_probe_failures"
 )
 
 func normalizeOpenAICompactMode(mode string) string {
@@ -702,6 +750,17 @@ func normalizeOpenAICompactMode(mode string) string {
 		return OpenAICompactModeForceOff
 	default:
 		return OpenAICompactModeAuto
+	}
+}
+
+func normalizeOpenAIMultimodalMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case OpenAIMultimodalModeForceOn:
+		return OpenAIMultimodalModeForceOn
+	case OpenAIMultimodalModeForceOff:
+		return OpenAIMultimodalModeForceOff
+	default:
+		return OpenAIMultimodalModeAuto
 	}
 }
 
@@ -1043,7 +1102,11 @@ func (a *Account) isModelConfigured(requestedModel string) bool {
 		if a.IsOpenAIOAuthLike() && !isOpenAIOAuthServableModel(requestedModel) {
 			return false
 		}
-		return true
+		// 当显式启用透传白名单过滤（openai_passthrough_model_filter）时，不在此短路，
+		// 交由下方 model_mapping 白名单逻辑校验候选资格（但不改写出站模型名）。
+		if !a.IsOpenAIPassthroughModelFilterEnabled() {
+			return true
+		}
 	}
 	// Anthropic 自动透传（api_key + extra.anthropic_passthrough=true）与 OpenAI 透传
 	// 同义：仅替换认证头，模型语义完全交给上游。账号从"白名单模式"切到透传后，
@@ -1083,6 +1146,17 @@ func (a *Account) isModelConfigured(requestedModel string) bool {
 func (a *Account) GetMappedModel(requestedModel string) string {
 	mappedModel, _ := a.ResolveMappedModel(requestedModel)
 	return mappedModel
+}
+
+// mappedModelForRequest returns the account-level model rewrite used for
+// request behavior, billing and outbound routing. When
+// openai_passthrough_model_filter is enabled, model_mapping is an allowlist
+// only and the outbound model must stay the requested name.
+func (a *Account) mappedModelForRequest(requestedModel string) string {
+	if a != nil && a.IsOpenAIPassthroughModelFilterEnabled() {
+		return requestedModel
+	}
+	return a.GetMappedModel(requestedModel)
 }
 
 // ResolveMappedModel 获取映射后的模型名，并返回是否命中了账号级映射。
@@ -1152,6 +1226,71 @@ func (a *Account) AllowsOpenAICompact() bool {
 	return supported
 }
 
+// GetOpenAIMultimodalMode returns the multimodal routing mode for an OpenAI account.
+// Missing or invalid values fall back to "auto".
+func (a *Account) GetOpenAIMultimodalMode() string {
+	if a == nil || !a.IsOpenAI() || a.Extra == nil {
+		return OpenAIMultimodalModeAuto
+	}
+	mode, _ := a.Extra[OpenAIMultimodalModeExtraKey].(string)
+	return normalizeOpenAIMultimodalMode(mode)
+}
+
+// IsOpenAIMultimodalAutoProbeEnabled reports whether periodic background
+// recovery probing is enabled for this OpenAI account (defaults to true in auto mode).
+func (a *Account) IsOpenAIMultimodalAutoProbeEnabled() bool {
+	if a == nil || !a.IsOpenAI() {
+		return false
+	}
+	if a.GetOpenAIMultimodalMode() != OpenAIMultimodalModeAuto {
+		return false
+	}
+	if a.Extra == nil {
+		return true
+	}
+	if raw, ok := a.Extra[OpenAIMultimodalAutoProbeExtraKey]; ok {
+		if enabled, isBool := raw.(bool); isBool {
+			return enabled
+		}
+	}
+	return true
+}
+
+// OpenAIMultimodalSupportKnown reports whether multimodal (image/file) support
+// is known for this account and, when known, whether it is supported.
+func (a *Account) OpenAIMultimodalSupportKnown() (supported bool, known bool) {
+	if a == nil || !a.IsOpenAI() {
+		return false, false
+	}
+	switch a.GetOpenAIMultimodalMode() {
+	case OpenAIMultimodalModeForceOn:
+		return true, true
+	case OpenAIMultimodalModeForceOff:
+		return false, true
+	}
+	if a.Extra == nil {
+		return false, false
+	}
+	supported, ok := a.Extra[OpenAIMultimodalSupportedExtraKey].(bool)
+	if !ok {
+		return false, false
+	}
+	return supported, true
+}
+
+// AllowsOpenAIMultimodal reports whether the account may serve multimodal
+// requests. Unknown capability remains optimistically allowed until proven unsupported.
+func (a *Account) AllowsOpenAIMultimodal() bool {
+	if a == nil || !a.IsOpenAI() {
+		return false
+	}
+	supported, known := a.OpenAIMultimodalSupportKnown()
+	if !known {
+		return true
+	}
+	return supported
+}
+
 // GetCompactModelMapping returns compact-only model remapping configuration.
 // This mapping is intended for /responses/compact only and does not affect
 // normal /responses traffic.
@@ -1194,8 +1333,12 @@ func (a *Account) GetBaseURL() string {
 }
 
 // GetGeminiBaseURL 返回 Gemini 兼容端点的 base URL。
+// OAuth/ServiceAccount 账号强制锁定到官方默认端点，忽略 credentials["base_url"] 以防令牌外泄；
 // Antigravity 平台的 APIKey 账号自动拼接 /antigravity。
 func (a *Account) GetGeminiBaseURL(defaultBaseURL string) string {
+	if a == nil || a.Type == AccountTypeOAuth || a.Type == AccountTypeServiceAccount {
+		return defaultBaseURL
+	}
 	baseURL := strings.TrimSpace(a.GetCredential("base_url"))
 	if a.Type == AccountTypeAPIKey {
 		if urls, ok := a.Credentials["api_base_urls"].(map[string]any); ok {
@@ -1296,6 +1439,98 @@ func (a *Account) IsCustomErrorCodesEnabled() bool {
 		}
 	}
 	return false
+}
+
+// AccountExtraKeyCircuitBreakerEnabled stores the per-account toggle for
+// automatic upstream error-rate circuit breaking. Absent/nil means enabled (default).
+const AccountExtraKeyCircuitBreakerEnabled = "circuit_breaker_enabled"
+
+// IsCircuitBreakerEnabled reports whether automatic circuit breaking is enabled
+// for this account. Defaults to true when not explicitly set to false.
+func (a *Account) IsCircuitBreakerEnabled() bool {
+	if a == nil || a.Extra == nil {
+		return true
+	}
+	raw, exists := a.Extra[AccountExtraKeyCircuitBreakerEnabled]
+	if !exists || raw == nil {
+		return true
+	}
+	enabled, ok := raw.(bool)
+	if !ok {
+		return true
+	}
+	return enabled
+}
+
+// ValidateAccountCircuitBreakerExtra validates optional extra["circuit_breaker_enabled"].
+// Explicit nil is normalized by removing the key (falling back to default enabled).
+func ValidateAccountCircuitBreakerExtra(extra map[string]any) error {
+	if extra == nil {
+		return nil
+	}
+	raw, exists := extra[AccountExtraKeyCircuitBreakerEnabled]
+	if !exists {
+		return nil
+	}
+	if raw == nil {
+		delete(extra, AccountExtraKeyCircuitBreakerEnabled)
+		return nil
+	}
+	if _, ok := raw.(bool); !ok {
+		return infraerrors.BadRequest("INVALID_CIRCUIT_BREAKER_ENABLED", "circuit_breaker_enabled must be a boolean")
+	}
+	return nil
+}
+
+// CountTokensRateLimitFallbackExtraKey is the accounts.extra key controlling
+// per-account fallback behavior for Anthropic /v1/messages/count_tokens when
+// upstream enforces strict rate limits (HTTP 429) or when local-only estimation
+// is desired.
+const (
+	CountTokensRateLimitFallbackExtraKey      = "count_tokens_rate_limit_fallback"
+	CountTokensRateLimitFallbackOff           = "off"
+	CountTokensRateLimitFallbackLocalEstimate = "local_estimate"
+	CountTokensRateLimitFallbackReturn404     = "return_404"
+	CountTokensRateLimitFallbackLocalOnly     = "local_only"
+)
+
+// ValidateCountTokensRateLimitFallbackExtra validates and canonicalizes
+// optional extra["count_tokens_rate_limit_fallback"].
+func ValidateCountTokensRateLimitFallbackExtra(extra map[string]any) error {
+	if extra == nil {
+		return nil
+	}
+	raw, exists := extra[CountTokensRateLimitFallbackExtraKey]
+	if !exists {
+		return nil
+	}
+	if raw == nil {
+		extra[CountTokensRateLimitFallbackExtraKey] = CountTokensRateLimitFallbackOff
+		return nil
+	}
+	str, ok := raw.(string)
+	if !ok {
+		return infraerrors.BadRequest(
+			"INVALID_COUNT_TOKENS_RATE_LIMIT_FALLBACK",
+			"count_tokens_rate_limit_fallback must be one of: off, local_estimate, return_404, local_only",
+		)
+	}
+	normalized := strings.TrimSpace(strings.ToLower(str))
+	switch normalized {
+	case "", CountTokensRateLimitFallbackOff:
+		extra[CountTokensRateLimitFallbackExtraKey] = CountTokensRateLimitFallbackOff
+		return nil
+	case CountTokensRateLimitFallbackLocalEstimate,
+		CountTokensRateLimitFallbackReturn404,
+		CountTokensRateLimitFallbackLocalOnly:
+		extra[CountTokensRateLimitFallbackExtraKey] = normalized
+		return nil
+	default:
+		return infraerrors.BadRequest(
+			"INVALID_COUNT_TOKENS_RATE_LIMIT_FALLBACK",
+			"count_tokens_rate_limit_fallback must be one of: off, local_estimate, return_404, local_only",
+		)
+	}
 }
 
 // IsRelayAPIKeyAccount reports whether this account is an API key that points at
@@ -1669,6 +1904,14 @@ func (a *Account) GetOpenAIBaseURL() string {
 			if baseURL, ok := baseURLs[APIProtocolChatCompletions].(string); ok && strings.TrimSpace(baseURL) != "" {
 				return strings.TrimSpace(baseURL)
 			}
+			if a.Type == AccountTypeAPIKey || a.Type == AccountTypeUpstream {
+				if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
+					return baseURL
+				}
+			}
+			if baseURL, ok := baseURLs[APIProtocolResponses].(string); ok && strings.TrimSpace(baseURL) != "" {
+				return strings.TrimSpace(baseURL)
+			}
 		}
 	}
 	if a.IsCloudflareOpenAI() {
@@ -1922,12 +2165,43 @@ func (a *Account) GetOpenAIFormatBaseURL() string {
 		}
 		return DefaultZhipuPayGBaseURL
 	case PlatformDeepseek:
+		if a.Type == AccountTypeAPIKey || a.Type == AccountTypeUpstream {
+			if customBase := strings.TrimSpace(a.GetCredential("base_url")); customBase != "" {
+				return deepSeekOpenAIFormatBaseURLFromAnthropic(customBase)
+			}
+		}
 		return DefaultDeepseekBaseURL
 	case PlatformMiniMax:
 		return DefaultMiniMaxBaseURL
 	default:
 		return a.GetOpenAIBaseURL()
 	}
+}
+
+// deepSeekOpenAIFormatBaseURLFromAnthropic derives an OpenAI-format base URL
+// from a DeepSeek api_protocol=anthropic account's base_url without ever falling
+// back to api.deepseek.com for third-party relays (preventing relay API key leaks).
+func deepSeekOpenAIFormatBaseURLFromAnthropic(rawBaseURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawBaseURL), "/")
+	if trimmed == "" {
+		return DefaultDeepseekBaseURL
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Hostname() == "" {
+		return trimmed
+	}
+	if strings.EqualFold(parsed.Hostname(), "api.deepseek.com") {
+		return DefaultDeepseekBaseURL
+	}
+	lowerPath := strings.ToLower(parsed.Path)
+	switch {
+	case strings.HasSuffix(lowerPath, "/anthropic/v1"):
+		parsed.Path = parsed.Path[:len(parsed.Path)-len("/anthropic/v1")]
+	case strings.HasSuffix(lowerPath, "/anthropic"):
+		parsed.Path = parsed.Path[:len(parsed.Path)-len("/anthropic")]
+	}
+	parsed.RawPath = ""
+	return strings.TrimRight(parsed.String(), "/")
 }
 
 // GetCNAPIKey 返回国产 OpenAI 兼容供应商账号的 api_key 凭据（kimi/zhipu/deepseek）。
@@ -2209,6 +2483,48 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 		if a.Type != AccountTypeAPIKey {
 			return false
 		}
+	case OpenAIEndpointCapabilityFiles:
+		if a.Platform != PlatformOpenAI || a.Type != AccountTypeAPIKey || a.IsCopilotSDKEnabled() {
+			return false
+		}
+	case OpenAIEndpointCapabilityFilesResponses:
+		if a.Platform != PlatformOpenAI || a.Type != AccountTypeAPIKey || a.IsCopilotSDKEnabled() || !openai_compat.ShouldUseResponsesAPI(a.Extra) {
+			return false
+		}
+	case OpenAIEndpointCapabilityCodexVideoRead:
+		if a.Platform != PlatformOpenAI || a.IsShadow() {
+			return false
+		}
+		if override := a.CodexVideoReadBridgeOverride(); override != nil && !*override {
+			return false
+		}
+		mode := a.OpenAIVideoReadBridgeMode()
+		if mode == OpenAIVideoReadBridgeModeLocalFFmpeg {
+			return false
+		}
+		switch a.Type {
+		case AccountTypeOAuth:
+			if mode == OpenAIVideoReadBridgeModeUpstreamRelay {
+				return false
+			}
+			if a.IsOpenAIPersonalAccessToken() ||
+				a.IsOpenAIAgentIdentity() ||
+				a.IsOpenAIPassthroughEnabled() ||
+				strings.TrimSpace(a.GetChatGPTAccountID()) == "" {
+				return false
+			}
+		case AccountTypeAPIKey:
+			if mode == OpenAIVideoReadBridgeModeOAuthMCP {
+				return false
+			}
+			override := a.CodexVideoReadBridgeOverride()
+			if override == nil || !*override || a.IsCopilotSDKEnabled() || !openai_compat.ShouldUseResponsesAPI(a.Extra) {
+				return false
+			}
+		default:
+			return false
+		}
+		capability = OpenAIEndpointCapabilityChatCompletions
 	default:
 		return false
 	}
@@ -2218,6 +2534,10 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 		return true
 	}
 	if capability == OpenAIEndpointCapabilityAlphaSearch && configured[string(OpenAIEndpointCapabilityChatCompletions)] {
+		return true
+	}
+	if (capability == OpenAIEndpointCapabilityFiles || capability == OpenAIEndpointCapabilityFilesResponses) &&
+		(configured[string(OpenAIEndpointCapabilityFiles)] || configured[string(OpenAIEndpointCapabilityChatCompletions)]) {
 		return true
 	}
 	return configured[string(capability)]
@@ -2446,6 +2766,17 @@ func (a *Account) IsOpenAIPassthroughEnabled() bool {
 	return false
 }
 
+// IsOpenAIPassthroughModelFilterEnabled reports whether OpenAI passthrough mode
+// uses model_mapping strictly as an allowlist without rewriting the outbound
+// model name (#9454).
+func (a *Account) IsOpenAIPassthroughModelFilterEnabled() bool {
+	if !a.IsOpenAIPassthroughEnabled() || a.Extra == nil {
+		return false
+	}
+	enabled, _ := a.Extra["openai_passthrough_model_filter"].(bool)
+	return enabled
+}
+
 // IsOpenAIResponsesWebSocketV2Enabled 返回 OpenAI 账号是否开启 Responses WebSocket v2。
 //
 // 分类型新字段：
@@ -2654,6 +2985,29 @@ func (a *Account) IsAnthropicAPIKeyPassthroughEnabled() bool {
 	}
 	enabled, ok := a.Extra["anthropic_passthrough"].(bool)
 	return ok && enabled
+}
+
+// GetCountTokensRateLimitFallbackMode 返回 Anthropic API Key 账号在
+// /v1/messages/count_tokens 遇到上游 429 限流（或强制本地估算）时的降级模式。
+// 仅对 Anthropic API Key 账号生效；字段缺失或非法时回落 off（原样转发上游）。
+func (a *Account) GetCountTokensRateLimitFallbackMode() string {
+	if a == nil || a.Platform != PlatformAnthropic || a.Type != AccountTypeAPIKey || a.Extra == nil {
+		return CountTokensRateLimitFallbackOff
+	}
+	raw, ok := a.Extra[CountTokensRateLimitFallbackExtraKey].(string)
+	if !ok {
+		return CountTokensRateLimitFallbackOff
+	}
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case CountTokensRateLimitFallbackLocalEstimate:
+		return CountTokensRateLimitFallbackLocalEstimate
+	case CountTokensRateLimitFallbackReturn404:
+		return CountTokensRateLimitFallbackReturn404
+	case CountTokensRateLimitFallbackLocalOnly:
+		return CountTokensRateLimitFallbackLocalOnly
+	default:
+		return CountTokensRateLimitFallbackOff
+	}
 }
 
 // WebSearch 模拟三态常量

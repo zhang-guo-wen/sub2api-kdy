@@ -34,11 +34,11 @@
               </UBadge>
               <slot name="badges" />
             </span>
-            <span v-if="description" class="mt-0.5 block text-xs leading-relaxed text-muted">{{ description }}</span>
+            <span v-if="description" class="mt-0.5 block line-clamp-1 text-xs leading-relaxed text-muted" :title="description">{{ description }}</span>
           </span>
         </span>
         <UIcon
-          name="i-lucide-chevron-down"
+          name="i-kubai-chevron-down"
           class="size-4 shrink-0 text-muted transition-transform duration-200"
           :class="{ 'rotate-180': isOpen }"
           aria-hidden="true"

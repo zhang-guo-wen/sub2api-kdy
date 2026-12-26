@@ -1,12 +1,12 @@
 <template>
   <div v-if="!isSubsite" class="relative">
     <!-- Admin: Full version badge with dropdown -->
-    <UPopover v-if="canManageSystem" v-model:open="dropdownOpen" :content="{ align: 'start' }">
+    <UPopover v-if="canManageSystem" v-model:open="dropdownOpen" :content="{ align: 'start', collisionPadding: 8 }" :ui="{ content: 'max-w-[calc(100vw-2rem)]' }">
       <UButton
         :color="hasUpdate ? 'warning' : 'neutral'"
         variant="soft"
         size="xs"
-        class="gap-1.5 font-medium tabular-nums"
+        class="gap-1.5 font-medium tabular-nums [@media(pointer:coarse)]:min-h-11 max-sm:min-h-11"
         :title="hasUpdate ? t('version.updateAvailable') : t('version.upToDate')"
       >
         <span v-if="currentVersion">{{ displayCurrentVersion }}</span>
@@ -17,7 +17,7 @@
 
       <template #content>
         <div
-          class="whitespace-normal"
+          class="whitespace-normal max-w-[calc(100vw-2rem)]"
           :class="rollbackPanelOpen && isReleaseBuild ? 'w-80' : 'w-64'"
         >
           <!-- Header with refresh button -->
@@ -27,7 +27,8 @@
               color="neutral"
               variant="ghost"
               size="xs"
-              icon="i-lucide-refresh-cw"
+              icon="i-kubai-rotate-cw"
+              class="[@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11 max-sm:min-h-11 max-sm:min-w-11 justify-center"
               :ui="{ leadingIcon: loading ? 'animate-spin' : '' }"
               :disabled="loading"
               :title="t('version.refresh')"
@@ -39,7 +40,7 @@
           <div class="p-4 pt-2">
             <!-- Loading state -->
             <div v-if="loading" class="flex items-center justify-center py-6">
-              <UIcon name="i-lucide-loader-circle" class="size-6 animate-spin text-muted" />
+              <UIcon name="i-kubai-loader-circle" class="size-6 animate-spin text-muted" />
             </div>
 
             <!-- Content -->
@@ -50,7 +51,7 @@
                   <span v-if="currentVersion" class="text-2xl font-semibold text-highlighted tabular-nums">{{ displayCurrentVersion }}</span>
                   <span v-else class="text-2xl font-semibold text-dimmed">--</span>
                   <!-- Show check mark when up to date -->
-                  <UIcon v-if="!hasUpdate" name="i-lucide-circle-check" class="size-5 text-success" />
+                  <UIcon v-if="!hasUpdate" name="i-kubai-circle-check" class="size-5 text-success" />
                 </div>
                 <p class="mt-1 text-xs text-muted">
                   {{
@@ -65,7 +66,7 @@
                 <UAlert
                   color="error"
                   variant="subtle"
-                  icon="i-lucide-circle-x"
+                  icon="i-kubai-circle-x"
                   :title="t('version.updateFailed')"
                   :description="updateError"
                   :ui="{ description: 'truncate' }"
@@ -79,15 +80,24 @@
                 <UAlert
                   color="success"
                   variant="subtle"
-                  icon="i-lucide-check"
+                  icon="i-kubai-check"
                   :title="successKind === 'rollback' ? t('version.rollbackComplete') : t('version.updateComplete')"
                   :description="t('version.restartRequired')"
+                />
+                <UAlert
+                  v-if="restartError"
+                  color="error"
+                  variant="subtle"
+                  icon="i-kubai-circle-x"
+                  :title="t('version.restartFailed')"
+                  :description="restartError"
+                  data-testid="version-badge-restart-error"
                 />
                 <!-- Restart button with countdown -->
                 <UButton
                   color="success"
                   block
-                  icon="i-lucide-rotate-ccw"
+                  icon="i-kubai-rotate-ccw"
                   :loading="restarting"
                   :disabled="restarting"
                   @click="handleRestart"
@@ -105,7 +115,7 @@
                 <UAlert
                   color="success"
                   variant="subtle"
-                  icon="i-lucide-check"
+                  icon="i-kubai-check"
                   :title="successKind === 'rollback' ? t('version.rollbackComplete') : t('version.updateComplete')"
                   :description="t('version.upToDate')"
                 />
@@ -120,8 +130,8 @@
                   color="warning"
                   variant="subtle"
                   block
-                  icon="i-lucide-download"
-                  trailing-icon="i-lucide-chevron-right"
+                  icon="i-kubai-download"
+                  trailing-icon="i-kubai-chevron-right"
                   class="justify-start"
                 >
                   <span class="min-w-0 flex-1 text-left">
@@ -130,38 +140,55 @@
                   </span>
                 </UButton>
                 <!-- Source build hint -->
-                <UAlert color="info" variant="subtle" icon="i-lucide-info" :description="t('version.sourceModeHint')" />
+                <p class="flex items-start gap-1.5 px-0.5 text-xs leading-relaxed text-muted">
+                  <UIcon name="i-kubai-info" class="mt-0.5 size-3.5 shrink-0" />
+                  <span>{{ t('version.sourceModeHint') }}</span>
+                </p>
+                <UButton
+                  type="button"
+                  color="neutral"
+                  variant="subtle"
+                  size="xs"
+                  block
+                  icon="i-kubai-history"
+                  :label="t('appUpdate.whatsNew')"
+                  data-testid="version-badge-open-changelog"
+                  @click="() => handleOpenChangelog()"
+                />
               </div>
 
               <!-- Priority 4: Update available for release build - show update button -->
               <div v-else-if="hasUpdate && isReleaseBuild" class="space-y-2">
-                <!-- Update info card -->
-                <UAlert
-                  color="warning"
-                  variant="subtle"
-                  icon="i-lucide-download"
-                  :title="t('version.updateAvailable')"
-                  :description="displayLatestVersion"
-                />
-                <!-- Update button -->
-                <UAlert
+                <!-- Update button (latest version is already shown in the header above) -->
+                <p
                   v-if="updateDisabled"
-                  color="info"
-                  variant="subtle"
-                  icon="i-lucide-info"
-                  :description="t('version.updateDisabledHint')"
-                />
+                  class="flex items-start gap-1.5 px-0.5 text-xs leading-relaxed text-muted"
+                >
+                  <UIcon name="i-kubai-info" class="mt-0.5 size-3.5 shrink-0" />
+                  <span>{{ t('version.updateDisabledHint') }}</span>
+                </p>
                 <UButton
                   v-else
                   color="primary"
                   block
-                  icon="i-lucide-download"
+                  icon="i-kubai-download"
                   :loading="updating"
                   :disabled="updating"
                   :label="updating ? t('version.updating') : t('version.updateNow')"
                   @click="handleUpdate"
                 />
                 <!-- View release link -->
+                <UButton
+                  type="button"
+                  color="neutral"
+                  variant="subtle"
+                  size="xs"
+                  block
+                  icon="i-kubai-history"
+                  :label="t('appUpdate.whatsNew')"
+                  data-testid="version-badge-open-changelog"
+                  @click="() => handleOpenChangelog()"
+                />
                 <UButton
                   v-if="releaseInfo?.html_url && releaseInfo.html_url !== '#'"
                   :to="releaseInfo.html_url"
@@ -170,12 +197,23 @@
                   variant="link"
                   size="xs"
                   block
-                  trailing-icon="i-lucide-external-link"
+                  trailing-icon="i-kubai-external-link"
                   :label="t('version.viewChangelog')"
                 />
               </div>
-              <!-- Priority 5: Up to date - GitHub link + version rollback -->
+              <!-- Priority 5: Up to date - in-app changelog + GitHub link + version rollback -->
               <div v-else class="space-y-2">
+                <UButton
+                  type="button"
+                  color="neutral"
+                  variant="subtle"
+                  size="xs"
+                  block
+                  icon="i-kubai-history"
+                  :label="t('appUpdate.whatsNew')"
+                  data-testid="version-badge-open-changelog"
+                  @click="() => handleOpenChangelog()"
+                />
                 <UButton
                   v-if="releaseInfo?.html_url && releaseInfo.html_url !== '#'"
                   :to="releaseInfo.html_url"
@@ -194,8 +232,8 @@
                     variant="ghost"
                     size="xs"
                     block
-                    icon="i-lucide-history"
-                    trailing-icon="i-lucide-chevron-down"
+                    icon="i-kubai-history"
+                    trailing-icon="i-kubai-chevron-down"
                     :label="t('version.rollback')"
                     class="justify-between text-muted"
                     :ui="{ trailingIcon: ['transition-transform duration-200 ease-out', rollbackPanelOpen ? 'rotate-180' : ''] }"
@@ -205,25 +243,25 @@
                   <template #content>
                     <div class="mt-2 space-y-2">
                       <!-- Deployment with online update disabled: rollback also disabled -->
-                      <UAlert
+                      <p
                         v-if="updateDisabled"
-                        color="info"
-                        variant="subtle"
-                        icon="i-lucide-info"
-                        :description="t('version.rollbackDisabledHint')"
-                      />
+                        class="flex items-start gap-1.5 px-0.5 text-xs leading-relaxed text-muted"
+                      >
+                        <UIcon name="i-kubai-info" class="mt-0.5 size-3.5 shrink-0" />
+                        <span>{{ t('version.rollbackDisabledHint') }}</span>
+                      </p>
                       <!-- Source build: online rollback unavailable, use git instead -->
-                      <UAlert
+                      <p
                         v-else-if="!isReleaseBuild"
-                        color="info"
-                        variant="subtle"
-                        icon="i-lucide-info"
-                        :description="t('version.rollbackSourceHint')"
-                      />
+                        class="flex items-start gap-1.5 px-0.5 text-xs leading-relaxed text-muted"
+                      >
+                        <UIcon name="i-kubai-info" class="mt-0.5 size-3.5 shrink-0" />
+                        <span>{{ t('version.rollbackSourceHint') }}</span>
+                      </p>
 
                       <!-- Loading versions -->
                       <div v-else-if="rollbackVersionsLoading" class="flex items-center justify-center py-4">
-                        <UIcon name="i-lucide-loader-circle" class="size-5 animate-spin text-muted" />
+                        <UIcon name="i-kubai-loader-circle" class="size-5 animate-spin text-muted" />
                       </div>
 
                       <!-- Load error + retry -->
@@ -247,7 +285,7 @@
                           :color="selectedRollbackVersion === item.version ? 'warning' : 'neutral'"
                           :variant="selectedRollbackVersion === item.version ? 'soft' : 'ghost'"
                           block
-                          :icon="selectedRollbackVersion === item.version ? 'i-lucide-circle-dot' : 'i-lucide-circle'"
+                          :icon="selectedRollbackVersion === item.version ? 'i-kubai-circle-dot' : 'i-kubai-circle'"
                           :aria-pressed="selectedRollbackVersion === item.version ? 'true' : 'false'"
                           :disabled="rollingBack"
                           class="justify-start"
@@ -270,13 +308,18 @@
                                 :content="false"
                                 size="xs"
                                 color="neutral"
-                                :ui="{ root: 'gap-0', list: 'w-auto p-0.5', trigger: 'px-2 py-0.5 text-[11px]' }"
+                                :ui="{
+                                  root: 'gap-0',
+                                  list: 'w-auto bg-elevated p-0.5',
+                                  indicator: 'bg-default shadow-xs ring-1 ring-default',
+                                  trigger: 'px-2 py-0.5 text-[11px] data-[state=active]:text-highlighted',
+                                }"
                               />
                               <UButton
                                 color="neutral"
                                 variant="ghost"
                                 size="xs"
-                                :icon="copied ? 'i-lucide-check' : 'i-lucide-copy'"
+                                :icon="copied ? 'i-kubai-check' : 'i-kubai-copy'"
                                 :ui="{ leadingIcon: copied ? 'text-success' : '' }"
                                 :label="copied ? t('version.copied') : t('version.copyCommand')"
                                 class="text-[11px]"
@@ -287,7 +330,7 @@
                           </div>
 
                           <p class="flex items-start gap-1.5 px-0.5 text-[11px] leading-4 text-warning">
-                            <UIcon name="i-lucide-triangle-alert" class="mt-px size-3.5 shrink-0" />
+                            <UIcon name="i-kubai-triangle-alert" class="mt-px size-3.5 shrink-0" />
                             {{ t('version.rollbackWarning') }}
                           </p>
 
@@ -296,7 +339,7 @@
                           <UButton
                             color="warning"
                             block
-                            icon="i-lucide-history"
+                            icon="i-kubai-history"
                             :loading="rollingBack"
                             :disabled="rollingBack"
                             :label="rollingBack ? t('version.rollingBack') : t('version.rollbackConfirm', { version: 'v' + selectedRollbackVersion })"
@@ -314,19 +357,23 @@
       </template>
     </UPopover>
 
-    <!-- Read-only users see the public version without system API requests. -->
-    <span
+    <!-- Read-only users can click the public version badge to browse historical release notes without admin API requests. -->
+    <button
       v-else-if="version"
-      class="block truncate text-[11px] leading-4 text-muted tabular-nums"
-      :title="formatVersion(version)"
+      type="button"
+      data-testid="version-badge-changelog-trigger"
+      class="inline-flex max-w-full cursor-pointer items-center truncate rounded text-[11px] leading-4 text-muted tabular-nums transition-colors hover:text-highlighted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
+      :title="t('appUpdate.whatsNew')"
+      :aria-label="`${formatVersion(version)} — ${t('appUpdate.whatsNew')}`"
+      @click="() => handleOpenChangelog()"
     >
-      {{ formatVersion(version) }}
-    </span>
+      <span class="truncate">{{ formatVersion(version) }}</span>
+    </button>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onBeforeUnmount, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore, useAppStore } from '@/stores'
 import {
@@ -337,6 +384,7 @@ import {
   type RollbackVersionInfo
 } from '@/api/admin/system'
 import { useClipboard } from '@/composables/useClipboard'
+import { useReleaseChangelog } from '@/composables/useReleaseChangelog'
 
 const adminReleaseCoords = ref<{ GITHUB_REPO: string; DOCKER_IMAGE: string } | null>(null)
 
@@ -353,6 +401,15 @@ const props = defineProps<{
 
 const authStore = useAuthStore()
 const appStore = useAppStore()
+const { openChangelog } = useReleaseChangelog()
+
+function handleOpenChangelog() {
+  dropdownOpen.value = false
+  if (typeof appStore.setMobileOpen === 'function') {
+    appStore.setMobileOpen(false)
+  }
+  void openChangelog()
+}
 
 const isSubsite = computed(() => appStore.isSubsite || authStore.isSubsiteUser)
 const canManageSystem = computed(() => !isSubsite.value && authStore.isAdmin && !authStore.isAdminObserver)
@@ -390,6 +447,27 @@ const needRestart = ref(false)
 const updateError = ref('')
 const updateSuccess = ref(false)
 const restartCountdown = ref(0)
+const restartError = ref('')
+let disposed = false
+let countdownInterval: ReturnType<typeof setInterval> | null = null
+let retryTimeout: ReturnType<typeof setTimeout> | null = null
+let resolveRetryWait: (() => void) | null = null
+
+function clearRestartTimers() {
+  if (countdownInterval) {
+    clearInterval(countdownInterval)
+    countdownInterval = null
+  }
+  if (retryTimeout) {
+    clearTimeout(retryTimeout)
+    retryTimeout = null
+  }
+  if (resolveRetryWait) {
+    const resolve = resolveRetryWait
+    resolveRetryWait = null
+    resolve()
+  }
+}
 // Distinguishes the success + restart panel between update and rollback flows
 const successKind = ref<'update' | 'rollback'>('update')
 
@@ -442,6 +520,7 @@ async function refreshVersion(force = true) {
 
   // Reset update states when refreshing
   updateError.value = ''
+  restartError.value = ''
   updateSuccess.value = false
   needRestart.value = false
   resetRollbackState()
@@ -562,23 +641,51 @@ async function handleRestart() {
   if (restarting.value) return
 
   restarting.value = true
+  restartError.value = ''
   restartCountdown.value = 8
+  clearRestartTimers()
 
   try {
     await restartService()
     // Service will restart, page will reload automatically or show disconnected
-  } catch (error) {
+  } catch (error: unknown) {
+    const err = error as {
+      status?: number
+      message?: string
+      response?: { status?: number; data?: { message?: string } }
+    }
+    const status = err?.status ?? err?.response?.status
+    const isExpectedDisconnect =
+      status === 0 || status === undefined || status === 502 || status === 503 || status === 504
+    if (!isExpectedDisconnect) {
+      if (!disposed) {
+        restarting.value = false
+        restartCountdown.value = 0
+        restartError.value =
+          err?.response?.data?.message || err?.message || t('version.restartFailed')
+      }
+      return
+    }
     // Expected - connection will be lost during restart
     console.log('Service restarting...')
   }
 
+  if (disposed) return
+
   // Start countdown
-  const countdownInterval = setInterval(() => {
+  countdownInterval = setInterval(() => {
+    if (disposed) {
+      clearRestartTimers()
+      return
+    }
     restartCountdown.value--
     if (restartCountdown.value <= 0) {
-      clearInterval(countdownInterval)
+      if (countdownInterval) {
+        clearInterval(countdownInterval)
+        countdownInterval = null
+      }
       // Try to check if service is back before reload
-      checkServiceAndReload()
+      void checkServiceAndReload()
     }
   }, 1000)
 }
@@ -588,11 +695,13 @@ async function checkServiceAndReload() {
   const retryDelay = 1000
 
   for (let i = 0; i < maxRetries; i++) {
+    if (disposed) return
     try {
       const response = await fetch('/health', {
         method: 'GET',
         cache: 'no-cache'
       })
+      if (disposed) return
       if (response.ok) {
         // Service is back, reload page
         window.location.reload()
@@ -602,11 +711,20 @@ async function checkServiceAndReload() {
       // Service not ready yet
     }
 
+    if (disposed) return
     if (i < maxRetries - 1) {
-      await new Promise((resolve) => setTimeout(resolve, retryDelay))
+      await new Promise<void>((resolve) => {
+        resolveRetryWait = resolve
+        retryTimeout = setTimeout(() => {
+          retryTimeout = null
+          resolveRetryWait = null
+          resolve()
+        }, retryDelay)
+      })
     }
   }
 
+  if (disposed) return
   // After retries, reload anyway
   window.location.reload()
 }
@@ -617,5 +735,10 @@ onMounted(() => {
     // Use cached version if available, otherwise fetch
     appStore.fetchVersion(false)
   }
+})
+
+onBeforeUnmount(() => {
+  disposed = true
+  clearRestartTimers()
 })
 </script>

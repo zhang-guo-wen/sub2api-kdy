@@ -2,7 +2,7 @@
   <section
     ref="rootRef"
     data-testid="docs-apikey-bar"
-    class="rounded-xl border border-slate-200/80 bg-white p-4 shadow-(--app-shadow-card) transition dark:border-dark-700/80 dark:bg-dark-900 sm:p-5"
+    class="rounded-xl border border-default bg-default p-4 shadow-(--app-shadow-card) transition-colors dark:border-accented/85 sm:p-5"
   >
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div class="flex min-w-[min(100%,260px)] flex-1 items-start gap-3">
@@ -10,101 +10,116 @@
           class="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors"
           :class="hasKey
             ? 'bg-primary/10 text-primary'
-            : 'bg-slate-100 text-slate-600 dark:bg-dark-800 dark:text-slate-300'"
+            : 'bg-elevated text-toned'"
         >
-          <Icon :name="hasKey ? 'checkCircle' : 'key'" size="sm" />
+          <UIcon :name="hasKey ? 'i-kubai-circle-check' : 'i-kubai-key-round'" class="size-4" aria-hidden="true" />
         </span>
         <div class="min-w-0 flex-1">
-          <div class="flex flex-wrap items-center gap-2">
-            <h3 class="inline-flex min-w-0 items-start gap-2 text-[15px] font-semibold leading-snug text-slate-950 dark:text-slate-50">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <h3 class="inline-flex min-w-0 items-center gap-2 text-[15px] font-semibold leading-snug text-highlighted">
               <span
-                class="mt-1.5 h-2 w-2 shrink-0 rounded-full"
-                :class="hasKey ? 'bg-emerald-500' : 'bg-amber-500'"
+                class="h-2 w-2 shrink-0 rounded-full"
+                :class="hasKey ? 'bg-success' : 'bg-warning'"
                 aria-hidden="true"
               />
               <span>{{ hasKey ? t('docs.agentSetup.keyBarReadyTitle') : t('docs.agentSetup.keyBarEmptyTitle') }}</span>
             </h3>
+            <HelpTooltip
+              trigger="auto"
+              :content="
+                hasKey
+                  ? showCcsImport
+                    ? t('docs.agentSetup.keyBarReadyDesc')
+                    : t('docs.agentSetup.keyBarMobileReadyDesc')
+                  : showCcsImport
+                    ? t('docs.agentSetup.keyBarEmptyDesc')
+                    : t('docs.agentSetup.keyBarMobileEmptyDesc')
+              "
+              :aria-label="hasKey ? t('docs.agentSetup.keyBarReadyTitle') : t('docs.agentSetup.keyBarEmptyTitle')"
+              width-class="w-72"
+            />
             <span
               v-if="hasKey && fetchedModelsCount > 0"
               data-testid="docs-apikey-models-badge"
-              class="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-[11.5px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+              class="inline-flex items-center gap-1 rounded-md bg-success/10 px-2 py-0.5 text-[11.5px] font-medium text-success"
             >
               {{ t('docs.agentSetup.keyBarModelsLoaded', { count: fetchedModelsCount }) }}
             </span>
             <span
               v-else-if="hasKey && modelsLoading"
-              class="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11.5px] text-slate-500 dark:bg-dark-800 dark:text-slate-400"
+              class="inline-flex items-center gap-1 rounded-md bg-elevated px-2 py-0.5 text-[11.5px] text-muted"
             >
               {{ t('docs.agentSetup.keyBarModelsLoading') }}
             </span>
           </div>
-          <p class="mt-1 text-[13.5px] leading-6 text-slate-600 dark:text-slate-300">
-            {{
-              hasKey
-                ? showCcsImport
-                  ? t('docs.agentSetup.keyBarReadyDesc')
-                  : t('docs.agentSetup.keyBarMobileReadyDesc')
-                : showCcsImport
-                  ? t('docs.agentSetup.keyBarEmptyDesc')
-                  : t('docs.agentSetup.keyBarMobileEmptyDesc')
-            }}
-          </p>
         </div>
       </div>
 
       <!-- Top-right Action Bar: persistent primary 导入到 CCS CTA when enabled (hidden on mobile mode) -->
       <div v-if="showCcsImport || hasKey" class="flex max-w-full flex-wrap items-center gap-2">
         <template v-if="showCcsImport">
-          <button
+          <UButton
             v-if="hasKey || isAuthenticated"
             type="button"
+            color="primary"
+            variant="solid"
+            size="md"
+            icon="i-kubai-zap"
             data-testid="docs-apikey-import-ccs-btn"
-            class="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-primary px-4 text-[13px] font-medium text-inverted shadow-xs transition hover:bg-primary/90"
+            class="h-10 shrink-0 rounded-xl px-4 text-[13px] font-medium shadow-xs"
             @click="triggerPersistentCcsImport"
           >
-            <Icon name="bolt" size="xs" />
-            <span>{{ t('docs.agentSetup.keyBarImportCcsBtn') }}</span>
-          </button>
+            {{ t('docs.agentSetup.keyBarImportCcsBtn') }}
+          </UButton>
           <router-link
             v-else
             :to="loginRedirectLocation"
             data-testid="docs-apikey-import-ccs-btn"
-            class="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-primary px-4 text-[13px] font-medium text-inverted shadow-xs transition hover:bg-primary/90"
+            class="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-primary px-4 text-[13px] font-medium text-inverted shadow-xs transition-colors hover:bg-primary/90"
           >
-            <Icon name="bolt" size="xs" />
+            <UIcon name="i-kubai-zap" class="size-3.5" aria-hidden="true" />
             <span>{{ t('docs.agentSetup.keyBarImportCcsBtn') }}</span>
           </router-link>
         </template>
 
         <template v-if="hasKey">
-          <button
+          <UButton
             v-if="isAuthenticated"
             type="button"
+            color="neutral"
+            variant="outline"
+            size="sm"
+            icon="i-kubai-plus"
             data-testid="docs-apikey-create-btn"
-            class="inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-dark-700 dark:bg-dark-950 dark:text-slate-200 dark:hover:bg-dark-800"
+            class="h-10 rounded-xl px-3.5 text-xs font-medium"
             @click="openCreateModal"
           >
-            <Icon name="plus" size="xs" />
-            <span>{{ t('docs.agentSetup.keyBarCreateNewBtn') }}</span>
-          </button>
-          <button
+            {{ t('docs.agentSetup.keyBarCreateNewBtn') }}
+          </UButton>
+          <UButton
             type="button"
+            color="neutral"
+            variant="outline"
+            size="sm"
+            :icon="masked ? 'i-kubai-eye' : 'i-kubai-eye-off'"
             data-testid="docs-apikey-toggle-mask"
-            class="inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-dark-700 dark:bg-dark-950 dark:text-slate-200 dark:hover:bg-dark-800"
+            class="h-10 rounded-xl px-3.5 text-xs font-medium"
             @click="emit('update:masked', !masked)"
           >
-            <Icon :name="masked ? 'eye' : 'eyeOff'" size="xs" />
-            <span>{{ masked ? t('docs.agentSetup.keyBarShowPlain') : t('docs.agentSetup.keyBarMaskDisplay') }}</span>
-          </button>
-          <button
+            {{ masked ? t('docs.agentSetup.keyBarShowPlain') : t('docs.agentSetup.keyBarMaskDisplay') }}
+          </UButton>
+          <UButton
             type="button"
+            color="neutral"
+            variant="outline"
+            size="sm"
+            icon="i-kubai-x"
             data-testid="docs-apikey-clear"
-            class="inline-flex h-10 items-center gap-1 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900 dark:border-dark-700 dark:bg-dark-950 dark:text-slate-300 dark:hover:bg-dark-800"
+            class="h-10 rounded-xl px-3.5 text-xs font-medium"
             @click="clearKey"
           >
-            <Icon name="x" size="xs" />
-            <span>{{ t('docs.agentSetup.keyBarClear') }}</span>
-          </button>
+            {{ t('docs.agentSetup.keyBarClear') }}
+          </UButton>
         </template>
       </div>
     </div>
@@ -112,32 +127,34 @@
     <!-- Active key preview strip -->
     <div
       v-if="hasKey"
-      class="mt-3.5 flex flex-col gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/75 px-3.5 py-2.5 dark:border-dark-700/80 dark:bg-dark-950/75 sm:flex-row sm:items-center sm:justify-between"
+      class="mt-3.5 flex flex-col gap-2.5 rounded-xl border border-default bg-muted/75 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
     >
       <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-        <span v-if="activeKeyName" class="shrink-0 rounded-md bg-white px-2 py-0.5 text-xs font-medium text-slate-700 ring-1 ring-inset ring-slate-200/80 dark:bg-dark-800 dark:text-slate-200 dark:ring-dark-700">
+        <span v-if="activeKeyName" class="shrink-0 rounded-md bg-default px-2 py-0.5 text-xs font-medium text-default ring-1 ring-inset ring-default">
           {{ activeKeyName }}
         </span>
-        <code class="min-w-0 break-all font-mono text-[13px] text-slate-900 dark:text-slate-100 sm:truncate" data-testid="docs-apikey-display">
+        <code class="min-w-0 break-all font-mono text-[13px] text-highlighted sm:truncate" data-testid="docs-apikey-display">
           {{ masked ? maskedKeyText : modelValue }}
         </code>
       </div>
-      <div class="flex shrink-0 flex-wrap items-center justify-between gap-2.5 sm:justify-end">
-        <span class="text-[11.5px] text-slate-500 dark:text-slate-400">
-          {{ t('docs.agentSetup.keyBarLocalOnlyNote') }}
-        </span>
-        <button
+      <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 sm:justify-end">
+        <HelpTooltip
+          trigger="auto"
+          :content="t('docs.agentSetup.keyBarLocalOnlyNote')"
+          :aria-label="t('docs.agentSetup.keyBarLocalOnlyNote')"
+        />
+        <UButton
           type="button"
+          :color="!showCcsImport ? 'primary' : 'neutral'"
+          :variant="!showCcsImport ? 'solid' : 'outline'"
+          size="md"
+          :icon="copiedKey ? 'i-kubai-check' : 'i-kubai-copy'"
           data-testid="docs-apikey-copy-btn"
-          class="inline-flex min-h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl px-3.5 text-[13px] font-medium transition"
-          :class="!showCcsImport
-            ? 'bg-primary text-inverted shadow-xs hover:bg-primary/90'
-            : 'border border-slate-200 bg-white text-slate-800 hover:border-primary/40 hover:bg-primary/10 hover:text-primary dark:border-dark-600 dark:bg-dark-800 dark:text-slate-100'"
+          class="min-h-10 shrink-0 justify-center rounded-xl px-3.5 text-[13px] font-medium"
           @click="copyActiveKey"
         >
-          <Icon :name="copiedKey ? 'check' : 'copy'" size="xs" />
-          <span>{{ copiedKey ? t('docs.copied') : t('docs.agentSetup.keyBarCopyKeyBtn') }}</span>
-        </button>
+          {{ copiedKey ? t('docs.copied') : t('docs.agentSetup.keyBarCopyKeyBtn') }}
+        </UButton>
       </div>
     </div>
 
@@ -159,10 +176,10 @@
             >
               <template #selected="{ option }">
                 <span v-if="option" class="flex min-w-0 items-center gap-2">
-                  <span class="truncate text-[13px] font-medium text-slate-900 dark:text-slate-100">
+                  <span class="truncate text-[13px] font-medium text-highlighted">
                     {{ option.label }}
                   </span>
-                  <code class="hidden shrink-0 font-mono text-xs text-slate-500 dark:text-slate-400 sm:inline">
+                  <code class="hidden shrink-0 font-mono text-xs text-muted sm:inline">
                     {{ option.keyMasked }}
                   </code>
                   <UBadge
@@ -178,10 +195,10 @@
               <template #option="{ option }">
                 <div v-if="option" class="flex w-full min-w-0 items-center justify-between gap-2.5">
                   <div class="min-w-0 flex-1">
-                    <div class="truncate text-[13px] font-medium text-slate-900 dark:text-slate-100">
+                    <div class="truncate text-[13px] font-medium text-highlighted">
                       {{ option.label }}
                     </div>
-                    <div class="truncate font-mono text-[11.5px] text-slate-500 dark:text-slate-400">
+                    <div class="truncate font-mono text-[11.5px] text-muted">
                       {{ option.keyMasked }}
                     </div>
                   </div>
@@ -196,40 +213,47 @@
               </template>
             </Select>
           </div>
-          <button
+          <UButton
             v-if="selectedUserKey?.has_sealed_secret"
             type="button"
+            color="neutral"
+            variant="outline"
+            size="md"
+            icon="i-kubai-lock"
             data-testid="docs-apikey-unlock-btn"
-            class="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-[13px] font-medium text-slate-800 transition hover:bg-slate-50 dark:border-dark-700 dark:bg-dark-950 dark:text-slate-100 dark:hover:bg-dark-800"
+            class="h-10 shrink-0 rounded-xl px-3.5 text-[13px] font-medium"
             @click="openUnlockDialog"
           >
-            <Icon name="lock" size="xs" />
-            <span>{{ t('docs.agentSetup.keyBarUnlockBtn') }}</span>
-          </button>
-          <button
+            {{ t('docs.agentSetup.keyBarUnlockBtn') }}
+          </UButton>
+          <UButton
             type="button"
+            color="neutral"
+            variant="outline"
+            size="md"
+            icon="i-kubai-plus"
             data-testid="docs-apikey-create-btn"
-            class="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-[13px] font-medium text-slate-800 transition hover:bg-slate-50 dark:border-dark-700 dark:bg-dark-950 dark:text-slate-100 dark:hover:bg-dark-800"
+            class="h-10 shrink-0 rounded-xl px-3.5 text-[13px] font-medium"
             @click="openCreateModal"
           >
-            <Icon name="plus" size="xs" />
-            <span>{{ t('docs.agentSetup.keyBarCreateNewBtn') }}</span>
-          </button>
+            {{ t('docs.agentSetup.keyBarCreateNewBtn') }}
+          </UButton>
           <router-link
             to="/keys"
             data-testid="docs-apikey-manage-link"
-            class="inline-flex h-10 shrink-0 items-center gap-1 rounded-xl px-3 text-xs font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-dark-800 dark:hover:text-white"
+            class="inline-flex h-10 shrink-0 items-center gap-1 rounded-xl px-3 text-xs font-medium text-muted transition-colors hover:bg-elevated hover:text-highlighted"
           >
             <span>{{ t('docs.agentSetup.keyBarManageLink') }}</span>
-            <Icon name="arrowRight" size="xs" />
+            <UIcon name="i-kubai-arrow-right" class="size-3.5" aria-hidden="true" />
           </router-link>
+          <HelpTooltip
+            v-if="selectedUserKey && !selectedUserKey.has_sealed_secret"
+            trigger="auto"
+            :content="t('docs.agentSetup.keyBarUnsealedHint')"
+            :aria-label="t('docs.agentSetup.keyBarUnsealedBadge')"
+            width-class="w-72"
+          />
         </div>
-        <p
-          v-if="selectedUserKey && !selectedUserKey.has_sealed_secret"
-          class="text-xs text-slate-500 dark:text-slate-400"
-        >
-          {{ t('docs.agentSetup.keyBarUnsealedHint') }}
-        </p>
       </div>
 
       <!-- Direct paste input (always available for both logged-in & guest users) -->
@@ -253,44 +277,50 @@
             data-form-type="other"
             :placeholder="t('docs.agentSetup.keyBarPastePlaceholder')"
             :aria-label="t('docs.agentSetup.keyBarPastePlaceholder')"
-            class="secret-mask-input h-10 w-full rounded-xl border border-slate-200 bg-slate-50/70 pl-3.5 font-mono text-[13px] text-slate-900 outline-hidden transition focus:border-primary focus:bg-white focus:ring-2 focus:ring-primary/20 dark:border-dark-700 dark:bg-dark-950 dark:text-slate-100"
+            class="secret-mask-input h-10 w-full rounded-xl border border-default bg-muted/70 pl-3.5 font-mono text-[13px] text-highlighted outline-hidden transition-colors focus:border-primary focus:bg-default focus:ring-2 focus:ring-primary/20"
             :class="draftPasteKey.trim() ? 'pr-20' : 'pr-3.5'"
             @keydown.enter.prevent="applyDraftPaste"
           />
-          <button
+          <UButton
             v-if="draftPasteKey.trim()"
             type="button"
+            color="primary"
+            variant="solid"
+            size="xs"
             data-testid="docs-apikey-apply-btn"
-            class="absolute right-1.5 top-1/2 h-7 -translate-y-1/2 rounded-lg bg-primary px-3 text-xs font-medium text-inverted transition hover:bg-primary/90"
+            class="absolute right-1.5 top-1/2 h-7 -translate-y-1/2 rounded-lg px-3 text-xs font-medium"
             @click="applyDraftPaste"
           >
             {{ t('docs.agentSetup.keyBarApplyBtn') }}
-          </button>
+          </UButton>
         </div>
 
         <router-link
           v-if="!isAuthenticated"
           :to="loginRedirectLocation"
           data-testid="docs-apikey-login-cta"
-          class="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 text-[13px] font-medium text-slate-800 transition hover:bg-slate-50 dark:border-dark-700 dark:bg-dark-950 dark:text-slate-100 dark:hover:bg-dark-800"
+          class="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-default bg-default px-4 text-[13px] font-medium text-highlighted transition-colors hover:bg-muted"
         >
-          <Icon name="user" size="xs" />
+          <UIcon name="i-kubai-user" class="size-3.5" aria-hidden="true" />
           <span>{{ t('docs.agentSetup.keyBarLoginBtn') }}</span>
         </router-link>
         <template v-else-if="userKeys.length === 0 && !keysLoading">
-          <button
+          <UButton
             type="button"
+            color="neutral"
+            variant="outline"
+            size="md"
+            icon="i-kubai-plus"
             data-testid="docs-apikey-create-first-cta"
-            class="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 text-[13px] font-medium text-slate-800 transition hover:bg-slate-50 dark:border-dark-700 dark:bg-dark-950 dark:text-slate-100 dark:hover:bg-dark-800"
+            class="h-10 shrink-0 rounded-xl px-4 text-[13px] font-medium"
             @click="openCreateModal"
           >
-            <Icon name="plus" size="xs" />
-            <span>{{ t('docs.agentSetup.keyBarCreateFirstBtn') }}</span>
-          </button>
+            {{ t('docs.agentSetup.keyBarCreateFirstBtn') }}
+          </UButton>
           <router-link
             to="/keys"
             data-testid="docs-apikey-manage-link"
-            class="inline-flex h-10 shrink-0 items-center gap-1 rounded-xl px-3 text-xs font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-dark-800 dark:hover:text-white"
+            class="inline-flex h-10 shrink-0 items-center gap-1 rounded-xl px-3 text-xs font-medium text-muted transition-colors hover:bg-elevated hover:text-highlighted"
           >
             <span>{{ t('docs.agentSetup.keyBarManageLink') }}</span>
           </router-link>
@@ -343,6 +373,7 @@
       :show="showCcsImportModal"
       :api-key="ccsImportSecret"
       :platform="ccsImportPlatform"
+      :preferred-model="ccsImportPreferredModel"
       :base-url="origin"
       :site-name="siteName"
       :default-app="ccsModalDefaultApp"
@@ -357,8 +388,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getActivePinia } from 'pinia'
 import { useI18n } from 'vue-i18n'
-import Icon from '@/components/icons/Icon.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import RevealApiKeyDialog from '@/components/keys/RevealApiKeyDialog.vue'
 import CreateApiKeyModal, { type CreatedApiKeyPayload } from '@/components/keys/CreateApiKeyModal.vue'
 import ApiKeySecretDialog from '@/components/keys/ApiKeySecretDialog.vue'
@@ -446,6 +477,7 @@ const pendingCcsImport = ref(false)
 const ccsImportSucceeded = ref(false)
 const ccsImportSecret = ref('')
 const ccsImportPlatform = ref<GroupPlatform | null>(null)
+const ccsImportPreferredModel = ref('')
 const ccsImportDefaultOverride = ref<CcSwitchApp | undefined>(undefined)
 const ccsImportAllowedOverride = ref<CcSwitchApp[] | undefined>(undefined)
 
@@ -744,6 +776,7 @@ function onKeyRevealed(secret: string) {
 function openImportCcsModal(options?: {
   secret?: string
   platform?: GroupPlatform | null
+  preferredModel?: string
   defaultApp?: CcSwitchApp
   allowedApps?: CcSwitchApp[]
 }) {
@@ -755,6 +788,9 @@ function openImportCcsModal(options?: {
   ccsImportSecret.value = secret
   ccsImportPlatform.value =
     options?.platform ?? selectedUserKey.value?.group?.platform ?? props.preferredPlatform ?? 'anthropic'
+  ccsImportPreferredModel.value = (
+    options?.preferredModel ?? selectedUserKey.value?.group?.ccs_preferred_model ?? ''
+  ).trim()
   ccsImportDefaultOverride.value = options?.defaultApp
   ccsImportAllowedOverride.value = options?.allowedApps
   showCcsImportModal.value = true
@@ -775,6 +811,7 @@ function onImportCcsFromSecret() {
   openImportCcsModal({
     secret: secretPlaintext.value,
     platform: secretRow.value?.group?.platform ?? props.preferredPlatform ?? 'anthropic',
+    preferredModel: secretRow.value?.group?.ccs_preferred_model,
   })
 }
 

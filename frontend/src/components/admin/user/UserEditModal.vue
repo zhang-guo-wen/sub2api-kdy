@@ -17,13 +17,28 @@
                 :color="passwordCopied ? 'success' : 'neutral'"
                 variant="link"
                 size="sm"
-                :icon="passwordCopied ? 'i-lucide-check' : 'i-lucide-copy'"
+                :icon="passwordCopied ? 'i-kubai-check' : 'i-kubai-copy'"
                 :aria-label="t('common.copy')"
                 @click="copyPassword"
               />
             </template>
           </UInput>
-          <UButton color="neutral" variant="outline" icon="i-lucide-refresh-cw" square :aria-label="t('admin.users.generatePassword')" :title="t('admin.users.generatePassword')" @click="generatePassword" />
+          <UButton color="neutral" variant="outline" icon="i-kubai-rotate-cw" square :aria-label="t('admin.users.generatePassword')" :title="t('admin.users.generatePassword')" @click="generatePassword" />
+        </div>
+        <div v-if="canSendPasswordResetLink" class="mt-2 flex items-center justify-between gap-2">
+          <UButton
+            type="button"
+            color="primary"
+            variant="soft"
+            size="xs"
+            icon="i-kubai-mail"
+            :loading="sendingResetLink"
+            :disabled="sendingResetLink || submitting"
+            data-testid="edit-user-send-reset-link-btn"
+            @click="() => handleSendResetLink()"
+          >
+            {{ sendingResetLink ? t('admin.users.sendPasswordReset.sending') : t('admin.users.sendPasswordReset.buttonLabel') }}
+          </UButton>
         </div>
       </UFormField>
       <UFormField :label="t('admin.users.username')">
@@ -35,7 +50,7 @@
       <UFormField :label="t('admin.users.notes')">
         <UTextarea v-model="form.notes" :rows="3" class="w-full" />
       </UFormField>
-      <UFormField :label="t('admin.users.columns.concurrency')" :help="t('admin.users.form.concurrencyHint')">
+      <HintFormField :label="t('admin.users.columns.concurrency')" :hint="t('admin.users.form.concurrencyHint')">
         <UInput
           v-model.number="form.concurrency"
           type="number"
@@ -45,20 +60,20 @@
           :placeholder="t('admin.users.form.concurrencyPlaceholder')"
           data-test="concurrency-input"
         />
-      </UFormField>
+      </HintFormField>
       <UCollapsible :unmount-on-hide="false" class="flex flex-col gap-4">
         <UButton
           color="neutral"
           variant="link"
           size="sm"
           class="self-start px-0"
-          trailing-icon="i-lucide-chevron-down"
+          trailing-icon="i-kubai-chevron-down"
           :label="t('admin.users.advancedOptions')"
           :ui="{ trailingIcon: 'group-data-[state=open]:rotate-180 transition-transform' }"
         />
         <template #content>
           <div class="space-y-4">
-            <UFormField :label="t('admin.users.form.rpmLimit')" :help="t('admin.users.form.rpmLimitHint')">
+            <HintFormField :label="t('admin.users.form.rpmLimit')" :hint="t('admin.users.form.rpmLimitHint')">
               <UInput
                 v-model.number="form.rpm_limit"
                 type="number"
@@ -67,7 +82,7 @@
                 class="w-full"
                 :placeholder="t('admin.users.form.rpmLimitPlaceholder')"
               />
-            </UFormField>
+            </HintFormField>
             <UserAttributeForm v-model="form.customAttributes" :user-id="user?.id" />
           </div>
         </template>
@@ -75,7 +90,7 @@
       <div class="space-y-2 rounded-lg border border-default bg-elevated/30 p-3.5" data-test="user-edit-teams">
         <div class="flex items-center justify-between gap-2">
           <span class="flex items-center gap-1.5 text-sm font-medium text-highlighted">
-            <UIcon name="i-lucide-users-round" class="size-4 text-primary" aria-hidden="true" />
+            <UIcon name="i-kubai-users-round" class="size-4 text-primary" aria-hidden="true" />
             {{ t('admin.teams.userTeams.title') }}
           </span>
           <UBadge v-if="userTeams.length > 0" color="neutral" variant="subtle" size="xs" class="tabular-nums">
@@ -83,7 +98,7 @@
           </UBadge>
         </div>
         <div v-if="userTeamsLoading" class="flex items-center gap-2 py-2 text-xs text-muted">
-          <UIcon name="i-lucide-loader-circle" class="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+          <UIcon name="i-kubai-loader-circle" class="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
           {{ t('common.loading') }}
         </div>
         <p v-else-if="userTeamsError" class="text-xs text-error">
@@ -136,17 +151,27 @@ import { adminAPI } from '@/api/admin'
 import type { AdminUser, UserAttributeValuesMap } from '@/types'
 import type { UserTeamMembershipItem } from '@/types/teams'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import Select from '@/components/common/Select.vue'
 import UserAttributeForm from '@/components/user/UserAttributeForm.vue'
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import { isUsernameValid } from '@/utils/usernamePolicy'
+import { isDeliverableAccountEmail } from '@/utils/emailDeliverable'
 
 const props = defineProps<{ show: boolean, user: AdminUser | null }>()
 const emit = defineEmits(['close', 'success'])
 const { t } = useI18n(); const appStore = useAppStore(); const { copyToClipboard } = useClipboard()
 
-const submitting = ref(false); const passwordCopied = ref(false)
+const submitting = ref(false); const passwordCopied = ref(false); const sendingResetLink = ref(false)
+const canSendPasswordResetLink = computed(() =>
+  Boolean(
+    props.user &&
+    props.user.role !== 'admin' &&
+    props.user.status === 'active' &&
+    isDeliverableAccountEmail(props.user.email)
+  )
+)
 const userTeams = ref<UserTeamMembershipItem[]>([])
 const userTeamsLoading = ref(false)
 const userTeamsError = ref(false)
@@ -219,6 +244,46 @@ const copyPassword = async () => {
   }
 }
 const stepUp = useStepUp()
+
+const handleSendResetLink = async () => {
+  if (!props.user || sendingResetLink.value) return
+  const userId = props.user.id
+  const targetEmail = props.user.email
+  sendingResetLink.value = true
+  try {
+    const res = await stepUp.run(() => adminAPI.users.sendUserPasswordResetLink(userId))
+    appStore.showSuccess(
+      t('admin.users.sendPasswordReset.success', {
+        email: res?.email_masked || targetEmail,
+        minutes: res?.expires_in_minutes || 30,
+      })
+    )
+  } catch (e: any) {
+    if (isStepUpCancelled(e)) {
+      return
+    }
+    if (isStepUpBlocked(e)) {
+      appStore.showError(
+        stepUpBlockReason(e) === 'STEP_UP_ADMIN_API_KEY_FORBIDDEN'
+          ? t('stepUp.adminApiKeyForbidden')
+          : t('stepUp.notEnabled')
+      )
+      return
+    }
+    const code = e?.code || e?.response?.data?.code
+    if (code === 'SUBSITE_PASSWORD_RESET_COOLDOWN') {
+      appStore.showError(t('admin.users.sendPasswordReset.cooldown'))
+    } else if (code === 'EMAIL_UNSENDABLE') {
+      appStore.showError(t('admin.users.sendPasswordReset.unsendable'))
+    } else if (e?.status === 429 || e?.response?.status === 429) {
+      appStore.showError(t('admin.users.sendPasswordReset.rateLimited'))
+    } else {
+      appStore.showError(e?.message || t('admin.users.sendPasswordReset.failed'))
+    }
+  } finally {
+    sendingResetLink.value = false
+  }
+}
 
 const handleUpdateUser = async () => {
   if (!props.user) return

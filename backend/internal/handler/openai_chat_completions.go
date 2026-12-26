@@ -70,8 +70,23 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	if msg, ok := validateOpenAICompatTemperature(reqModel, "", openAICompatibleRequestPlatform(c.Request.Context(), apiKey), body, len(apiKey.CandidateGroupIDs()) <= 1 && service.ContextShouldStrictMessagesValidation(c)); !ok {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", msg)
+		return
+	}
 	if service.IsChatUnsupportedMediaModel(reqModel) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "This model is not supported on the Chat Completions endpoint")
+		return
+	}
+	pinnedFile, pinnedFileErr := h.gatewayService.ResolveOpenAIRequestPinnedFile(
+		c.Request.Context(), apiKey, subject.UserID, body, true, "",
+	)
+	if pinnedFileErr != nil {
+		h.writeOpenAIFileRoutingError(c, pinnedFileErr, streamStarted)
+		return
+	}
+	if pinnedFile != nil && pinnedFile.IsGatewayStaged {
+		h.writeOpenAIFileRoutingError(c, service.NewOpenAIStagedFileUnsupportedEndpointError("Chat Completions API"), streamStarted)
 		return
 	}
 
@@ -89,7 +104,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	}
 
 	// 解析渠道级模型映射
-	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+	channelMapping := resolveChannelMappingPtr(c.Request.Context(), h.gatewayService, apiKey.GroupID, reqModel)
 
 	bodyHasChatImageIntent := service.IsChatCompletionsImageGenerationRequest("", "", body)
 	isChatImageReq := func(reqM, mappedM string) bool {
@@ -130,6 +145,18 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		h.handleStreamingAwareError(c, status, code, message, streamStarted)
 		return
 	}
+	ccPricingKind := service.BillingRequestKindToken
+	if isChatImageReq(reqModel, channelMapping.MappedModel) {
+		ccPricingKind = service.BillingRequestKindImage
+	}
+	ccPricingGuard := h.gatewayService.CheckPreRequestPricingGuard(
+		c.Request.Context(), apiKey, subscription, channelMapping, nil, reqModel, ccPricingKind, "", "",
+	)
+	if ccPricingGuard.Reject {
+		writeOpenAIPricingUnavailableError(h, c, streamStarted)
+		return
+	}
+	deferCCPricingGuard := ccPricingGuard.DeferToPostSelection
 
 	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
 	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(c, reqModel, body))
@@ -236,27 +263,62 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	c.Request = c.Request.WithContext(hookCtx)
 	defer releaseHook.Clear(c)
 
+	var deferredCyberChat deferredCyberPolicyAttempt
+	defer func() {
+		retainedUsage.settle(nil)
+		deferredCyberChat.flush(c, retainedUsage.billed())
+	}()
+
 	for {
 		if failoverClientGone(c) {
 			retainedUsage.settle(nil)
 			return
 		}
 		reqLog.Debug("openai_chat_completions.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
-		selection, scheduleDecision, routedKey, err := h.gatewayService.SelectAccountWithSchedulerForCapabilityAlongKeyRoutes(
-			c.Request.Context(),
-			apiKey,
-			"",
-			sessionHash,
-			reqModel,
-			failedAccountIDs,
-			service.OpenAIUpstreamTransportAny,
-			service.OpenAIEndpointCapabilityChatCompletions,
-			false,
-			false,
-			true,
-			requestPlatform,
+		var (
+			selection        *service.AccountSelectionResult
+			scheduleDecision service.OpenAIAccountScheduleDecision
+			routedKey        *service.APIKey
+			err              error
 		)
+		if pinnedFile != nil {
+			if _, failed := failedAccountIDs[pinnedFile.AccountID]; failed {
+				retainedUsage.settle(nil)
+				if lastFailoverErr != nil {
+					h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
+				} else {
+					h.writeOpenAIFileRoutingError(c, service.ErrOpenAIFileAccountUnavailable, streamStarted)
+				}
+				return
+			}
+			selection, scheduleDecision, routedKey, err = h.gatewayService.SelectPinnedOpenAIFileAccount(
+				c.Request.Context(),
+				apiKey,
+				pinnedFile,
+				reqModel,
+				service.OpenAIUpstreamTransportAny,
+				service.OpenAIEndpointCapabilityChatCompletions,
+				false,
+			)
+		} else {
+			selection, scheduleDecision, routedKey, err = h.gatewayService.SelectAccountWithSchedulerForCapabilityAlongKeyRoutes(
+				c.Request.Context(),
+				apiKey,
+				"",
+				sessionHash,
+				reqModel,
+				failedAccountIDs,
+				service.OpenAIUpstreamTransportAny,
+				service.OpenAIEndpointCapabilityChatCompletions,
+				false,
+				false,
+				true,
+				requestPlatform,
+			)
+		}
+		ccRouteGroupChanged := false
 		if err == nil && routedKey != nil {
+			ccRouteGroupChanged = keyRouteGroupChanged(apiKey, routedKey)
 			if bindErr := h.bindSelectedKeyRoute(c, keyRouteBinding{
 				Previous: apiKey, Selected: routedKey, Subscription: &subscription,
 				Mapping: &channelMapping, Guard: &balanceGuard, Body: body, Model: reqModel, PricingAt: pricingAt,
@@ -283,7 +345,18 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
+			if pinnedFile != nil {
+				retainedUsage.settle(nil)
+				h.writeOpenAIFileRoutingError(c, err, streamStarted)
+				return
+			}
 			if len(failedAccountIDs) == 0 && lastFailoverErr == nil {
+				if errors.Is(err, service.ErrOpenAIAudioVideoUnsupported) {
+					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+					retainedUsage.settle(nil)
+					h.handleStreamingAwareErrorWithCode(c, http.StatusBadRequest, "invalid_request_error", "audio_input_not_supported", "Audio or video input is not supported on this route", streamStarted, false)
+					return
+				}
 				cls := classifyOpenAICompatibleNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel)
 				cls = classifySelectionFailureErrorFromGin(c, err, cls)
 				if !cls.ModelNotFound {
@@ -322,10 +395,34 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			return
 		}
 		account := selection.Account
+		if len(body) > 0 {
+			resolvedModel := openAIChannelForwardModel(channelMapping, reqModel)
+			if accountMapped := strings.TrimSpace(account.GetMappedModel(resolvedModel)); accountMapped != "" {
+				resolvedModel = accountMapped
+			}
+			strictServingGroup := apiKey != nil && apiKey.Group != nil && apiKey.Group.StrictMessagesValidation
+			if msg, ok := validateOpenAICompatTemperature(reqModel, resolvedModel, account.Platform, body, strictServingGroup); !ok {
+				releaseRejectedKeyRouteSelection(selection)
+				retainedUsage.settle(nil)
+				h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", msg, streamStarted)
+				return
+			}
+		}
+		if deferCCPricingGuard || ccRouteGroupChanged {
+			postGuard := h.gatewayService.CheckPreRequestPricingGuard(
+				c.Request.Context(), apiKey, subscription, channelMapping, account, reqModel, ccPricingKind, "", "",
+			)
+			if postGuard.Reject {
+				releaseRejectedKeyRouteSelection(selection)
+				retainedUsage.settle(nil)
+				writeOpenAIPricingUnavailableError(h, c, streamStarted)
+				return
+			}
+		}
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai_chat_completions.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		_ = scheduleDecision
-		setOpsSelectedAccount(c, account.ID, account.Platform, account.Name)
+		setOpsSelectedAccountModel(c, account)
 
 		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlotWithFailover(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog, lastFailoverErr, nil)
 		switch h.openAISlotLoopActionWithFailover(c, slotResult, account.ID, apiKey.GroupID, sessionHash, failedAccountIDs, &profitVetoCount, streamStarted, reqLog, &accountSlotBusySeen, lastFailoverErr, nil) {
@@ -333,6 +430,16 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			retainedUsage.settle(nil)
 			return
 		case openAISlotLoopRotate:
+			if pinnedFile != nil {
+				retainedUsage.settle(nil)
+				h.writeOpenAIFileRoutingError(c, &service.OpenAIFileRoutingError{
+					Status:  http.StatusServiceUnavailable,
+					Code:    "service_unavailable",
+					Message: "The upstream account holding the referenced file is currently busy; please retry later",
+					Cause:   service.ErrOpenAIFileAccountUnavailable,
+				}, streamStarted)
+				return
+			}
 			continue
 		}
 
@@ -348,7 +455,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		// or more comments while account selection/slot acquisition waited.
 		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		forwardCtx := c.Request.Context()
-		if !account.IsPoolMode() && !fillSchedulingSwitchAllowed(switchCount, maxAccountSwitches) {
+		if pinnedFile != nil && !account.IsPoolMode() {
+			forwardCtx = service.WithPreOutputFailoverDisabled(forwardCtx)
+		} else if !account.IsPoolMode() && !fillSchedulingSwitchAllowed(switchCount, maxAccountSwitches) {
 			forwardCtx = service.WithPreOutputFailoverDisabled(forwardCtx)
 		}
 		service.ClearOpsUpstreamStatusCode(c)
@@ -360,16 +469,26 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			}()
 			return h.gatewayService.ForwardAsChatCompletions(forwardCtx, c, account, currentForwardBody, promptCacheKey, "")
 		}()
+		hasCyberMarkChat := service.GetOpsCyberPolicy(c) != nil
 		var cyberBlockBodyChat []byte
 		payloadHash := precomputedRequestPayloadHash
-		if service.GetOpsCyberPolicy(c) != nil {
+		if hasCyberMarkChat {
 			cyberBlockBodyChat = body
 			if payloadHash == "" && len(body) > 0 {
 				payloadHash = service.HashUsageRequestPayload(body)
 				precomputedRequestPayloadHash = payloadHash
 			}
+			attemptAPIKey := apiKey
+			attemptAccount := account
+			attemptSub := subscription
+			attemptErr := err
+			attemptBlockBody := cyberBlockBodyChat
+			attemptPayloadHash := payloadHash
+			attemptChannelFields := clientRequestedUsageFields(c, channelMapping, reqModel, "").Detached()
+			deferredCyberChat.capture(c, func(hasSettledUsage bool) {
+				h.recordCyberPolicyIfMarkedWithPrecomputed(c, attemptAPIKey, attemptAccount, attemptSub, reqModel, shouldRecordStandaloneCyberUsage(attemptErr, hasSettledUsage), attemptBlockBody, precomputedCyberPlan, hasPrecomputedCyber, body, precomputedCyberLastUserTurn, attemptChannelFields, attemptPayloadHash)
+			})
 		}
-		h.recordCyberPolicyIfMarkedWithPrecomputed(c, apiKey, account, subscription, reqModel, shouldRecordStandaloneCyberUsage(err, result != nil), cyberBlockBodyChat, precomputedCyberPlan, hasPrecomputedCyber, body, precomputedCyberLastUserTurn, clientRequestedUsageFields(c, channelMapping, reqModel, ""), payloadHash)
 
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
 		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
@@ -450,7 +569,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				retainedUsage.discard()
 				return
 			}
-			h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), apiKey.GroupID, sessionHash, account, err)
+			h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), c, apiKey.GroupID, sessionHash, account, err)
 			if result != nil && result.ImageCount > 0 {
 				reqLog.Warn("openai_chat_completions.forward_partial_error_with_image_result",
 					zap.Int64("account_id", account.ID),
@@ -505,6 +624,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 							}, failoverErr)
 							reqLog.Warn("openai_chat_completions.pool_mode_same_account_retry", retryFields...)
 							retainedUsage.retain(openAISettleUsage(result, submitChatUsage))
+							clearCyberPolicyAttemptState(c, false)
 							select {
 							case <-c.Request.Context().Done():
 								retainedUsage.settle(nil)
@@ -518,6 +638,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					// its configured same-account budget has been used.
 					if failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, nil), false, nil, err)
+					}
+					if pinnedFile != nil {
+						recordLastFailoverErrForContext(c, &lastFailoverErr, failoverErr)
+						retainedUsage.settle(openAISettleUsage(result, submitChatUsage))
+						h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
+						return
 					}
 					if !shouldRetryNext {
 						recordLastFailoverErrForContext(c, &lastFailoverErr, failoverErr)
@@ -548,9 +674,10 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					}, failoverErr)
 					reqLog.Warn("openai_chat_completions.upstream_failover_switching", switchFields...)
 					retainedUsage.retain(openAISettleUsage(result, submitChatUsage))
+					clearCyberPolicyAttemptState(c, false)
 					continue
 				}
-				if result != nil && result.ClientDisconnect {
+				if service.IsClientStreamDisconnectError(err) || (result != nil && result.ClientDisconnect) {
 					reqLog.Info("openai_chat_completions.client_disconnected",
 						zap.Int64("account_id", account.ID),
 						zap.Error(err),
@@ -587,6 +714,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				retainedUsage.settle(openAISettleUsage(result, submitChatUsage))
 				return
 			}
+		}
+		if !hasCyberMarkChat {
+			deferredCyberChat.clear()
 		}
 		if result != nil {
 			h.gatewayService.SettleRouteGroupForwardResult(c.Request.Context(), c, apiKey, reqModel, result, service.GetOpsCyberPolicy(c) != nil)

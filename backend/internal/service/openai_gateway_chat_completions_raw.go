@@ -24,22 +24,21 @@ import (
 	"go.uber.org/zap"
 )
 
-const rawCCSSEEventBufferCap = streamengine.SSEEventBufferCap
+const (
+	rawCCSSEEventBufferCap           = streamengine.SSEEventBufferCap
+	deepSeekRawChatSearchPreparedKey = "_deepseek_raw_chat_search_prepared"
+)
 
 var rawCCSSEKeepaliveBytes = []byte(": keepalive\n\n")
 
-func resolveOpenAIRawChatStreamIntervalTimeout(cfg *config.Config, account *Account, body io.Reader) time.Duration {
-	if cfg == nil {
-		return 0
-	}
-	streamInterval := streamengine.ResolveDataIntervalTimeout(cfg.Gateway.StreamDataIntervalTimeout, false)
+func applyDeepSeekStreamIntervalOverride(account *Account, body io.Reader, streamInterval time.Duration) time.Duration {
 	if streamInterval <= 0 {
 		return 0
 	}
 	// When the upstream body is already guarded by openAIStreamSilenceBody
 	// (e.g. DeepSeek >=20 MiB requests), let its semantic silence timer own the
-	// deadline exclusively so intervalTicker cannot race it and misclassify
-	// wait-limit expiry as a retryable truncation failover.
+	// deadline exclusively so intervalTicker/watchdog cannot race it and
+	// misclassify wait-limit expiry as a retryable truncation failover.
 	if findOpenAIStreamSilenceBody(body) != nil {
 		return 0
 	}
@@ -47,6 +46,14 @@ func resolveOpenAIRawChatStreamIntervalTimeout(cfg *config.Config, account *Acco
 		return deepSeekStreamSilenceLimit
 	}
 	return streamInterval
+}
+
+func resolveOpenAIRawChatStreamIntervalTimeout(cfg *config.Config, account *Account, body io.Reader) time.Duration {
+	if cfg == nil {
+		return 0
+	}
+	streamInterval := streamengine.ResolveDataIntervalTimeout(cfg.Gateway.StreamDataIntervalTimeout, false)
+	return applyDeepSeekStreamIntervalOverride(account, body, streamInterval)
 }
 
 func mergeRawCCLineOutcome(a, b rawCCLineOutcome) rawCCLineOutcome {
@@ -157,6 +164,9 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 	if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(upstreamBody, upstreamModel); normalized {
 		upstreamBody = normalizedBody
 	}
+	if enforcedBody, enforced := enforceMiniMaxToolChoice(account, upstreamBody, minimaxToolChoiceProtocolChatCompletions); enforced {
+		upstreamBody = enforcedBody
+	}
 
 	// 4. Apply OpenAI fast policy on the CC body
 	if openai.GPT63ModelID(upstreamModel) != "" {
@@ -179,12 +189,17 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 	// DeepSeek 兼容中转与官方 CC 端点都只接受 type=function。客户端按
 	// Responses 习惯写 {"type":"web_search"} 时，这里换成网关自己的 function
 	// 工具；响应路径的 applyDeepSeekSearchResults 会执行这次搜索。
+	deepSeekSearchPrepared := false
 	if account.Platform == PlatformDeepseek && deepSeekToolInjectionEnabled(c) {
 		if _, enabled := deepSeekSearchGroupEnabled(c, account); enabled {
 			if prepared, changed := prepareDeepSeekChatSearchTools(upstreamBody); changed {
 				upstreamBody = prepared
+				deepSeekSearchPrepared = true
 			}
 		}
+	}
+	if c != nil {
+		c.Set(deepSeekRawChatSearchPreparedKey, deepSeekSearchPrepared)
 	}
 	// Keep the final outbound tier separate from the observed response tier so
 	// usage recording can apply the selected credential's response contract.
@@ -1006,7 +1021,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				validJSONChecked := false
 				checkValidJSON := func() bool {
 					if !validJSONChecked {
-						validJSON = validJSONStringBytes(payload) || gjson.Valid(payload)
+						validJSON = validJSONStringBytes(payload)
 						validJSONChecked = true
 					}
 					return validJSON
@@ -2232,10 +2247,25 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		}
 		fillCompatDeliveredOutputAndZeroInput(c, &usage, deliveredOut, account, upstreamModel, originalModel)
 	}
+	executedSearchCalls := 0
+	if !nonBillable && account != nil && account.Platform == PlatformDeepseek {
+		searchPrepared := c != nil && c.GetBool(deepSeekRawChatSearchPreparedKey)
+		if searchPrepared || s.deepSeekResponseCompatEnabled() {
+			if group, enabled := deepSeekSearchGroupEnabled(c, account); enabled {
+				executed, calls, ok := s.applyDeepSeekSearchResults(c, account, group, respBody)
+				if ok {
+					respBody = executed
+				}
+				executedSearchCalls += calls
+			}
+		}
+	}
 	result := &OpenAIForwardResult{
 		RequestID:                     requestID,
 		UpstreamHeaders:               resp.Header,
 		Usage:                         usage,
+		SearchCount:                   executedSearchCalls,
+		FixedToolBilling:              executedSearchCalls > 0,
 		NonBillableUpstreamError:      nonBillable,
 		PolicyRefusalBilled:           policyRefusal || usage.Refusal,
 		Model:                         originalModel,

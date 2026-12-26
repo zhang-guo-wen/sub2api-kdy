@@ -18,6 +18,7 @@ import {
   resolveEffectiveAffiliateEnabled,
   resolveEffectiveAvailableChannelsEnabled,
   resolveEffectiveContactInfo,
+  resolveEffectiveContactText,
   resolveEffectiveContactUrl,
   resolveEffectiveCustomMenuItems,
   resolveEffectiveDocUrl,
@@ -153,6 +154,7 @@ export const useAppStore = defineStore('app', () => {
   const effectiveSiteSubtitle = computed(() => resolveEffectiveSiteSubtitle(effectiveBrandContext.value))
   const effectiveSiteLogo = computed(() => resolveEffectiveSiteLogo(effectiveBrandContext.value))
   const effectiveContactUrl = computed(() => resolveEffectiveContactUrl(effectiveBrandContext.value))
+  const effectiveContactText = computed(() => resolveEffectiveContactText(effectiveBrandContext.value))
   const effectiveFooterText = computed(() => resolveEffectiveFooterText(effectiveBrandContext.value))
   const effectiveDocUrl = computed(() => resolveEffectiveDocUrl(effectiveBrandContext.value))
   const effectiveCustomMenuItems = computed(() => resolveEffectiveCustomMenuItems(effectiveBrandContext.value))
@@ -560,7 +562,8 @@ export const useAppStore = defineStore('app', () => {
         service_quota_enabled: false,
         affiliate_enabled: false,
         teams_enabled: true,
-        subsite_enabled: true,
+        subsite_enabled: false,
+        subsite_self_apply_enabled: false,
         ai_tools_enabled: true,
         personal_api_key_enabled: true,
         api_key_create_verification_enabled: true,
@@ -782,6 +785,7 @@ export const useAppStore = defineStore('app', () => {
     publicSettings,
     subsiteId,
     isSubsite,
+    isTenantIsolated: isSubsite,
     subsiteDomain,
     oauthBrokerOrigin,
     oauthCustomProviders,
@@ -799,6 +803,7 @@ export const useAppStore = defineStore('app', () => {
     effectiveSiteSubtitle,
     effectiveSiteLogo,
     effectiveContactUrl,
+    effectiveContactText,
     effectiveFooterText,
     effectiveDocUrl,
     effectiveCustomMenuItems,

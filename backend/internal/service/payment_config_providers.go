@@ -17,6 +17,20 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
+// EnvPaymentProviderAllowedHosts restricts outbound payment provider apiBase
+// hostnames (comma-separated lowercase hostnames, e.g. "pay.example.com,pay2.example.org").
+// When non-empty, both config save and runtime provider construction/checkout
+// reject any apiBase whose parsed hostname is not in the allowlist.
+const EnvPaymentProviderAllowedHosts = payment.EnvPaymentProviderAllowedHosts
+
+// validateProviderAllowedHosts enforces PAYMENT_PROVIDER_ALLOWED_HOSTS against
+// every apiBase entry (case-insensitive) in config. The policy lives in the
+// payment package so load-balancer candidate selection applies the identical
+// rule before an instance can be chosen for checkout.
+func validateProviderAllowedHosts(providerKey string, config map[string]string) error {
+	return payment.ValidateProviderAllowedHosts(providerKey, config)
+}
+
 // validateProviderConfig runs the provider's constructor to surface config-level
 // errors at save time (e.g. wxpay missing certSerial), instead of only failing
 // when an order is created. Returns the structured ApplicationError from the
@@ -25,6 +39,9 @@ import (
 // Only validates enabled instances — a disabled instance may be a half-filled
 // draft the admin will complete later.
 func (s *PaymentConfigService) validateProviderConfig(providerKey string, config map[string]string) error {
+	if err := validateProviderAllowedHosts(providerKey, config); err != nil {
+		return err
+	}
 	_, err := provider.CreateProvider(providerKey, "_validate_", config)
 	return err
 }
@@ -53,6 +70,11 @@ type ProviderInstanceResponse struct {
 	PaymentMode               string            `json:"payment_mode"`
 	RechargeFeeRate           *float64          `json:"recharge_fee_rate"`
 	BalanceRechargeMultiplier *float64          `json:"balance_recharge_multiplier"`
+	// ConfigError is set only on list responses for a row whose stored config
+	// cannot be decrypted or parsed in this process. The row is still returned
+	// so one broken instance cannot hide every other instance from the admin
+	// console; Config stays empty for it and writes still fail closed.
+	ConfigError string `json:"config_error,omitempty"`
 }
 
 // ListProviderInstancesWithConfig returns provider instances with decrypted config.
@@ -68,7 +90,17 @@ func (s *PaymentConfigService) ListProviderInstancesWithConfig(ctx context.Conte
 	for _, inst := range instances {
 		resp, responseErr := s.ProviderInstanceResponse(ctx, inst)
 		if responseErr != nil {
-			return nil, responseErr
+			if inst == nil {
+				continue
+			}
+			// One unreadable row must not blank the whole admin list. Keep the
+			// row visible with an explicit error state instead of aborting.
+			slog.Warn("[PaymentConfigService] provider instance config unreadable during admin list",
+				"instance_id", inst.ID, "provider", inst.ProviderKey, "error", responseErr)
+			base := providerInstanceBaseResponse(inst)
+			base.ConfigError = "provider config is unreadable in this process"
+			result = append(result, base)
+			continue
 		}
 		result = append(result, resp)
 	}
@@ -81,19 +113,23 @@ func (s *PaymentConfigService) ProviderInstanceResponse(_ context.Context, inst 
 	if inst == nil {
 		return ProviderInstanceResponse{}, fmt.Errorf("provider instance is nil")
 	}
-	resp := ProviderInstanceResponse{
-		ID: int64(inst.ID), ProviderKey: inst.ProviderKey, Name: inst.Name,
-		SupportedTypes: splitTypes(inst.SupportedTypes), Limits: inst.Limits,
-		Enabled: inst.Enabled, RefundEnabled: inst.RefundEnabled, AllowUserRefund: inst.AllowUserRefund,
-		SortOrder: inst.SortOrder, PaymentMode: inst.PaymentMode,
-		RechargeFeeRate: inst.RechargeFeeRate, BalanceRechargeMultiplier: inst.BalanceRechargeMultiplier,
-	}
+	resp := providerInstanceBaseResponse(inst)
 	var err error
 	resp.Config, err = s.decryptAndMaskConfig(inst.ProviderKey, inst.Config)
 	if err != nil {
 		return ProviderInstanceResponse{}, fmt.Errorf("decrypt config for instance %d: %w", inst.ID, err)
 	}
 	return resp, nil
+}
+
+func providerInstanceBaseResponse(inst *PaymentProviderInstance) ProviderInstanceResponse {
+	return ProviderInstanceResponse{
+		ID: int64(inst.ID), ProviderKey: inst.ProviderKey, Name: inst.Name,
+		SupportedTypes: splitTypes(inst.SupportedTypes), Limits: inst.Limits,
+		Enabled: inst.Enabled, RefundEnabled: inst.RefundEnabled, AllowUserRefund: inst.AllowUserRefund,
+		SortOrder: inst.SortOrder, PaymentMode: inst.PaymentMode,
+		RechargeFeeRate: inst.RechargeFeeRate, BalanceRechargeMultiplier: inst.BalanceRechargeMultiplier,
+	}
 }
 
 // decryptAndMaskConfig returns the stored config with sensitive fields omitted.
@@ -149,7 +185,7 @@ var providerSensitiveConfigFields = map[string]map[string]struct{}{
 var providerPendingOrderProtectedConfigFields = map[string]map[string]struct{}{
 	payment.TypeEpusdt:    {"secretkey": {}, "pid": {}, "apibase": {}, "token": {}, "network": {}, "currency": {}, "notifyurl": {}, "returnurl": {}},
 	payment.TypeCrypto:    {"currency": {}},
-	payment.TypeEasyPay:   {"pkey": {}, "pid": {}},
+	payment.TypeEasyPay:   {"pkey": {}, "pid": {}, "apibase": {}},
 	payment.TypeAlipay:    {"privatekey": {}, "publickey": {}, "alipaypublickey": {}, "appid": {}},
 	payment.TypeWxpay:     {"privatekey": {}, "apiv3key": {}, "publickey": {}, "appid": {}, "mpappid": {}, "mchid": {}, "publickeyid": {}, "certserial": {}},
 	payment.TypeStripe:    {"secretkey": {}, "webhooksecret": {}, "currency": {}},
@@ -272,6 +308,9 @@ func (s *PaymentConfigService) CreateProviderInstance(ctx context.Context, req C
 		}
 	}
 	if err := s.validateVisibleMethodEnablementConflicts(ctx, 0, req.ProviderKey, typesStr, req.Enabled); err != nil {
+		return nil, err
+	}
+	if err := validateProviderAllowedHosts(req.ProviderKey, req.Config); err != nil {
 		return nil, err
 	}
 	if req.Enabled {
@@ -464,6 +503,11 @@ func (s *PaymentConfigService) UpdateProviderInstance(ctx context.Context, id in
 	finalEnabled := current.Enabled
 	if req.Enabled != nil {
 		finalEnabled = *req.Enabled
+	}
+	if req.Config != nil || finalEnabled {
+		if err := validateProviderAllowedHosts(current.ProviderKey, configToValidate); err != nil {
+			return nil, err
+		}
 	}
 	if finalEnabled {
 		if err := s.validateProviderConfig(current.ProviderKey, configToValidate); err != nil {
@@ -769,19 +813,25 @@ func (s *PaymentConfigService) mergeConfig(ctx context.Context, id int64, newCon
 
 // decryptConfig parses a stored provider config.
 //
-// Accepted inputs are identical to payment.DecryptProviderConfig: current
-// "v2:" AES-256-GCM ciphertext, pre-plaintext legacy ciphertext, and
-// pre-encryption plaintext JSON (kept readable until lazy migration rewrites
-// it). Encrypted rows fail closed when the installation key is missing or the
-// authentication tag does not verify; an unreadable row is reported as an error
-// instead of being projected as an empty configuration.
+// By default (PAYMENT_CONFIG_ALLOW_PLAINTEXT_FALLBACK unset/false), only
+// encrypted rows ("v2:" AES-256-GCM ciphertext or legacy iv:authTag:ciphertext)
+// are accepted and plaintext JSON fails closed. When
+// PAYMENT_CONFIG_ALLOW_PLAINTEXT_FALLBACK=true is explicitly set for a legacy
+// upgrade, pre-encryption plaintext JSON remains readable for lazy migration.
+// Encrypted rows always fail closed when the installation key is missing or the
+// authentication tag does not verify.
 func (s *PaymentConfigService) decryptConfig(stored string) (map[string]string, error) {
 	if stored == "" {
 		return nil, nil
 	}
 	var cfg map[string]string
-	if err := json.Unmarshal([]byte(stored), &cfg); err == nil {
-		return cfg, nil
+	if !payment.IsEncryptedProviderConfig(stored) {
+		if !payment.PaymentConfigAllowPlaintextFallback() {
+			return nil, fmt.Errorf("payment provider config is unreadable: %w", payment.ErrProviderConfigPlaintextDisallowed)
+		}
+		if err := json.Unmarshal([]byte(stored), &cfg); err == nil {
+			return cfg, nil
+		}
 	}
 	plaintext, err := payment.DecryptProviderConfig(stored, s.encryptionKey)
 	if err != nil {
@@ -793,11 +843,28 @@ func (s *PaymentConfigService) decryptConfig(stored string) (map[string]string, 
 	return cfg, nil
 }
 
+// parseLegacyPlaintextProviderConfig parses a pre-encryption plaintext JSON row
+// ONLY during explicit one-time migration (MigrateLegacyProviderConfigs).
+func parseLegacyPlaintextProviderConfig(stored string) (map[string]string, bool) {
+	if stored == "" || payment.IsEncryptedProviderConfig(stored) {
+		return nil, false
+	}
+	var cfg map[string]string
+	if err := json.Unmarshal([]byte(stored), &cfg); err != nil {
+		return nil, false
+	}
+	return cfg, true
+}
+
 // ensureProviderConfigsMigrated runs the plaintext→encrypted migration at most
-// once per process. It is safe to call from hot read paths: without a usable
-// installation key it is a no-op, and the detached context keeps a client
-// disconnect from interrupting a partially applied migration.
+// once per process when PAYMENT_CONFIG_ALLOW_PLAINTEXT_FALLBACK=true is enabled.
+// When plaintext fallback is disabled (the default), lazy auto-migration is
+// skipped so attacker-injected plaintext DB rows can never be automatically
+// sealed with the installation encryption key.
 func (s *PaymentConfigService) ensureProviderConfigsMigrated(ctx context.Context) {
+	if !payment.PaymentConfigAllowPlaintextFallback() {
+		return
+	}
 	if s == nil || s.entClient == nil || len(s.encryptionKey) != payment.AES256KeySize {
 		return
 	}
@@ -811,9 +878,9 @@ func (s *PaymentConfigService) ensureProviderConfigsMigrated(ctx context.Context
 // MigrateLegacyProviderConfigs re-encrypts provider-instance configs that are
 // still stored as pre-encryption plaintext. It is idempotent and best-effort:
 // rows that cannot be parsed are left untouched for an administrator to re-save,
-// and no secret material is ever logged. Runtime callers invoke it lazily on the
-// first payment read; disabled instances are migrated too, so enabling one later
-// cannot reintroduce plaintext storage.
+// and no secret material is ever logged. Runtime callers invoke it lazily only
+// when PAYMENT_CONFIG_ALLOW_PLAINTEXT_FALLBACK=true; operators can also invoke
+// it directly during one-time legacy migrations.
 func (s *PaymentConfigService) MigrateLegacyProviderConfigs(ctx context.Context) {
 	if s == nil || s.entClient == nil || len(s.encryptionKey) != payment.AES256KeySize {
 		return
@@ -828,11 +895,11 @@ func (s *PaymentConfigService) MigrateLegacyProviderConfigs(ctx context.Context)
 	}
 	migrated := 0
 	for _, inst := range instances {
-		if inst == nil || inst.Config == "" || payment.IsEncryptedProviderConfig(inst.Config) {
+		if inst == nil {
 			continue
 		}
-		var cfg map[string]string
-		if err := json.Unmarshal([]byte(inst.Config), &cfg); err != nil {
+		cfg, ok := parseLegacyPlaintextProviderConfig(inst.Config)
+		if !ok {
 			continue
 		}
 		encrypted, err := s.encryptConfig(cfg)

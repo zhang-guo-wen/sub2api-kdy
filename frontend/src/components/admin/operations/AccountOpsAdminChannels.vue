@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 import Toggle from '@/components/common/Toggle.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import type { AccountOpsAdminDefaults, AccountOpsConfig } from '@/api/admin/accountOps'
 import { accountOpsMessages } from './accountOpsMessages'
 
@@ -21,9 +22,9 @@ const reason = (value?: string) => t(`accountOps.adminReasons.${value || 'unavai
 
 <template>
   <section class="space-y-3" data-testid="account-ops-admin-defaults">
-    <div>
+    <div class="flex items-center gap-1.5">
       <h2 class="text-base font-semibold text-highlighted">{{ t('accountOps.adminDefaults') }}</h2>
-      <p class="mt-1 text-sm text-muted">{{ t('accountOps.adminDefaultsHint') }}</p>
+      <HelpTooltip :content="t('accountOps.adminDefaultsHint')" />
     </div>
     <UPageCard variant="subtle" :ui="{ container: 'p-0 sm:p-0 gap-y-0' }">
       <ul class="divide-y divide-default">
@@ -35,7 +36,7 @@ const reason = (value?: string) => t(`accountOps.adminReasons.${value || 'unavai
           </div>
           <div class="flex items-center gap-3">
             <Toggle :model-value="config.use_admin_email === true" aria-labelledby="admin-email-label" :disabled="busy" data-testid="use-admin-email" @update:model-value="emit('toggle', 'email', $event)" />
-            <UButton color="neutral" variant="ghost" size="xs" icon="i-lucide-send" :disabled="busy || !!testingId || !status?.email_available || !smtpConfigured"
+            <UButton color="neutral" variant="ghost" size="xs" icon="i-kubai-send" :disabled="busy || !!testingId || !status?.email_available || !smtpConfigured"
               data-testid="test-admin-email" :label="t(testingId === 'admin-email' ? 'common.loading' : 'accountOps.testRobot')" @click="emit('test', 'email')" />
           </div>
         </li>
@@ -49,7 +50,7 @@ const reason = (value?: string) => t(`accountOps.adminReasons.${value || 'unavai
           <div class="flex items-center gap-3">
             <Toggle :model-value="config.use_admin_bark === true" aria-labelledby="admin-bark-label" :disabled="busy || (!config.use_admin_bark && (config.webhooks?.length ?? 0) >= 5)"
               data-testid="use-admin-bark" @update:model-value="emit('toggle', 'bark', $event)" />
-            <UButton color="neutral" variant="ghost" size="xs" icon="i-lucide-send" :disabled="busy || !!testingId || !status?.bark_available"
+            <UButton color="neutral" variant="ghost" size="xs" icon="i-kubai-send" :disabled="busy || !!testingId || !status?.bark_available"
               data-testid="test-admin-bark" :label="t(testingId === 'admin-bark' ? 'common.loading' : 'accountOps.testRobot')" @click="emit('test', 'bark')" />
           </div>
         </li>

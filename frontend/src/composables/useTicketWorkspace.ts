@@ -40,7 +40,14 @@ export interface TicketListLoadedMeta {
   seq: number
 }
 
-export function useTicketWorkspace(admin: Ref<boolean>) {
+export interface TicketWorkspaceOptions {
+  getExtraListParams?: () => Record<string, string | number | undefined> | undefined
+  getExtraStatsParams?: () => Record<string, string | number | undefined> | undefined
+  matchesActiveScope?: (ticket: Ticket) => boolean
+  isReadOnly?: () => boolean
+}
+
+export function useTicketWorkspace(admin: Ref<boolean>, options?: TicketWorkspaceOptions) {
   const route = useRoute()
   const router = useRouter()
   const { t } = useI18n()
@@ -51,7 +58,15 @@ export function useTicketWorkspace(admin: Ref<boolean>) {
     const id = Number(route.params.id)
     return Number.isSafeInteger(id) && id > 0 ? id : 0
   })
-  const filters = reactive<TicketFilters>({ page: 1, page_size: 20, search: '', status: '', category: '', priority: '', assigned_to: 'all' })
+  const filters = reactive<TicketFilters>({
+    page: 1,
+    page_size: 20,
+    search: '',
+    status: '',
+    category: '',
+    priority: '',
+    assigned_to: 'all',
+  })
   const items = ref<Ticket[]>([])
   const total = ref(0)
   const pages = computed(() => Math.max(1, Math.ceil(total.value / filters.page_size)))
@@ -119,9 +134,12 @@ export function useTicketWorkspace(admin: Ref<boolean>) {
     const sequence = ++listSequence
     const requestAdmin = admin.value
     const requestCacheGen = getViewCacheGeneration()
+    const extraListParams = requestAdmin ? options?.getExtraListParams?.() : undefined
+    const extraStatsParams = requestAdmin ? options?.getExtraStatsParams?.() : undefined
     const requestFilters: TicketFilters = {
       ...filters,
       assigned_to: requestAdmin ? filters.assigned_to : undefined,
+      ...(extraListParams || {}),
     }
     listController?.abort()
     const controller = new AbortController()
@@ -130,7 +148,7 @@ export function useTicketWorkspace(admin: Ref<boolean>) {
     try {
       const [list, counts] = await Promise.all([
         api.value.list(requestFilters, controller.signal),
-        api.value.stats(controller.signal)
+        extraStatsParams ? api.value.stats(controller.signal, extraStatsParams) : api.value.stats(controller.signal),
       ])
       if (!active || sequence !== listSequence || !isViewCacheGenerationCurrent(requestCacheGen)) return
       const effectivePageSize = list.page_size > 0 ? list.page_size : requestFilters.page_size
@@ -164,12 +182,28 @@ export function useTicketWorkspace(admin: Ref<boolean>) {
 
   function acceptDetail(next: TicketDetail, merge: boolean) {
     const current = detail.value
-    if (merge && current?.ticket.id === next.ticket.id &&
-        (!next.has_more || next.messages.some(m => current.messages.some(old => old.id === m.id)))) {
-      const messages = new Map(current.messages.map(m => [m.id, m]))
+    if (
+      merge &&
+      current?.ticket.id === next.ticket.id &&
+      next.has_more &&
+      next.messages.length > 0 &&
+      next.messages.some(m => current.messages.some(old => old.id === m.id))
+    ) {
+      const minNextId = Math.min(...next.messages.map(m => m.id))
+      const messages = new Map<number, TicketDetail['messages'][number]>()
+      for (const old of current.messages) {
+        if (old.id < minNextId) messages.set(old.id, old)
+      }
       next.messages.forEach(m => messages.set(m.id, m))
-      detail.value = { ...next, messages: [...messages.values()].sort((a, b) => a.id - b.id), has_more: current.has_more && next.has_more }
-    } else { detail.value = next; timelineVersion++ }
+      detail.value = {
+        ...next,
+        messages: [...messages.values()].sort((a, b) => a.id - b.id),
+        has_more: current.has_more && next.has_more,
+      }
+    } else {
+      detail.value = next
+      timelineVersion++
+    }
     revision.value++
   }
 
@@ -227,6 +261,7 @@ export function useTicketWorkspace(admin: Ref<boolean>) {
   }
 
   async function markRead() {
+    if (options?.isReadOnly?.()) return
     const last = detail.value?.messages.at(-1)?.id
     const key = draftKey.value
     const id = selectedID.value
@@ -243,9 +278,16 @@ export function useTicketWorkspace(admin: Ref<boolean>) {
       const itemMatchesCursor = !!item && item.last_message_id === last
       const itemHadUnread = itemMatchesCursor && item.unread_count > 0
       const detailMatchesCursor = detail.value?.ticket.id === id && detail.value.ticket.last_message_id === last
+      const detailMatchesScope = !options?.matchesActiveScope || !detail.value
+        ? true
+        : options.matchesActiveScope(detail.value.ticket)
       if (detailMatchesCursor && detail.value) detail.value.ticket.unread_count = 0
       if (itemMatchesCursor && item) item.unread_count = 0
-      if ((detailHadUnread || itemHadUnread) && (detailMatchesCursor || itemMatchesCursor) && statsVersion === beforeStatsVersion && stats.value.unread > 0) {
+      if (
+        ((detailHadUnread && detailMatchesCursor && detailMatchesScope) || (itemHadUnread && itemMatchesCursor)) &&
+        statsVersion === beforeStatsVersion &&
+        stats.value.unread > 0
+      ) {
         stats.value.unread -= 1
       }
     } catch { /* The next visible refresh retries this cursor. */ }
@@ -413,7 +455,18 @@ export function useTicketWorkspace(admin: Ref<boolean>) {
   }
 
   function resetFilters() {
-    Object.assign(filters, { page: 1, search: '', status: '', category: '', priority: '', assigned_to: 'all' })
+    Object.assign(filters, {
+      page: 1,
+      search: '',
+      status: '',
+      category: '',
+      priority: '',
+      assigned_to: 'all',
+    })
+  }
+  function reloadList(quiet = false) {
+    filters.page = 1
+    return loadList(quiet).catch(() => {})
   }
   function select(id: number) { return router.push(`${base.value}/${id}`) }
   function back() { return router.push(base.value) }
@@ -422,10 +475,18 @@ export function useTicketWorkspace(admin: Ref<boolean>) {
     filters.page = page
     void loadList().catch(() => {})
   }
-  watch([() => filters.status, () => filters.category, () => filters.priority, () => filters.assigned_to], () => {
-    filters.page = 1
-    void loadList().catch(() => {})
-  })
+  watch(
+    [
+      () => filters.status,
+      () => filters.category,
+      () => filters.priority,
+      () => filters.assigned_to,
+    ],
+    () => {
+      filters.page = 1
+      void loadList().catch(() => {})
+    },
+  )
   watch(() => filters.search, () => {
     clearTimeout(searchTimer)
     searchTimer = setTimeout(() => { filters.page = 1; void loadList().catch(() => {}) }, 300)
@@ -438,7 +499,10 @@ export function useTicketWorkspace(admin: Ref<boolean>) {
     loadingOlder.value = false
     void loadDetail().catch(() => {})
   })
-  watch(admin, () => { resetFilters(); void refresh() })
+  watch(admin, () => {
+    resetFilters()
+    void refresh()
+  })
 
   function schedulePoll() {
     pollTimer = setTimeout(async () => {
@@ -464,6 +528,6 @@ export function useTicketWorkspace(admin: Ref<boolean>) {
 
   return { filters, items, total, pages, stats, detail, selectedID, loading, detailLoading, loadingOlder, refreshing, mutating,
     listError, lastLoadedListMeta, detailError, syncFailed, revision, draft, draftAttachments, uploadingImages, hasFailedImages, canSend,
-    refresh, older, markRead, addDraftImages, removeDraftImage, send, update, create, resetFilters, select, back, changePage,
+    refresh, reloadList, older, markRead, addDraftImages, removeDraftImage, send, update, create, resetFilters, select, back, changePage,
     syncBalanceGateFromError }
 }

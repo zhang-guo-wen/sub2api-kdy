@@ -85,7 +85,23 @@ export default {
       groupPricingDesc: 'Configure batch discount and hold ratio',
       systemSettings: 'System Settings',
       configureSystem: 'Configure system settings',
-      failedToLoad: 'Failed to load dashboard statistics'
+      failedToLoad: 'Failed to load dashboard statistics',
+      upstreamBalance: {
+        title: 'Upstream Balance Summary',
+        subtitle: 'Aggregated from cached upstream balance probes (no live upstream calls)',
+        withBalanceCount: '{count} account(s) with balance',
+        uniqueUpstreamsCount: 'Deduped to {count} upstream(s)',
+        dedupedBalanceCount: '{upstreams} upstream(s) ({accounts} accounts)',
+        healthyCount: '{count} healthy',
+        staleCount: '{count} stale',
+        failedCount: '{count} failed',
+        openAlertsCount: '{count} open alert(s)',
+        rateChanges24h: '{count} rate change(s) (24h)',
+        noBalanceData: 'No cached upstream balances yet',
+        viewMonitor: 'Upstream Monitor',
+        viewAccounts: 'Accounts with Balance',
+        viewAnomalies: 'Inspect Anomalies'
+      }
     },
 
     backup: {
@@ -313,6 +329,7 @@ export default {
       invitesDescription: 'View site-wide inviter and invitee relationships',
       rebatesDescription: 'View recharge orders that generated affiliate rebates',
       transfersDescription: 'View affiliate quota transfers into account balance',
+      withdrawalsDescription: 'Review and settle main-site affiliate rebate and subsite commission withdrawals',
       errors: {
         loadFailed: 'Failed to load affiliate records'
       },
@@ -338,7 +355,33 @@ export default {
         historyQuotaAfter: 'Historical Rebate After',
         invitedAt: 'Invited At',
         rebatedAt: 'Rebated At',
-        transferredAt: 'Transferred At'
+        transferredAt: 'Transferred At',
+        typeSource: 'Type & Source',
+        rebateStatus: 'Rebate Status',
+        noOrder: 'No linked order',
+        frozenUntilShort: 'Frozen until {time}',
+        frozenTooltip: 'Scheduled to unlock at {time}',
+        actionFilterLabel: 'Filter by type',
+        sourceFilterLabel: 'Filter by source',
+        statusFilterLabel: 'Filter by status',
+        actions: {
+          all: 'All Types',
+          accrue: 'Rebate Accrued',
+          refund_reversal: 'Refund Reversal'
+        },
+        sources: {
+          all: 'All Sources',
+          payment_order: 'Online Recharge',
+          redeem_code: 'Redeem Code',
+          sub_user_transfer: 'Balance Transfer',
+          adjustment: 'Rebate Adjustment'
+        },
+        statuses: {
+          all: 'All Statuses',
+          available: 'Credited',
+          frozen: 'Frozen',
+          reversed: 'Reversed'
+        }
       },
       overview: {
         title: 'Affiliate User Overview',
@@ -381,9 +424,9 @@ export default {
         dangerBadge: 'Dangerous',
         title: 'Reset this user\'s two-factor authentication',
         targetHint: 'User ID {id} · {role}',
-        warningTitle: 'Two-factor authentication will stop working and must be re-bound',
+        warningTitle: 'Resets 2FA, revokes all active sessions, logs to audit, and notifies the user by email',
         warningBody: 'This action is audited and the user is notified by email. The user\'s sign-in sessions on every device are revoked and existing 5-minute verification windows are revoked immediately, so they must sign in again.',
-        adminTargetWarning: 'The target is an administrator account: they must re-bind an authenticator soon, otherwise their next login will be blocked at the 2FA step.',
+        adminTargetWarning: 'Target is an admin: they must re-bind TOTP soon or next sign-in will be blocked.',
         passkeyNotice: 'Only TOTP is reset. Any passkey the user has bound is kept and is still required at login.',
         freshVerifyNotice: 'You must verify again right when you confirm: a verification from the last 5 minutes does not count for resetting someone else\'s 2FA. A code prompt opens after you click confirm; enter your current authenticator code (or use your passkey) and the reset is submitted automatically.',
         reasonLabel: 'Reset reason (required)',
@@ -404,6 +447,19 @@ export default {
         userNotFound: 'User not found or already deleted',
         unavailable: 'The reset service is temporarily unavailable, please retry later',
         failed: 'Reset failed, please retry later'
+      },
+      sendPasswordReset: {
+        menuItem: 'Send Password Reset Link',
+        buttonLabel: 'Email One-Time Reset Link',
+        title: 'Send One-Time Password Reset Link',
+        description: 'A one-time reset link (valid for 30 minutes) will be emailed to {email}. No plaintext password or reset URL is ever shown here.',
+        confirm: 'Send Reset Link',
+        sending: 'Sending...',
+        success: 'One-time password reset link sent to {email} (valid for {minutes} min)',
+        failed: 'Failed to send password reset link. Please try again later.',
+        rateLimited: 'Too many reset emails sent. Please try again later.',
+        cooldown: 'A reset email was recently sent to this address. Please wait 1 minute.',
+        unsendable: 'This account uses a synthetic or undeliverable email address.'
       },
       bulkLimits: {
         short: 'Set limits',
@@ -433,6 +489,7 @@ export default {
       roleFilter: 'Role Filter',
       allRoles: 'All Roles',
       allStatus: 'All Status',
+      hideDisabled: 'Hide Disabled',
       allGroups: 'All Groups',
       searchGroups: 'Search groups...',
       fuzzySearch: 'Fuzzy search',
@@ -501,6 +558,7 @@ export default {
         subscriptions: 'Subscriptions',
         balance: 'Balance',
         balancePlatformQuota: 'Balance (Platform Quota)',
+        totalSpent: 'Total Spent',
         usage: 'Usage',
         usageAnthropic: 'Usage (Claude)',
         usageOpenAI: 'Usage (OpenAI)',
@@ -657,6 +715,7 @@ export default {
       failedToLoadBalanceHistory: 'Failed to load balance history',
       createdAt: 'Created',
       totalRecharged: 'Total Recharged',
+      refundedDeducted: 'Refunded -{amount}',
       roles: {
         admin: 'Admin',
         user: 'User'
@@ -756,7 +815,7 @@ export default {
         windowMonthly: 'monthly',
         cellNotConfigured: 'Not configured',
         cellColumnTooltip: 'Only platforms with a limit are shown',
-        subscriptionWarning: 'This user has an active subscription. Platform quotas only apply to balance (standard) mode requests; subscription mode requests are not subject to these limits.',
+        subscriptionWarning: 'Active subscription: platform quotas apply to balance mode only, not subscription requests.',
         invalidNumber: 'The following fields contain invalid numbers. Please fix them before saving: {fields}',
       }
     },
@@ -890,7 +949,8 @@ export default {
         maxReasoningEffortOverLimitDeny: 'Deny access',
         maxReasoningEffortOverLimitHint: 'Applies after a ceiling is set. Downgrade rewrites values above the ceiling to the ceiling. Deny rejects the request.',
         reasoningEffortMappings: 'Reasoning effort mappings',
-        reasoningEffortMappingsHint: 'Type and model can both be left empty to match every model. One type and model can hold multiple request mappings, for example prefix gpt mapping both high and xhigh to medium. Choose Deny as the forwarded value to reject that request value. Exact matches beat affixes, and longer affixes beat shorter ones.',
+        reasoningEffortMappingsHint: 'Type and model can both be left empty to match every model. Request value supports presets, custom strings (such as ultra, disabled, off), or "Other unknown values (*)" fallback (applies only when unrecognized and no explicit mapping matches). Forwarded value can remove the parameter or deny the request. Exact matches beat affixes, longer affixes beat shorter ones, and explicit mappings beat unknown fallback.',
+        reasoningEffortOffToOnHint: 'Note: Mapping disabled reasoning (such as none, disabled, or off) to an active effort level may increase latency and token consumption.',
         addReasoningEffortMapping: 'Add mapping',
         addReasoningEffortPair: 'Add request value',
         removeReasoningEffortMapping: 'Remove mapping',
@@ -903,13 +963,17 @@ export default {
         reasoningEffortMatchTypePlaceholder: 'All models',
         reasoningEffortModelPlaceholder: 'Empty = all / gpt / gpt-5.4',
         reasoningEffortFrom: 'Request value',
+        reasoningEffortFromUnknown: 'Other unknown values (*)',
         reasoningEffortTo: 'Forwarded value',
+        reasoningEffortToRemove: 'Remove parameter',
         reasoningEffortToDeny: 'Deny',
-        reasoningEffortFromPlaceholder: 'Select A',
+        reasoningEffortFromPlaceholder: 'Select or enter value',
+        reasoningEffortFromSearchPlaceholder: 'Search presets or type custom value (e.g. ultra)',
+        reasoningEffortFromCustomPrefix: 'Use custom value',
         reasoningEffortToPlaceholder: 'Select B',
-        fromRequired: 'Select request value A',
+        fromRequired: 'Select or enter a request value',
         toRequired: 'Select forwarded value B',
-        unsupportedFrom: 'Request value is not supported by this platform',
+        unsupportedFrom: 'Request value must only contain letters, digits, ., _, - (max 64 chars) or *',
         unsupportedTo: 'Forwarded value is not supported by this platform',
         unsupportedMatchType: 'Match type must be exact, prefix, or suffix',
         duplicateFrom: 'Request value A must be unique within the same model scope',
@@ -1264,12 +1328,22 @@ export default {
         label: 'Return the requested model name',
         hint: 'When enabled, response model fields use the model name from the user request, even without a model mapping. Supports JSON, streaming, and Realtime without changing response content. Disabled by default.'
       },
+      strictMessagesValidation: {
+        label: 'Strict /v1/messages parameter validation',
+        hint: 'Disabled by default. When enabled, POST /v1/messages requests in this group are validated strictly at ingress and return HTTP 400 on violations (max_tokens >= 1, top_p in (0, 1], valid thinking.type enum, and rejecting unknown top-level fields such as custom keys or top-level effort).',
+        warning: 'Rejects non-standard top-level fields; may break clients sending custom extensions.'
+      },
       redactUpstreamErrors: {
         label: 'Redact upstream errors',
         hint: 'When enabled, upstream error payloads and messages returned to clients are scrubbed of private domains, IPs, credentials, and relay fingerprints while keeping official vendor docs links and JSON field paths. Enabled by default for OpenAI groups only.',
         filterAll: 'All error redaction',
         filterEnabled: 'Redaction on',
         filterDisabled: 'Redaction off'
+      },
+      autoPriorityByRate: {
+        label: 'Auto-reorder priority on rate changes',
+        hint: 'Disabled by default. When enabled, automatically reorders bound account priorities (1..N, lowest rate first) whenever an account cost multiplier changes (including upstream sync, key rotation refresh, or manual edits).',
+        sharedWarning: 'For accounts shared across groups, reordering also changes their priority in other groups.'
       },
       openaiLive: {
         title: 'OpenAI Live',

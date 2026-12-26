@@ -48,11 +48,51 @@ func (s *adminServiceImpl) GetAllProxiesWithAccountCount(ctx context.Context) ([
 }
 
 func (s *adminServiceImpl) GetProxy(ctx context.Context, id int64) (*Proxy, error) {
-	return s.proxyRepo.GetByID(ctx, id)
+	proxy, err := s.proxyRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if proxy != nil && proxy.SubsiteID != nil {
+		return nil, ErrProxyNotFound
+	}
+	return proxy, nil
 }
 
 func (s *adminServiceImpl) GetProxiesByIDs(ctx context.Context, ids []int64) ([]Proxy, error) {
 	return s.proxyRepo.ListByIDs(ctx, ids)
+}
+
+func sameOptionalInt64(a, b *int64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func (s *adminServiceImpl) validateMainSiteBackupProxy(ctx context.Context, selfID int64, backupProxyID *int64) error {
+	if backupProxyID == nil {
+		return nil
+	}
+	if *backupProxyID <= 0 {
+		return ErrProxyNotFound
+	}
+	if selfID > 0 && *backupProxyID == selfID {
+		return infraerrors.BadRequest("PROXY_BACKUP_SELF", "backup proxy cannot be itself")
+	}
+	if s.proxyRepo == nil {
+		return ErrProxyNotFound
+	}
+	backup, err := s.proxyRepo.GetByID(ctx, *backupProxyID)
+	if err != nil {
+		return err
+	}
+	if backup == nil || backup.SubsiteID != nil {
+		return ErrProxyNotFound
+	}
+	return nil
 }
 
 func (s *adminServiceImpl) CreateProxy(ctx context.Context, input *CreateProxyInput) (*Proxy, error) {
@@ -67,6 +107,9 @@ func (s *adminServiceImpl) CreateProxy(ctx context.Context, input *CreateProxyIn
 	// 校验：mode=proxy 必须有 backup
 	if mode == FallbackModeProxy && input.BackupProxyID == nil {
 		return nil, infraerrors.BadRequest("PROXY_BACKUP_REQUIRED", "backup proxy required when fallback_mode=proxy")
+	}
+	if err := s.validateMainSiteBackupProxy(ctx, 0, input.BackupProxyID); err != nil {
+		return nil, err
 	}
 	if input.ExpiryWarnDays < 0 {
 		return nil, infraerrors.BadRequest("PROXY_WARN_DAYS_INVALID", "expiry_warn_days must be >= 0")
@@ -105,6 +148,9 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 	if err != nil {
 		return nil, err
 	}
+	if proxy == nil || proxy.SubsiteID != nil {
+		return nil, ErrProxyNotFound
+	}
 
 	// Merge only supplied fields, then validate the resulting fallback configuration.
 	mode := proxy.FallbackMode
@@ -118,10 +164,20 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 	if mode == FallbackModeProxy && backupID == nil {
 		return nil, infraerrors.BadRequest("PROXY_BACKUP_REQUIRED", "backup proxy required when fallback_mode=proxy")
 	}
+	// Validate BackupProxyID whenever a non-nil target is newly assigned/changed,
+	// or when an existing row transitions from none/direct into fallback_mode=proxy,
+	// while preserving compatibility when a row already in fallback_mode=proxy keeps
+	// its unchanged BackupProxyID or clears it.
+	if backupID != nil && (!sameOptionalInt64(proxy.BackupProxyID, backupID) || (mode == FallbackModeProxy && proxy.FallbackMode != FallbackModeProxy)) {
+		if err := s.validateMainSiteBackupProxy(ctx, id, backupID); err != nil {
+			return nil, err
+		}
+	}
 	if input.ExpiryWarnDays != nil && *input.ExpiryWarnDays < 0 {
 		return nil, infraerrors.BadRequest("PROXY_WARN_DAYS_INVALID", "expiry_warn_days must be >= 0")
 	}
 
+	oldProtocol, oldHost, oldPort := proxy.Protocol, proxy.Host, proxy.Port
 	if input.Name != "" {
 		proxy.Name = input.Name
 	}
@@ -137,8 +193,14 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 	if input.Username != "" {
 		proxy.Username = input.Username
 	}
+	originChanged := ProxyOriginChanged(oldProtocol, oldHost, oldPort, proxy.Protocol, proxy.Host, proxy.Port)
 	if input.Password != "" {
 		proxy.Password = input.Password
+	} else if input.ClearPassword || originChanged {
+		// Credential-Origin Binding: when protocol/host/port changes without an
+		// explicitly supplied new password (or when clear_password is requested),
+		// wipe the stored password so credentials are never replayed to a new target.
+		proxy.Password = ""
 	}
 	if input.Status != "" {
 		proxy.Status = input.Status
@@ -159,6 +221,13 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 }
 
 func (s *adminServiceImpl) DeleteProxy(ctx context.Context, id int64) error {
+	proxy, err := s.proxyRepo.GetByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if proxy == nil || proxy.SubsiteID != nil {
+		return ErrProxyNotFound
+	}
 	count, err := s.proxyRepo.CountAccountsByProxyID(ctx, id)
 	if err != nil {
 		return err
@@ -176,6 +245,21 @@ func (s *adminServiceImpl) BatchDeleteProxies(ctx context.Context, ids []int64) 
 	}
 
 	for _, id := range ids {
+		proxy, err := s.proxyRepo.GetByID(ctx, id)
+		if err != nil {
+			result.Skipped = append(result.Skipped, ProxyBatchDeleteSkipped{
+				ID:     id,
+				Reason: err.Error(),
+			})
+			continue
+		}
+		if proxy == nil || proxy.SubsiteID != nil {
+			result.Skipped = append(result.Skipped, ProxyBatchDeleteSkipped{
+				ID:     id,
+				Reason: ErrProxyNotFound.Error(),
+			})
+			continue
+		}
 		count, err := s.proxyRepo.CountAccountsByProxyID(ctx, id)
 		if err != nil {
 			result.Skipped = append(result.Skipped, ProxyBatchDeleteSkipped{
@@ -205,6 +289,13 @@ func (s *adminServiceImpl) BatchDeleteProxies(ctx context.Context, ids []int64) 
 }
 
 func (s *adminServiceImpl) GetProxyAccounts(ctx context.Context, proxyID int64) ([]ProxyAccountSummary, error) {
+	proxy, err := s.proxyRepo.GetByID(ctx, proxyID)
+	if err != nil {
+		return nil, err
+	}
+	if proxy == nil || proxy.SubsiteID != nil {
+		return nil, ErrProxyNotFound
+	}
 	return s.proxyRepo.ListAccountSummariesByProxyID(ctx, proxyID)
 }
 
@@ -227,6 +318,9 @@ func (s *adminServiceImpl) TestProxy(ctx context.Context, id int64) (*ProxyTestR
 	proxy, err := s.proxyRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if proxy == nil || proxy.SubsiteID != nil {
+		return nil, ErrProxyNotFound
 	}
 	result := s.testProxyURL(ctx, proxy.URL())
 	s.saveProxyLatency(ctx, id, proxyTestLatencyInfo(result))
@@ -257,6 +351,9 @@ func (s *adminServiceImpl) CheckProxyQuality(ctx context.Context, id int64) (*Pr
 	proxy, err := s.proxyRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if proxy == nil || proxy.SubsiteID != nil {
+		return nil, ErrProxyNotFound
 	}
 	result, exitInfo := s.checkProxyURLQuality(ctx, proxy.URL())
 	result.ProxyID = id
@@ -310,11 +407,7 @@ func (s *adminServiceImpl) checkProxyURLQuality(ctx context.Context, proxyURL st
 	})
 	result.PassedCount++
 
-	client, err := httpclient.GetClient(httpclient.Options{
-		ProxyURL:              proxyURL,
-		Timeout:               proxyQualityRequestTimeout,
-		ResponseHeaderTimeout: proxyQualityResponseHeaderTimeout,
-	})
+	client, err := s.newProxyQualityHTTPClient(ctx, proxyURL)
 	if err != nil {
 		result.Items = append(result.Items, ProxyQualityCheckItem{
 			Target:  "http_client",
@@ -343,6 +436,22 @@ func (s *adminServiceImpl) checkProxyURLQuality(ctx context.Context, proxyURL st
 
 	finalizeProxyQualityResult(result)
 	return result, exitInfo
+}
+
+func (s *adminServiceImpl) newProxyQualityHTTPClient(ctx context.Context, proxyURL string) (*http.Client, error) {
+	allowPrivateProxy := s.cfg != nil && s.cfg.Security.URLAllowlist.AllowPrivateHosts && !HTTPUpstreamPublicHostsOnly(ctx)
+	client, err := httpclient.GetClient(httpclient.Options{
+		ProxyURL:              proxyURL,
+		Timeout:               proxyQualityRequestTimeout,
+		ResponseHeaderTimeout: proxyQualityResponseHeaderTimeout,
+		ValidateResolvedIP:    true,
+		AllowPrivateHosts:     false,
+		AllowPrivateProxy:     allowPrivateProxy,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return cloneHTTPClientWithoutRedirects(client), nil
 }
 
 func runProxyQualityTarget(ctx context.Context, client *http.Client, target proxyQualityTarget) ProxyQualityCheckItem {

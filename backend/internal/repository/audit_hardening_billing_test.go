@@ -144,6 +144,16 @@ func TestSubsiteRepoClawback_DisableAndReclaim_BoundsBonusHeldLookupDeadline(t *
 	require.True(t, ok)
 
 	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT allow_online_balance_clawback FROM subsites WHERE id = $1`)).
+		WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow_online_balance_clawback"}).AddRow(false))
+	mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
+		WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`SELECT id, status\s+FROM subsites\s+WHERE owner_user_id = \$1\s+AND status IN \('active', 'suspended', 'pending'\)\s+LIMIT 1\s+FOR SHARE`).
+		WithArgs(int64(10)).WillReturnRows(sqlmock.NewRows([]string{"id", "status"}).AddRow(int64(7), "active"))
+	mock.ExpectQuery(`SELECT aff_quota::double precision, aff_frozen_quota::double precision, aff_history_quota::double precision FROM user_affiliates WHERE user_id = \$1 FOR UPDATE`).
+		WithArgs(int64(10)).WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(`SELECT id\s+FROM subsite_commission_ledger\s+WHERE subsite_id = \$1\s+AND funding_scope = 'affiliate'\s+AND status = 'frozen'\s+ORDER BY id ASC\s+FOR UPDATE`).
+		WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 		WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
@@ -156,6 +166,8 @@ func TestSubsiteRepoClawback_DisableAndReclaim_BoundsBonusHeldLookupDeadline(t *
 	mock.ExpectQuery(`(?s)FROM subsite_disable_reclaims`).
 		WithArgs(int64(7), "k-deadline-1").
 		WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(`(?s)FROM media_billing_jobs`).
+		WithArgs(int64(101)).WillReturnRows(sqlmock.NewRows([]string{"m", "g", "b", "p"}).AddRow(false, false, false, false))
 	mock.ExpectExec(`UPDATE users\s+SET status = \$1, updated_at = NOW\(\)`).
 		WithArgs(service.StatusDisabled, int64(101), int64(7)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -164,7 +176,7 @@ func TestSubsiteRepoClawback_DisableAndReclaim_BoundsBonusHeldLookupDeadline(t *
 	mock.ExpectQuery(`(?s)FROM subsite_commission_ledger`).
 		WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"transfer"}).AddRow("0.00000000"))
 	mock.ExpectQuery(`(?s)FROM redeem_codes`).
-		WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"redeem"}).AddRow("0.00000000"))
+		WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"uninvoiced", "invoiced"}).AddRow("0.00000000", "0.00000000"))
 	mock.ExpectQuery(`(?s)FROM subsite_offline_clawbacks`).
 		WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"clawback"}).AddRow("0.00000000"))
 	mock.ExpectQuery(`(?s)SELECT balance::text\s+FROM subsite_bonus_wallets\s+WHERE subsite_id = \$1 AND user_id = \$2\s+FOR UPDATE`).
@@ -407,12 +419,12 @@ func TestSubsiteRepo_CreateSubsiteApplicationAtomic_RejectsBalanceDisabled(t *te
 		repo := NewSubsiteRepository(db)
 
 		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsites WHERE owner_user_id = $1 ORDER BY id ASC FOR UPDATE`)).
+			WithArgs(int64(21)).WillReturnError(sql.ErrNoRows)
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, status, subsite_id, balance::text, frozen_balance::text, total_recharged::text, balance_disabled`)).
 			WithArgs(int64(21)).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subsite_id", "balance", "frozen_balance", "total_recharged", "balance_disabled"}).
 				AddRow(int64(21), service.StatusActive, nil, "500.00000000", "0.00000000", "0.00000000", true))
-		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsites WHERE owner_user_id = $1 FOR UPDATE`)).
-			WithArgs(int64(21)).WillReturnError(sql.ErrNoRows)
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsite_applications WHERE user_id = $1 AND status = 'pending' FOR UPDATE`)).
 			WithArgs(int64(21)).WillReturnError(sql.ErrNoRows)
 		mock.ExpectRollback()
@@ -444,12 +456,12 @@ func TestSubsiteRepo_CreateSubsiteApplicationAtomic_RejectsBalanceDisabled(t *te
 		}
 
 		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsites WHERE owner_user_id = $1 ORDER BY id ASC FOR UPDATE`)).
+			WithArgs(int64(22)).WillReturnError(sql.ErrNoRows)
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, status, subsite_id, balance::text, frozen_balance::text, total_recharged::text, balance_disabled`)).
 			WithArgs(int64(22)).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subsite_id", "balance", "frozen_balance", "total_recharged", "balance_disabled"}).
 				AddRow(int64(22), service.StatusActive, nil, "0.00000000", "0.00000000", "1500.00000000", true))
-		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsites WHERE owner_user_id = $1 FOR UPDATE`)).
-			WithArgs(int64(22)).WillReturnError(sql.ErrNoRows)
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsite_applications WHERE user_id = $1 AND status = 'pending' FOR UPDATE`)).
 			WithArgs(int64(22)).WillReturnError(sql.ErrNoRows)
 		mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_applications`)).

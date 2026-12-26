@@ -13,7 +13,7 @@
             </template>
             <template #option="{ option, selected }">
               <span class="flex-1 truncate text-left" :class="option.platform ? platformTextClass(String(option.platform)) : ''">{{ option.label }}</span>
-              <UIcon v-if="selected" name="i-lucide-check" class="size-4 text-primary" />
+              <UIcon v-if="selected" name="i-kubai-check" class="size-4 text-primary" />
             </template>
           </Select>
         </UFormField>
@@ -60,7 +60,7 @@
           variant="link"
           size="sm"
           class="self-start px-0"
-          trailing-icon="i-lucide-chevron-down"
+          trailing-icon="i-kubai-chevron-down"
           :label="t('payment.admin.advancedOptions')"
           :ui="{ trailingIcon: 'group-data-[state=open]:rotate-180 transition-transform' }"
         />
@@ -74,12 +74,12 @@
                 <UInput v-model.number="planForm.sort_order" type="number" min="0" class="w-full" />
               </UFormField>
             </div>
-            <UFormField :label="t('payment.admin.currency')" :help="t('payment.admin.currencyHint')">
+            <HintFormField :label="t('payment.admin.currency')" :hint="t('payment.admin.currencyHint')" hint-width-class="w-72">
               <UInput v-model="planForm.currency" maxlength="3" class="w-full" :ui="{ base: 'uppercase' }" :placeholder="t('payment.admin.currencyPlaceholder')" />
-            </UFormField>
-            <UFormField :label="t('payment.admin.features')" :help="t('payment.admin.featuresHint')">
+            </HintFormField>
+            <HintFormField :label="t('payment.admin.features')" :hint="t('payment.admin.featuresHint')">
               <UTextarea v-model="planFeaturesText" :rows="3" class="w-full" :placeholder="t('payment.admin.featuresPlaceholder')" />
-            </UFormField>
+            </HintFormField>
           </div>
         </template>
       </UCollapsible>
@@ -104,6 +104,7 @@ import { formatPaymentAmount } from '@/components/payment/currency'
 import type { SubscriptionPlan } from '@/types/payment'
 import type { AdminGroup } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import Select from '@/components/common/Select.vue'
 import GroupBadge from '@/components/common/GroupBadge.vue'
 import { platformTextClass } from '@/utils/platformColors'

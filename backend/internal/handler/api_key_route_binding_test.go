@@ -29,8 +29,8 @@ func (s *routeBindingGatewayStub) ResolveAPIKeyRouteSubscription(_ context.Conte
 	return s.subscription, s.err
 }
 
-func (s *routeBindingGatewayStub) ResolveChannelMappingAndRestrict(context.Context, *int64, string) (service.ChannelMappingResult, bool) {
-	return s.mapping, false
+func (s *routeBindingGatewayStub) ResolveChannelMapping(context.Context, int64, string) service.ChannelMappingResult {
+	return s.mapping
 }
 
 func (s *routeBindingGatewayStub) ReplaceModelInBody(body []byte, model string) []byte {
@@ -295,4 +295,24 @@ func TestOpenAIWS_TurnSelfOperatedSnapshotTransition(t *testing.T) {
 	_, _, err = resolveOpenAIWSTurnSelfOperatedContext(ctx, turnBillingCtx, &service.APIKey{ID: 1, TeamID: &teamID, GroupID: &gBonus.ID, Group: gBonus})
 	require.Error(t, err)
 	require.ErrorIs(t, err, service.ErrTeamSelfOperatedNotSupported)
+
+	// Turn > 1 with L2 rate resolver freezes custom user rate (0.05) instead of group default (2.0)
+	customRate := 0.05
+	ctx, turnBillingCtx, err = resolveOpenAIWSTurnSelfOperatedContextWithResolver(
+		ctx,
+		turnBillingCtx,
+		&service.APIKey{ID: 1, UserID: 14736, GroupID: &gBalance.ID, Group: gBalance},
+		func(_ context.Context, k *service.APIKey) *service.SubsiteSelfOperatedSnapshot {
+			return service.ResolveSubsiteSelfOperatedSnapshot(k.Group, &customRate)
+		},
+	)
+	require.NoError(t, err)
+	gotCtx, okCtx = service.SubsiteSelfOperatedSnapshotFromContext(ctx)
+	gotTurn, okTurn = service.SubsiteSelfOperatedSnapshotFromContext(turnBillingCtx)
+	require.True(t, okCtx)
+	require.True(t, okTurn)
+	require.NotNil(t, gotCtx.EffectiveRate)
+	require.NotNil(t, gotTurn.EffectiveRate)
+	require.InDelta(t, 0.05, *gotCtx.EffectiveRate, 1e-12)
+	require.InDelta(t, 0.05, *gotTurn.EffectiveRate, 1e-12)
 }

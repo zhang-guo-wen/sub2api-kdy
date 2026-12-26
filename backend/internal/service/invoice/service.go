@@ -289,6 +289,79 @@ func normalizeAndValidateTaxSelection(opts *upstreaminvoice.OptionsResponse, cat
 	return category, seller, taxRate, upstreamRate, nil
 }
 
+// normalizeInvoiceTaxID strips control characters and all Unicode/ASCII whitespace
+// (e.g. spaces inserted while copying a tax ID), uppercases, and bounds to 64 runes.
+func normalizeInvoiceTaxID(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	count := 0
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			continue
+		}
+		if count >= 64 {
+			break
+		}
+		_, _ = b.WriteRune(r)
+		count++
+	}
+	return strings.ToUpper(b.String())
+}
+
+// isValidInvoiceTaxID enforces statutory Chinese taxpayer identification lengths
+// (15, 18, or 20 uppercase ASCII letters/digits), closing the UTF-8 byte-length bypass.
+func isValidInvoiceTaxID(taxID string) bool {
+	n := len(taxID)
+	if n != 15 && n != 18 && n != 20 {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		c := taxID[i]
+		if (c < '0' || c > '9') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
+func isInvoiceAutoApproveEligible(cfg *invoiceResolvedConfig, req *InvoiceRequest, itemName string) bool {
+	if cfg == nil || !cfg.Enabled || !cfg.AutoApproveEnabled {
+		return false
+	}
+	if req == nil || req.Status != InvoiceStatusPendingReview {
+		return false
+	}
+	// Critical-1 guardrail: ONLY real online CNY payment orders are eligible for auto-approval.
+	// Any request containing redeem codes must go through manual admin verification.
+	if len(req.RedeemItems) > 0 || len(req.Orders) == 0 {
+		return false
+	}
+	// Tax & item safety guardrails: allow normal and special VAT e-invoices using the
+	// configured default item name (special VAT requires a valid buyer tax ID); unknown
+	// categories and custom items fall back to manual review.
+	if req.Category != upstreaminvoice.CategoryNormal && req.Category != upstreaminvoice.CategorySpecial {
+		return false
+	}
+	if req.Category == upstreaminvoice.CategorySpecial && strings.TrimSpace(req.BuyerTaxID) == "" {
+		return false
+	}
+	if strings.TrimSpace(itemName) != strings.TrimSpace(cfg.DefaultItem) {
+		return false
+	}
+	if req.BuyerTaxID != "" && !isValidInvoiceTaxID(req.BuyerTaxID) {
+		return false
+	}
+	// Optional single-request face-value ceiling (0 = no extra limit).
+	if cfg.AutoApproveMaxAmountCNY > 0 {
+		maxAmt := decimal.NewFromFloat(cfg.AutoApproveMaxAmountCNY).Round(2)
+		invAmt := decimal.NewFromFloat(req.InvoiceAmountCNY).Round(2)
+		if invAmt.GreaterThan(maxAmt) {
+			return false
+		}
+	}
+	return true
+}
+
 func sanitizeInvoicePlainText(raw string, maxRunes int) string {
 	var b strings.Builder
 	trimmed := strings.TrimSpace(raw)
@@ -415,8 +488,11 @@ func (s *InvoiceService) PreviewInvoice(ctx context.Context, userID int64, req I
 		if o.Status != OrderStatusCompleted {
 			return nil, infraerrors.BadRequest("ORDER_NOT_COMPLETED", "only completed orders are eligible for invoicing")
 		}
-		if !o.RefundAmount.IsZero() {
+		if !o.RefundAmount.IsZero() || o.OnlineClawedBack.IsPositive() {
 			return nil, infraerrors.BadRequest("ORDER_REFUNDED", "refunded orders are not eligible for invoicing")
+		}
+		if o.HasUnresolvedRefundAudit {
+			return nil, infraerrors.Conflict("ORDER_REFUND_PENDING", "order has an unresolved refund and is not eligible for invoicing")
 		}
 		if o.OrderType != payment.OrderTypeBalance && o.OrderType != payment.OrderTypeSubscription {
 			return nil, infraerrors.BadRequest("ORDER_TYPE_UNSUPPORTED", "selected order type is not eligible for invoicing")
@@ -463,11 +539,12 @@ func (s *InvoiceService) PreviewInvoice(ctx context.Context, userID int64, req I
 	allItems = append(allItems, orders...)
 	allItems = append(allItems, redeemOrders...)
 
-	calc, err := ComputeInvoiceFee(
+	calc, err := ComputeInvoiceFeeWithOptions(
 		allItems,
 		upstreamRate,
 		decimal.NewFromFloat(cfg.FeeSurchargePercent),
 		decimal.NewFromFloat(cfg.CNYToBalanceRate),
+		req.IncludeFee,
 	)
 	if err != nil {
 		return nil, err
@@ -491,6 +568,7 @@ func (s *InvoiceService) PreviewInvoice(ctx context.Context, userID int64, req I
 	remaining := avail.Sub(calc.FeeBalanceAmount).Truncate(8)
 	sufficient := !avail.LessThan(calc.FeeBalanceAmount) && !userBal.LessThan(calc.FeeBalanceAmount)
 
+	baseAmtF, _ := calc.BaseAmountCNY.Float64()
 	invAmtF, _ := calc.InvoiceAmountCNY.Float64()
 	credTotF, _ := calc.CreditedAmountTotal.Float64()
 	upRateF, _ := calc.UpstreamFeeRate.Float64()
@@ -506,8 +584,10 @@ func (s *InvoiceService) PreviewInvoice(ctx context.Context, userID int64, req I
 
 	return &InvoicePreviewResponse{
 		OrderCount:          calc.OrderCount,
+		BaseAmountCNY:       baseAmtF,
 		InvoiceAmountCNY:    invAmtF,
 		CreditedAmountTotal: credTotF,
+		IncludeFee:          calc.IncludeFee,
 		UpstreamFeeRate:     upRateF,
 		SurchargeFeeRate:    surRateF,
 		UserFeeRate:         usrRateF,
@@ -589,7 +669,7 @@ func (s *InvoiceService) SubmitInvoiceRequest(ctx context.Context, userID int64,
 	if buyerName == "" {
 		return nil, false, infraerrors.BadRequest("BUYER_NAME_REQUIRED", "buyer name is required")
 	}
-	buyerTaxID := strings.ToUpper(sanitizeInvoicePlainText(input.BuyerTaxID, 64))
+	buyerTaxID := normalizeInvoiceTaxID(input.BuyerTaxID)
 	itemName := sanitizeInvoicePlainText(input.ItemName, 200)
 	itemNameOmitted := itemName == ""
 	if itemNameOmitted {
@@ -629,9 +709,10 @@ func (s *InvoiceService) SubmitInvoiceRequest(ctx context.Context, userID int64,
 			if normTaxRate == "" && normCat == upstreaminvoice.CategoryNormal {
 				normTaxRate = "EXEMPT"
 			}
-			if !SameInvoiceIdempotencyPayloadItems(existing, orderIDs, redeemIDs, buyerName, buyerTaxID, normCat, normSeller, normTaxRate, itemName, itemNameOmitted, spec, unit, remark) {
+			if !SameInvoiceIdempotencyPayloadItemsWithOptions(existing, orderIDs, redeemIDs, buyerName, buyerTaxID, normCat, normSeller, normTaxRate, itemName, itemNameOmitted, spec, unit, remark, input.IncludeFee) {
 				return nil, false, ErrInvoiceIdempConflict
 			}
+			existing.PopulateDerivedFeeInclusion()
 			stripInvoiceSubsiteAttribution(existing)
 			return existing, true, nil
 		}
@@ -645,8 +726,11 @@ func (s *InvoiceService) SubmitInvoiceRequest(ctx context.Context, userID int64,
 	if err != nil {
 		return nil, false, err
 	}
-	if category == upstreaminvoice.CategorySpecial && len(buyerTaxID) < 6 {
+	if category == upstreaminvoice.CategorySpecial && buyerTaxID == "" {
 		return nil, false, infraerrors.BadRequest("BUYER_TAX_ID_REQUIRED", "buyer tax ID is required for special VAT invoices")
+	}
+	if buyerTaxID != "" && !isValidInvoiceTaxID(buyerTaxID) {
+		return nil, false, infraerrors.BadRequest("BUYER_TAX_ID_INVALID", "buyer tax ID must be 15, 18, or 20 uppercase ASCII letters or digits")
 	}
 
 	var redeemRate RedeemInvoiceBalanceRate
@@ -680,6 +764,7 @@ func (s *InvoiceService) SubmitInvoiceRequest(ctx context.Context, userID int64,
 		Specification:       spec,
 		Unit:                unit,
 		Remark:              remark,
+		IncludeFee:          input.IncludeFee,
 	})
 	if err != nil {
 		return nil, false, err
@@ -688,6 +773,14 @@ func (s *InvoiceService) SubmitInvoiceRequest(ctx context.Context, userID int64,
 	if !replay && balanceDelta != 0 {
 		s.notifyCommittedBalanceChange(ctx, userID, "invoice-fee", balanceDelta)
 	}
+
+	// Auto-approve strictly AFTER the creation transaction commits (never perform HTTP inside PG tx),
+	// only for newly created requests (never idempotent replays) when all risk guardrails pass.
+	if !replay && len(input.RedeemCodeIDs) == 0 && isInvoiceAutoApproveEligible(cfg, req, itemName) {
+		req = s.tryAutoApproveSubmittedInvoice(ctx, req)
+	}
+
+	req.PopulateDerivedFeeInclusion()
 	stripInvoiceSubsiteAttribution(req)
 	return req, replay, nil
 }
@@ -851,6 +944,162 @@ func (s *InvoiceService) GetAdminInvoice(ctx context.Context, id int64) (*Invoic
 	return req, nil
 }
 
+var errAutoApproveSkipped = errors.New("invoice auto-approve skipped")
+
+func buildUpstreamCreateInvoiceRequest(claimed *InvoiceRequest) upstreaminvoice.CreateInvoiceRequest {
+	return upstreaminvoice.CreateInvoiceRequest{
+		OrderID: claimed.InvoiceNo,
+		Buyer: upstreaminvoice.Buyer{
+			Name:  claimed.BuyerName,
+			TaxID: normalizeInvoiceTaxID(claimed.BuyerTaxID),
+		},
+		Amount:        decimal.NewFromFloat(claimed.InvoiceAmountCNY).Round(2).StringFixed(2),
+		Item:          claimed.ItemName,
+		Category:      claimed.Category,
+		Seller:        claimed.Seller,
+		TaxRate:       claimed.TaxRate,
+		Specification: claimed.Specification,
+		Unit:          claimed.Unit,
+		Remark:        claimed.Remark,
+	}
+}
+
+// tryAutoApproveSubmittedInvoice attempts to claim and submit a newly created invoice request
+// to the upstream Banknote Hub with reviewed_by=NULL strictly outside the creation DB transaction.
+// It NEVER returns an error to the caller: deterministic rejections revert to PENDING_REVIEW,
+// uncertain/timeout errors transition to UNKNOWN, and the persisted request is returned with HTTP 200
+// so clients never blindly retry after balance deduction and order locking have committed.
+func (s *InvoiceService) tryAutoApproveSubmittedInvoice(ctx context.Context, created *InvoiceRequest) *InvoiceRequest {
+	if s == nil || s.repo == nil || s.client == nil || created == nil {
+		return created
+	}
+	var (
+		cfg     *invoiceResolvedConfig
+		claimed *InvoiceRequest
+	)
+	s.configMu.Lock()
+	claimErr := s.withConfigLockTx(ctx, func(txCtx context.Context, txRepo InvoiceConfigTxRepository) error {
+		vals, err := txRepo.GetSettingsMapTx(txCtx, invoiceConfigSettingKeys)
+		if err != nil {
+			return fmt.Errorf("load invoice config: %w", err)
+		}
+		resolved, err := parseResolvedInvoiceConfig(vals, s.encryptionKey, true)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(resolved.APIBaseURL) == "" || strings.TrimSpace(resolved.APIKey) == "" {
+			return errAutoApproveSkipped
+		}
+		// Re-check all guardrails against lock-consistent settings to close any TOCTOU window.
+		if !isInvoiceAutoApproveEligible(resolved, created, created.ItemName) {
+			return errAutoApproveSkipped
+		}
+		cfg = resolved
+		var claimErr error
+		claimed, _, claimErr = txRepo.ClaimForApproveSubmitTx(txCtx, created.ID, 0, false)
+		return claimErr
+	})
+	s.configMu.Unlock()
+	if claimErr != nil {
+		if !errors.Is(claimErr, errAutoApproveSkipped) {
+			slog.Warn("invoice: auto-approve claim skipped; keeping request in PENDING_REVIEW",
+				"audit", true,
+				"auto_approved", false,
+				"invoice_id", created.ID,
+				"invoice_no", created.InvoiceNo,
+				"user_id", created.UserID,
+				"error", logredact.RedactText(claimErr.Error()),
+			)
+		}
+		return created
+	}
+
+	snap, err := s.client.CreateInvoice(ctx, cfg.APIBaseURL, cfg.APIKey, buildUpstreamCreateInvoiceRequest(claimed))
+	persistCtx, cancelPersist := detachInvoicePersistContext(ctx, 15*time.Second)
+	defer cancelPersist()
+	if err != nil {
+		var ue *upstreaminvoice.UpstreamError
+		if errors.As(err, &ue) && ue.IsDefiniteRejection() {
+			reverted, revErr := s.repo.RevertSubmittingToPendingReview(persistCtx, claimed.ID, claimed.UpdatedAt, ue.Error())
+			if revErr != nil {
+				slog.Error("invoice: auto-approve revert submitting to pending review failed",
+					"invoice_id", claimed.ID,
+					"invoice_no", claimed.InvoiceNo,
+					"error", logredact.RedactText(revErr.Error()),
+				)
+			}
+			slog.Warn("invoice: auto-approve deterministically rejected by upstream; reverted to PENDING_REVIEW",
+				"audit", true,
+				"auto_approved", false,
+				"invoice_id", claimed.ID,
+				"invoice_no", claimed.InvoiceNo,
+				"user_id", claimed.UserID,
+				"upstream_code", ue.Code,
+				"status_code", ue.StatusCode,
+			)
+			if reverted != nil {
+				return reverted
+			}
+			if reloaded, gErr := s.repo.GetByUserAndID(persistCtx, claimed.UserID, claimed.ID); gErr == nil && reloaded != nil {
+				return reloaded
+			}
+			return claimed
+		}
+
+		unk, unkErr := s.repo.MarkSubmittingUnknown(persistCtx, claimed.ID, &claimed.UpdatedAt, err.Error())
+		if unkErr != nil {
+			slog.Error("invoice: auto-approve mark submitting unknown failed",
+				"invoice_id", claimed.ID,
+				"invoice_no", claimed.InvoiceNo,
+				"error", logredact.RedactText(unkErr.Error()),
+			)
+		}
+		slog.Warn("invoice: auto-approve upstream outcome uncertain; marked UNKNOWN",
+			"audit", true,
+			"auto_approved", true,
+			"invoice_id", claimed.ID,
+			"invoice_no", claimed.InvoiceNo,
+			"user_id", claimed.UserID,
+			"error", logredact.RedactText(err.Error()),
+		)
+		if unk != nil {
+			return unk
+		}
+		if reloaded, gErr := s.repo.GetByUserAndID(persistCtx, claimed.UserID, claimed.ID); gErr == nil && reloaded != nil {
+			return reloaded
+		}
+		return claimed
+	}
+
+	updated, applyErr := s.applyUpstreamSnapshot(persistCtx, claimed.ID, claimed.InvoiceNo, snap, true, "", "", 0, "")
+	if applyErr != nil {
+		slog.Error("invoice: auto-approve upstream accepted but snapshot persistence failed",
+			"audit", true,
+			"auto_approved", true,
+			"invoice_id", claimed.ID,
+			"invoice_no", claimed.InvoiceNo,
+			"user_id", claimed.UserID,
+			"error", logredact.RedactText(applyErr.Error()),
+		)
+		if reloaded, gErr := s.repo.GetByUserAndID(persistCtx, claimed.UserID, claimed.ID); gErr == nil && reloaded != nil {
+			return reloaded
+		}
+		return claimed
+	}
+
+	slog.Info("invoice request auto-approved and submitted upstream",
+		"audit", true,
+		"auto_approved", true,
+		"invoice_id", updated.ID,
+		"invoice_no", updated.InvoiceNo,
+		"user_id", updated.UserID,
+		"invoice_amount_cny", updated.InvoiceAmountCNY,
+		"status", updated.Status,
+		"upstream_invoice_id", updated.UpstreamInvoiceID,
+	)
+	return updated
+}
+
 // ApproveInvoiceRequest atomically transitions PENDING_REVIEW (or UNKNOWN retry) -> SUBMITTING
 // and submits the invoice request to the upstream OpenAPI v2 service using the persisted InvoiceNo.
 func (s *InvoiceService) ApproveInvoiceRequest(ctx context.Context, adminID, id int64) (*InvoiceRequest, error) {
@@ -884,23 +1133,7 @@ func (s *InvoiceService) ApproveInvoiceRequest(ctx context.Context, adminID, id 
 		return nil, claimErr
 	}
 
-	upstreamReq := upstreaminvoice.CreateInvoiceRequest{
-		OrderID: claimed.InvoiceNo,
-		Buyer: upstreaminvoice.Buyer{
-			Name:  claimed.BuyerName,
-			TaxID: claimed.BuyerTaxID,
-		},
-		Amount:        decimal.NewFromFloat(claimed.InvoiceAmountCNY).Round(2).StringFixed(2),
-		Item:          claimed.ItemName,
-		Category:      claimed.Category,
-		Seller:        claimed.Seller,
-		TaxRate:       claimed.TaxRate,
-		Specification: claimed.Specification,
-		Unit:          claimed.Unit,
-		Remark:        claimed.Remark,
-	}
-
-	snap, err := s.client.CreateInvoice(ctx, cfg.APIBaseURL, cfg.APIKey, upstreamReq)
+	snap, err := s.client.CreateInvoice(ctx, cfg.APIBaseURL, cfg.APIKey, buildUpstreamCreateInvoiceRequest(claimed))
 	persistCtx, cancelPersist := detachInvoicePersistContext(ctx, 15*time.Second)
 	defer cancelPersist()
 	if err != nil {
@@ -1456,9 +1689,10 @@ func (s *InvoiceService) EnrichRedeemHistoryForUser(ctx context.Context, userID 
 	normUserSubsiteID := normalizeSubsiteID(userSubsiteID)
 
 	candidateIDs := make([]int64, 0, len(codes))
+	scrubbedCandidateIDs := make([]int64, 0)
 	for i := range codes {
 		rc := &codes[i]
-		if rc.ID <= 0 || redeemSnapshotSubsiteID(rc.SubsiteID) != normUserSubsiteID || rc.Status != StatusUsed || !IsInvoiceEligibleRedeemType(rc.Type) {
+		if rc.ID <= 0 || redeemSnapshotSubsiteID(rc.SubsiteID) > 0 || redeemSnapshotSubsiteID(rc.SubsiteID) != normUserSubsiteID || rc.Status != StatusUsed || !IsInvoiceEligibleRedeemType(rc.Type) {
 			continue
 		}
 		if IsPaymentOrCryptoShadowRedeemCode(rc.Code, rc.CodePrefix, rc.SourceRef) {
@@ -1468,6 +1702,9 @@ func (s *InvoiceService) EnrichRedeemHistoryForUser(ctx context.Context, userID 
 			continue
 		}
 		candidateIDs = append(candidateIDs, rc.ID)
+		if IsScrubbedPaymentShadowCandidate(rc.Code, rc.CodePrefix, rc.SourceRef) {
+			scrubbedCandidateIDs = append(scrubbedCandidateIDs, rc.ID)
+		}
 	}
 	if len(candidateIDs) == 0 {
 		return nil, nil
@@ -1476,6 +1713,15 @@ func (s *InvoiceService) EnrichRedeemHistoryForUser(ctx context.Context, userID 
 	activeInvMap, err := s.repo.GetActiveRedeemInvoiceMap(ctx, userID, candidateIDs)
 	if err != nil {
 		return nil, err
+	}
+	var paymentShadowMap map[int64]bool
+	if len(scrubbedCandidateIDs) > 0 {
+		if finder, ok := s.repo.(PaymentShadowRedeemFinder); ok {
+			paymentShadowMap, err = finder.FindPaymentShadowRedeemCodeIDs(ctx, userID, scrubbedCandidateIDs)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	cfg, err := s.getResolvedConfig(ctx, false)
 	if err != nil {
@@ -1491,7 +1737,7 @@ func (s *InvoiceService) EnrichRedeemHistoryForUser(ctx context.Context, userID 
 	out := make(map[int64]RedeemInvoiceEnrichment, len(candidateIDs))
 	for i := range codes {
 		rc := &codes[i]
-		if rc.ID <= 0 || redeemSnapshotSubsiteID(rc.SubsiteID) != normUserSubsiteID || rc.Status != StatusUsed || !IsInvoiceEligibleRedeemType(rc.Type) {
+		if rc.ID <= 0 || redeemSnapshotSubsiteID(rc.SubsiteID) > 0 || redeemSnapshotSubsiteID(rc.SubsiteID) != normUserSubsiteID || rc.Status != StatusUsed || !IsInvoiceEligibleRedeemType(rc.Type) {
 			continue
 		}
 		if IsPaymentOrCryptoShadowRedeemCode(rc.Code, rc.CodePrefix, rc.SourceRef) {
@@ -1507,6 +1753,9 @@ func (s *InvoiceService) EnrichRedeemHistoryForUser(ctx context.Context, userID 
 				Invoice:         &copied,
 				InvoiceEligible: false,
 			}
+			continue
+		}
+		if paymentShadowMap[rc.ID] {
 			continue
 		}
 		payCNY := ResolveRedeemItemPayAmountCNY(valDec, rc.SourceRef, rate)

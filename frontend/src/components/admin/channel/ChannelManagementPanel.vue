@@ -8,8 +8,29 @@
         >
           <template #actions>
             <UButton
-              icon="i-lucide-plus"
+              v-if="adapter.capabilities?.billingDiagnostics"
+              icon="i-kubai-calculator"
+              color="neutral"
+              variant="outline"
+              class="max-sm:min-h-11"
+              data-testid="channel-billing-preview-btn"
+              :label="t('admin.channels.billingDiagnostics.previewBtn', 'Billing Preview')"
+              @click="openBillingPreviewModal"
+            />
+            <UButton
+              v-if="adapter.capabilities?.billingDiagnostics"
+              icon="i-kubai-shield-check"
+              color="neutral"
+              variant="outline"
+              class="max-sm:min-h-11"
+              data-testid="channel-pricing-integrity-btn"
+              :label="t('admin.channels.billingDiagnostics.integrityBtn', 'Pricing Integrity')"
+              @click="openPricingIntegrityModal"
+            />
+            <UButton
+              icon="i-kubai-plus"
               :disabled="readOnly"
+              class="max-sm:min-h-11 max-sm:flex-1 max-sm:justify-center"
               data-testid="channel-create-btn"
               :label="t('admin.channels.createChannel', 'Create Channel')"
               v-on="channelFormDialog.prefetchHandlers"
@@ -21,29 +42,39 @@
 
       <template #filters>
         <PageToolbar>
-          <UInput
+          <SearchInput
             v-model="searchQuery"
-            icon="i-lucide-search"
-            type="text"
             :placeholder="t('admin.channels.searchChannels', 'Search channels...')"
-            class="w-96 max-w-full sm:w-72"
-            @update:model-value="handleSearch"
+            class="w-full sm:w-72 max-sm:[&_input]:min-h-11"
+            @search="handleSearch"
+            @submit="handleSearch"
           />
           <template #right>
             <Select
               v-model="filters.status"
               :options="statusFilterOptions"
               :placeholder="t('admin.channels.allStatus', 'All Status')"
-              class="w-40"
-              @change="loadChannels"
+              class="w-full sm:w-40"
+              @change="handleFilterChange"
             />
             <UButton
-              icon="i-lucide-refresh-cw"
+              v-if="hasActiveFilters"
+              color="neutral"
+              variant="ghost"
+              icon="i-kubai-rotate-ccw"
+              class="max-sm:min-h-11"
+              data-testid="channel-reset-filters-btn"
+              :label="t('common.reset')"
+              @click="resetChannelFilters"
+            />
+            <UButton
+              icon="i-kubai-rotate-cw"
               color="neutral"
               variant="outline"
               square
+              class="max-sm:min-h-11 max-sm:min-w-11"
               :disabled="loading"
-              :ui="{ leadingIcon: loading ? 'animate-spin' : '' }"
+              :ui="{ leadingIcon: loading ? 'animate-spin motion-reduce:animate-none' : '' }"
               :title="t('common.refresh', 'Refresh')"
               :aria-label="t('common.refresh', 'Refresh')"
               @click="loadChannels"
@@ -53,7 +84,8 @@
                 :label="t('admin.channels.displayColumns')"
                 color="neutral"
                 variant="outline"
-                trailing-icon="i-lucide-settings-2"
+                class="max-sm:min-h-11"
+                trailing-icon="i-kubai-settings"
               />
             </UDropdownMenu>
           </template>
@@ -64,7 +96,7 @@
         <DataTable
           :columns="columns"
           :data="channels"
-          :loading="loading"
+          :loading="showTableLoading"
           :server-side-sort="true"
           default-sort-key="created_at"
           default-sort-order="desc"
@@ -81,7 +113,7 @@
           <template #cell-status="{ row }">
             <USwitch
               :model-value="row.status === 'active'"
-              :disabled="readOnly"
+              :disabled="readOnly || togglingChannelIds.has(row.id)"
               :aria-label="t('admin.channels.columns.status', 'Status')"
               @update:model-value="toggleChannelStatus(row)"
             />
@@ -166,6 +198,14 @@
 
           <template #empty>
             <EmptyState
+              v-if="hasActiveFilters"
+              :title="t('admin.channels.noMatchingChannels')"
+              :description="t('admin.channels.noMatchingChannelsHint')"
+              :action-text="t('common.resetFilters')"
+              @action="resetChannelFilters"
+            />
+            <EmptyState
+              v-else
               :title="t('admin.channels.noChannelsYet', 'No Channels Yet')"
               :description="t('admin.channels.createFirstChannel', 'Create your first channel to manage model pricing')"
               :action-text="readOnly ? undefined : t('admin.channels.createChannel', 'Create Channel')"
@@ -189,29 +229,38 @@
 
     <div v-else class="space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <UInput
+        <SearchInput
           v-model="searchQuery"
-          icon="i-lucide-search"
-          type="text"
           :placeholder="t('admin.channels.searchChannels', 'Search channels...')"
-          class="w-full sm:w-72"
-          @update:model-value="handleSearch"
+          class="w-full sm:w-72 max-sm:[&_input]:min-h-11"
+          @search="handleSearch"
+          @submit="handleSearch"
         />
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
           <Select
             v-model="filters.status"
             :options="statusFilterOptions"
             :placeholder="t('admin.channels.allStatus', 'All Status')"
-            class="w-40"
-            @change="loadChannels"
+            class="w-full sm:w-40"
+            @change="handleFilterChange"
           />
           <UButton
-            icon="i-lucide-refresh-cw"
+            v-if="hasActiveFilters"
+            color="neutral"
+            variant="ghost"
+            icon="i-kubai-rotate-ccw"
+            class="max-sm:min-h-11"
+            :label="t('common.reset')"
+            @click="resetChannelFilters"
+          />
+          <UButton
+            icon="i-kubai-rotate-cw"
             color="neutral"
             variant="outline"
             square
+            class="max-sm:min-h-11 max-sm:min-w-11"
             :disabled="loading"
-            :ui="{ leadingIcon: loading ? 'animate-spin' : '' }"
+            :ui="{ leadingIcon: loading ? 'animate-spin motion-reduce:animate-none' : '' }"
             :title="t('common.refresh', 'Refresh')"
             :aria-label="t('common.refresh', 'Refresh')"
             @click="loadChannels"
@@ -221,12 +270,14 @@
               :label="t('admin.channels.displayColumns')"
               color="neutral"
               variant="outline"
-              trailing-icon="i-lucide-settings-2"
+              class="max-sm:min-h-11"
+              trailing-icon="i-kubai-settings"
             />
           </UDropdownMenu>
           <UButton
-            icon="i-lucide-plus"
+            icon="i-kubai-plus"
             :disabled="readOnly"
+            class="max-sm:min-h-11 max-sm:flex-1 max-sm:justify-center"
             data-testid="channel-create-btn"
             :label="t('admin.channels.createChannel', 'Create Channel')"
             v-on="channelFormDialog.prefetchHandlers"
@@ -244,7 +295,7 @@
           size="xs"
           color="success"
           variant="subtle"
-          icon="i-lucide-check-circle-2"
+          icon="i-kubai-circle-check"
           :loading="batchRunning"
           :label="t('subsiteAdmin.batch.enable')"
           data-testid="channels-batch-enable"
@@ -254,7 +305,7 @@
           size="xs"
           color="neutral"
           variant="subtle"
-          icon="i-lucide-pause-circle"
+          icon="i-kubai-circle-pause"
           :loading="batchRunning"
           :label="t('subsiteAdmin.batch.disable')"
           data-testid="channels-batch-disable"
@@ -264,7 +315,7 @@
           size="xs"
           color="error"
           variant="subtle"
-          icon="i-lucide-trash-2"
+          icon="i-kubai-trash"
           :loading="batchRunning"
           :label="t('subsiteAdmin.batch.delete')"
           data-testid="channels-batch-delete"
@@ -275,7 +326,7 @@
       <DataTable
         :columns="columns"
         :data="channels"
-        :loading="loading"
+        :loading="showTableLoading"
         :server-side-sort="true"
         :selectable="canBatchChannels"
         :selected-keys="canBatchChannels ? channelSelection.selectedIds.value : undefined"
@@ -296,7 +347,7 @@
         <template #cell-status="{ row }">
           <USwitch
             :model-value="row.status === 'active'"
-            :disabled="readOnly"
+            :disabled="readOnly || togglingChannelIds.has(row.id)"
             :aria-label="t('admin.channels.columns.status', 'Status')"
             @update:model-value="toggleChannelStatus(row)"
           />
@@ -381,6 +432,14 @@
 
         <template #empty>
           <EmptyState
+            v-if="hasActiveFilters"
+            :title="t('admin.channels.noMatchingChannels')"
+            :description="t('admin.channels.noMatchingChannelsHint')"
+            :action-text="t('common.resetFilters')"
+            @action="resetChannelFilters"
+          />
+          <EmptyState
+            v-else
             :title="t('admin.channels.noChannelsYet', 'No Channels Yet')"
             :description="t('admin.channels.createFirstChannel', 'Create your first channel to manage model pricing')"
             :action-text="readOnly ? undefined : t('admin.channels.createChannel', 'Create Channel')"
@@ -413,6 +472,22 @@
       :read-only="readOnly"
       @close="closeDialog"
       @saved="loadChannels"
+    />
+
+    <BillingResolutionPreviewModal
+      v-if="adapter.capabilities?.billingDiagnostics && showBillingPreviewModal"
+      :show="showBillingPreviewModal"
+      :adapter="adapter"
+      :groups="allGroups"
+      @close="showBillingPreviewModal = false"
+    />
+
+    <PricingIntegrityModal
+      v-if="adapter.capabilities?.billingDiagnostics && showPricingIntegrityModal"
+      :show="showPricingIntegrityModal"
+      :adapter="adapter"
+      @close="showPricingIntegrityModal = false"
+      @edit-channel="handleEditChannelFromIntegrity"
     />
 
     <ConfirmDialog
@@ -450,6 +525,7 @@ import { fetchPaginatedItems } from '@/utils/paginatedItems'
 import { isStepUpCancelled } from '@/utils/stepUpErrors'
 import { notifySubsiteBatchResult } from '@/utils/subsiteBatchFeedback'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
+import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import { useTableSelection } from '@/composables/useTableSelection'
 import type { Channel } from '@/api/admin/channels'
 import type { Column } from '@/components/common/types'
@@ -458,6 +534,7 @@ import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
+import SearchInput from '@/components/common/SearchInput.vue'
 import Select from '@/components/common/Select.vue'
 import AdminPageHeader from '@/components/admin/page/AdminPageHeader.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'
@@ -470,6 +547,16 @@ const channelFormDialog = defineAsyncModal(
   { name: 'ChannelFormDialog', titleKey: 'admin.channels.createChannel', width: 'extra-wide' },
 )
 const ChannelFormDialog = channelFormDialog.component
+const BillingResolutionPreviewModal = defineAsyncModal(
+  () => import('@/components/admin/channel/BillingResolutionPreviewModal.vue'),
+  { name: 'BillingResolutionPreviewModal', titleKey: 'admin.channels.billingDiagnostics.previewTitle', width: 'extra-wide' },
+).component
+const PricingIntegrityModal = defineAsyncModal(
+  () => import('@/components/admin/channel/PricingIntegrityModal.vue'),
+  { name: 'PricingIntegrityModal', titleKey: 'admin.channels.billingDiagnostics.integrityTitle', width: 'extra-wide' },
+).component
+const showBillingPreviewModal = ref(false)
+const showPricingIntegrityModal = ref(false)
 const idleChannelModalPrewarm = useIdleModalPrewarm([channelFormDialog])
 import type {
   ChannelBatchAction,
@@ -564,15 +651,23 @@ const columnMenuItems = computed<DropdownMenuItem[]>(() =>
 )
 
 const statusFilterOptions = computed(() => [
-  { value: '', label: t('admin.channels.allStatus', 'All Status'), icon: 'i-lucide-layers' },
-  { value: 'active', label: t('admin.channels.statusActive', 'Active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'disabled', label: t('admin.channels.statusDisabled', 'Disabled'), icon: 'i-lucide-ban', iconClass: 'text-error' },
+  { value: '', label: t('admin.channels.allStatus', 'All Status'), icon: 'i-kubai-layers' },
+  { value: 'active', label: t('admin.channels.statusActive', 'Active'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'disabled', label: t('admin.channels.statusDisabled', 'Disabled'), icon: 'i-kubai-ban', iconClass: 'text-error' },
 ])
 
 const channels = ref<Channel[]>([])
 const loading = ref(false)
+const showTableLoading = useDelayedLoading(loading, { hasData: () => channels.value.length > 0 })
 const searchQuery = ref('')
 const filters = reactive({ status: '' })
+const hasActiveFilters = computed(() => Boolean(searchQuery.value.trim() || filters.status))
+function resetChannelFilters() {
+  searchQuery.value = ''
+  filters.status = ''
+  pagination.page = 1
+  void loadChannels()
+}
 const pagination = reactive({
   page: 1,
   page_size: getPersistedPageSize(),
@@ -588,6 +683,7 @@ const editingChannel = ref<Channel | null>(null)
 const showDeleteDialog = ref(false)
 const deletingChannel = ref<Channel | null>(null)
 const duplicatingChannelIds = reactive(new Set<number>())
+const togglingChannelIds = reactive(new Set<number>())
 const batchRunning = ref(false)
 const pendingBatchAction = ref<ChannelBatchAction | null>(null)
 
@@ -645,6 +741,11 @@ const deleteConfirmMessage = computed(() => {
     `Are you sure you want to delete channel "${name}"? This action cannot be undone.`,
   )
 })
+
+function handleFilterChange() {
+  pagination.page = 1
+  void loadChannels()
+}
 
 async function loadChannels() {
   if (abortController) abortController.abort()
@@ -790,6 +891,33 @@ function closeDialog() {
   editingChannel.value = null
 }
 
+async function openBillingPreviewModal() {
+  if (!props.adapter.capabilities?.billingDiagnostics) return
+  if (!groupsLoaded.value) {
+    await loadGroups({ notifyOnError: true })
+  }
+  showBillingPreviewModal.value = true
+}
+
+function openPricingIntegrityModal() {
+  if (!props.adapter.capabilities?.billingDiagnostics) return
+  showPricingIntegrityModal.value = true
+}
+
+async function handleEditChannelFromIntegrity(channelId: number) {
+  showPricingIntegrityModal.value = false
+  if (!channelId || channelId <= 0) return
+  try {
+    const known =
+      channels.value.find(item => item.id === channelId) ||
+      allChannelsForConflict.value.find(item => item.id === channelId)
+    const channel = known || (await props.adapter.getChannelById(channelId))
+    await openEditDialog(channel)
+  } catch (error) {
+    appStore.showError(formatAdapterError(error, t('admin.channels.loadError', 'Failed to load channels')))
+  }
+}
+
 const parseChannelQueryId = (value: unknown): number | null => {
   const raw = Array.isArray(value) ? value[0] : value
   const id = Number(raw)
@@ -820,18 +948,22 @@ async function consumeChannelEditQuery() {
 watch(() => route?.query?.channel, () => { void consumeChannelEditQuery() }, { immediate: true })
 
 async function toggleChannelStatus(channel: Channel) {
-  if (props.readOnly) return
-  const newStatus = channel.status === 'active' ? 'disabled' : 'active'
+  if (props.readOnly || togglingChannelIds.has(channel.id)) return
+  const prevStatus = channel.status
+  const newStatus = prevStatus === 'active' ? 'disabled' : 'active'
+  togglingChannelIds.add(channel.id)
+  channel.status = newStatus
   try {
     await props.adapter.updateChannel(channel.id, { status: newStatus })
     if (filters.status && filters.status !== newStatus) {
       await loadChannels()
-    } else {
-      channel.status = newStatus
     }
   } catch (error) {
+    channel.status = prevStatus
     appStore.showError(formatAdapterError(error, t('admin.channels.updateError', 'Failed to update channel')))
     console.error('Error toggling channel status:', error)
+  } finally {
+    togglingChannelIds.delete(channel.id)
   }
 }
 

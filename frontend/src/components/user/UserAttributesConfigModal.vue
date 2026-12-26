@@ -1,11 +1,15 @@
 <template>
-  <BaseDialog :show="show" :title="t('admin.users.attributes.title')" width="wide" @close="emit('close')">
+  <BaseDialog
+    :show="show"
+    :title="t('admin.users.attributes.title')"
+    :help="t('admin.users.attributes.description')"
+    help-width-class="w-72"
+    width="wide"
+    @close="emit('close')"
+  >
     <div class="space-y-4">
       <!-- Header with Add Button -->
-      <div class="flex items-center justify-between">
-        <p class="text-sm text-muted">
-          {{ t('admin.users.attributes.description') }}
-        </p>
+      <div class="flex items-center justify-end">
         <button @click="openCreateModal" class="btn btn-primary btn-sm">
           <Icon name="plus" size="sm" class="mr-1.5" :stroke-width="2" />
           {{ t('admin.users.attributes.addAttribute') }}
@@ -14,10 +18,7 @@
 
       <!-- Loading State -->
       <div v-if="loading" class="flex justify-center py-12">
-        <svg class="h-8 w-8 animate-spin text-primary-500" fill="none" viewBox="0 0 24 24">
-          <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
-          <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-        </svg>
+        <LoadingSpinner size="md" color="primary" />
       </div>
 
       <!-- Empty State -->
@@ -116,7 +117,6 @@
           :placeholder="t('admin.users.attributes.keyHint')"
           :disabled="!!editingAttribute"
         />
-        <p class="input-hint">{{ t('admin.users.attributes.keyHint') }}</p>
       </div>
 
       <!-- Name -->
@@ -207,10 +207,7 @@
           {{ t('common.cancel') }}
         </button>
         <button type="submit" form="attribute-form" :disabled="saving" class="btn btn-primary">
-          <svg v-if="saving" class="-ml-1 mr-2 h-4 w-4 animate-spin" fill="none" viewBox="0 0 24 24">
-            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
-            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-          </svg>
+          <LoadingSpinner v-if="saving" size="sm" color="current" decorative class="-ml-1 mr-2" />
           {{ saving ? t('common.saving') : (editingAttribute ? t('common.update') : t('common.create')) }}
         </button>
       </div>
@@ -238,6 +235,7 @@ import { adminAPI } from '@/api/admin'
 import type { UserAttributeDefinition, UserAttributeType, UserAttributeOption } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import Icon from '@/components/icons/Icon.vue'
 import Select from '@/components/common/Select.vue'
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'

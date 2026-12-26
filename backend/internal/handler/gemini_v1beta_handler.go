@@ -354,6 +354,10 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 	}
 	// 模型名会被拼进上游 URL 的 path，先在入口校验片段合规性，
 	// 见 service/upstream_path_guard.go。
+	if len(modelName) > service.MaxGatewayModelNameLength {
+		googleError(c, http.StatusBadRequest, service.ErrModelNameTooLong.Error())
+		return
+	}
 	if !service.IsSafeGeminiModelPathSegment(modelName) {
 		googleError(c, http.StatusBadRequest, "Invalid model in URL")
 		return
@@ -430,6 +434,10 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	}
 	// URL 里的模型名最终会被拼进上游 /v1beta/models/{model}:{action}，
 	// 先在入口校验片段合规性，见 service/upstream_path_guard.go。
+	if len(modelName) > service.MaxGatewayModelNameLength {
+		googleError(c, http.StatusBadRequest, service.ErrModelNameTooLong.Error())
+		return
+	}
 	if !service.IsSafeGeminiModelPathSegment(modelName) {
 		googleError(c, http.StatusBadRequest, "Invalid model in URL")
 		return
@@ -473,7 +481,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	}
 
 	// 解析渠道级模型映射
-	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, modelName)
+	channelMapping := resolveChannelMappingPtr(c.Request.Context(), h.gatewayService, apiKey.GroupID, modelName)
 	reqModel := modelName // 保存映射前的原始模型名
 	finishModelResponse := service.InstallRequestedModelResponse(c, "gemini", clientRequestModel, func() bool {
 		return service.ContextShouldReturnRequestedModel(c)
@@ -529,15 +537,13 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		service.BindErrorPassthroughService(c, h.errorPassthroughService)
 	}
 	finishUserSlot := requesttiming.Observe(c.Request.Context(), "gemini_user_slot")
-	userReleaseFunc, err := geminiConcurrency.AcquireUserSlotWithWait(c, authSubject.UserID, authSubject.Concurrency, stream, &streamStarted)
+	userReleaseFunc, err := geminiConcurrency.AcquireUserSlotWithWaitForBilling(c, authSubject.UserID, authSubject.Concurrency, stream, &streamStarted)
 	finishUserSlot()
 	if err != nil {
 		reqLog.Warn("gemini.user_slot_acquire_failed", zap.Error(err))
 		googleError(c, http.StatusTooManyRequests, err.Error())
 		return
 	}
-	// 确保请求取消时也会释放槽位，避免长连接被动中断造成泄漏
-	userReleaseFunc = wrapReleaseOnDone(c.Request.Context(), userReleaseFunc)
 	if userReleaseFunc != nil {
 		defer userReleaseFunc()
 	}
@@ -552,6 +558,18 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		googleError(c, status, message)
 		return
 	}
+	geminiPricingKind := service.BillingRequestKindToken
+	if isGeminiImageReq(reqModel, modelName) {
+		geminiPricingKind = service.BillingRequestKindImage
+	}
+	geminiPricingGuard := h.gatewayService.CheckPreRequestPricingGuard(
+		c.Request.Context(), apiKey, subscription, channelMapping, nil, reqModel, geminiPricingKind, service.PlatformGemini,
+	)
+	if geminiPricingGuard.Reject {
+		writeGeminiPricingUnavailableError(c)
+		return
+	}
+	deferGeminiPricingGuard := geminiPricingGuard.DeferToPostSelection
 
 	// Reserve the user's live balance before selecting an account or forwarding
 	// to Gemini. This native entrypoint shares the same request-local hold guard
@@ -616,9 +634,10 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		parsedReq, _ := service.ParseGatewayRequest(service.NewRequestBodyRef(body), domain.PlatformGemini)
 		if parsedReq != nil {
 			parsedReq.SessionContext = &service.SessionContext{
-				ClientIP:  ip.GetClientIP(c),
-				UserAgent: c.GetHeader("User-Agent"),
-				APIKeyID:  apiKey.ID,
+				ClientIP:        ip.GetClientIP(c),
+				UserAgent:       c.GetHeader("User-Agent"),
+				APIKeyID:        apiKey.ID,
+				HeaderSessionID: service.ExtractAnthropicSessionHeaderID(c),
 			}
 		}
 		sessionHash = h.gatewayService.GenerateSessionHash(parsedReq)
@@ -717,6 +736,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	cleanedForUnknownBinding := false
 
 	fs := NewFillFailoverStateForBodySize(h.maxAccountSwitchesGemini, hasBoundSession, len(body))
+	fs.SetBoundAccountID(sessionBoundAccountID)
 
 	// 单账号分组提前设置 SingleAccountRetry 标记，让 Service 层首次 503 就不设模型限流标记。
 	// 避免单账号分组收到 503 (MODEL_CAPACITY_EXHAUSTED) 时设 29s 限流，导致后续请求连续快速失败。
@@ -750,7 +770,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			googleError(c, http.StatusServiceUnavailable, geminiCachedContentUnavailableMessage)
 			return
 		}
+		geminiV1BetaRouteGroupChanged := false
 		if err == nil && routedKey != nil {
+			geminiV1BetaRouteGroupChanged = keyRouteGroupChanged(apiKey, routedKey)
 			if bindErr := h.bindSelectedKeyRoute(c, keyRouteBinding{
 				Previous: apiKey, Selected: routedKey, Subscription: &subscription,
 				Mapping: &channelMapping, Guard: &balanceGuard, Body: body, Model: reqModel, PricingAt: pricingAt,
@@ -802,12 +824,22 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			}
 		}
 		account := selection.Account
+		if (deferGeminiPricingGuard || geminiV1BetaRouteGroupChanged) && account != nil {
+			postGuard := h.gatewayService.CheckPreRequestPricingGuard(
+				c.Request.Context(), apiKey, subscription, channelMapping, account, reqModel, geminiPricingKind, service.PlatformGemini,
+			)
+			if postGuard.Reject {
+				releaseRejectedKeyRouteSelection(selection)
+				writeGeminiPricingUnavailableError(c)
+				return
+			}
+		}
 		if boundCache != nil && (account == nil || account.ID != boundCache.AccountID || !service.IsGeminiExplicitCacheAccount(account) || account.GetMappedModel(modelName) != boundCache.UpstreamModelID()) {
 			releaseRejectedKeyRouteSelection(selection)
 			googleError(c, http.StatusServiceUnavailable, geminiCachedContentUnavailableMessage)
 			return
 		}
-		setOpsSelectedAccount(c, account.ID, account.Platform, account.Name)
+		setOpsSelectedAccountModel(c, account)
 
 		// 检测账号切换：如果粘性会话绑定的账号与当前选择的账号不同，清除 thoughtSignature
 		// 注意：Gemini 原生 API 的 thoughtSignature 与具体上游账号强相关；跨账号透传会导致 400。
@@ -983,7 +1015,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				QuotaPlatform:   service.QuotaPlatform(c.Request.Context(), apiKey),
 				InboundEndpoint: GetInboundEndpoint(c), UpstreamEndpoint: GetUpstreamEndpoint(c, account.Platform),
 				UserAgent: c.GetHeader("User-Agent"), IPAddress: ip.GetClientIP(c),
-				RequestPayloadHash: payloadHash, ForceCacheBilling: fs.ForceCacheBilling,
+				RequestPayloadHash: payloadHash, ForceCacheBilling: fs.ForceCacheBillingFor(account.ID),
 				APIKeyService: h.apiKeyService, SessionID: service.ExtractClientSessionID(c),
 				ChannelUsageFields: clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel).Detached(),
 			}
@@ -1019,7 +1051,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				)
 				return
 			}
-			h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), apiKey.GroupID, sessionKey, account, err)
+			h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), c, apiKey.GroupID, sessionKey, account, err)
 			var failoverErr *service.UpstreamFailoverError
 			if result == nil && errors.As(err, &failoverErr) {
 				if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward ||

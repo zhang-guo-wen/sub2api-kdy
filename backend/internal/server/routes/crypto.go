@@ -36,8 +36,10 @@ func RegisterCryptoRoutes(
 		authenticated.GET("/deposit-addresses", withKeyRotationGate(keyRotationGate, cryptoHandler.GetDepositAddresses)...)
 		if depositHandler != nil {
 			authenticated.GET("/deposit-info", withKeyRotationGate(keyRotationGate, depositHandler.GetDepositInfo)...)
+			authenticated.GET("/credit-rate", depositHandler.GetCreditRate)
 			authenticated.GET("/deposit-network-status", withKeyRotationGate(keyRotationGate, depositHandler.GetDepositNetworkStatus)...)
 			authenticated.GET("/deposit-history", depositHandler.GetDepositHistory)
+			authenticated.POST("/deposits/verify-tx", withKeyRotationGate(keyRotationGate, panelRateLimiter.Heavy(), depositHandler.VerifyDepositTx)...)
 			authenticated.POST("/shared-orders", withKeyRotationGate(keyRotationGate, depositHandler.CreateSharedOrder)...)
 			authenticated.GET("/shared-orders/active", depositHandler.GetActiveSharedOrders)
 			authenticated.GET("/shared-orders", depositHandler.ListUserSharedOrders)
@@ -89,6 +91,7 @@ func RegisterCryptoAdminRoutes(admin *gin.RouterGroup, cryptoHandler *handler.Cr
 		crypto.POST("/scan/runs/:id/cancel", cryptoHandler.AdminCancelScanRun)
 		crypto.GET("/wallet/status", cryptoHandler.AdminWalletStatus)
 		crypto.GET("/wallet/security", cryptoHandler.AdminWalletSecurity)
+		crypto.GET("/forwarder/status", cryptoHandler.AdminForwarderStatus)
 		crypto.POST("/wallet/security/recover", cryptoHandler.AdminRecoverWalletSecurity)
 		crypto.POST("/wallet/initialize", cryptoHandler.AdminInitializeWallet)
 		crypto.POST("/wallet/export-mnemonics", cryptoHandler.AdminExportMnemonics)

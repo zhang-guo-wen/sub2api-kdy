@@ -85,7 +85,23 @@ export default {
       groupPricingDesc: '设置批量折扣和冻结比例',
       systemSettings: '系统设置',
       configureSystem: '配置系统设置',
-      failedToLoad: '加载仪表盘数据失败'
+      failedToLoad: '加载仪表盘数据失败',
+      upstreamBalance: {
+        title: '上游余额概览',
+        subtitle: '基于已探测的上游余额缓存统计（不触发实时上游请求）',
+        withBalanceCount: '{count} 个账号已同步余额',
+        uniqueUpstreamsCount: '已去重为 {count} 个上游',
+        dedupedBalanceCount: '{upstreams} 个上游（合并 {accounts} 个账号）',
+        healthyCount: '正常 {count}',
+        staleCount: '待刷新 {count}',
+        failedCount: '探测失败 {count}',
+        openAlertsCount: '{count} 条未处理告警',
+        rateChanges24h: '24h 倍率变动 {count}',
+        noBalanceData: '暂无已探测的上游余额缓存',
+        viewMonitor: '上游监控中心',
+        viewAccounts: '查看上游余额账号',
+        viewAnomalies: '检查异常账号'
+      }
     },
 
     backup: {
@@ -113,7 +129,7 @@ export default {
         descriptionSuffix: '）',
         repository: '私有仓库（owner/repo）',
         repositoryPlaceholder: '例如 your-org/sub2api-backups',
-        token: 'Personal Access Token',
+        token: '个人访问令牌（PAT）',
         tokenConfigured: '已配置，留空保持不变',
         tokenPlaceholder: '填写仅限该私有仓库 Contents 读写权限的 Fine-grained PAT',
         tagPrefix: 'Release 标签前缀',
@@ -313,6 +329,7 @@ export default {
       invitesDescription: '查看全站邀请关系和被邀请用户累计返利',
       rebatesDescription: '查看每一笔产生返利的充值订单',
       transfersDescription: '查看返利额度转入账户余额的提取流水',
+      withdrawalsDescription: '统一审核主站邀请返利与分站佣金提现申请并执行人工打款结算',
       errors: {
         loadFailed: '加载邀请返利记录失败'
       },
@@ -338,7 +355,33 @@ export default {
         historyQuotaAfter: '提取后历史返利',
         invitedAt: '邀请时间',
         rebatedAt: '返利时间',
-        transferredAt: '提取时间'
+        transferredAt: '提取时间',
+        typeSource: '类型与来源',
+        rebateStatus: '返利状态',
+        noOrder: '无关联订单',
+        frozenUntilShort: '冻结至 {time}',
+        frozenTooltip: '预计将于 {time} 自动解冻',
+        actionFilterLabel: '类型筛选',
+        sourceFilterLabel: '来源筛选',
+        statusFilterLabel: '状态筛选',
+        actions: {
+          all: '全部类型',
+          accrue: '返利入账',
+          refund_reversal: '退款回扣'
+        },
+        sources: {
+          all: '全部来源',
+          payment_order: '在线充值',
+          redeem_code: '余额兑换码',
+          sub_user_transfer: '余额划转',
+          adjustment: '返利调整'
+        },
+        statuses: {
+          all: '全部状态',
+          available: '已入账',
+          frozen: '冻结中',
+          reversed: '已回扣'
+        }
       },
       overview: {
         title: '用户返利概览',
@@ -381,9 +424,9 @@ export default {
         dangerBadge: '危险操作',
         title: '重置该用户的双因素认证',
         targetHint: '用户 ID {id} · {role}',
-        warningTitle: '重置后该用户的双因素认证将失效，需要重新绑定',
+        warningTitle: '重置将使 2FA 失效、撤销全部登录会话，并记录审计与邮件通知用户',
         warningBody: '此项操作会记录审计并通知用户。该用户所有设备上的登录会话会被撤销、旧的 5 分钟免验证授权会立即作废，需要重新登录。',
-        adminTargetWarning: '目标是管理员账号：重置后该管理员需要尽快重新绑定动态口令，否则再次登录会卡在 2FA。',
+        adminTargetWarning: '目标是管理员账号：需尽快重绑动态口令，否则下次登录会卡在 2FA。',
         passkeyNotice: '本次只重置 TOTP 动态口令。该用户已绑定的 Passkey 会保留，登录时仍然需要 Passkey 验证。',
         freshVerifyNotice: '确认时需要当场验证：5 分钟内的旧验证不能用来重置他人的 2FA，点击确认后会弹出验证码输入框，输入当前动态口令（或 Passkey）后自动提交。',
         reasonLabel: '重置原因（必填）',
@@ -404,6 +447,19 @@ export default {
         userNotFound: '用户不存在或已被删除',
         unavailable: '重置服务暂不可用，请稍后重试',
         failed: '重置失败，请稍后重试'
+      },
+      sendPasswordReset: {
+        menuItem: '发送重置密码链接',
+        buttonLabel: '发送一次性重置邮件',
+        title: '发送一次性密码重置链接',
+        description: '系统将向 {email} 发送一封含一次性重置链接的邮件（30 分钟有效），页面不会显示明文密码或重置链接。',
+        confirm: '确认发送',
+        sending: '发送中...',
+        success: '已向 {email} 发送一次性密码重置链接（{minutes} 分钟内有效）',
+        failed: '发送重置密码链接失败，请稍后重试',
+        rateLimited: '发送过于频繁，请稍后再试',
+        cooldown: '该邮箱刚刚发送过重置邮件，请 1 分钟后再试',
+        unsendable: '该账号为占位邮箱或未配置真实邮箱，无法发送重置邮件'
       },
       bulkLimits: {
         short: '设置限制',
@@ -433,6 +489,7 @@ export default {
       roleFilter: '角色筛选',
       allRoles: '全部角色',
       allStatus: '全部状态',
+      hideDisabled: '隐藏已禁用',
       allGroups: '全部分组',
       searchGroups: '搜索分组...',
       fuzzySearch: '模糊搜索',
@@ -479,6 +536,7 @@ export default {
         subscriptions: '订阅分组',
         balance: '余额',
         balancePlatformQuota: '余额(平台配额)',
+        totalSpent: '累计消费',
         usage: '用量',
         usageAnthropic: '用量 (Claude)',
         usageOpenAI: '用量 (OpenAI)',
@@ -658,6 +716,7 @@ export default {
       failedToLoadBalanceHistory: '加载余额记录失败',
       createdAt: '创建时间',
       totalRecharged: '总充值',
+      refundedDeducted: '已退 -{amount}',
       // Settings Dropdowns
       filterSettings: '筛选设置',
       columnSettings: '列设置',
@@ -753,7 +812,7 @@ export default {
         windowMonthly: '月',
         cellNotConfigured: '未配置',
         cellColumnTooltip: '仅展示已设限额的平台',
-        subscriptionWarning: '此用户有活跃订阅，平台限额仅在余额（标准）模式下生效，订阅模式请求不受此限额约束。',
+        subscriptionWarning: '该用户有活跃订阅：平台限额仅作用于余额模式，不限制订阅请求。',
         invalidNumber: '以下字段填写不是合法数字，请修正后再保存：{fields}',
       }
     },
@@ -849,7 +908,8 @@ export default {
         maxReasoningEffortOverLimitDeny: '拒绝访问',
         maxReasoningEffortOverLimitHint: '设置上限后生效。自动降档会将超过上限的请求改写为上限值后转发；拒绝访问则直接返回错误。',
         reasoningEffortMappings: '推理强度映射',
-        reasoningEffortMappingsHint: '类型和模型均可留空，表示匹配全部模型。同一类型和模型下可添加多条请求值映射，例如前缀 gpt 同时将 high、xhigh 转到 medium。转发值可选拒绝，命中对应请求值时直接返回错误。精确优先于前后缀，更长前后缀优先。',
+        reasoningEffortMappingsHint: '类型和模型均可留空，表示匹配全部模型。请求值支持预设、自定义字符串（如 ultra、disabled、off）或「其他未知值 (*)」兜底（仅在非已知枚举且未命中显式映射时生效）。转发值可选移除参数或拒绝请求。精确优先于前后缀，更长前后缀优先，显式映射优先于未知兜底。',
+        reasoningEffortOffToOnHint: '提示：将关闭思考（如 none、disabled、off）映射为开启思考后，可能增加响应耗时与实际 Token 消耗。',
         addReasoningEffortMapping: '添加映射',
         addReasoningEffortPair: '添加请求值',
         removeReasoningEffortMapping: '删除映射',
@@ -862,13 +922,17 @@ export default {
         reasoningEffortMatchTypePlaceholder: '全匹配',
         reasoningEffortModelPlaceholder: '留空则全部 / gpt / gpt-5.4',
         reasoningEffortFrom: '请求值',
+        reasoningEffortFromUnknown: '其他未知值 (*)',
         reasoningEffortTo: '转发值',
+        reasoningEffortToRemove: '移除参数',
         reasoningEffortToDeny: '拒绝',
-        reasoningEffortFromPlaceholder: '请选择 A',
+        reasoningEffortFromPlaceholder: '选择或输入请求值',
+        reasoningEffortFromSearchPlaceholder: '搜索预设或输入自定义值，如 ultra / disabled',
+        reasoningEffortFromCustomPrefix: '使用自定义值',
         reasoningEffortToPlaceholder: '请选择 B',
-        fromRequired: '请选择请求值 A',
+        fromRequired: '请选择或输入请求值',
         toRequired: '请选择转发值 B',
-        unsupportedFrom: '请求值不受当前平台支持',
+        unsupportedFrom: '请求值仅支持字母、数字、.、_、-（最多 64 字符）或 *',
         unsupportedTo: '转发值不受当前平台支持',
         unsupportedMatchType: '匹配类型仅支持精确、前缀或后缀',
         duplicateFrom: '同一模型范围内请求值不能重复',
@@ -910,7 +974,7 @@ export default {
         zhipu: 'Zhipu GLM',
         deepseek: 'DeepSeek',
         minimax: 'MiniMax',
-        composite: 'Composite',
+        composite: '聚合',
       },
       saving: '保存中...',
       noGroups: '暂无分组',
@@ -1263,12 +1327,22 @@ export default {
         label: '返回请求中的模型名',
         hint: '开启后，即使未配置模型映射，也将响应中的模型字段统一为用户请求的模型名。支持 JSON、流式和 Realtime，不修改正文内容。默认关闭。'
       },
+      strictMessagesValidation: {
+        label: '/v1/messages 严格参数校验',
+        hint: '默认关闭。开启后，本分组的 POST /v1/messages 请求会按严格参数契约在入口直接返回 400（含 max_tokens >= 1、top_p 属于 (0, 1]、thinking.type 枚举合法，以及拒绝未知顶层字段如未定义扩展字段或顶层 effort）。',
+        warning: '开启后将拒绝非标准顶层字段，可能影响携带自定义扩展参数的客户端。'
+      },
       redactUpstreamErrors: {
         label: '上游错误脱敏打码',
         hint: '开启后，返回给客户端的上游错误体与消息会自动脱敏隐私域名、IP、凭据及中转指纹（保留官方帮助/文档链接与标准 JSON 字段路径）。仅 OpenAI 分组默认开启，其余平台默认关闭。',
         filterAll: '全部错误脱敏',
         filterEnabled: '已开启脱敏',
         filterDisabled: '未开启脱敏'
+      },
+      autoPriorityByRate: {
+        label: '上游倍率变动自动重排优先级',
+        hint: '默认关闭。开启后，当组内绑定账号的有效成本倍率发生变化（含上游倍率同步、换 Key 刷新或手动改倍率）时，自动按倍率从低到高重排优先级（1..N）。',
+        sharedWarning: '若账号跨多个分组共享，倍率重排会同步改变其在其他分组的优先级。'
       },
       openaiLive: {
         title: 'OpenAI Live',

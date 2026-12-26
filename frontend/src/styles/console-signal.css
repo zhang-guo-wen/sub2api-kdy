@@ -5,7 +5,7 @@
   them), at night they keep the Obsidian Graphite + Studio Blue palette. The frame itself
   (sidebar, navbar, toolbar) is Nuxt UI's dashboard and needs nothing here.
 */
-:is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay, body:has(.console-signal) > .select-dropdown-portal, body:has(.console-signal) > .account-popover) {
+:is(.console-signal, body.has-console-signal > .modal-overlay, body.has-console-signal > .dialog-overlay, body.has-console-signal > .select-dropdown-portal, body.has-console-signal > .account-popover) {
   letter-spacing: 0;
   color: var(--signal-text);
 }
@@ -21,56 +21,52 @@
 }
 
 /* Legacy .btn / .input radius scales gracefully with squircle curvature. */
-:is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay) :is(.btn, .btn-icon, .input) {
+:is(.console-signal, body.has-console-signal > .modal-overlay, body.has-console-signal > .dialog-overlay) :is(.btn, .input) {
   border-radius: calc(var(--ui-radius) * 2.5);
   letter-spacing: 0;
 }
 
-:is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay) .dropdown {
+:is(.console-signal, body.has-console-signal > .modal-overlay, body.has-console-signal > .dialog-overlay) .dropdown {
   border-radius: calc(var(--ui-radius) * 3);
   letter-spacing: 0;
 }
 
 /* Night: Obsidian Graphite + Studio Blue controls (by day the style.css tokens already match Nuxt UI). */
-.dark :is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay) .btn-secondary {
+.dark :is(.console-signal, body.has-console-signal > .modal-overlay, body.has-console-signal > .dialog-overlay) .btn-secondary {
   border-color: var(--signal-line);
 }
 
 /* Hover only where a pointer can actually hover. Touch leaves these stuck: the first tap applies
    `:hover` and it stays until something else is tapped. */
 @media (hover: hover) and (pointer: fine) {
-  .dark :is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay) .btn-secondary:hover:not(:disabled) {
+  .dark :is(.console-signal, body.has-console-signal > .modal-overlay, body.has-console-signal > .dialog-overlay) .btn-secondary:hover:not(:disabled) {
     border-color: var(--signal-control-line);
     background: var(--signal-hover);
   }
 
-  .dark :is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay) .btn-primary:hover:not(:disabled) {
+  .dark :is(.console-signal, body.has-console-signal > .modal-overlay, body.has-console-signal > .dialog-overlay) .btn-primary:hover:not(:disabled) {
     background: var(--signal-command-hover);
   }
 }
 
-.dark :is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay) .btn-ghost {
-  color: var(--signal-muted);
-}
-
-.dark :is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay) .btn-primary:disabled {
+.dark :is(.console-signal, body.has-console-signal > .modal-overlay, body.has-console-signal > .dialog-overlay) .btn-primary:disabled {
   background: var(--signal-raised);
   color: var(--signal-muted);
   box-shadow: inset 0 0 0 1px var(--signal-control-line);
   opacity: 1;
 }
 
-.dark :is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay) .input {
+.dark :is(.console-signal, body.has-console-signal > .modal-overlay, body.has-console-signal > .dialog-overlay) .input {
   border-color: var(--signal-control-line);
   background: var(--signal-surface);
 }
 
-.dark :is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay) .input::placeholder {
+.dark :is(.console-signal, body.has-console-signal > .modal-overlay, body.has-console-signal > .dialog-overlay) .input::placeholder {
   color: var(--signal-muted);
 }
 
 /* Page-level panels let the ink painting show through at night; popovers stay opaque. */
-.console-signal :is(.card, .glass-card, .card-glass, .table-container) {
+.console-signal :is(.card, .table-container) {
   border-radius: calc(var(--ui-radius) * 3.5);
   border-color: var(--signal-line);
   background: var(--signal-page-surface, var(--signal-surface));
@@ -95,55 +91,30 @@
   color: var(--signal-text);
 }
 
-.console-signal :is(.table th, .table-header, .table-header th, .table-scroll-container thead) {
+.console-signal :is(.table th, .table-scroll-container thead) {
   background: var(--signal-table-head);
   color: var(--signal-muted);
   border-color: var(--signal-line);
   backdrop-filter: none;
 }
 
-.console-signal :is(.table td, .table-body td) {
+.console-signal .table td {
   color: var(--signal-text);
   border-color: var(--signal-line);
 }
 
-/* .table-body (DataTable) always carries divide-* utilities, whose colour won here under v3's
-   specificity; with utilities now in a cascade layer this unlayered rule must not set it. */
-.console-signal .table-body {
-  color: var(--signal-text);
-  background: var(--signal-page-surface, var(--signal-surface));
-}
-
-/* These cells have component-scoped backgrounds of their own. */
-.console-signal .signal-main .table-wrapper thead.table-header,
-.console-signal .signal-main .table-wrapper .table-header .sticky-header-cell {
-  background: var(--signal-table-head);
-  color: var(--signal-muted);
-  letter-spacing: 0;
-}
-
-.console-signal .signal-main .table-wrapper tbody .sticky-col {
-  background: var(--signal-surface);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .console-signal .signal-main .table-wrapper tbody tr:hover .sticky-col {
-    background: var(--signal-hover);
-  }
-}
-
-.console-signal .signal-main .table-wrapper tbody tr:has(input[data-test='select-row']:checked),
-.console-signal .signal-main .table-wrapper tbody tr:has(input[data-test='select-row']:checked) .sticky-col {
+.console-signal .signal-main .table-wrapper tbody tr[data-selected='true'] {
   background: var(--signal-accent-soft);
 }
 
-/* DataTable's mobile root has no component class; anchor to its layout slot. */
+/* DataTable mobile cards expose stable data attributes so dark/selected states never drift with radius classes. */
+.console-signal .table-scroll-container [data-mobile-card],
 .console-signal .table-scroll-container > .space-y-3 > .rounded-lg {
   background: var(--signal-surface);
   border-color: var(--signal-line);
 }
 
-.console-signal .table-scroll-container > .space-y-3 > .rounded-lg:has(input[data-test='select-row']:checked) {
+.console-signal .table-scroll-container [data-mobile-card][data-selected='true'] {
   background: var(--signal-selected, var(--signal-accent-soft));
   border-color: var(--signal-accent);
 }
@@ -158,12 +129,12 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .console-signal :is(.table tbody tr, .table-body tr):hover {
+  .console-signal .table tbody tr:hover {
     background: var(--signal-hover);
   }
 }
 
-:is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay) :is(.dropdown, .modal-content, .dialog-container) {
+:is(.console-signal, body.has-console-signal > .modal-overlay, body.has-console-signal > .dialog-overlay) :is(.dropdown, .modal-content) {
   background: var(--signal-surface);
   border: 1px solid var(--signal-line);
   border-radius: calc(var(--ui-radius) * 3.5);
@@ -171,55 +142,55 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  :is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay) .dropdown-item:hover {
+  :is(.console-signal, body.has-console-signal > .modal-overlay, body.has-console-signal > .dialog-overlay) .dropdown-item:hover {
     background: var(--signal-hover);
   }
 }
 
-:is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay) :is(.modal-header, .modal-footer, .dialog-header, .dialog-footer) {
+:is(.console-signal, body.has-console-signal > .modal-overlay, body.has-console-signal > .dialog-overlay) :is(.dialog-header, .dialog-footer) {
   border-color: var(--signal-line);
   background: var(--signal-surface);
 }
 
-.dark :is(.console-signal .modal-overlay, body:has(.console-signal) > .modal-overlay, .console-signal .dialog-overlay, body:has(.console-signal) > .dialog-overlay) {
+.dark :is(.console-signal .modal-overlay, body.has-console-signal > .modal-overlay, .console-signal .dialog-overlay, body.has-console-signal > .dialog-overlay) {
   background: rgb(9 9 9 / 0.72);
   backdrop-filter: none;
 }
 
-:is(.console-signal, body:has(.console-signal) > .modal-overlay) .select-trigger {
+:is(.console-signal, body.has-console-signal > .modal-overlay) .select-trigger {
   border-radius: calc(var(--ui-radius) * 2.5);
   transition: border-color 140ms ease, background-color 140ms ease;
 }
 
-.dark :is(.console-signal, body:has(.console-signal) > .modal-overlay) .select-trigger {
+.dark :is(.console-signal, body.has-console-signal > .modal-overlay) .select-trigger {
   border-color: var(--signal-control-line);
   background: var(--signal-surface);
   color: var(--signal-text);
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .dark :is(.console-signal, body:has(.console-signal) > .modal-overlay) .select-trigger:hover:not(:disabled) {
-    border-color: #48484d;
+  .dark :is(.console-signal, body.has-console-signal > .modal-overlay) .select-trigger:hover:not(:disabled) {
+    border-color: var(--signal-control-line);
     background: var(--signal-raised);
   }
 }
 
-.dark :is(.console-signal, body:has(.console-signal) > .modal-overlay) :is(.select-trigger:focus, .select-trigger-open) {
+.dark :is(.console-signal, body.has-console-signal > .modal-overlay) :is(.select-trigger:focus, .select-trigger-open) {
   border-color: var(--signal-accent);
   --tw-ring-color: var(--signal-accent);
 }
 
-body:has(.console-signal) > .select-dropdown-portal {
+body.has-console-signal > .select-dropdown-portal {
   border-radius: calc(var(--ui-radius) * 3);
   background: var(--signal-surface);
   border-color: var(--signal-line);
 }
 
-body:has(.console-signal) > .select-dropdown-portal :is(.select-option, .select-search-input) {
+body.has-console-signal > .select-dropdown-portal :is(.select-option, .select-search-input) {
   color: var(--signal-text);
 }
 
-body:has(.console-signal) > .select-dropdown-portal :is(.select-search, .select-option-group) {
+body.has-console-signal > .select-dropdown-portal :is(.select-search, .select-option-group) {
   border-color: var(--signal-line);
   background: var(--signal-bg);
   color: var(--signal-muted);
@@ -229,86 +200,27 @@ body:has(.console-signal) > .select-dropdown-portal :is(.select-search, .select-
 /* The keyboard highlight (.select-option-focused) stays outside the query: it is driven by arrow
    keys, not by a pointer, and must still show on touch hardware. */
 @media (hover: hover) and (pointer: fine) {
-  body:has(.console-signal) > .select-dropdown-portal .select-option:hover {
+  body.has-console-signal > .select-dropdown-portal .select-option:hover {
     background: var(--signal-hover);
   }
 }
 
-body:has(.console-signal) > .select-dropdown-portal .select-option-focused {
+body.has-console-signal > .select-dropdown-portal .select-option-focused {
   background: var(--signal-hover);
 }
 
-body:has(.console-signal) > .select-dropdown-portal .select-option-selected {
+body.has-console-signal > .select-dropdown-portal .select-option-selected {
   background: var(--signal-accent-soft);
   color: var(--signal-accent);
 }
 
-html .console-signal .signal-main :is(.date-picker-trigger, .date-picker-input) {
+html .console-signal .signal-main .date-picker-trigger {
   border-color: var(--signal-control-line);
   border-radius: calc(var(--ui-radius) * 2.5);
   background: var(--signal-surface);
   color: var(--signal-text);
 }
 
-html .console-signal .signal-main .date-picker-dropdown {
-  border-color: var(--signal-control-line);
-  border-radius: calc(var(--ui-radius) * 3);
-  background: var(--signal-surface);
-  color: var(--signal-text);
-}
-
-.console-signal .signal-main :is(.date-picker-icon, .date-picker-chevron, .date-picker-label) {
+.console-signal .signal-main :is(.date-picker-icon, .date-picker-chevron) {
   color: var(--signal-muted);
-}
-
-.console-signal .signal-main .date-picker-preset {
-  color: var(--signal-text);
-}
-
-.console-signal .signal-main .date-picker-preset-active {
-  color: var(--signal-accent);
-  background: var(--signal-accent-soft);
-}
-
-.console-signal .signal-main .date-picker-apply {
-  background: var(--signal-command);
-  color: var(--signal-command-text);
-}
-
-@media (max-width: 639px) {
-  .console-signal .signal-main .date-picker-dropdown {
-    min-width: 0;
-    width: min(320px, calc(100vw - 32px));
-    max-height: min(440px, calc(100dvh - 100px));
-    overflow: auto;
-  }
-
-  .console-signal :is(.signal-date-control, .signal-range-bar > div > div:first-child) {
-    position: relative;
-    width: 100%;
-  }
-
-  .console-signal :is(.signal-date-control, .signal-range-bar > div > div:first-child) > .relative {
-    position: static;
-  }
-
-  .console-signal .date-picker-custom {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .console-signal .date-picker-separator {
-    display: none;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  :is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay, body:has(.console-signal) > .select-dropdown-portal) *,
-  :is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay, body:has(.console-signal) > .select-dropdown-portal) {
-    scroll-behavior: auto !important;
-  }
-
-  .console-signal :where(button:not(:disabled), a, [role='button']):not([data-no-lift]):active {
-    transform: none;
-  }
 }

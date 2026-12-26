@@ -5,16 +5,13 @@
     <div class="grid grid-cols-1 gap-4 sm:gap-5 lg:grid-cols-5">
       <!-- Balance Transfer -->
       <div class="surface-card space-y-4 p-4 sm:p-5 lg:col-span-2">
-        <div class="flex items-start justify-between gap-2">
-          <div>
-            <h3 class="text-base font-semibold text-highlighted">{{ t('subsiteAdmin.finance.transferTitle') }}</h3>
-            <p class="mt-1 text-xs leading-5 text-muted">{{ t('subsiteAdmin.finance.transferDescription') }}</p>
-          </div>
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-base font-semibold text-highlighted">{{ t('subsiteAdmin.finance.transferTitle') }}</h3>
           <UButton
             size="xs"
             color="neutral"
             variant="outline"
-            icon="i-lucide-rotate-ccw"
+            icon="i-kubai-rotate-ccw"
             class="shrink-0"
             :disabled="readOnly"
             :label="t('subsiteAdmin.users.clawbackButton')"
@@ -25,10 +22,9 @@
         <form class="space-y-3" @submit.prevent="handleBalanceTransfer">
           <UFormField :label="t('subsiteAdmin.finance.transferTargetUserLabel')" required>
             <UInput
-              v-model.number="balanceTransferForm.user_id"
-              type="number"
-              inputmode="numeric"
-              min="1"
+              v-model.trim="balanceTransferForm.target"
+              type="text"
+              autocomplete="off"
               class="w-full"
               :placeholder="t('subsiteAdmin.finance.transferTargetUserPlaceholder')"
               data-testid="balance-transfer-user-id"
@@ -70,14 +66,19 @@
       <!-- Subsite Redeem Codes -->
       <div class="surface-card overflow-hidden lg:col-span-3">
         <div class="space-y-4 border-b border-default p-4 sm:p-5">
-          <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-            <div>
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div class="flex items-center gap-1.5">
               <h3 class="text-base font-semibold text-highlighted">{{ t('subsiteAdmin.finance.redeemTitle') }}</h3>
-              <p class="mt-1 text-xs leading-5 text-muted">{{ t('subsiteAdmin.finance.redeemDescription') }}</p>
+              <HelpTooltip
+                trigger="auto"
+                side="bottom"
+                :content="t('subsiteAdmin.finance.redeemDescription')"
+                width-class="w-72"
+              />
             </div>
             <UButton
               color="primary"
-              icon="i-lucide-ticket-plus"
+              icon="i-kubai-ticket"
               class="w-full shrink-0 justify-center sm:w-auto"
               :label="t('subsiteAdmin.finance.createRedeemButton')"
               data-testid="open-create-redeem-btn"
@@ -92,7 +93,7 @@
                 size="xs"
                 color="primary"
                 variant="soft"
-                icon="i-lucide-copy"
+                icon="i-kubai-copy"
                 :label="t('common.copy')"
                 @click="copyValue(lastGeneratedCodes.map((c) => c.code).join('\n'))"
               />
@@ -118,7 +119,7 @@
               size="xs"
               color="error"
               variant="subtle"
-              icon="i-lucide-ban"
+              icon="i-kubai-ban"
               :loading="batchRunningRedeemCodes"
               :label="t('subsiteAdmin.batch.revoke')"
               data-testid="redeem-codes-batch-revoke"
@@ -185,7 +186,7 @@
 
             <template #empty>
               <EmptyState
-                icon="i-lucide-ticket"
+                icon="i-kubai-ticket"
                 :title="t('subsiteAdmin.finance.redeemEmpty')"
                 :action-text="t('subsiteAdmin.finance.createRedeemButton')"
                 @action="createRedeemOpen = true"
@@ -212,7 +213,7 @@
       :title="t('subsiteAdmin.finance.createRedeemTitle')"
       @close="createRedeemOpen = false"
     >
-      <form id="create-redeem-form" class="space-y-4" @submit.prevent="handleCreateRedeemCodes">
+      <form id="create-redeem-form" class="space-y-3" @submit.prevent="handleCreateRedeemCodes">
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <UFormField :label="t('subsiteAdmin.finance.redeemValueLabel')" required>
             <UInput v-model.number="redeemForm.value" type="number" inputmode="decimal" min="0.01" step="any" class="w-full" data-testid="redeem-value-input" />
@@ -232,16 +233,19 @@
             <UInput v-model.trim="redeemForm.notes" class="w-full" maxlength="160" />
           </UFormField>
         </div>
-        <UAlert
-          color="primary"
-          variant="subtle"
-          icon="i-lucide-calculator"
-          :title="t('subsiteAdmin.finance.totalDeductionPreview', {
-            total: formatSubsiteUsd((redeemForm.value || 0) * (redeemForm.count || 0)),
-            value: formatSubsiteUsd(redeemForm.value || 0),
-            count: redeemForm.count || 0
-          })"
-        />
+        <div
+          class="flex items-center gap-1.5 rounded-lg border border-primary/25 bg-primary/5 px-3 py-2 text-xs font-medium text-primary"
+          data-testid="redeem-total-deduction-preview"
+        >
+          <UIcon name="i-kubai-calculator" class="h-3.5 w-3.5 shrink-0" />
+          <span>
+            {{ t('subsiteAdmin.finance.totalDeductionPreview', {
+              total: formatSubsiteUsd((redeemForm.value || 0) * (redeemForm.count || 0)),
+              value: formatSubsiteUsd(redeemForm.value || 0),
+              count: redeemForm.count || 0
+            }) }}
+          </span>
+        </div>
       </form>
       <template #footer>
         <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:justify-end">
@@ -298,6 +302,7 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import Select from '@/components/common/Select.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -306,6 +311,7 @@ import { useClipboard } from '@/composables/useClipboard'
 import { useTableSelection } from '@/composables/useTableSelection'
 import { useAppStore, useAuthStore } from '@/stores'
 import { isStepUpCancelled } from '@/utils/stepUpErrors'
+import { isRegistrationEmailFormatValid } from '@/utils/registrationEmailPolicy'
 import { notifySubsiteBatchResult } from '@/utils/subsiteBatchFeedback'
 import { extractSubsiteErrorMessage, formatSubsiteUsd } from '@/utils/subsiteFormat'
 import {
@@ -385,7 +391,7 @@ const transferringBalance = ref(false)
 const pendingBalanceTransfer = ref<CreateSubsiteBalanceTransferRequest | null>(null)
 const pendingBalanceTransferMessage = ref('')
 const balanceTransferForm = reactive({
-  user_id: undefined as number | undefined,
+  target: '',
   amount: 10,
   funding_source: 'balance' as 'balance' | 'commission',
   notes: '',
@@ -496,10 +502,25 @@ async function confirmRevokeRedeemCode() {
   }
 }
 
+const TRANSFER_USER_ID_RE = /^[1-9]\d*$/
+
 function handleBalanceTransfer() {
-  const userId = Number(balanceTransferForm.user_id)
+  const rawTarget = String(balanceTransferForm.target ?? '').trim()
   const amount = Number(balanceTransferForm.amount)
-  if (!Number.isSafeInteger(userId) || userId <= 0 || !Number.isFinite(amount) || amount <= 0) {
+  let userId: number | undefined
+  let email: string | undefined
+  let targetDisplay = ''
+  if (TRANSFER_USER_ID_RE.test(rawTarget)) {
+    const parsedId = Number(rawTarget)
+    if (Number.isSafeInteger(parsedId) && parsedId > 0) {
+      userId = parsedId
+      targetDisplay = `#${parsedId}`
+    }
+  } else if (isRegistrationEmailFormatValid(rawTarget)) {
+    email = rawTarget.toLowerCase()
+    targetDisplay = email
+  }
+  if ((!userId && !email) || !Number.isFinite(amount) || amount <= 0) {
     appStore.showError(t('subsiteAdmin.finance.invalidTransferInput'))
     return
   }
@@ -521,11 +542,11 @@ function handleBalanceTransfer() {
   const sourceLabel = t(`subsiteAdmin.finance.fundingSources.${balanceTransferForm.funding_source}`)
   pendingBalanceTransferMessage.value = t('subsiteAdmin.finance.transferConfirmMessage', {
     source: sourceLabel,
-    userId,
+    target: targetDisplay,
     amount: formatSubsiteUsd(amount),
   })
   pendingBalanceTransfer.value = {
-    user_id: userId,
+    ...(userId ? { user_id: userId } : { email }),
     amount,
     funding_source: balanceTransferForm.funding_source,
     ...(balanceTransferForm.notes.trim() ? { notes: balanceTransferForm.notes.trim() } : {}),
@@ -539,14 +560,21 @@ async function confirmBalanceTransfer() {
 
   transferringBalance.value = true
   try {
-    await subsiteAdminAPI.createBalanceTransfer(payload)
+    const res = await subsiteAdminAPI.createBalanceTransfer(payload)
+    const resolvedId = res?.user_id ?? payload.user_id
+    const resolvedEmail = res?.user_email?.trim() || payload.email
+    const targetDisplay = resolvedEmail
+      ? resolvedId
+        ? `${resolvedEmail} (#${resolvedId})`
+        : resolvedEmail
+      : `#${resolvedId ?? ''}`
     appStore.showSuccess(
       t('subsiteAdmin.finance.transferSuccess', {
-        userId: payload.user_id,
+        target: targetDisplay,
         amount: formatSubsiteUsd(payload.amount),
       }),
     )
-    balanceTransferForm.user_id = undefined
+    balanceTransferForm.target = ''
     balanceTransferForm.amount = 10
     balanceTransferForm.notes = ''
     emit('users-invalidated')

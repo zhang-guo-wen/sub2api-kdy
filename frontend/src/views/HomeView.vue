@@ -134,6 +134,9 @@
           {{ t('common.contactSupport') }}
         </a>
       </p>
+      <p v-else-if="subsiteContactText" data-testid="home-subsite-contact-text" class="mt-2 text-xs wrap-anywhere">
+        {{ t('common.contactSupport') }}: <span class="font-medium text-default select-all">{{ subsiteContactText }}</span>
+      </p>
       <p class="mt-3">&copy; {{ currentYear }} {{ siteName }}</p>
       <div class="mt-3">
         <LegalFooterLinks />
@@ -219,7 +222,7 @@
             variant="ghost"
             size="md"
             square
-            :icon="isDark ? 'i-lucide-sun' : 'i-lucide-moon'"
+            :icon="isDark ? 'i-kubai-sun' : 'i-kubai-moon'"
             :title="isDark ? t('home.switchToLight') : t('home.switchToDark')"
             :aria-label="isDark ? t('home.switchToLight') : t('home.switchToDark')"
             class="min-h-11 min-w-11 rounded-full sm:min-h-0 sm:min-w-0"
@@ -259,7 +262,7 @@
             size="lg"
             color="primary"
             variant="solid"
-            trailing-icon="i-lucide-arrow-right"
+            trailing-icon="i-kubai-arrow-right"
             class="min-h-12 justify-center rounded-full px-7 text-[15px] font-medium"
           >
             {{ primaryCta.label }}
@@ -391,7 +394,7 @@
               size="md"
               color="neutral"
               variant="outline"
-              trailing-icon="i-lucide-arrow-right"
+              trailing-icon="i-kubai-arrow-right"
               class="shrink-0 self-start rounded-full px-5 sm:self-auto"
               data-testid="home-pricing-view-all"
             >
@@ -471,7 +474,7 @@
                   size="md"
                   color="neutral"
                   variant="outline"
-                  leading-icon="i-lucide-key-round"
+                  leading-icon="i-kubai-key-round"
                   class="rounded-full px-5"
                 >
                   {{ keyAction.label }}
@@ -498,7 +501,7 @@
                     size="xs"
                     color="neutral"
                     variant="ghost"
-                    :icon="copiedField === 'baseUrl' ? 'i-lucide-check' : 'i-lucide-copy'"
+                    :icon="copiedField === 'baseUrl' ? 'i-kubai-check' : 'i-kubai-copy'"
                     :aria-label="copiedField === 'baseUrl' ? t('common.copied') : t('common.copy')"
                     @click="copyExample('baseUrl', sdkBaseUrl)"
                   >
@@ -556,7 +559,7 @@
                   @click="copyExample('endpoint', activeProtocolEndpointUrl)"
                 >
                   <span class="min-w-0 truncate underline decoration-dotted underline-offset-4">{{ activeProtocolEndpointPath }}</span>
-                  <UIcon :name="copiedField === 'endpoint' ? 'i-lucide-check' : 'i-lucide-copy'" class="size-3 shrink-0" aria-hidden="true" />
+                  <UIcon :name="copiedField === 'endpoint' ? 'i-kubai-check' : 'i-kubai-copy'" class="size-3 shrink-0" aria-hidden="true" />
                 </button>
               </div>
 
@@ -589,7 +592,7 @@
                     size="xs"
                     color="neutral"
                     variant="ghost"
-                    :icon="copiedField === 'request' ? 'i-lucide-check' : 'i-lucide-copy'"
+                    :icon="copiedField === 'request' ? 'i-kubai-check' : 'i-kubai-copy'"
                     :aria-label="copiedField === 'request' ? t('common.copied') : t('common.copy')"
                     @click="copyExample('request', requestExample)"
                   >
@@ -607,7 +610,7 @@
                   color="neutral"
                   variant="link"
                   size="sm"
-                  trailing-icon="i-lucide-arrow-up-right"
+                  trailing-icon="i-kubai-arrow-up-right"
                   class="px-0 text-[14px]"
                 >
                   {{ t('home.quickStart.request.docs') }}
@@ -639,7 +642,7 @@
             size="md"
             color="neutral"
             variant="outline"
-            trailing-icon="i-lucide-arrow-right"
+            trailing-icon="i-kubai-arrow-right"
             class="shrink-0 self-start rounded-full px-5 sm:self-auto"
           >
             {{ t('home.agentSetup.viewAll') }}
@@ -692,7 +695,7 @@
               size="sm"
               color="neutral"
               variant="link"
-              trailing-icon="i-lucide-arrow-right"
+              trailing-icon="i-kubai-arrow-right"
               class="shrink-0 px-0 text-[14px]"
             >
               {{ t('home.agentSetup.openMagpieConnect') }}
@@ -704,7 +707,7 @@
               size="sm"
               color="neutral"
               variant="link"
-              trailing-icon="i-lucide-arrow-right"
+              trailing-icon="i-kubai-arrow-right"
               class="shrink-0 px-0 text-[14px]"
             >
               {{ t('home.agentSetup.openCcSwitchGuide') }}
@@ -738,6 +741,13 @@
           >
             {{ t('common.contactSupport') }}
           </a>
+          <span
+            v-else-if="subsiteContactText"
+            data-testid="home-subsite-contact-text"
+            class="inline-flex min-h-11 items-center px-1 text-xs text-muted wrap-anywhere sm:min-h-0"
+          >
+            {{ t('common.contactSupport') }}: <span class="ml-1 font-medium text-default select-all">{{ subsiteContactText }}</span>
+          </span>
           <router-link
             v-if="docUrl && !docsLink.external"
             :to="docsLink.to"
@@ -780,7 +790,7 @@ import Icon from '@/components/icons/Icon.vue'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import AgentBrandIcon from '@/components/docs/AgentBrandIcon.vue'
 import LegalFooterLinks from '@/components/legal/LegalFooterLinks.vue'
-import { hasUnsafeControlOrBackslash, sanitizeHttpsUrl, sanitizeUrl } from '@/utils/url'
+import { hasUnsafeControlOrBackslash, sanitizeHttpsUrl, sanitizeSupportContactText, sanitizeUrl } from '@/utils/url'
 import { sanitizeHtml } from '@/utils/sanitize'
 import { INTERNAL_DOCS_URL, resolveDocsUrl } from '@/utils/docsUrl'
 import { apiSiteRoot } from '@/utils/apiBaseUrl'
@@ -846,6 +856,13 @@ const subsiteContactUrl = computed(() => {
     return sanitizeHttpsUrl(authStore.user?.tenant_profile?.contact_url ?? appStore.effectiveContactUrl ?? '')
   }
   return sanitizeHttpsUrl(appStore.effectiveContactUrl ?? appStore.subsiteContactUrl ?? '')
+})
+const subsiteContactText = computed(() => {
+  if (subsiteContactUrl.value) return ''
+  if (!isHostSubsite.value && authStore.isSubsiteUser) {
+    return sanitizeSupportContactText(authStore.user?.tenant_profile?.contact_url ?? appStore.effectiveContactText ?? '')
+  }
+  return sanitizeSupportContactText(appStore.effectiveContactText ?? appStore.subsiteContactUrl ?? '')
 })
 const homeContent = computed(() => (isSubsite.value ? '' : appStore.cachedPublicSettings?.home_content || ''))
 const hasHomeContent = computed(() => homeContent.value.trim().length > 0)
@@ -1085,13 +1102,18 @@ interface HomePricingRow {
   outputPerMillion: string
 }
 
-function formatMillionPrice(perToken: number | null | undefined, multiplier: number): string {
+function formatMillionPrice(
+  perToken: number | null | undefined,
+  multiplier: number,
+  currency?: 'USD' | 'CNY',
+): string {
   if (perToken == null || !Number.isFinite(perToken) || perToken < 0) return '—'
+  const sym = currency === 'CNY' ? '¥' : '$'
   const perMillion = perToken * 1_000_000 * multiplier
-  if (perMillion === 0) return '$0.00'
-  if (perMillion >= 0.1) return `$${perMillion.toFixed(2)}`
-  if (perMillion >= 0.01) return `$${perMillion.toFixed(3).replace(/0$/, '')}`
-  return `$${perMillion.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.00')}`
+  if (perMillion === 0) return `${sym}0.00`
+  if (perMillion >= 0.1) return `${sym}${perMillion.toFixed(2)}`
+  if (perMillion >= 0.01) return `${sym}${perMillion.toFixed(3).replace(/0$/, '')}`
+  return `${sym}${perMillion.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.00')}`
 }
 
 function resolvePlatformLabel(platform: string): string {
@@ -1129,14 +1151,16 @@ const plazaPricingRows = computed<HomePricingRow[]>(() => {
       const prev = bestByModel.get(model.name)
       if (!prev || effectiveInput < prev.inputRaw) {
         const plat = (model.platform || group.platform || 'openai') as GroupPlatform
+        const currency: 'USD' | 'CNY' =
+          (model.pricing_currency ?? model.pricing?.pricing_currency) === 'CNY' ? 'CNY' : 'USD'
         bestByModel.set(model.name, {
           name: model.name,
           platform: plat,
           platformLabel: resolvePlatformLabel(plat),
           inputRaw: effectiveInput,
-          inputPerMillion: formatMillionPrice(inputToken, mult),
-          cacheReadPerMillion: formatMillionPrice(cacheToken, mult),
-          outputPerMillion: formatMillionPrice(outputToken, mult),
+          inputPerMillion: formatMillionPrice(inputToken, mult, currency),
+          cacheReadPerMillion: formatMillionPrice(cacheToken, mult, currency),
+          outputPerMillion: formatMillionPrice(outputToken, mult, currency),
         })
       }
     }

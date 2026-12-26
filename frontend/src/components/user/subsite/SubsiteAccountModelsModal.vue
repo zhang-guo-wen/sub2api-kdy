@@ -51,7 +51,7 @@
             size="xs"
             color="neutral"
             variant="ghost"
-            icon="i-lucide-copy"
+            icon="i-kubai-copy"
             :title="t('subsiteAdmin.copy.button')"
             :data-testid="`copy-subsite-model-${model.id}`"
             @click="copyModelId(model.id)"
@@ -60,9 +60,6 @@
       </div>
 
       <div v-if="!readOnly" class="rounded-xl border border-default bg-muted/20 p-3.5">
-        <p class="mb-2 text-xs text-muted">
-          {{ t('subsiteAdmin.selfOperated.accounts.modelsSyncHint') }}
-        </p>
         <ModelWhitelistSelector
           :model-value="modelIds"
           :platform="account.platform"

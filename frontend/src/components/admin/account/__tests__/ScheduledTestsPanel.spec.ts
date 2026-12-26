@@ -5,13 +5,14 @@ import ScheduledTestsPanel from '../ScheduledTestsPanel.vue'
 
 enableAutoUnmount(afterEach)
 
-const { listByAccount, listResults, update } = vi.hoisted(() => ({
+const { listByAccount, listResults, create, update } = vi.hoisted(() => ({
   listByAccount: vi.fn(),
   listResults: vi.fn(),
+  create: vi.fn(),
   update: vi.fn(),
 }))
 
-vi.mock('@/api/admin', () => ({ adminAPI: { scheduledTests: { listByAccount, listResults, update } } }))
+vi.mock('@/api/admin', () => ({ adminAPI: { scheduledTests: { listByAccount, listResults, create, update } } }))
 vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showError: vi.fn(), showSuccess: vi.fn() }) }))
 vi.mock('vue-i18n', async (importOriginal) => ({
   ...await importOriginal<typeof import('vue-i18n')>(),
@@ -185,7 +186,8 @@ describe('ScheduledTestsPanel quality results', () => {
     expect(wrapper.text()).not.toContain('admin.scheduledTests.errorMessage')
     expect(wrapper.text()).toContain('rendered evaluation required')
     expect(wrapper.text()).toContain('#3')
-    expect(wrapper.get('iframe').attributes('sandbox')).toBe('allow-scripts')
+    expect(wrapper.get('iframe').attributes('sandbox')).toBe('')
+    expect(wrapper.get('iframe').attributes('referrerpolicy')).toBe('no-referrer')
   })
 
   it('marks only degradation-check plans with the quality badge', async () => {
@@ -211,4 +213,126 @@ describe('ScheduledTestsPanel quality results', () => {
     const badges = wrapper.findAll('span').filter(el => el.text() === 'admin.scheduledTests.qualityCheck')
     expect(badges).toHaveLength(1)
   })
+
+  it('displays bound policy group badge and submits group_id on edit', async () => {
+    const plan = {
+      id: 9,
+      account_id: 2,
+      group_id: 42,
+      model_id: 'claude-opus-5-5',
+      cron_expression: '*/15 * * * *',
+      enabled: true,
+      max_results: 50,
+      auto_recover: false,
+      quality_check_enabled: false,
+      quality_provider: 'chanshui'
+    }
+    listByAccount.mockReset().mockResolvedValue([plan])
+    update.mockReset().mockResolvedValue({ ...plan, group_id: 77 })
+    const wrapper = mount(ScheduledTestsPanel, {
+      props: {
+        show: true,
+        accountId: 2,
+        modelOptions: [{ value: 'claude-opus-5-5', label: 'claude-opus-5-5' }],
+        groupOptions: [
+          { value: '42', label: 'Primary Claude Group' },
+          { value: '77', label: 'Mandatory Thinking Group' }
+        ]
+      },
+      global: {
+        stubs: {
+          BaseDialog: { template: '<div><slot /></div>' },
+          ConfirmDialog: true,
+          Select: {
+            props: ['modelValue', 'options'],
+            emits: ['update:modelValue'],
+            template: '<select :value="modelValue" @change="$emit(\'update:modelValue\', $event.target.value)"><option v-for="o in options" :key="o.value" :value="o.value">{{ o.label }}</option></select>'
+          }
+        }
+      }
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="scheduled-test-policy-group-badge"]').text()).toBe('Primary Claude Group')
+
+    await wrapper.get('button[title="admin.scheduledTests.editPlan"]').trigger('click')
+    const editSelect = wrapper.get('[data-testid="scheduled-test-edit-policy-group"]')
+    expect((editSelect.element as HTMLSelectElement).value).toBe('42')
+    await editSelect.setValue('77')
+    await wrapper.findAll('button').find(button => button.text() === 'common.save')!.trigger('click')
+    await flushPromises()
+    expect(update).toHaveBeenCalledWith(9, expect.objectContaining({ group_id: 77 }))
+  })
+  it('shows probe reports for probe plans and filters other method history', async () => {
+    const plan = {
+      id: 1, account_id: 2, model_id: 'probe-model', cron_expression: '*/5 * * * *', enabled: true,
+      max_results: 20, auto_recover: false, quality_check_enabled: true, quality_provider: 'probe', next_run_at: null,
+    }
+    listByAccount.mockReset().mockResolvedValue([plan])
+    listResults.mockReset().mockResolvedValue([
+      { id: 5, plan_id: 1, status: 'audit_pass', response_text: JSON.stringify({
+        provider: 'probe', model: 'probe-model',
+        probes: [{ id: 'tibo', status: 'pass', matched: true, critical: true, weight: 1, output: 'True', latency_ms: 3 }],
+        verdict: { total: { score: 100, max: 100, complete: true } },
+        decision: { status: 'audit_pass', reason: 'ok' },
+      }) },
+      { id: 4, plan_id: 1, status: 'audit_pass', response_text: JSON.stringify({ provider: 'chanshui', audit_id: 'old' }) },
+      { id: 3, plan_id: 1, status: 'success', response_text: '<html>legacy artwork</html>' },
+    ])
+    const wrapper = mount(ScheduledTestsPanel, {
+      props: { show: false, accountId: 2, modelOptions: [] },
+      global: { stubs: { BaseDialog: { template: '<div><slot /></div>' }, ConfirmDialog: true } },
+    })
+    await wrapper.setProps({ show: true }); await flushPromises()
+    await wrapper.findAll('div').find(el => el.classes().includes('cursor-pointer') && el.text().includes('probe-model'))!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="probe-audit-report"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="probe-total"]').text()).toBe('100 / 100')
+    expect(wrapper.findAll('[data-testid="probe-result"]')).toHaveLength(1)
+    expect(wrapper.text()).toContain('admin.scheduledTests.customProbe')
+    expect(wrapper.find('iframe').exists()).toBe(false)
+  })
+
+  it('extracts fenced HTML for preview and edits drafts without mutating results', async () => {
+    const plan = { id: 1, account_id: 2, model_id: 'html-model', cron_expression: '*/5 * * * *', enabled: true, max_results: 20, auto_recover: false, quality_check_enabled: false }
+    const responseA = '说明文字\n```html\n<!DOCTYPE html>\n<html><body>A</body></html>\n```\n尾部说明'
+    const responseB = 'not html at all'
+    listByAccount.mockReset().mockResolvedValue([plan])
+    listResults.mockReset().mockResolvedValue([
+      { id: 7, plan_id: 1, status: 'success', response_text: responseA },
+      { id: 6, plan_id: 1, status: 'success', response_text: responseB },
+    ])
+    const wrapper = mount(ScheduledTestsPanel, {
+      props: { show: false, accountId: 2, modelOptions: [] },
+      global: { stubs: { BaseDialog: { template: '<div><slot /></div>' }, ConfirmDialog: true } },
+    })
+    await wrapper.setProps({ show: true }); await flushPromises()
+    await wrapper.findAll('div').find(el => el.classes().includes('cursor-pointer') && el.text().includes('html-model'))!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('iframe').attributes('srcdoc')).toBe('<!DOCTYPE html>\n<html><body>A</body></html>')
+    expect(wrapper.get('iframe').attributes('sandbox')).toBe('')
+    expect(wrapper.get('iframe').attributes('referrerpolicy')).toBe('no-referrer')
+
+    await wrapper.findAll('button').find(b => b.text() === 'admin.scheduledTests.source')!.trigger('click')
+    const editor = wrapper.get('[data-testid="scheduled-test-source-editor"]')
+    expect((editor.element as HTMLTextAreaElement).value).toBe(responseA)
+    await editor.setValue('固定后的源码')
+    await wrapper.findAll('button').find(b => b.text() === 'admin.scheduledTests.preview')!.trigger('click')
+    expect(wrapper.find('[data-testid="scheduled-test-preview-unavailable"]').exists()).toBe(true)
+    await wrapper.findAll('button').find(b => b.text() === 'admin.scheduledTests.editSource')!.trigger('click')
+    expect((wrapper.get('[data-testid="scheduled-test-source-editor"]').element as HTMLTextAreaElement).value).toBe('固定后的源码')
+
+    await wrapper.find('[data-testid="scheduled-test-restore-original"]').trigger('click')
+    expect((wrapper.get('[data-testid="scheduled-test-source-editor"]').element as HTMLTextAreaElement).value).toBe(responseA)
+    await wrapper.findAll('button').find(b => b.text() === 'admin.scheduledTests.preview')!.trigger('click')
+    expect(wrapper.get('iframe').attributes('srcdoc')).toBe('<!DOCTYPE html>\n<html><body>A</body></html>')
+
+    // Switching to another result must use its own response, not the previous draft.
+    const resultButtons = wrapper.findAll('button').filter(b => b.text().includes('#6'))
+    await resultButtons[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="scheduled-test-preview-unavailable"]').exists()).toBe(true)
+    await wrapper.findAll('button').find(b => b.text() === 'admin.scheduledTests.source')!.trigger('click')
+    expect((wrapper.get('[data-testid="scheduled-test-source-editor"]').element as HTMLTextAreaElement).value).toBe(responseB)
+  })
+
 })

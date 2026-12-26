@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/gin-gonic/gin"
 )
 
 // Failed affinity is a preference, never authorization or global account health.
@@ -39,15 +40,16 @@ type activeRouteSelection struct {
 
 type upstreamAttemptContextKey struct{}
 type upstreamAttempts struct {
-	mu           sync.Mutex
-	failed       map[int64]bool // value: eligible for one fallback after alternatives exhaust
-	failedGroups map[int64]int  // sourceGroupID -> upstream failure count in this request
-	routeSeq     uint64
-	activeRoute  activeRouteSelection
-	fallbackUsed bool
-	historical   map[int64][]int64
-	deadlines    map[int64]time.Time
-	sticky       map[stickyPrefetchKey]int64
+	mu                  sync.Mutex
+	failed              map[int64]bool // value: eligible for one fallback after alternatives exhaust
+	requestScopedFailed map[int64]struct{}
+	failedGroups        map[int64]int // sourceGroupID -> upstream failure count in this request
+	routeSeq            uint64
+	activeRoute         activeRouteSelection
+	fallbackUsed        bool
+	historical          map[int64][]int64
+	deadlines           map[int64]time.Time
+	sticky              map[stickyPrefetchKey]int64
 }
 
 func withUpstreamAttempts(ctx context.Context) context.Context {
@@ -58,12 +60,52 @@ func withUpstreamAttempts(ctx context.Context) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, upstreamAttemptContextKey{}, &upstreamAttempts{
-		failed:       make(map[int64]bool),
-		failedGroups: make(map[int64]int),
-		historical:   make(map[int64][]int64),
-		deadlines:    make(map[int64]time.Time),
-		sticky:       make(map[stickyPrefetchKey]int64),
+		failed:              make(map[int64]bool),
+		requestScopedFailed: make(map[int64]struct{}),
+		failedGroups:        make(map[int64]int),
+		historical:          make(map[int64][]int64),
+		deadlines:           make(map[int64]time.Time),
+		sticky:              make(map[stickyPrefetchKey]int64),
 	})
+}
+
+func recordRequestScopedFailedAccount(ctx context.Context, account *Account) {
+	if ctx == nil || account == nil || account.ID <= 0 {
+		return
+	}
+	state, ok := ctx.Value(upstreamAttemptContextKey{}).(*upstreamAttempts)
+	if !ok || state == nil {
+		return
+	}
+	state.mu.Lock()
+	if state.requestScopedFailed == nil {
+		state.requestScopedFailed = make(map[int64]struct{})
+	}
+	state.requestScopedFailed[account.ID] = struct{}{}
+	state.mu.Unlock()
+}
+
+// requestScopedFailedAccounts returns accounts that failed only this request
+// for a request/model/capability-scoped reason. They must not replace a healthy
+// sticky binding belonging to the session.
+func requestScopedFailedAccounts(ctx context.Context) map[int64]struct{} {
+	if ctx == nil {
+		return nil
+	}
+	state, ok := ctx.Value(upstreamAttemptContextKey{}).(*upstreamAttempts)
+	if !ok || state == nil {
+		return nil
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if len(state.requestScopedFailed) == 0 {
+		return nil
+	}
+	out := make(map[int64]struct{}, len(state.requestScopedFailed))
+	for id := range state.requestScopedFailed {
+		out[id] = struct{}{}
+	}
+	return out
 }
 
 func recordActiveRouteSelection(ctx context.Context, apiKeyID int64, model, session string, sourceGroupID, effectiveGroupID int64, tracker *RouteGroupHealthTracker, probeGen uint64) func() {
@@ -352,6 +394,7 @@ func resetPrefetchedStickyCache(ctx context.Context) {
 	}
 	state.mu.Lock()
 	clear(state.sticky)
+	clear(state.requestScopedFailed)
 	state.mu.Unlock()
 }
 
@@ -485,24 +528,70 @@ func invalidateUpstreamAffinityWithCircuit(ctx context.Context, cache GatewayCac
 	invalidateUpstreamAffinityWithHealth(ctx, cache, nil, nil, groupID, keys, account, err, circuitOpen)
 }
 
+// isOpsRequestScopedErrorForCurrentTurn reports whether the current request/turn
+// failure was explicitly marked as a request-scoped client error. On multi-turn
+// WebSocket connections it ignores a stale RequestScoped OpsStreamError left on
+// OpsStreamErrorKey by an earlier turn.
+func isOpsRequestScopedErrorForCurrentTurn(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	if v, ok := c.Get(OpsRequestScopedErrorKey); ok {
+		if marked, ok := v.(bool); ok && marked {
+			return true
+		}
+	}
+	if value, ok := c.Get(OpsStreamErrorKey); ok {
+		if record, ok := value.(OpsStreamError); ok && record.RequestScoped {
+			if turnVal, hasTurn := c.Get(OpsStreamTurnKey); hasTurn {
+				if currentTurn, ok := turnVal.(int); ok && currentTurn > 0 && record.Turn > 0 && record.Turn != currentTurn {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
 func invalidateUpstreamAffinityWithHealth(ctx context.Context, cache GatewayCache, pool *gatewayAsyncWritePool, routeHealth *RouteGroupHealthTracker, groupID *int64, keys []string, account *Account, err error, circuitOpen bool) {
+	invalidateUpstreamAffinityWithHealthForContext(ctx, nil, cache, pool, routeHealth, groupID, keys, account, err, circuitOpen)
+}
+
+func invalidateUpstreamAffinityWithHealthForContext(ctx context.Context, c *gin.Context, cache GatewayCache, pool *gatewayAsyncWritePool, routeHealth *RouteGroupHealthTracker, groupID *int64, keys []string, account *Account, err error, circuitOpen bool) {
 	if account == nil || err == nil || ctx == nil {
-		return
-	}
-	// Local policy, client balance hold abort, DeepSeek input moderation 400, and a canceled client are not an upstream failure.
-	var policyErr *BetaBlockedError
-	if errors.As(err, &policyErr) || isBalanceHoldTopUpError(err) || IsDeepSeekContentExistsRiskError(err) || (errors.Is(err, context.Canceled) && ctx.Err() != nil) {
-		releaseActiveRouteProbe(ctx)
-		return
-	}
-	// Neither is a provider that went silent on this one request.
-	var waitErr *UpstreamFailoverError
-	if errors.As(err, &waitErr) && waitErr.IsUpstreamWaitLimit() {
-		releaseActiveRouteProbe(ctx)
 		return
 	}
 	var upstreamErr *UpstreamFailoverError
 	hasUpstreamErr := errors.As(err, &upstreamErr)
+	// Request/model/capability-scoped failures need a current-request retry at
+	// most; they must not evict another session's healthy sticky binding or write
+	// a group+user failure record that suppresses the account for 60 seconds.
+	requestScopedFailover := hasUpstreamErr && upstreamErr != nil &&
+		!upstreamErr.RequestScopedTransient &&
+		(upstreamErr.Scope == GatewayFailureScopeRequest ||
+			upstreamErr.Stage == GatewayFailureStageRequestCompatibility)
+	requestScopedClientError := !hasUpstreamErr && isOpsRequestScopedErrorForCurrentTurn(c)
+	// Local policy, client balance hold abort, request-scoped client 4xx, DeepSeek input moderation 400, a canceled client, and a downstream-canceled stream close are not an upstream failure.
+	var policyErr *BetaBlockedError
+	if errors.As(err, &policyErr) ||
+		isBalanceHoldTopUpError(err) ||
+		IsDeepSeekContentExistsRiskError(err) ||
+		requestScopedClientError ||
+		requestScopedFailover ||
+		IsClientStreamDisconnectError(err) ||
+		(errors.Is(err, context.Canceled) && ctx.Err() != nil) {
+		if requestScopedClientError || requestScopedFailover {
+			recordRequestScopedFailedAccount(ctx, account)
+		}
+		releaseActiveRouteProbe(ctx)
+		return
+	}
+	// Neither is a provider that went silent on this one request.
+	if hasUpstreamErr && upstreamErr.IsUpstreamWaitLimit() {
+		releaseActiveRouteProbe(ctx)
+		return
+	}
 	isLocalSkip := hasUpstreamErr && upstreamErr.LocalSkipWithoutUpstream
 	isNeutralPolicy := isLocalSkip || isOpenAICyberPolicyError(err)
 	gid := derefGroupID(groupID)
@@ -609,13 +698,13 @@ func invalidateUpstreamAffinityWithHealth(ctx context.Context, cache GatewayCach
 	runCleanup(cleanup)
 }
 
-func (s *GatewayService) InvalidateUpstreamAffinity(ctx context.Context, groupID *int64, session string, account *Account, err error) {
+func (s *GatewayService) InvalidateUpstreamAffinity(ctx context.Context, c *gin.Context, groupID *int64, session string, account *Account, err error) {
 	if s != nil {
-		invalidateUpstreamAffinityWithHealth(ctx, s.cache, &s.asyncSessionWrites, s.routeGroupHealthTracker(), groupID, []string{session}, account, err, account != nil && s.rateLimitService.AccountCircuitOpen(account.ID))
+		invalidateUpstreamAffinityWithHealthForContext(ctx, c, s.cache, &s.asyncSessionWrites, s.routeGroupHealthTracker(), groupID, []string{session}, account, err, account != nil && account.IsCircuitBreakerEnabled() && s.rateLimitService.AccountCircuitOpen(account.ID))
 	}
 }
 
-func (s *OpenAIGatewayService) InvalidateUpstreamAffinity(ctx context.Context, groupID *int64, session string, account *Account, err error) {
+func (s *OpenAIGatewayService) InvalidateUpstreamAffinity(ctx context.Context, c *gin.Context, groupID *int64, session string, account *Account, err error) {
 	if s == nil {
 		return
 	}
@@ -623,7 +712,7 @@ func (s *OpenAIGatewayService) InvalidateUpstreamAffinity(ctx context.Context, g
 	if legacy := s.openAILegacySessionCacheKey(ctx, session); legacy != "" {
 		keys = append(keys, legacy)
 	}
-	invalidateUpstreamAffinityWithHealth(ctx, s.cache, &s.asyncSessionWrites, s.routeGroupHealthTracker(), groupID, keys, account, err, account != nil && s.rateLimitService.AccountCircuitOpen(account.ID))
+	invalidateUpstreamAffinityWithHealthForContext(ctx, c, s.cache, &s.asyncSessionWrites, s.routeGroupHealthTracker(), groupID, keys, account, err, account != nil && account.IsCircuitBreakerEnabled() && s.rateLimitService.AccountCircuitOpen(account.ID))
 }
 
 // selectWithUpstreamPreferences preserves all caller exclusions (profit veto,

@@ -37,6 +37,35 @@ func (s *adminServiceImpl) ListAccounts(ctx context.Context, page, pageSize int,
 	return accounts, result.Total, nil
 }
 
+func (s *adminServiceImpl) ListAccountUpstreamHosts(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]AccountUpstreamHostSummary, error) {
+	if s == nil || s.accountRepo == nil {
+		return []AccountUpstreamHostSummary{}, nil
+	}
+	if groupID > 0 {
+		if err := s.ValidateAccountGroupBindings(ctx, []int64{groupID}); err != nil {
+			return nil, err
+		}
+	}
+	listCtx := WithoutAccountListUpstreamHost(ctx)
+	if repo, ok := s.accountRepo.(AccountUpstreamHostsRepository); ok {
+		return repo.ListUpstreamHostsWithFilters(listCtx, platform, accountType, status, search, groupID, privacyMode)
+	}
+	accounts, err := s.accountRepo.ListAllWithFilters(listCtx, platform, accountType, status, search, groupID, privacyMode)
+	if err != nil {
+		return nil, err
+	}
+	counts := make(map[string]int64)
+	for i := range accounts {
+		host := ExtractAccountUpstreamHostDisplay(&accounts[i])
+		key := AccountListUpstreamHostDefaultFilter
+		if host != "" {
+			key = host
+		}
+		counts[key]++
+	}
+	return BuildAccountUpstreamHostSummaries(counts), nil
+}
+
 func (s *adminServiceImpl) ListAccountsForSchedulerScoreFilter(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]Account, error) {
 	if s == nil || s.accountRepo == nil {
 		return nil, nil
@@ -137,6 +166,12 @@ var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
 	"openai_compact_checked_at":              {},
 	"openai_compact_last_status":             {},
 	"openai_compact_last_error":              {},
+	OpenAIMultimodalSupportedExtraKey:        {},
+	OpenAIMultimodalCheckedAtExtraKey:        {},
+	OpenAIMultimodalLastStatusExtraKey:       {},
+	OpenAIMultimodalLastErrorExtraKey:        {},
+	OpenAIMultimodalNextProbeAtExtraKey:      {},
+	OpenAIMultimodalProbeFailuresExtraKey:    {},
 	"antigravity_credits_overages":           {},
 	"antigravity_force_token_refresh":        {},
 	"antigravity_force_token_refresh_at":     {},
@@ -516,11 +551,25 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	delete(accountExtra, UpstreamBillingProbeEnabledExtraKey)
 	delete(accountExtra, UpstreamBillingRateSyncEnabledExtraKey)
 	delete(accountExtra, UpstreamBillingProbeExtraKey)
+	delete(accountExtra, UpstreamBillingRateSyncRebaselineExtraKey)
 	delete(accountExtra, OllamaCloudUsageSessionExtraKey)
 	delete(accountExtra, OllamaCloudUsageAutoRefreshExtraKey)
 	delete(accountExtra, OllamaCloudUsageSnapshotExtraKey)
 	delete(accountExtra, UpstreamRateGuardPauseExtraKey)
 	delete(accountExtra, UpstreamBalancePauseExtraKey)
+	if err := ValidateAndNormalizeUpstreamBillingProbeIntervalsExtra(accountExtra); err != nil {
+		return nil, err
+	}
+	if input.ProbeIntervalMinutes != nil {
+		if err := ValidateUpstreamBillingProbeIntervalMinutes(*input.ProbeIntervalMinutes); err != nil {
+			return nil, err
+		}
+	}
+	if input.ProbeBalanceIntervalMinutes != nil {
+		if err := ValidateUpstreamBillingProbeBalanceIntervalMinutes(*input.ProbeBalanceIntervalMinutes); err != nil {
+			return nil, err
+		}
+	}
 	accountExtra = prepareCodexFingerprintExtraForCreate(input.Platform, input.Type, accountExtra)
 	account := &Account{
 		Name:        input.Name,
@@ -535,14 +584,75 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 		Status:      StatusActive,
 		Schedulable: true,
 	}
-	if input.ProbeEnabled != nil && *input.ProbeEnabled {
+	requestedProbeEnabled := input.ProbeEnabled
+	requestedRateSyncEnabled := input.RateSyncEnabled
+	if requestedRateSyncEnabled != nil && *requestedRateSyncEnabled {
+		if requestedProbeEnabled != nil && !*requestedProbeEnabled {
+			return nil, infraerrors.BadRequest(
+				"UPSTREAM_BILLING_RATE_SYNC_REQUIRES_PROBE",
+				"upstream billing rate sync requires upstream billing probe",
+			)
+		}
+		enabled := true
+		requestedProbeEnabled = &enabled
+	}
+	if requestedProbeEnabled != nil && !*requestedProbeEnabled {
+		disabled := false
+		requestedRateSyncEnabled = &disabled
+	}
+	if requestedProbeEnabled != nil {
 		if !isUpstreamBillingProbeAccount(account) {
-			return nil, ErrUpstreamBillingProbeAccountInvalid
+			if *requestedProbeEnabled {
+				return nil, ErrUpstreamBillingProbeAccountInvalid
+			}
+		} else {
+			if account.Extra == nil {
+				account.Extra = make(map[string]any)
+			}
+			account.Extra[UpstreamBillingProbeEnabledExtraKey] = *requestedProbeEnabled
 		}
-		if account.Extra == nil {
-			account.Extra = make(map[string]any)
+	}
+	if requestedRateSyncEnabled != nil {
+		if !isUpstreamBillingProbeAccount(account) {
+			if *requestedRateSyncEnabled {
+				return nil, ErrUpstreamBillingProbeAccountInvalid
+			}
+		} else {
+			if account.Extra == nil {
+				account.Extra = make(map[string]any)
+			}
+			account.Extra[UpstreamBillingRateSyncEnabledExtraKey] = *requestedRateSyncEnabled
 		}
-		account.Extra[UpstreamBillingProbeEnabledExtraKey] = true
+	}
+	if input.ProbeIntervalMinutes != nil {
+		if *input.ProbeIntervalMinutes > 0 {
+			if !isUpstreamBillingProbeAccount(account) {
+				return nil, ErrUpstreamBillingProbeAccountInvalid
+			}
+			if account.Extra == nil {
+				account.Extra = make(map[string]any)
+			}
+			account.Extra[UpstreamBillingProbeIntervalMinutesExtraKey] = *input.ProbeIntervalMinutes
+		} else if account.Extra != nil {
+			delete(account.Extra, UpstreamBillingProbeIntervalMinutesExtraKey)
+		}
+	}
+	if input.ProbeBalanceIntervalMinutes != nil {
+		if *input.ProbeBalanceIntervalMinutes > 0 {
+			if !isUpstreamBillingProbeAccount(account) {
+				return nil, ErrUpstreamBillingProbeAccountInvalid
+			}
+			if account.Extra == nil {
+				account.Extra = make(map[string]any)
+			}
+			account.Extra[UpstreamBillingProbeBalanceIntervalMinutesExtraKey] = *input.ProbeBalanceIntervalMinutes
+		} else if account.Extra != nil {
+			delete(account.Extra, UpstreamBillingProbeBalanceIntervalMinutesExtraKey)
+		}
+	}
+	if !isUpstreamBillingProbeAccount(account) && account.Extra != nil {
+		delete(account.Extra, UpstreamBillingProbeIntervalMinutesExtraKey)
+		delete(account.Extra, UpstreamBillingProbeBalanceIntervalMinutesExtraKey)
 	}
 	// 预计算固定时间重置的下次重置时间
 	if account.Extra != nil {
@@ -616,19 +726,48 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := ValidateUpstreamRateGuardExtra(accountExtra); err != nil {
 		return nil, err
 	}
+	if err := ValidateAccountCircuitBreakerExtra(accountExtra); err != nil {
+		return nil, err
+	}
+	if err := ValidateCountTokensRateLimitFallbackExtra(accountExtra); err != nil {
+		return nil, err
+	}
 	delete(accountExtra, UpstreamBalancePauseExtraKey)
 	delete(accountExtra, UpstreamBalanceAlertStateExtraKey)
+	createInput := *input
+	if !createInput.SkipCreateDefaults {
+		var createDefaults *APIKeyAccountCreateDefaults
+		if s.settingService != nil {
+			loadedDefaults, defErr := s.settingService.GetAPIKeyAccountCreateDefaults(ctx)
+			if defErr == nil && loadedDefaults != nil {
+				createDefaults = loadedDefaults
+			}
+		}
+		createInput.Credentials, accountExtra, createInput.ProbeEnabled, createInput.RateSyncEnabled = applyAPIKeyAccountCreateDefaultsWithConfig(
+			createInput.Platform,
+			createInput.Type,
+			createInput.Credentials,
+			accountExtra,
+			createInput.ProbeEnabled,
+			createInput.RateSyncEnabled,
+			createInput.RateMultiplier,
+			createDefaults,
+		)
+	}
 	if err := ValidateUpstreamBalanceAlertExtra(accountExtra); err != nil {
 		return nil, err
 	}
-	accountExtra = applyDefaultModelWhitelistAutoSyncOnCreate(input.Type, input.Credentials, accountExtra)
+	if err := ValidateUpstreamRateGuardExtra(accountExtra); err != nil {
+		return nil, err
+	}
+	accountExtra = applyDefaultModelWhitelistAutoSyncOnCreate(createInput.Type, createInput.Credentials, accountExtra)
 
 	// 绑定分组
-	groupIDs := input.GroupIDs
+	groupIDs := createInput.GroupIDs
 	// 如果没有指定分组,自动绑定对应平台的默认分组
-	if len(groupIDs) == 0 && !input.SkipDefaultGroupBind {
-		defaultGroupName := input.Platform + "-default"
-		groups, err := s.groupRepo.ListActiveByPlatform(ctx, input.Platform)
+	if len(groupIDs) == 0 && !createInput.SkipDefaultGroupBind {
+		defaultGroupName := createInput.Platform + "-default"
+		groups, err := s.groupRepo.ListActiveByPlatform(ctx, createInput.Platform)
 		if err == nil {
 			for _, g := range groups {
 				if g.SubsiteID != nil && *g.SubsiteID > 0 {
@@ -643,23 +782,23 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	}
 
 	// 检查混合渠道风险（除非用户已确认）
-	if len(groupIDs) > 0 && !input.SkipMixedChannelCheck {
-		if err := s.checkMixedChannelRisk(ctx, 0, input.Platform, groupIDs); err != nil {
+	if len(groupIDs) > 0 && !createInput.SkipMixedChannelCheck {
+		if err := s.checkMixedChannelRisk(ctx, 0, createInput.Platform, groupIDs); err != nil {
 			return nil, err
 		}
 	}
 
 	// 校验并规范化请求头覆写配置（header 名小写化、格式检查）
-	if err := NormalizeHeaderOverrideCredentials(input.Credentials); err != nil {
+	if err := NormalizeHeaderOverrideCredentials(createInput.Credentials); err != nil {
 		return nil, err
 	}
-	if err := ValidateHeaderOverrideVariableUsage(input.Type, input.Credentials); err != nil {
+	if err := ValidateHeaderOverrideVariableUsage(createInput.Type, createInput.Credentials); err != nil {
 		return nil, err
 	}
 	// Never persist ephemeral SSO/password secrets after OAuth conversion.
-	input.Credentials = SanitizeStoredCredentials(input.Platform, input.Credentials)
+	createInput.Credentials = SanitizeStoredCredentials(createInput.Platform, createInput.Credentials)
 
-	account, err := buildAccountForCreate(input, accountExtra)
+	account, err := buildAccountForCreate(&createInput, accountExtra)
 	if err != nil {
 		return nil, err
 	}
@@ -775,12 +914,19 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		if err := ValidateUpstreamRateGuardExtra(normalizedExtra); err != nil {
 			return nil, err
 		}
+		if err := ValidateAccountCircuitBreakerExtra(normalizedExtra); err != nil {
+			return nil, err
+		}
+		if err := ValidateCountTokensRateLimitFallbackExtra(normalizedExtra); err != nil {
+			return nil, err
+		}
 		delete(normalizedExtra, UpstreamBalanceAlertStateExtraKey)
 		if err := ValidateUpstreamBalanceAlertExtra(normalizedExtra); err != nil {
 			return nil, err
 		}
 	}
 	previousTierEndpoint := account.GetCredential("base_url")
+	previousRate := account.BillingRateMultiplier()
 	previousProbeIdentity := upstreamBillingProbeIdentity(account)
 	previousExtraOrigins := extractExtraURLOrigins(account.Extra)
 	previousOllamaUsageIdentity := ollamaCloudUsageIdentity(account)
@@ -862,14 +1008,28 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		delete(normalizedExtra, UpstreamBillingProbeEnabledExtraKey)
 		delete(normalizedExtra, UpstreamBillingRateSyncEnabledExtraKey)
 		delete(normalizedExtra, UpstreamBillingProbeExtraKey)
+		delete(normalizedExtra, UpstreamBillingRateSyncRebaselineExtraKey)
 		delete(normalizedExtra, OllamaCloudUsageSessionExtraKey)
 		delete(normalizedExtra, OllamaCloudUsageAutoRefreshExtraKey)
 		delete(normalizedExtra, OllamaCloudUsageSnapshotExtraKey)
 		delete(normalizedExtra, UpstreamRateGuardPauseExtraKey)
 		delete(normalizedExtra, UpstreamBalancePauseExtraKey)
 		delete(normalizedExtra, UpstreamBalanceAlertStateExtraKey)
+		_, rawHadRateInterval := normalizedExtra[UpstreamBillingProbeIntervalMinutesExtraKey]
+		_, rawHadBalInterval := normalizedExtra[UpstreamBillingProbeBalanceIntervalMinutesExtraKey]
+		if err := ValidateAndNormalizeUpstreamBillingProbeIntervalsExtra(normalizedExtra); err != nil {
+			return nil, err
+		}
+		explicitClearRateInterval := rawHadRateInterval && normalizedExtra[UpstreamBillingProbeIntervalMinutesExtraKey] == nil
+		explicitClearBalInterval := rawHadBalInterval && normalizedExtra[UpstreamBillingProbeBalanceIntervalMinutesExtraKey] == nil
 		// 保留配额用量和专用服务受管字段，防止普通账号编辑意外覆盖。
 		preserveManagedAccountExtra(account, normalizedExtra)
+		if explicitClearRateInterval {
+			delete(normalizedExtra, UpstreamBillingProbeIntervalMinutesExtraKey)
+		}
+		if explicitClearBalInterval {
+			delete(normalizedExtra, UpstreamBillingProbeBalanceIntervalMinutesExtraKey)
+		}
 		if explicitClearModelWhitelistAutoSync {
 			delete(normalizedExtra, ModelWhitelistAutoSyncExtraKey)
 		}
@@ -897,6 +1057,42 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if input.Extra == nil {
 		account.Extra = prepareCodexFingerprintExtraForUpdate(account, account.Extra)
 	}
+	if input.ProbeIntervalMinutes != nil {
+		if err := ValidateUpstreamBillingProbeIntervalMinutes(*input.ProbeIntervalMinutes); err != nil {
+			return nil, err
+		}
+		if *input.ProbeIntervalMinutes > 0 && !isUpstreamBillingProbeAccount(account) {
+			return nil, ErrUpstreamBillingProbeAccountInvalid
+		}
+		if *input.ProbeIntervalMinutes > 0 {
+			if account.Extra == nil {
+				account.Extra = make(map[string]any)
+			}
+			account.Extra[UpstreamBillingProbeIntervalMinutesExtraKey] = *input.ProbeIntervalMinutes
+		} else if account.Extra != nil {
+			delete(account.Extra, UpstreamBillingProbeIntervalMinutesExtraKey)
+		}
+	}
+	if input.ProbeBalanceIntervalMinutes != nil {
+		if err := ValidateUpstreamBillingProbeBalanceIntervalMinutes(*input.ProbeBalanceIntervalMinutes); err != nil {
+			return nil, err
+		}
+		if *input.ProbeBalanceIntervalMinutes > 0 && !isUpstreamBillingProbeAccount(account) {
+			return nil, ErrUpstreamBillingProbeAccountInvalid
+		}
+		if *input.ProbeBalanceIntervalMinutes > 0 {
+			if account.Extra == nil {
+				account.Extra = make(map[string]any)
+			}
+			account.Extra[UpstreamBillingProbeBalanceIntervalMinutesExtraKey] = *input.ProbeBalanceIntervalMinutes
+		} else if account.Extra != nil {
+			delete(account.Extra, UpstreamBillingProbeBalanceIntervalMinutesExtraKey)
+		}
+	}
+	if !isUpstreamBillingProbeAccount(account) && account.Extra != nil {
+		delete(account.Extra, UpstreamBillingProbeIntervalMinutesExtraKey)
+		delete(account.Extra, UpstreamBillingProbeBalanceIntervalMinutesExtraKey)
+	}
 	if requestedRateSyncEnabledUpdate != nil && *requestedRateSyncEnabledUpdate {
 		if requestedProbeEnabledUpdate != nil && !*requestedProbeEnabledUpdate {
 			return nil, infraerrors.BadRequest(
@@ -922,9 +1118,15 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	}
 	if requestedProbeEnabledUpdate != nil {
 		account.Extra[UpstreamBillingProbeEnabledExtraKey] = *requestedProbeEnabledUpdate
+		if !*requestedProbeEnabledUpdate {
+			delete(account.Extra, UpstreamBillingRateSyncRebaselineExtraKey)
+		}
 	}
 	if requestedRateSyncEnabledUpdate != nil {
 		account.Extra[UpstreamBillingRateSyncEnabledExtraKey] = *requestedRateSyncEnabledUpdate
+		if !*requestedRateSyncEnabledUpdate {
+			delete(account.Extra, UpstreamBillingRateSyncRebaselineExtraKey)
+		}
 	}
 	// 影子代理恒继承母账号(由 propagateProxyToShadows 同步),不接受独立编辑——外审 B/P1;
 	// 否则要等母账号下次改 proxy 才被覆盖,期间影子会出现"有时继承、有时独立"的漂移。
@@ -939,11 +1141,17 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	}
 	if !reflect.DeepEqual(previousProbeIdentity, upstreamBillingProbeIdentity(account)) && account.Extra != nil {
 		delete(account.Extra, UpstreamBillingProbeExtraKey)
+		delete(account.Extra, UpstreamBillingUserIDExtraKey)
 		resetUpstreamBalanceAlertStatePreservingCooldown(account.Extra)
 		if !isUpstreamBillingProbeAccount(account) {
 			delete(account.Extra, UpstreamBillingProbeEnabledExtraKey)
 			delete(account.Extra, UpstreamBillingRateSyncEnabledExtraKey)
+			delete(account.Extra, UpstreamBillingProbeIntervalMinutesExtraKey)
+			delete(account.Extra, UpstreamBillingProbeBalanceIntervalMinutesExtraKey)
+			delete(account.Extra, UpstreamBillingRateSyncRebaselineExtraKey)
 			delete(account.Extra, UpstreamBalanceAlertStateExtraKey)
+		} else if upstreamBillingRateSyncEnabled(account) {
+			account.Extra[UpstreamBillingRateSyncRebaselineExtraKey] = NewUpstreamBillingRateSyncRebaselineDeadline(time.Now().UTC())
 		}
 	}
 	if account.Extra != nil {
@@ -994,6 +1202,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			return nil, ErrUpstreamBillingRateSyncConflict
 		}
 		account.RateMultiplier = input.RateMultiplier
+		if account.Extra != nil {
+			delete(account.Extra, UpstreamBillingRateSyncRebaselineExtraKey)
+		}
 	}
 	if input.LoadFactor != nil {
 		if *input.LoadFactor <= 0 {
@@ -1005,6 +1216,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 	}
 	if input.Status != "" {
+		if shouldClearAccountErrorMessageOnStatusChange(account.Status, input.Status) {
+			account.ErrorMessage = ""
+		}
 		account.Status = input.Status
 	}
 	if input.ExpiresAt != nil {
@@ -1092,6 +1306,25 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 
 	evaluateAndApplyAccountUpstreamRateGuard(ctx, s.accountRepo, s.groupRepo, id, timezone.Now())
 	reconcileAccountUpstreamBalancePauseOnConfigChange(ctx, s.accountRepo, id)
+	if !account.IsCircuitBreakerEnabled() {
+		s.reconcileDisabledCircuitBreakerForID(ctx, id, account)
+	}
+	if !equalBillingMultiplier(previousRate, account.BillingRateMultiplier()) {
+		var effectiveGroupIDs []int64
+		if input.GroupIDs != nil {
+			effectiveGroupIDs = *input.GroupIDs
+		} else {
+			effectiveGroupIDs = account.GroupIDs
+		}
+		ReconcileAutoPriorityGroupsForRateChangedAccounts(
+			ctx,
+			s.accountRepo,
+			s.groupRepo,
+			[]autoPriorityRateChangeTarget{autoPriorityTargetFromAccount(account, effectiveGroupIDs...)},
+			"admin_account_update",
+			nil,
+		)
+	}
 
 	// 重新查询以确保返回完整数据（包括正确的 Proxy 关联对象与最新调度状态）
 	updated, err := s.accountRepo.GetByID(ctx, id)
@@ -1114,12 +1347,41 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	delete(updates, UpstreamBillingProbeEnabledExtraKey)
 	delete(updates, UpstreamBillingRateSyncEnabledExtraKey)
 	delete(updates, UpstreamBillingProbeExtraKey)
+	delete(updates, UpstreamBillingRateSyncRebaselineExtraKey)
 	delete(updates, OllamaCloudUsageSessionExtraKey)
 	delete(updates, OllamaCloudUsageAutoRefreshExtraKey)
 	delete(updates, OllamaCloudUsageSnapshotExtraKey)
 	delete(updates, UpstreamRateGuardPauseExtraKey)
 	delete(updates, UpstreamBalancePauseExtraKey)
 	delete(updates, UpstreamBalanceAlertStateExtraKey)
+	rateIntVal, rateIntSet := 0, false
+	balIntVal, balIntSet := 0, false
+	if _, hasRateInt := updates[UpstreamBillingProbeIntervalMinutesExtraKey]; hasRateInt {
+		val, hasVal, err := parseStrictProbeIntervalExtraValue(updates[UpstreamBillingProbeIntervalMinutesExtraKey], false)
+		if err != nil {
+			return err
+		}
+		rateIntSet = true
+		if hasVal {
+			rateIntVal = val
+			updates[UpstreamBillingProbeIntervalMinutesExtraKey] = val
+		} else {
+			updates[UpstreamBillingProbeIntervalMinutesExtraKey] = nil
+		}
+	}
+	if _, hasBalInt := updates[UpstreamBillingProbeBalanceIntervalMinutesExtraKey]; hasBalInt {
+		val, hasVal, err := parseStrictProbeIntervalExtraValue(updates[UpstreamBillingProbeBalanceIntervalMinutesExtraKey], true)
+		if err != nil {
+			return err
+		}
+		balIntSet = true
+		if hasVal {
+			balIntVal = val
+			updates[UpstreamBillingProbeBalanceIntervalMinutesExtraKey] = val
+		} else {
+			updates[UpstreamBillingProbeBalanceIntervalMinutesExtraKey] = nil
+		}
+	}
 	var loadedAccount *Account
 	loadAccount := func() (*Account, error) {
 		if loadedAccount != nil {
@@ -1131,6 +1393,36 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 		}
 		loadedAccount = account
 		return loadedAccount, nil
+	}
+	if rateIntSet || balIntSet {
+		account, err := loadAccount()
+		if err != nil {
+			return err
+		}
+		if (rateIntVal > 0 || balIntVal > 0) && !isUpstreamBillingProbeAccount(account) {
+			return ErrUpstreamBillingProbeAccountInvalid
+		}
+		if isUpstreamBillingProbeAccount(account) && account.Extra != nil {
+			effRate := rateIntVal
+			if !rateIntSet {
+				if existing, ok := ExtractUpstreamBillingProbeIntervalOverride(account.Extra, UpstreamBillingProbeIntervalMinutesExtraKey); ok {
+					effRate = existing
+				}
+			}
+			effBal := balIntVal
+			if !balIntSet {
+				if existing, ok := ExtractUpstreamBillingProbeIntervalOverride(account.Extra, UpstreamBillingProbeBalanceIntervalMinutesExtraKey); ok {
+					effBal = existing
+				}
+			}
+			if effRate > 0 || effBal > 0 {
+				if rawSnap, ok := account.Extra[UpstreamBillingProbeExtraKey]; ok && rawSnap != nil {
+					if clamped, changed := ClampUpstreamBillingProbeSnapshotDeadlines(rawSnap, effRate, effBal, time.Now().UTC()); changed {
+						updates[UpstreamBillingProbeExtraKey] = clamped
+					}
+				}
+			}
+		}
 	}
 	if _, exists := updates[openAILongContextBillingEnabledKey]; exists {
 		account, err := loadAccount()
@@ -1161,6 +1453,12 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	if err := ValidateUpstreamRateGuardExtra(updates); err != nil {
 		return err
 	}
+	if err := ValidateAccountCircuitBreakerExtra(updates); err != nil {
+		return err
+	}
+	if err := ValidateCountTokensRateLimitFallbackExtra(updates); err != nil {
+		return err
+	}
 	if err := ValidateUpstreamBalanceAlertExtra(updates); err != nil {
 		return err
 	}
@@ -1169,6 +1467,13 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	}
 	if err := s.accountRepo.UpdateExtra(ctx, id, updates); err != nil {
 		return err
+	}
+	if disabled, ok := updates[AccountExtraKeyCircuitBreakerEnabled].(bool); ok && !disabled {
+		snapshot, loadErr := loadAccount()
+		if loadErr != nil {
+			slog.Warn("account_circuit_breaker_disable_load_account_failed", "account_id", id, "error", loadErr)
+		}
+		s.reconcileDisabledCircuitBreakerForID(ctx, id, snapshot)
 	}
 	if _, touchedRateGuard := updates[UpstreamRateGuardExtraKey]; touchedRateGuard {
 		evaluateAndApplyAccountUpstreamRateGuard(ctx, s.accountRepo, s.groupRepo, id, timezone.Now())
@@ -1194,16 +1499,42 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	delete(input.Extra, UpstreamBillingProbeEnabledExtraKey)
 	delete(input.Extra, UpstreamBillingRateSyncEnabledExtraKey)
 	delete(input.Extra, UpstreamBillingProbeExtraKey)
+	delete(input.Extra, UpstreamBillingRateSyncRebaselineExtraKey)
 	delete(input.Extra, OllamaCloudUsageSessionExtraKey)
 	delete(input.Extra, OllamaCloudUsageAutoRefreshExtraKey)
 	delete(input.Extra, OllamaCloudUsageSnapshotExtraKey)
 	delete(input.Extra, UpstreamRateGuardPauseExtraKey)
 	delete(input.Extra, UpstreamBalancePauseExtraKey)
 	delete(input.Extra, UpstreamBalanceAlertStateExtraKey)
+	if err := ValidateAndNormalizeUpstreamBillingProbeIntervalsExtra(input.Extra); err != nil {
+		return nil, err
+	}
+	if input.ProbeIntervalMinutes != nil {
+		if err := ValidateUpstreamBillingProbeIntervalMinutes(*input.ProbeIntervalMinutes); err != nil {
+			return nil, err
+		}
+	}
+	if input.ProbeBalanceIntervalMinutes != nil {
+		if err := ValidateUpstreamBillingProbeBalanceIntervalMinutes(*input.ProbeBalanceIntervalMinutes); err != nil {
+			return nil, err
+		}
+	}
+	clearModelWhitelistAutoSync := false
+	if input.Extra != nil {
+		if raw, exists := input.Extra[ModelWhitelistAutoSyncExtraKey]; exists && raw == nil {
+			clearModelWhitelistAutoSync = true
+		}
+	}
 	if err := ValidateModelWhitelistAutoSyncExtra(input.Extra); err != nil {
 		return nil, err
 	}
 	if err := ValidateUpstreamRateGuardExtra(input.Extra); err != nil {
+		return nil, err
+	}
+	if err := ValidateAccountCircuitBreakerExtra(input.Extra); err != nil {
+		return nil, err
+	}
+	if err := ValidateCountTokensRateLimitFallbackExtra(input.Extra); err != nil {
 		return nil, err
 	}
 	if err := ValidateUpstreamBalanceAlertExtra(input.Extra); err != nil {
@@ -1244,8 +1575,17 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 
 	// 预取所有目标账号，供凭据守卫/代理守卫/混合渠道检查共用，避免多次 DB 查询。
 	_, _, scoped := AccountOwnerScopeDetail(ctx)
+	extraRateInt, hasExtraRateInt := ExtractUpstreamBillingProbeIntervalOverride(input.Extra, UpstreamBillingProbeIntervalMinutesExtraKey)
+	extraBalInt, hasExtraBalInt := ExtractUpstreamBillingProbeIntervalOverride(input.Extra, UpstreamBillingProbeBalanceIntervalMinutesExtraKey)
+	hasPositiveProbeInterval := (input.ProbeIntervalMinutes != nil && *input.ProbeIntervalMinutes > 0) ||
+		(input.ProbeBalanceIntervalMinutes != nil && *input.ProbeBalanceIntervalMinutes > 0) ||
+		hasExtraRateInt || hasExtraBalInt
+	bulkDisablingCircuitBreaker := false
+	if disabled, ok := input.Extra[AccountExtraKeyCircuitBreakerEnabled].(bool); ok && !disabled {
+		bulkDisablingCircuitBreaker = true
+	}
 	var cachedTargets []*Account
-	if scoped || len(input.Credentials) > 0 || input.ProxyID != nil || needMixedChannelCheck || openAISettings.any() || input.ProbeEnabled != nil || input.RateMultiplier != nil {
+	if scoped || len(input.Credentials) > 0 || input.ProxyID != nil || needMixedChannelCheck || openAISettings.any() || input.ProbeEnabled != nil || input.RateMultiplier != nil || hasPositiveProbeInterval || bulkDisablingCircuitBreaker {
 		loaded, err := s.accountRepo.GetByIDs(ctx, input.AccountIDs)
 		if err != nil {
 			return nil, err
@@ -1274,7 +1614,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		}
 		result.LongContextInheritedCount = inheritedCount
 	}
-	if input.ProbeEnabled != nil {
+	if input.ProbeEnabled != nil || hasPositiveProbeInterval {
 		for _, accountID := range input.AccountIDs {
 			account, ok := targetsByID[accountID]
 			if !ok {
@@ -1377,6 +1717,12 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		ProbeEnabled:               input.ProbeEnabled,
 		EnsureCodexFingerprintSeed: ShouldEnsureCodexFingerprintSeedForExtraUpdates(input.Extra),
 	}
+	if clearModelWhitelistAutoSync {
+		if repoUpdates.Extra == nil {
+			repoUpdates.Extra = make(map[string]any)
+		}
+		repoUpdates.Extra[ModelWhitelistAutoSyncExtraKey] = nil
+	}
 	if input.ProbeEnabled != nil {
 		if repoUpdates.Extra == nil {
 			repoUpdates.Extra = make(map[string]any)
@@ -1384,6 +1730,27 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		repoUpdates.Extra[UpstreamBillingProbeEnabledExtraKey] = *input.ProbeEnabled
 		if !*input.ProbeEnabled {
 			repoUpdates.Extra[UpstreamBillingRateSyncEnabledExtraKey] = false
+			repoUpdates.Extra[UpstreamBillingRateSyncRebaselineExtraKey] = nil
+		}
+	}
+	if input.ProbeIntervalMinutes != nil {
+		if repoUpdates.Extra == nil {
+			repoUpdates.Extra = make(map[string]any)
+		}
+		if *input.ProbeIntervalMinutes == 0 {
+			repoUpdates.Extra[UpstreamBillingProbeIntervalMinutesExtraKey] = nil
+		} else {
+			repoUpdates.Extra[UpstreamBillingProbeIntervalMinutesExtraKey] = *input.ProbeIntervalMinutes
+		}
+	}
+	if input.ProbeBalanceIntervalMinutes != nil {
+		if repoUpdates.Extra == nil {
+			repoUpdates.Extra = make(map[string]any)
+		}
+		if *input.ProbeBalanceIntervalMinutes == 0 {
+			repoUpdates.Extra[UpstreamBillingProbeBalanceIntervalMinutesExtraKey] = nil
+		} else {
+			repoUpdates.Extra[UpstreamBillingProbeBalanceIntervalMinutesExtraKey] = *input.ProbeBalanceIntervalMinutes
 		}
 	}
 	if updatesUpstreamBillingProbeIdentity(input.Credentials) || input.ProxyID != nil {
@@ -1393,6 +1760,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		// JSON null makes every reader treat the old snapshot as absent and lets the
 		// next enabled runner cycle probe the new upstream identity immediately.
 		repoUpdates.Extra[UpstreamBillingProbeExtraKey] = nil
+		repoUpdates.Extra[UpstreamBillingUserIDExtraKey] = nil
 	}
 	if input.Name != "" {
 		repoUpdates.Name = &input.Name
@@ -1408,6 +1776,10 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	}
 	if input.RateMultiplier != nil {
 		repoUpdates.RateMultiplier = input.RateMultiplier
+		if repoUpdates.Extra == nil {
+			repoUpdates.Extra = make(map[string]any)
+		}
+		repoUpdates.Extra[UpstreamBillingRateSyncRebaselineExtraKey] = nil
 	}
 	if input.LoadFactor != nil {
 		if *input.LoadFactor <= 0 {
@@ -1420,6 +1792,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	}
 	if input.Status != "" {
 		repoUpdates.Status = &input.Status
+		if input.Status == StatusActive {
+			repoUpdates.ClearErrorMessage = true
+		}
 	}
 	if input.Schedulable != nil {
 		repoUpdates.Schedulable = input.Schedulable
@@ -1432,6 +1807,51 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 
 	// Scheduling intent is scoped to the explicit bulk update above.
 	ctx = accounttimer.WithoutManualIntent(ctx)
+
+	if hasPositiveProbeInterval && (input.ProbeEnabled == nil || *input.ProbeEnabled) &&
+		!updatesUpstreamBillingProbeIdentity(input.Credentials) && input.ProxyID == nil {
+		nowUTC := time.Now().UTC()
+		for _, account := range cachedTargets {
+			if account == nil || account.Extra == nil {
+				continue
+			}
+			rawSnap, hasSnap := account.Extra[UpstreamBillingProbeExtraKey]
+			if !hasSnap || rawSnap == nil {
+				continue
+			}
+			effRate := 0
+			switch {
+			case input.ProbeIntervalMinutes != nil:
+				effRate = *input.ProbeIntervalMinutes
+			case hasExtraRateInt:
+				effRate = extraRateInt
+			default:
+				if existing, ok := ExtractUpstreamBillingProbeIntervalOverride(account.Extra, UpstreamBillingProbeIntervalMinutesExtraKey); ok {
+					effRate = existing
+				}
+			}
+			effBal := 0
+			switch {
+			case input.ProbeBalanceIntervalMinutes != nil:
+				effBal = *input.ProbeBalanceIntervalMinutes
+			case hasExtraBalInt:
+				effBal = extraBalInt
+			default:
+				if existing, ok := ExtractUpstreamBillingProbeIntervalOverride(account.Extra, UpstreamBillingProbeBalanceIntervalMinutesExtraKey); ok {
+					effBal = existing
+				}
+			}
+			if effRate <= 0 && effBal <= 0 {
+				continue
+			}
+			if clamped, changed := ClampUpstreamBillingProbeSnapshotDeadlines(rawSnap, effRate, effBal, nowUTC); changed {
+				if clampErr := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{UpstreamBillingProbeExtraKey: clamped}); clampErr != nil {
+					slog.Warn("bulk update failed to clamp upstream billing probe snapshot deadlines",
+						"account_id", account.ID, "error", clampErr)
+				}
+			}
+		}
+	}
 
 	// 将 proxy 变更传播到每个目标账号的 spark 影子账号
 	if repoUpdates.ProxyID != nil {
@@ -1480,12 +1900,72 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			reconcileAccountUpstreamBalancePauseOnConfigChange(ctx, s.accountRepo, accountID)
 		}
 	}
+	if bulkDisablingCircuitBreaker {
+		for _, accountID := range result.SuccessIDs {
+			s.reconcileDisabledCircuitBreakerForID(ctx, accountID, targetsByID[accountID])
+		}
+	}
+	if input.RateMultiplier != nil && len(result.SuccessIDs) > 0 {
+		newRate := *input.RateMultiplier
+		rateChangedTargets := make([]autoPriorityRateChangeTarget, 0, len(result.SuccessIDs))
+		for _, accountID := range result.SuccessIDs {
+			prevAcc := targetsByID[accountID]
+			if prevAcc != nil && equalBillingMultiplier(prevAcc.BillingRateMultiplier(), newRate) {
+				continue
+			}
+			if prevAcc == nil {
+				loaded, loadErr := s.accountRepo.GetByID(ctx, accountID)
+				if loadErr != nil || loaded == nil {
+					continue
+				}
+				prevAcc = loaded
+			}
+			if input.GroupIDs != nil {
+				rateChangedTargets = append(rateChangedTargets, autoPriorityTargetFromAccount(prevAcc, *input.GroupIDs...))
+			} else {
+				rateChangedTargets = append(rateChangedTargets, autoPriorityTargetFromAccount(prevAcc))
+			}
+		}
+		if len(rateChangedTargets) > 0 {
+			ReconcileAutoPriorityGroupsForRateChangedAccounts(
+				ctx,
+				s.accountRepo,
+				s.groupRepo,
+				rateChangedTargets,
+				"admin_account_bulk_update",
+				nil,
+			)
+		}
+	}
 
 	return result, nil
 }
 
+func (s *adminServiceImpl) reconcileDisabledCircuitBreakerForID(ctx context.Context, accountID int64, snapshot *Account) {
+	if s == nil || accountID <= 0 {
+		return
+	}
+	clearTempUnschedCache := false
+	if snapshot != nil && snapshot.TempUnschedulableUntil != nil && isAutoCircuitBreakerTempUnschedReason(snapshot.TempUnschedulableReason) {
+		if err := s.accountRepo.ClearTempUnschedulable(ctx, accountID); err != nil {
+			slog.Warn("account_circuit_breaker_disable_clear_temp_unsched_failed", "account_id", accountID, "error", err)
+		} else {
+			clearTempUnschedCache = true
+		}
+	}
+	AfterAccountCommit(ctx, func(context.Context) {
+		if s.circuitBreakerResetter != nil {
+			s.circuitBreakerResetter(context.Background(), accountID, clearTempUnschedCache)
+			return
+		}
+		if s.runtimeBlocker != nil {
+			s.runtimeBlocker.ClearAccountSchedulingBlock(accountID)
+		}
+	})
+}
+
 func updatesUpstreamBillingProbeIdentity(credentials map[string]any) bool {
-	for _, key := range []string{"api_key", "base_url", credKeyHeaderOverrideEnabled, credKeyHeaderOverrides} {
+	for _, key := range []string{"api_key", "base_url", "api_base_urls", credKeyHeaderOverrideEnabled, credKeyHeaderOverrides} {
 		if _, ok := credentials[key]; ok {
 			return true
 		}
@@ -1504,7 +1984,7 @@ func upstreamBillingProbeIdentity(account *Account) map[string]any {
 	if account.ProxyID != nil {
 		identity["proxy_id"] = *account.ProxyID
 	}
-	for _, key := range []string{"api_key", "base_url", credKeyHeaderOverrideEnabled, credKeyHeaderOverrides} {
+	for _, key := range []string{"api_key", "base_url", "api_base_urls", credKeyHeaderOverrideEnabled, credKeyHeaderOverrides} {
 		if value, ok := account.Credentials[key]; ok {
 			identity[key] = value
 		}
@@ -1992,6 +2472,17 @@ func (s *adminServiceImpl) ResetAccountQuota(ctx context.Context, id int64) erro
 	return s.accountRepo.ResetQuotaUsedAndClearRateLimitCooldown(ctx, id)
 }
 
+func (s *adminServiceImpl) resolvePrivacyProxyURL(ctx context.Context, account *Account) (string, error) {
+	return ResolveAccountProxyURLReadOnly(ctx, account, s.proxyRepo)
+}
+
+func derefProxyID(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
 // EnsureOpenAIPrivacy 检查 OpenAI OAuth 账号是否已设置 privacy_mode，
 // 未设置则调用 disableOpenAITraining 并持久化到 Extra，返回设置的 mode 值。
 func (s *adminServiceImpl) EnsureOpenAIPrivacy(ctx context.Context, account *Account) string {
@@ -2014,11 +2505,10 @@ func (s *adminServiceImpl) EnsureOpenAIPrivacy(ctx context.Context, account *Acc
 		return ""
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, err := s.resolvePrivacyProxyURL(ctx, account)
+	if err != nil {
+		logger.LegacyPrintf("service.admin", "ensure_openai_privacy_proxy_resolve_failed: account_id=%d proxy_id=%d err=%v", account.ID, derefProxyID(account.ProxyID), err)
+		return ""
 	}
 
 	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)
@@ -2048,11 +2538,10 @@ func (s *adminServiceImpl) ForceOpenAIPrivacy(ctx context.Context, account *Acco
 		return ""
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, err := s.resolvePrivacyProxyURL(ctx, account)
+	if err != nil {
+		logger.LegacyPrintf("service.admin", "force_openai_privacy_proxy_resolve_failed: account_id=%d proxy_id=%d err=%v", account.ID, derefProxyID(account.ProxyID), err)
+		return ""
 	}
 
 	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)
@@ -2091,11 +2580,10 @@ func (s *adminServiceImpl) EnsureAntigravityPrivacy(ctx context.Context, account
 
 	projectID, _ := account.Credentials["project_id"].(string)
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, err := s.resolvePrivacyProxyURL(ctx, account)
+	if err != nil {
+		logger.LegacyPrintf("service.admin", "ensure_antigravity_privacy_proxy_resolve_failed: account_id=%d proxy_id=%d err=%v", account.ID, derefProxyID(account.ProxyID), err)
+		return ""
 	}
 
 	mode := setAntigravityPrivacy(ctx, token, projectID, proxyURL)
@@ -2124,11 +2612,10 @@ func (s *adminServiceImpl) ForceAntigravityPrivacy(ctx context.Context, account 
 
 	projectID, _ := account.Credentials["project_id"].(string)
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, err := s.resolvePrivacyProxyURL(ctx, account)
+	if err != nil {
+		logger.LegacyPrintf("service.admin", "force_antigravity_privacy_proxy_resolve_failed: account_id=%d proxy_id=%d err=%v", account.ID, derefProxyID(account.ProxyID), err)
+		return ""
 	}
 
 	mode := setAntigravityPrivacy(ctx, token, projectID, proxyURL)

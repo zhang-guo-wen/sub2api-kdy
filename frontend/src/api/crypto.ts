@@ -112,9 +112,9 @@ export interface DepositInfo {
   // the client would reject deposits the backend would have credited.
   credit_min_amount?: number | null
   credit_max_amount?: number | null
-  // Stablecoin conversion rate origin ("custom" fixed rate or "okx_c2c" lowest-10 average).
+  // Stablecoin conversion rate origin ("custom" fixed rate or "okx_c2c" Binance & OKX sell-USDT top-5 trimmed avg).
   rate_source?: 'custom' | 'okx_c2c'
-  // RFC3339 timestamp when the cached OKX C2C rate was last observed.
+  // RFC3339 timestamp when the cached Binance & OKX C2C rate was last observed.
   rate_updated_at?: string
   // Optional extra bonus percentage applied on top of the base rate (e.g. 1 => +1%).
   bonus_percent?: number
@@ -197,6 +197,45 @@ function optionalNumber(value: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined
 }
 
+export interface PublicCryptoCreditRate {
+  enabled: boolean
+  mode?: 'custom' | 'okx_c2c' | string
+  source?: string
+  base_rate?: number | null
+  effective_rate?: number | null
+  bonus_percent?: number
+  observed_at?: string
+  custom_rate?: number
+  error?: string
+}
+
+export async function getCryptoCreditRate(signal?: AbortSignal): Promise<PublicCryptoCreditRate | null> {
+  try {
+    const { data } = await apiClient.get('/crypto/credit-rate', { signal })
+    const raw = data && typeof data === 'object' && 'data' in data ? data.data : data
+    if (!raw || typeof raw !== 'object') return null
+    const record = raw as Record<string, unknown>
+    const enabled = record.enabled !== false
+    const baseRate = optionalNumber(record.base_rate) ?? null
+    const effectiveRate = optionalNumber(record.effective_rate) ?? null
+    const bonusPercent = optionalNumber(record.bonus_percent)
+    const customRate = optionalNumber(record.custom_rate)
+    return {
+      enabled,
+      mode: typeof record.mode === 'string' ? record.mode : undefined,
+      source: typeof record.source === 'string' ? record.source : undefined,
+      base_rate: baseRate,
+      effective_rate: effectiveRate,
+      ...(bonusPercent !== undefined ? { bonus_percent: bonusPercent } : {}),
+      observed_at: typeof record.observed_at === 'string' ? record.observed_at : undefined,
+      ...(customRate !== undefined ? { custom_rate: customRate } : {}),
+      error: typeof record.error === 'string' ? record.error : undefined,
+    }
+  } catch {
+    return null
+  }
+}
+
 export async function getDepositNetworkStatus(signal?: AbortSignal): Promise<DepositNetworkStatus[]> {
   const { data } = await apiClient.get<unknown>('/crypto/deposit-network-status', { signal })
   // Crypto's legacy envelope leaves `data` in place; the standard API envelope is
@@ -231,9 +270,44 @@ export async function getDepositNetworkStatus(signal?: AbortSignal): Promise<Dep
   return statuses
 }
 
-export async function getDepositHistory(): Promise<DepositRecord[]> {
-  const { data } = await apiClient.get('/crypto/deposit-history')
+export async function getDepositHistory(signal?: AbortSignal): Promise<DepositRecord[]> {
+  const { data } = await apiClient.get('/crypto/deposit-history', { signal })
   return data.data ?? []
+}
+
+export type VerifyUserDepositTxStatus =
+  | 'credited'
+  | 'provisional'
+  | 'pending'
+  | 'already_credited'
+  | 'not_found_yet'
+  | 'below_min'
+  | 'above_max'
+
+export interface VerifyUserDepositTxRequest {
+  chain: string
+  tx_hash: string
+}
+
+export interface VerifyUserDepositTxResult {
+  status: VerifyUserDepositTxStatus
+  chain: string
+  tx_hash: string
+  token?: string
+  amount?: string
+  credited?: number
+  provisional?: boolean
+  confirmations?: number
+  required_confirmations?: number
+  min_amount?: number
+  reason?: string
+}
+
+export async function verifyUserDepositTx(
+  payload: VerifyUserDepositTxRequest
+): Promise<VerifyUserDepositTxResult> {
+  const { data } = await apiClient.post('/crypto/deposits/verify-tx', payload)
+  return data?.data ?? data
 }
 
 export async function createSharedDepositOrder(

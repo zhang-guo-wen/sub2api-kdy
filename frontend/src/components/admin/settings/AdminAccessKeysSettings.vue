@@ -1,13 +1,19 @@
 <template>
   <section class="card space-y-4 p-6" :aria-label="t('adminAccessKeys.title')">
-    <h2 class="text-lg font-semibold">{{ t('adminAccessKeys.title') }}</h2>
-    <p class="text-sm text-muted">{{ t('adminAccessKeys.authorizationHint') }}</p>
-    <p class="rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">{{ t('adminAccessKeys.sharedAccountWarning') }}</p>
-    <p class="rounded-lg bg-sky-50 p-3 text-sm text-sky-800 dark:bg-sky-900/20 dark:text-sky-200">{{ t('adminAccessKeys.legacyHint') }}</p>
+    <div class="flex items-center">
+      <h2 class="text-lg font-semibold">{{ t('adminAccessKeys.title') }}</h2>
+      <HelpTooltip trigger="auto" side="bottom" width-class="w-72" :aria-label="t('adminAccessKeys.title')">
+        <span class="block">{{ t('adminAccessKeys.sharedAccountWarning') }}</span>
+        <span class="mt-1.5 block text-muted">{{ t('adminAccessKeys.legacyHint') }}</span>
+      </HelpTooltip>
+    </div>
     <p v-if="error" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ error }}</p>
     <p v-if="notice" role="status" class="text-sm text-emerald-600 dark:text-emerald-400">{{ notice }}</p>
-    <div v-if="secret" class="space-y-2 rounded-lg border border-amber-300 bg-amber-50/60 p-4 dark:border-amber-500/40 dark:bg-amber-950/25">
-      <p class="text-sm font-medium text-amber-900 dark:text-amber-200">{{ t('adminAccessKeys.secretWarning') }}</p>
+    <div v-if="secret" class="space-y-2 rounded-lg border border-default bg-elevated/60 p-4">
+      <div class="flex items-center gap-1">
+        <span class="text-sm font-medium text-highlighted">{{ t('adminAccessKeys.createTitle') }}</span>
+        <HelpTooltip trigger="auto" width-class="w-72" :content="t('adminAccessKeys.secretWarning')" :aria-label="t('adminAccessKeys.secretWarning')" />
+      </div>
       <code class="block select-all wrap-anywhere rounded-md border border-default bg-default px-3 py-2 font-mono text-xs text-highlighted">{{ secret }}</code>
       <div class="flex flex-wrap gap-2">
         <button type="button" class="btn btn-secondary btn-sm" @click="copySecret">{{ t('adminAccessKeys.copySecret') }}</button>
@@ -107,9 +113,15 @@
             </UCheckbox>
           </div>
         </div>
-        <div v-if="groupPermissions.length" class="space-y-2 rounded border border-amber-300 p-3 dark:border-amber-500/40">
-          <p>{{ t('adminAccessKeys.groupOperations') }}</p>
-          <p class="text-sm text-amber-700 dark:text-amber-300">{{ t('adminAccessKeys.modelAllowlistHint') }}</p>
+        <div v-if="groupPermissions.length" class="space-y-2 rounded border border-default p-3">
+          <p class="inline-flex items-center">
+            <span>{{ t('adminAccessKeys.groupOperations') }}</span>
+            <HelpTooltip
+              trigger="auto"
+              :content="t('adminAccessKeys.modelAllowlistHint')"
+              :aria-label="t('adminAccessKeys.groupOperations')"
+            />
+          </p>
           <div class="grid gap-2 sm:grid-cols-2">
             <UCheckbox
               v-for="permission in groupPermissions"
@@ -127,7 +139,7 @@
         <button type="button" class="btn btn-secondary btn-sm" @click="draft.policy.rules.splice(index, 1)">{{ t('adminAccessKeys.removeRule') }}</button>
       </fieldset>
       <button type="button" data-test="add-rule" class="btn btn-secondary btn-sm" @click="draft.policy.rules.push(emptyRule())">{{ t('adminAccessKeys.addRule') }}</button>
-      <fieldset class="space-y-3 rounded-lg border border-amber-300 p-3 dark:border-amber-500/40">
+      <fieldset class="space-y-3 rounded-lg border border-default p-3">
         <legend>{{ t('adminAccessKeys.globalPermissions') }}</legend>
         <fieldset v-for="category in globalCategories" :key="category.name" class="space-y-2 rounded border border-default p-3">
           <legend class="text-sm font-medium">{{ category.name }}</legend>
@@ -157,10 +169,12 @@ import * as api from '@/api/admin/adminAccessKeys'
 import type { AccessRule, AdminKey, AdminKeyInput, Permission } from '@/api/admin/adminAccessKeys'
 import { getAllIncludingInactive } from '@/api/admin/groups'
 import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Select from '@/components/common/Select.vue'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import { confirm } from '@/composables/useConfirmation'
 import { isStepUpCancelled, useStepUp } from '@/composables/useStepUp'
+import { writeClipboardText } from '@/utils/clipboard'
 
 const { t } = useI18n()
 const stepUp = useStepUp()
@@ -279,7 +293,10 @@ async function deleteRecord(item: AdminKey) {
     notice.value = t('adminAccessKeys.removed')
   })
 }
-async function copySecret() { try { await navigator.clipboard.writeText(secret.value); notice.value = t('adminAccessKeys.copied') } catch { error.value = t('adminAccessKeys.copyFailed') } }
+async function copySecret() {
+  if (await writeClipboardText(secret.value)) notice.value = t('adminAccessKeys.copied')
+  else error.value = t('adminAccessKeys.copyFailed')
+}
 function status(item: AdminKey) { return item.revoked_at ? t('adminAccessKeys.statusRevoked') : !item.enabled ? t('adminAccessKeys.statusDisabled') : item.expires_at && new Date(item.expires_at).getTime() <= Date.now() ? t('adminAccessKeys.statusExpired') : t('adminAccessKeys.statusEnabled') }
 onMounted(load)
 </script>

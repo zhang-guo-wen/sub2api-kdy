@@ -27,6 +27,10 @@ func (s *ScheduledTestRunnerService) runChanshuiPlan(ctx context.Context, plan *
 		client = newCustomUsageClient()
 	}
 	now := time.Now()
+	isSubsitePlan := plan.SubsiteID != nil
+	if isSubsitePlan {
+		ctx = WithHTTPUpstreamPublicHostsOnly(WithHTTPUpstreamRedirectsDisabled(ctx))
+	}
 	finish := func(status, message string, data map[string]any, secret string) (*ScheduledTestResult, time.Duration, error) {
 		started := now
 		report := map[string]any{"provider": QualityProviderChanshui}
@@ -69,32 +73,36 @@ func (s *ScheduledTestRunnerService) runChanshuiPlan(ctx context.Context, plan *
 	}
 	if state != nil {
 		if state.ID == "" && state.Status == "submitting" {
-			return finish("unknown", "上次掺水提交在保存检测编号前中断，结果不确定；本轮不重复创建。", nil, "")
+			return finish("unknown", "上次质量审计提交在保存检测编号前中断，结果不确定；本轮不重复创建。", nil, "")
 		}
 		if now.Unix() >= state.ExpiresAt {
-			return finish("unknown", "掺水检测已超过结果有效期，未重新创建检测。", nil, "")
+			return finish("unknown", "质量审计已超过结果有效期，未重新创建检测。", nil, "")
 		}
-		pollURL, urlErr := chanshui.PollURL(state.ServiceURL, state.PollURL, state.ID)
+		pollOrigin := state.ServiceURL
+		if isSubsitePlan {
+			pollOrigin = DefaultChanshuiBaseURL
+		}
+		pollURL, urlErr := chanshui.PollURL(pollOrigin, state.PollURL, state.ID)
 		if urlErr != nil {
-			return finish("unknown", "掺水轮询地址未通过同源校验。", nil, "")
+			return finish("unknown", "质量审计轮询地址未通过同源校验。", nil, "")
 		}
 		code, headers, data, pollErr := chanshui.Exchange(ctx, client, http.MethodGet, pollURL, nil)
 		if code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable {
 			return nil, chanshui.RetryAfter(headers.Get("Retry-After")), nil
 		}
 		if code == http.StatusNotFound || code == http.StatusGone {
-			return finish("unknown", "掺水检测不存在或已过期（结果保留24小时，服务重启后可能丢失）；未重试失败项。", nil, "")
+			return finish("unknown", "质量审计不存在或已过期（结果保留24小时，服务重启后可能丢失）；未重试失败项。", nil, "")
 		}
 		if pollErr != nil || code >= 500 {
 			return nil, time.Minute, nil
 		}
 		if code != http.StatusOK {
-			return finish("unknown", fmt.Sprintf("掺水轮询返回 HTTP %d。", code), nil, "")
+			return finish("unknown", fmt.Sprintf("质量审计轮询返回 HTTP %d。", code), nil, "")
 		}
 		id, _ := data["id"].(string)
 		status, _ := data["status"].(string)
-		if id != state.ID || !chanshuiPollStatusTerminal(status) {
-			return finish("unknown", "掺水返回了无法识别的任务状态。", nil, "")
+		if id != state.ID || !isKnownChanshuiPollStatus(status) {
+			return finish("unknown", "质量审计返回了无法识别的任务状态。", nil, "")
 		}
 		if chanshuiPollStatusPending(status) {
 			state.Status = status
@@ -109,7 +117,7 @@ func (s *ScheduledTestRunnerService) runChanshuiPlan(ctx context.Context, plan *
 				secret = a.GetCredential("api_key")
 			}
 		}
-		return finish("completed", "掺水检测完成。", data, secret)
+		return finish("completed", "质量审计完成。", data, secret)
 	}
 	if s.accountTestSvc == nil || s.accountTestSvc.accountRepo == nil {
 		return nil, 0, fmt.Errorf("account reader unavailable")
@@ -118,19 +126,70 @@ func (s *ScheduledTestRunnerService) runChanshuiPlan(ctx context.Context, plan *
 	if err != nil {
 		return finish("unknown", "无法读取被测账号。", nil, "")
 	}
+	if account != nil && account.SubsiteID != nil {
+		isSubsitePlan = true
+		ctx = WithHTTPUpstreamPublicHostsOnly(WithHTTPUpstreamRedirectsDisabled(ctx))
+	}
 	copyPlan := *plan
+	if isSubsitePlan {
+		copyPlan.QualityConfig.BaseURL = DefaultChanshuiBaseURL
+	}
 	if err := normalizeScheduledQualityProvider(&copyPlan); err != nil {
 		return finish("unknown", err.Error(), nil, "")
 	}
-	upstream, key, protocol, err := chanshuiUpstream(account, copyPlan.QualityConfig)
+	if isSubsitePlan {
+		copyPlan.QualityConfig.BaseURL = DefaultChanshuiBaseURL
+	}
+	upstream, key, protocol, err := chanshuiUpstreamForContext(ctx, account, copyPlan.QualityConfig)
 	if err != nil {
 		return finish("unknown", err.Error(), nil, "")
 	}
+	var claimedSubsiteID int64
+	if isSubsitePlan {
+		if isSubsiteAuditCreateDeferred(ctx) {
+			return nil, SubsiteScheduledTestDeferDelay, nil
+		}
+		var subID int64
+		if plan.SubsiteID != nil {
+			subID = *plan.SubsiteID
+		} else if account != nil && account.SubsiteID != nil {
+			subID = *account.SubsiteID
+		}
+		if subID > 0 {
+			gateRepo, hasGate := s.planRepo.(ScheduledSubsiteAuditGateRepository)
+			if !hasGate {
+				return nil, 0, fmt.Errorf("subsite audit rate limiter unavailable")
+			}
+			claimed, gateErr := gateRepo.ClaimSubsiteAuditGate(ctx, subID, SubsiteScheduledTestAuditCooldown)
+			if gateErr != nil {
+				return nil, 0, fmt.Errorf("subsite audit rate limiter unavailable")
+			}
+			if !claimed {
+				return nil, SubsiteScheduledTestDeferDelay, nil
+			}
+			claimedSubsiteID = subID
+		}
+	}
+	releaseSubsiteGate := func() {
+		if claimedSubsiteID <= 0 {
+			return
+		}
+		if releaser, ok := s.planRepo.(interface {
+			ReleaseSubsiteAuditGate(context.Context, int64) error
+		}); ok {
+			_ = releaser.ReleaseSubsiteAuditGate(ctx, claimedSubsiteID)
+		}
+	}
 	allowed, err := repo.ReserveChanshuiCreate(ctx)
 	if err != nil {
+		releaseSubsiteGate()
 		return nil, 0, fmt.Errorf("audit submission rate limiter unavailable")
 	}
 	if !allowed {
+		if claimedSubsiteID > 0 {
+			releaseSubsiteGate()
+			return nil, SubsiteScheduledTestDeferDelay, nil
+		}
 		return nil, time.Minute, nil
 	}
 	sections := any("all")
@@ -140,6 +199,7 @@ func (s *ScheduledTestRunnerService) runChanshuiPlan(ctx context.Context, plan *
 	payload := map[string]any{"base_url": upstream, "api_key": key, "model": plan.ModelID, "protocol": protocol, "timeout": copyPlan.QualityConfig.Timeout, "sections": sections}
 	body, err := json.Marshal(payload)
 	if err != nil {
+		releaseSubsiteGate()
 		return nil, 0, fmt.Errorf("cannot encode audit request")
 	}
 	endpoint := strings.TrimRight(copyPlan.QualityConfig.BaseURL, "/") + "/api/v1/audits"
@@ -147,6 +207,7 @@ func (s *ScheduledTestRunnerService) runChanshuiPlan(ctx context.Context, plan *
 	// remote acceptance but before storing its ID must not resubmit the same run.
 	state = &ChanshuiAuditState{Status: "submitting", ServiceURL: copyPlan.QualityConfig.BaseURL, StartedAt: now, ExpiresAt: now.Add(24 * time.Hour).Unix(), KeyFingerprint: chanshui.Fingerprint(key), DecisionConfigHash: chanshuiDecisionConfigHash(&copyPlan)}
 	if err := repo.SetChanshuiAudit(ctx, plan.ID, state); err != nil {
+		releaseSubsiteGate()
 		return nil, 0, fmt.Errorf("cannot persist audit submission intent")
 	}
 	code, headers, data, createErr := chanshui.Exchange(ctx, client, http.MethodPost, endpoint, body)
@@ -158,33 +219,33 @@ func (s *ScheduledTestRunnerService) runChanshuiPlan(ctx context.Context, plan *
 		if err := repo.SetChanshuiAudit(ctx, plan.ID, nil); err != nil {
 			return nil, 0, fmt.Errorf("cannot clear rejected audit intent")
 		}
+		releaseSubsiteGate()
 		return nil, wait, nil
 	}
 	if createErr != nil {
-		return finish("unknown", "掺水创建结果不确定，本轮不重复提交。", nil, key)
+		return finish("unknown", "质量审计创建结果不确定，本轮不重复提交。", nil, key)
 	}
 	if code != http.StatusAccepted {
-		return finish("unknown", fmt.Sprintf("掺水创建返回 HTTP %d，本轮不重试。", code), nil, key)
+		return finish("unknown", fmt.Sprintf("质量审计创建返回 HTTP %d，本轮不重试。", code), nil, key)
 	}
 	id, _ := data["id"].(string)
 	poll, _ := data["poll_url"].(string)
 	expires, _ := data["expires_at"].(float64)
 	status, _ := data["status"].(string)
 	pollURL, err := chanshui.PollURL(copyPlan.QualityConfig.BaseURL, poll, id)
-	if err != nil || expires <= float64(now.Unix()) || !chanshuiPollStatusTerminal(status) {
-		return finish("unknown", "掺水创建响应缺少有效的检测编号、轮询地址、状态或有效期；本轮不重复提交。", nil, key)
+	if err != nil || expires <= float64(now.Unix()) || !isKnownChanshuiPollStatus(status) {
+		return finish("unknown", "质量审计创建响应缺少有效的检测编号、轮询地址、状态或有效期；本轮不重复提交。", nil, key)
 	}
 	state = &ChanshuiAuditState{ID: id, PollURL: pollURL, ServiceURL: copyPlan.QualityConfig.BaseURL, StartedAt: now, ExpiresAt: int64(expires), KeyFingerprint: chanshui.Fingerprint(key), Status: status, Skipped: chanshui.Redact(data["skipped"], key, ""), DecisionConfigHash: chanshuiDecisionConfigHash(&copyPlan)}
 	if err := repo.SetChanshuiAudit(ctx, plan.ID, state); err != nil {
-		return finish("unknown", "掺水已接受任务，但本地保存轮询状态失败；本轮不重复提交。", nil, key)
+		return finish("unknown", "质量审计已接受任务，但本地保存轮询状态失败；本轮不重复提交。", nil, key)
 	}
 	return nil, time.Minute, nil
 }
 
-// chanshuiPollStatus reports whether a poll status can be handled. "partial"
-// and the explicit failure statuses are terminal: the audit will never advance
-// again, so polling forever only hides the real reason.
-func chanshuiPollStatusTerminal(status string) bool {
+// isKnownChanshuiPollStatus reports whether a poll status is recognized and
+// can be handled (either pending or terminal).
+func isKnownChanshuiPollStatus(status string) bool {
 	switch status {
 	case "queued", "running", "done", "partial", "error", "failed":
 		return true

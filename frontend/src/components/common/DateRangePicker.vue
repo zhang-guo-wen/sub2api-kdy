@@ -1,6 +1,7 @@
 <template>
   <div class="relative">
     <UPopover
+      v-if="!isMobileSheet"
       v-model:open="isOpen"
       :content="{ align: 'start', collisionPadding: 8 }"
       :ui="{ content: 'z-50 max-w-[calc(100vw-1rem)] overflow-hidden' }"
@@ -8,14 +9,14 @@
       <UButton
         color="neutral"
         variant="outline"
-        icon="i-lucide-calendar"
-        :class="['group w-full max-w-full data-[state=open]:bg-elevated', triggerClass]"
+        icon="i-kubai-calendar"
+        :class="['group w-full max-w-full max-md:min-h-11 data-[state=open]:bg-elevated', triggerClass]"
         data-test="date-range-trigger"
       >
         <span class="truncate font-medium tabular-nums" :title="displayValue">{{ displayValue }}</span>
         <template #trailing>
           <UIcon
-            name="i-lucide-chevron-down"
+            name="i-kubai-chevron-down"
             class="size-5 shrink-0 text-dimmed transition-transform duration-200 ease-out group-data-[state=open]:rotate-180"
           />
         </template>
@@ -91,6 +92,109 @@
         </div>
       </template>
     </UPopover>
+
+    <!-- Mobile (<=639px) bottom sheet -->
+    <template v-else>
+      <UButton
+        color="neutral"
+        variant="outline"
+        icon="i-kubai-calendar"
+        :class="['group w-full max-w-full min-h-11', isOpen && 'bg-elevated', triggerClass]"
+        data-test="date-range-trigger"
+        @click="isOpen = !isOpen"
+      >
+        <span class="truncate font-medium tabular-nums" :title="displayValue">{{ displayValue }}</span>
+        <template #trailing>
+          <UIcon
+            name="i-kubai-chevron-down"
+            :class="['size-5 shrink-0 text-dimmed transition-transform duration-200 ease-out', isOpen && 'rotate-180']"
+          />
+        </template>
+      </UButton>
+
+      <UDrawer
+        v-model:open="isOpen"
+        :title="t('dates.selectDateRange')"
+        :ui="{
+          overlay: 'z-[70]',
+          content: 'z-[70] max-h-[90dvh]',
+          body: 'flex min-h-0 flex-1 flex-col overflow-hidden p-0',
+          footer: 'border-t border-default bg-default px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]'
+        }"
+      >
+        <template #body>
+          <div class="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain divide-y divide-default" data-test="date-range-panel">
+            <div class="grid grid-cols-2 gap-1.5 p-3">
+              <UButton
+                v-for="preset in presets"
+                :key="preset.value"
+                color="neutral"
+                variant="ghost"
+                data-test="date-range-preset"
+                :aria-pressed="isPresetActive(preset) ? 'true' : 'false'"
+                :class="['min-h-11 justify-center', isPresetActive(preset) ? 'bg-elevated font-medium text-highlighted' : 'text-muted']"
+                :label="t(preset.labelKey)"
+                truncate
+                @click="selectPreset(preset)"
+              />
+            </div>
+
+            <div class="flex min-w-0 flex-col p-2">
+              <UCalendar
+                v-model="calendarRange"
+                v-model:placeholder="calendarPlaceholder"
+                range
+                class="mx-auto p-1"
+                :number-of-months="1"
+                :max-value="calendarMax"
+              />
+            </div>
+
+            <div class="flex flex-col gap-2.5 p-3">
+              <UFormField :label="t('dates.startDate')" class="min-w-0">
+                <UInput
+                  :type="includeTime ? 'datetime-local' : 'date'"
+                  :step="includeTime ? 1 : undefined"
+                  :aria-label="t('dates.startDate')"
+                  :model-value="localStartDate"
+                  :max="localEndDate || maximumDate"
+                  class="w-full"
+                  :ui="{ base: 'min-h-11 text-base' }"
+                  @update:model-value="setStart"
+                />
+              </UFormField>
+              <UFormField :label="t('dates.endDate')" class="min-w-0">
+                <UInput
+                  :type="includeTime ? 'datetime-local' : 'date'"
+                  :step="includeTime ? 1 : undefined"
+                  :aria-label="t('dates.endDate')"
+                  :model-value="localEndDate"
+                  :min="localStartDate"
+                  :max="maximumDate"
+                  class="w-full"
+                  :ui="{ base: 'min-h-11 text-base' }"
+                  @update:model-value="setEnd"
+                />
+              </UFormField>
+            </div>
+          </div>
+        </template>
+
+        <template #footer>
+          <div class="flex items-center gap-2">
+            <UButton
+              color="primary"
+              variant="solid"
+              class="min-h-11 flex-1 justify-center"
+              :label="t('dates.apply')"
+              :disabled="!validRange"
+              data-test="date-range-apply"
+              @click="apply"
+            />
+          </div>
+        </template>
+      </UDrawer>
+    </template>
   </div>
 </template>
 <script setup lang="ts">
@@ -212,11 +316,29 @@ const presets: DatePreset[] = [
   }
 ]
 
+const ROLLING_24H_MS = 24 * 60 * 60 * 1000
+const ROLLING_24H_JITTER_MS = 2000
+
 const detectPreset = (start: string, end: string): string | null => {
   for (const preset of presets) {
     const range = preset.getRange()
     if (normalizeInput(range.start) === start && normalizeInput(range.end, true) === end) {
       return preset.value
+    }
+  }
+  // Parent components compute the default 24h timestamp window before child mount
+  // or sibling-picker prop sync; crossing a 1s wall-clock boundary must not drop
+  // the active last24Hours preset and silently disable refreshActivePreset().
+  if (props.includeTime && start && end) {
+    const startMs = new Date(start).getTime()
+    const endMs = new Date(end).getTime()
+    if (
+      Number.isFinite(startMs) &&
+      Number.isFinite(endMs) &&
+      endMs - startMs === ROLLING_24H_MS &&
+      Math.abs(Date.now() - endMs) <= ROLLING_24H_JITTER_MS
+    ) {
+      return 'last24Hours'
     }
   }
   return null
@@ -304,6 +426,8 @@ function sameDay(a: string, b: string) {
 
 const calendarMax = computed(() => toCalendarDate(tomorrow.value))
 const wideScreen = useMediaQuery('(min-width: 640px)')
+const narrowScreen = useMediaQuery('(max-width: 639px)')
+const isMobileSheet = computed(() => narrowScreen.value && !wideScreen.value)
 const monthsShown = computed(() => (wideScreen.value ? 2 : 1))
 // shallowRef keeps the CalendarDate class type (ref would unwrap it); dates are replaced, never mutated.
 const calendarPlaceholder = shallowRef<CalendarDate>(calendarToday(getLocalTimeZone()))
@@ -419,7 +543,20 @@ const resetToPreset = (presetValue: string): { startDate: string; endDate: strin
   return { startDate: nextStart, endDate: nextEnd }
 }
 
-defineExpose({ refreshActivePreset, resetToPreset })
+const getActivePreset = (): string | null => committedPreset.value
+
+const syncCommittedRange = (start: string, end: string, preset: string | null) => {
+  const nextStart = normalizeInput(start)
+  const nextEnd = normalizeInput(end, true)
+  committedStartDate.value = nextStart
+  committedEndDate.value = nextEnd
+  committedPreset.value = preset
+  if (!isOpen.value) {
+    resetDraftToCommitted()
+  }
+}
+
+defineExpose({ refreshActivePreset, resetToPreset, getActivePreset, syncCommittedRange })
 
 // Sync committed state when parent props change externally (without discarding
 // an explicit preset like thisMonth that shares dates with 7days on the 7th).

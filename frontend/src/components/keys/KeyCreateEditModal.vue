@@ -55,6 +55,7 @@
               v-for="provider in keyProviders"
               :key="provider.value"
               class="relative min-w-0"
+              :title="!availableKeyProviders.has(provider.value) ? t('keys.providerNoAvailableGroup') : undefined"
             >
               <input
                 type="radio"
@@ -65,7 +66,7 @@
                 class="peer sr-only"
                 @change="emit('select-provider', provider.value)"
               />
-              <span class="flex min-h-24 flex-col items-center justify-center gap-2 rounded-lg border border-accented bg-default px-2 py-3 text-sm font-semibold text-highlighted transition-colors peer-enabled:cursor-pointer [@media(hover:hover)_and_(pointer:fine)]:hover:peer-enabled:border-primary/60 peer-checked:border-primary peer-checked:bg-primary/10 peer-checked:ring-1 peer-checked:ring-primary peer-focus-visible:outline-solid peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-primary peer-disabled:cursor-not-allowed peer-disabled:opacity-40">
+              <span class="flex min-h-24 flex-col items-center justify-center gap-1.5 rounded-lg border border-accented bg-default px-2 py-3 text-sm font-semibold text-highlighted transition-colors peer-enabled:cursor-pointer [@media(hover:hover)_and_(pointer:fine)]:hover:peer-enabled:border-primary/60 peer-checked:border-primary peer-checked:bg-primary/10 peer-checked:ring-1 peer-checked:ring-primary peer-focus-visible:outline-solid peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-primary peer-disabled:cursor-not-allowed peer-disabled:opacity-55">
                 <span class="flex h-8 items-center justify-center gap-1" aria-hidden="true">
                   <span
                     v-for="platform in provider.icons"
@@ -76,13 +77,20 @@
                   </span>
                 </span>
                 <span class="max-w-full wrap-break-word text-center">{{ provider.label }}</span>
+                <span
+                  v-if="!availableKeyProviders.has(provider.value)"
+                  class="max-w-full text-center text-[11px] font-normal leading-tight text-muted"
+                  data-test="key-provider-disabled-reason"
+                >
+                  {{ t('keys.providerNoAvailableGroup') }}
+                </span>
               </span>
               <span
                 v-if="activeKeyProvider === provider.value"
                 class="pointer-events-none absolute right-1.5 top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-primary text-inverted"
                 aria-hidden="true"
               >
-                <UIcon name="i-lucide-check" class="size-3" />
+                <UIcon name="i-kubai-check" class="size-3" />
               </span>
             </label>
           </div>
@@ -97,16 +105,22 @@
           data-test="key-field-group"
         >
           <template #hint>
-            <USwitch
-              v-model="formData.smart_routing"
-              :label="t('keys.smartRouting')"
-              size="sm"
-              data-test="key-smart-routing"
-            />
+            <div class="inline-flex items-center gap-1">
+              <USwitch
+                v-model="formData.smart_routing"
+                :label="t('keys.smartRouting')"
+                size="sm"
+                data-test="key-smart-routing"
+              />
+              <HelpTooltip
+                trigger="auto"
+                side="bottom"
+                width-class="w-72"
+                :content="t('keys.smartRoutingHint')"
+                :aria-label="t('keys.smartRouting')"
+              />
+            </div>
           </template>
-          <p v-if="formData.smart_routing" class="mb-3 text-xs text-muted">
-            {{ t('keys.smartRoutingHint') }}
-          </p>
           <div v-if="formData.smart_routing" class="space-y-3" data-test="smart-routing-editor">
             <!-- 主路由始终可见，其余路由收进下面的 Disclosure，避免一开表单就铺满整屏。 -->
             <div
@@ -125,7 +139,7 @@
                 <span v-else class="text-sm text-muted">#{{ formData.group_ids[0] }}</span>
               </div>
               <UButton
-                icon="i-lucide-arrow-down"
+                icon="i-kubai-arrow-down"
                 type="button"
                 color="neutral"
                 variant="ghost"
@@ -137,7 +151,7 @@
                 @click="emit('move-smart-route', 0, 1)"
               />
               <UButton
-                icon="i-lucide-x"
+                icon="i-kubai-x"
                 type="button"
                 color="error"
                 variant="ghost"
@@ -161,7 +175,7 @@
                 color="neutral"
                 variant="outline"
                 block
-                trailing-icon="i-lucide-chevron-down"
+                trailing-icon="i-kubai-chevron-down"
                 :label="t('keys.smartRoutingOtherRoutes', { count: formData.group_ids.length - 1 })"
                 :ui="{ trailingIcon: 'transition-transform duration-200 ease-out motion-reduce:transition-none group-data-[state=open]:rotate-180' }"
                 data-test="smart-routes-toggle"
@@ -183,7 +197,7 @@
                       <span v-else class="text-sm text-muted">#{{ groupId }}</span>
                     </div>
                     <UButton
-                      icon="i-lucide-arrow-up"
+                      icon="i-kubai-arrow-up"
                       type="button"
                       color="neutral"
                       variant="ghost"
@@ -194,7 +208,7 @@
                       @click="emit('move-smart-route', offset + 1, -1)"
                     />
                     <UButton
-                      icon="i-lucide-arrow-down"
+                      icon="i-kubai-arrow-down"
                       type="button"
                       color="neutral"
                       variant="ghost"
@@ -205,7 +219,7 @@
                       @click="emit('move-smart-route', offset + 1, 1)"
                     />
                     <UButton
-                      icon="i-lucide-x"
+                      icon="i-kubai-x"
                       type="button"
                       color="error"
                       variant="ghost"
@@ -296,7 +310,7 @@
           @click="emit('update:createAdvancedOpen', !createAdvancedOpen)"
         >
           <UIcon
-            name="i-lucide-chevron-down"
+            name="i-kubai-chevron-down"
             class="key-more-chevron size-4 shrink-0"
             :class="createAdvancedOpen ? 'rotate-180' : ''"
           />
@@ -329,14 +343,21 @@
             <!-- Custom Key Section (only for create) -->
             <div v-if="!showEditModal" class="space-y-3 pt-4 first:pt-0">
               <div class="flex items-center justify-between gap-4">
-                <span id="key-custom-key-label" class="text-sm font-medium text-default">{{ t('keys.customKeyLabel') }}</span>
+                <div class="flex items-center gap-1">
+                  <span id="key-custom-key-label" class="text-sm font-medium text-default">{{ t('keys.customKeyLabel') }}</span>
+                  <HelpTooltip
+                    trigger="auto"
+                    side="bottom"
+                    :content="t('keys.customKeyHint')"
+                    :aria-label="t('keys.customKeyLabel')"
+                  />
+                </div>
                 <Toggle v-model="formData.use_custom_key" aria-labelledby="key-custom-key-label" />
               </div>
               <UFormField
                 v-if="formData.use_custom_key"
                 size="lg"
                 :error="customKeyError || undefined"
-                :help="customKeyError ? undefined : t('keys.customKeyHint')"
               >
                 <UInput
                   v-model="formData.custom_key"
@@ -350,9 +371,10 @@
             </div>
 
             <div v-if="showEditModal" class="pt-4 first:pt-0">
-              <UFormField
+              <HintFormField
                 :label="t('keys.statusLabel')"
-                :help="selectedKey?.status === 'disabled' ? t('keys.disabledByAdminHint') : undefined"
+                :hint="selectedKey?.status === 'disabled' ? t('keys.disabledByAdminHint') : undefined"
+                keep-hint-visible
                 size="lg"
               >
                 <Select
@@ -361,7 +383,7 @@
                   :disabled="selectedKey?.status === 'disabled'"
                   :placeholder="t('keys.selectStatus')"
                 />
-              </UFormField>
+              </HintFormField>
             </div>
 
             <!-- IP Restriction Section -->
@@ -372,7 +394,7 @@
               </div>
 
               <div v-if="formData.enable_ip_restriction" class="space-y-4 pt-1">
-                <UFormField :label="t('keys.ipWhitelist')" :help="t('keys.ipWhitelistHint')" size="lg">
+                <HintFormField :label="t('keys.ipWhitelist')" :hint="t('keys.ipWhitelistHint')" size="lg">
                   <UTextarea
                     v-model="formData.ip_whitelist"
                     :rows="3"
@@ -382,8 +404,8 @@
                     :placeholder="t('keys.ipWhitelistPlaceholder')"
                   />
                   <IpWhitelistAssist v-model="formData.ip_whitelist" class="mt-2" />
-                </UFormField>
-                <UFormField :label="t('keys.ipBlacklist')" :help="t('keys.ipBlacklistHint')" size="lg">
+                </HintFormField>
+                <HintFormField :label="t('keys.ipBlacklist')" :hint="t('keys.ipBlacklistHint')" size="lg">
                   <UTextarea
                     v-model="formData.ip_blacklist"
                     :rows="3"
@@ -392,29 +414,33 @@
                     :ui="{ base: 'font-mono text-sm' }"
                     :placeholder="t('keys.ipBlacklistPlaceholder')"
                   />
-                  <div class="mt-3 space-y-2">
+                  <div class="mt-3">
                     <div class="flex items-center justify-between gap-4">
-                      <span id="key-auto-block-datacenter-ips-label" class="text-sm font-medium text-default">
-                        {{ t('keys.autoBlockDatacenterIPs') }}
-                      </span>
+                      <div class="flex items-center gap-1">
+                        <span id="key-auto-block-datacenter-ips-label" class="text-sm font-medium text-default">
+                          {{ t('keys.autoBlockDatacenterIPs') }}
+                        </span>
+                        <HelpTooltip
+                          trigger="auto"
+                          side="bottom"
+                          :content="t('keys.autoBlockDatacenterIPsHint')"
+                          :aria-label="t('keys.autoBlockDatacenterIPs')"
+                        />
+                      </div>
                       <USwitch
                         v-model="formData.auto_block_datacenter_ips"
                         aria-labelledby="key-auto-block-datacenter-ips-label"
-                        aria-describedby="key-auto-block-datacenter-ips-hint"
                         data-test="key-auto-block-datacenter-ips"
                       />
                     </div>
-                    <p id="key-auto-block-datacenter-ips-hint" class="text-xs text-muted">
-                      {{ t('keys.autoBlockDatacenterIPsHint') }}
-                    </p>
                   </div>
-                </UFormField>
+                </HintFormField>
               </div>
             </div>
 
             <!-- Quota Limit Section -->
             <div class="space-y-4 pt-4 first:pt-0">
-              <UFormField :label="t('keys.quotaLimit')" :help="t('keys.quotaAmountHint')" size="lg">
+              <HintFormField :label="t('keys.quotaLimit')" :hint="t('keys.quotaAmountHint')" size="lg">
                 <UInput
                   v-model.number="formData.quota"
                   type="number"
@@ -427,7 +453,7 @@
                 >
                   <template #leading><span class="text-sm text-muted">$</span></template>
                 </UInput>
-              </UFormField>
+              </HintFormField>
 
               <!-- Quota used display (only in edit mode) -->
               <UFormField v-if="showEditModal && selectedKey && selectedKey.quota > 0" :label="t('keys.quotaUsed')" size="lg">
@@ -457,12 +483,19 @@
             <!-- Rate Limit Section -->
             <div class="space-y-3 pt-4 first:pt-0">
               <div class="flex items-center justify-between gap-4">
-                <span id="key-rate-limit-label" class="text-sm font-medium text-default">{{ t('keys.rateLimitSection') }}</span>
+                <div class="flex items-center gap-1">
+                  <span id="key-rate-limit-label" class="text-sm font-medium text-default">{{ t('keys.rateLimitSection') }}</span>
+                  <HelpTooltip
+                    trigger="auto"
+                    side="bottom"
+                    :content="t('keys.rateLimitHint')"
+                    :aria-label="t('keys.rateLimitSection')"
+                  />
+                </div>
                 <Toggle v-model="formData.enable_rate_limit" aria-labelledby="key-rate-limit-label" />
               </div>
 
               <div v-if="formData.enable_rate_limit" class="space-y-4">
-                <p class="text-xs text-muted">{{ t('keys.rateLimitHint') }}</p>
                 <!-- 5-Hour Limit -->
                 <UFormField :label="t('keys.rateLimit5h')" size="lg">
                   <UInput v-model.number="formData.rate_limit_5h" type="number" step="0.01" min="0" size="lg" :ui="{ base: 'py-[11px]' }" class="w-full" :placeholder="'0'">
@@ -576,7 +609,7 @@
 
                 <!-- Reset Rate Limit button (edit mode only) -->
                 <div v-if="showEditModal && selectedKey && (selectedKey.rate_limit_5h > 0 || selectedKey.rate_limit_1d > 0 || selectedKey.rate_limit_7d > 0)">
-                  <UButton color="neutral" variant="outline" icon="i-lucide-rotate-ccw" @click="emit('confirm-reset-rate-limit')">
+                  <UButton color="neutral" variant="outline" icon="i-kubai-rotate-ccw" @click="emit('confirm-reset-rate-limit')">
                     {{ t('keys.resetRateLimitUsage') }}
                   </UButton>
                 </div>
@@ -584,41 +617,46 @@
             </div>
 
             <div class="pt-4 first:pt-0">
-              <UFormField :label="t('keys.concurrencyLimit')" :help="t('keys.concurrencyLimitHint')" size="lg">
+              <HintFormField :label="t('keys.concurrencyLimit')" :hint="t('keys.concurrencyLimitHint')" size="lg">
                 <UInput v-model.number="formData.concurrency_limit" type="number" min="0" max="100000" step="1" size="lg" :ui="{ base: 'py-[11px]' }" class="w-full" />
-              </UFormField>
+              </HintFormField>
             </div>
 
             <!-- DeepSeek automatic tools -->
-            <div v-if="showDeepSeekToolInjection" class="space-y-2 pt-4 first:pt-0">
+            <div v-if="showDeepSeekToolInjection" class="pt-4 first:pt-0">
               <div class="flex items-center justify-between gap-4">
-                <span id="key-deepseek-tool-injection-label" class="text-sm font-medium text-default">
-                  {{ t('keys.deepseekToolInjection') }}
-                </span>
+                <div class="flex items-center gap-1">
+                  <span id="key-deepseek-tool-injection-label" class="text-sm font-medium text-default">
+                    {{ t('keys.deepseekToolInjection') }}
+                  </span>
+                  <HelpTooltip
+                    trigger="auto"
+                    side="bottom"
+                    width-class="w-72"
+                    :content="t('keys.deepseekToolInjectionHint')"
+                    :aria-label="t('keys.deepseekToolInjection')"
+                  />
+                </div>
                 <Toggle
                   v-model="formData.deepseek_tool_injection_enabled"
                   aria-labelledby="key-deepseek-tool-injection-label"
-                  aria-describedby="key-deepseek-tool-injection-hint"
                 />
               </div>
-              <p id="key-deepseek-tool-injection-hint" class="text-xs text-muted">
-                {{ t('keys.deepseekToolInjectionHint') }}
-              </p>
             </div>
 
             <!-- Anthropic Cache TTL Override -->
             <div class="pt-4 first:pt-0">
-              <UFormField :label="t('keys.anthropicCacheTtlMode')" :help="t('keys.anthropicCacheTtlModeHint')" size="lg">
+              <HintFormField :label="t('keys.anthropicCacheTtlMode')" :hint="t('keys.anthropicCacheTtlModeHint')" hint-width-class="w-72" size="lg">
                 <Select
                   v-model="formData.anthropic_cache_ttl_mode"
                   :options="[
-                    { value: 'inherit', label: t('keys.anthropicCacheTtlInherit'), icon: 'i-lucide-sparkles' },
-                    { value: 'off', label: t('keys.anthropicCacheTtlOff'), icon: 'i-lucide-circle-slash' },
-                    { value: '1h', label: t('keys.anthropicCacheTtl1h'), icon: 'i-lucide-clock', iconClass: 'text-primary' },
-                    { value: '5m', label: t('keys.anthropicCacheTtl5m'), icon: 'i-lucide-timer' },
+                    { value: 'inherit', label: t('keys.anthropicCacheTtlInherit'), icon: 'i-kubai-sparkles' },
+                    { value: 'off', label: t('keys.anthropicCacheTtlOff'), icon: 'i-kubai-circle-slash' },
+                    { value: '1h', label: t('keys.anthropicCacheTtl1h'), icon: 'i-kubai-clock', iconClass: 'text-primary' },
+                    { value: '5m', label: t('keys.anthropicCacheTtl5m'), icon: 'i-kubai-timer' },
                   ]"
                 />
-              </UFormField>
+              </HintFormField>
             </div>
 
             <!-- Expiration Section -->
@@ -650,7 +688,7 @@
                 </div>
 
                 <!-- Date picker (always show for precise adjustment) -->
-                <UFormField :label="t('keys.expirationDate')" :help="t('keys.expirationDateHint')" size="lg">
+                <UFormField :label="t('keys.expirationDate')" size="lg">
                   <UInput v-model="formData.expiration_date" type="datetime-local" size="lg" class="w-full" :ui="{ base: 'dark:[color-scheme:dark] py-[11px]' }" />
                 </UFormField>
 
@@ -760,6 +798,8 @@
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import QuietStepHead from '@/components/common/QuietStepHead.vue'
 import Select from '@/components/common/Select.vue'
 import Toggle from '@/components/common/Toggle.vue'

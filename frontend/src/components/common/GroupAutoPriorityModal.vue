@@ -3,18 +3,41 @@
     :show="show"
     width="wide"
     :title="modalTitle"
+    :help="t('admin.accounts.groupAutoPriority.description')"
+    help-width-class="w-72"
     @close="handleClose"
   >
-    <div class="space-y-4" data-testid="group-auto-priority-modal">
-      <UAlert
-        color="info"
-        variant="subtle"
-        icon="i-lucide-list-ordered"
-        :description="t('admin.accounts.groupAutoPriority.description')"
-      />
+    <div class="space-y-3" data-testid="group-auto-priority-modal">
+      <div
+        v-if="updateAutoSyncFn"
+        class="rounded-xl border border-default bg-elevated/40 px-3.5 py-2.5"
+        data-testid="auto-priority-auto-sync-card"
+      >
+        <div class="flex items-center justify-between gap-3">
+          <div class="flex min-w-0 flex-1 items-center">
+            <span class="text-sm font-medium text-highlighted">
+              {{ t('admin.accounts.groupAutoPriority.autoSyncLabel') }}
+            </span>
+            <HelpTooltip
+              trigger="auto"
+              :content="t('admin.accounts.groupAutoPriority.autoSyncHint')"
+              :aria-label="t('admin.accounts.groupAutoPriority.autoSyncLabel')"
+              width-class="w-72"
+            />
+          </div>
+          <USwitch
+            :model-value="autoSyncState"
+            :loading="savingAutoSync"
+            :disabled="loading || applying || savingAutoSync"
+            class="shrink-0"
+            data-testid="auto-priority-auto-sync-switch"
+            @update:model-value="(val: boolean) => handleToggleAutoSync(val)"
+          />
+        </div>
+      </div>
 
       <div v-if="loading" class="flex items-center justify-center gap-2 py-10 text-sm text-muted">
-        <UIcon name="i-lucide-loader-circle" class="size-5 animate-spin text-primary" />
+        <UIcon name="i-kubai-loader-circle" class="size-5 animate-spin text-primary" />
         <span>{{ t('common.loading') }}</span>
       </div>
 
@@ -22,7 +45,7 @@
         v-else-if="loadError"
         color="error"
         variant="subtle"
-        icon="i-lucide-circle-alert"
+        icon="i-kubai-circle-alert"
         :description="loadError"
       />
 
@@ -37,18 +60,32 @@
 
         <template v-else>
           <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-default bg-elevated/40 px-3.5 py-2.5 text-xs">
-            <span class="font-medium text-highlighted tabular-nums" data-testid="auto-priority-summary">
-              {{
-                plan.changed_count > 0
-                  ? t('admin.accounts.groupAutoPriority.summaryWillChange', {
-                      total: plan.total_accounts,
-                      changed: plan.changed_count,
-                    })
-                  : t('admin.accounts.groupAutoPriority.summaryUpToDate', {
-                      total: plan.total_accounts,
-                    })
-              }}
-            </span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="font-medium text-highlighted tabular-nums" data-testid="auto-priority-summary">
+                {{
+                  plan.changed_count > 0
+                    ? t('admin.accounts.groupAutoPriority.summaryWillChange', {
+                        total: plan.total_accounts,
+                        changed: plan.changed_count,
+                      })
+                    : t('admin.accounts.groupAutoPriority.summaryUpToDate', {
+                        total: plan.total_accounts,
+                      })
+                }}
+              </span>
+              <span
+                v-if="sharedAccountCount > 0"
+                class="inline-flex items-center"
+                data-testid="auto-priority-shared-warning"
+              >
+                <HelpTooltip
+                  trigger="auto"
+                  width-class="w-72"
+                  :content="t('admin.accounts.groupAutoPriority.sharedGroupWarning', { count: sharedAccountCount })"
+                  :aria-label="t('admin.accounts.groupAutoPriority.sharedGroupWarning', { count: sharedAccountCount })"
+                />
+              </span>
+            </div>
             <UBadge
               :color="plan.changed_count > 0 ? 'primary' : 'success'"
               variant="subtle"
@@ -61,15 +98,6 @@
               }}
             </UBadge>
           </div>
-
-          <UAlert
-            v-if="sharedAccountCount > 0"
-            color="warning"
-            variant="subtle"
-            icon="i-lucide-triangle-alert"
-            data-testid="auto-priority-shared-warning"
-            :description="t('admin.accounts.groupAutoPriority.sharedGroupWarning', { count: sharedAccountCount })"
-          />
 
           <div class="max-h-80 overflow-x-auto overflow-y-auto rounded-xl border border-default">
             <table class="min-w-full divide-y divide-default text-xs">
@@ -121,7 +149,7 @@
                   <td class="whitespace-nowrap px-3 py-2 text-right font-mono tabular-nums">
                     <span v-if="item.changed" class="inline-flex items-center gap-1.5">
                       <span class="text-muted line-through">{{ item.old_priority }}</span>
-                      <UIcon name="i-lucide-arrow-right" class="size-3 text-primary" />
+                      <UIcon name="i-kubai-arrow-right" class="size-3 text-primary" />
                       <span class="font-semibold text-primary">{{ item.new_priority }}</span>
                     </span>
                     <span v-else class="text-muted">
@@ -147,7 +175,7 @@
         />
         <UButton
           color="primary"
-          icon="i-lucide-list-ordered"
+          icon="i-kubai-list-ordered"
           :loading="applying"
           :disabled="loading || applying || !plan || plan.total_accounts === 0 || plan.changed_count === 0"
           :label="t('admin.accounts.groupAutoPriority.applyButton')"
@@ -163,6 +191,7 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import type { GroupAutoPriorityResult } from '@/api/admin/groups'
 import { useAppStore } from '@/stores'
 import { formatMultiplier } from '@/utils/formatters'
@@ -172,14 +201,17 @@ const props = defineProps<{
   show: boolean
   groupId: number | null
   groupName?: string
+  autoSyncEnabled?: boolean
   previewFn: (groupId: number) => Promise<GroupAutoPriorityResult>
   applyFn: (groupId: number) => Promise<GroupAutoPriorityResult>
+  updateAutoSyncFn?: (groupId: number, enabled: boolean) => Promise<boolean | void>
   extractError?: (error: unknown, fallback: string) => string
 }>()
 
 const emit = defineEmits<{
   close: []
   applied: [result: GroupAutoPriorityResult]
+  'auto-sync-changed': [enabled: boolean]
 }>()
 
 const { t } = useI18n()
@@ -187,6 +219,8 @@ const appStore = useAppStore()
 
 const loading = ref(false)
 const applying = ref(false)
+const savingAutoSync = ref(false)
+const autoSyncState = ref(Boolean(props.autoSyncEnabled))
 const loadError = ref<string | null>(null)
 const plan = ref<GroupAutoPriorityResult | null>(null)
 let previewToken = 0
@@ -242,6 +276,11 @@ async function loadPreview() {
     const res = await props.previewFn(props.groupId)
     if (token !== previewToken) return
     plan.value = res
+    if (typeof res.auto_priority_by_rate_enabled === 'boolean') {
+      autoSyncState.value = res.auto_priority_by_rate_enabled
+    } else {
+      autoSyncState.value = Boolean(props.autoSyncEnabled)
+    }
   } catch (error) {
     if (token !== previewToken) return
     loadError.value = formatError(error, t('admin.accounts.groupAutoPriority.previewFailed'))
@@ -253,9 +292,19 @@ async function loadPreview() {
 }
 
 watch(
+  () => props.autoSyncEnabled,
+  (next) => {
+    if (!savingAutoSync.value) {
+      autoSyncState.value = Boolean(next)
+    }
+  },
+)
+
+watch(
   [() => props.show, () => props.groupId],
   ([show, groupId]) => {
     if (show && groupId) {
+      autoSyncState.value = Boolean(props.autoSyncEnabled)
       void loadPreview()
     } else if (!show) {
       previewToken++
@@ -263,14 +312,42 @@ watch(
       loadError.value = null
       loading.value = false
       applying.value = false
+      savingAutoSync.value = false
     }
   },
   { immediate: true },
 )
 
 function handleClose() {
-  if (applying.value) return
+  if (applying.value || savingAutoSync.value) return
   emit('close')
+}
+
+async function handleToggleAutoSync(nextValue: boolean) {
+  if (!props.groupId || !props.updateAutoSyncFn || savingAutoSync.value) return
+  const prev = autoSyncState.value
+  autoSyncState.value = nextValue
+  savingAutoSync.value = true
+  try {
+    const resolved = await props.updateAutoSyncFn(props.groupId, nextValue)
+    const finalValue = typeof resolved === 'boolean' ? resolved : nextValue
+    autoSyncState.value = finalValue
+    if (plan.value) {
+      plan.value = { ...plan.value, auto_priority_by_rate_enabled: finalValue }
+    }
+    emit('auto-sync-changed', finalValue)
+    appStore.showSuccess(
+      finalValue
+        ? t('admin.accounts.groupAutoPriority.autoSyncEnabledSuccess')
+        : t('admin.accounts.groupAutoPriority.autoSyncDisabledSuccess'),
+    )
+  } catch (error) {
+    autoSyncState.value = prev
+    if (isStepUpCancelled(error)) return
+    appStore.showError(formatError(error, t('admin.accounts.groupAutoPriority.autoSyncUpdateFailed')))
+  } finally {
+    savingAutoSync.value = false
+  }
 }
 
 async function handleApply() {

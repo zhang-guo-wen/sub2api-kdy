@@ -33,19 +33,21 @@ import (
 )
 
 var (
-	ErrUserNotFound             = infraerrors.NotFound("USER_NOT_FOUND", "user not found")
-	ErrPasswordIncorrect        = infraerrors.BadRequest("PASSWORD_INCORRECT", "current password is incorrect")
-	ErrBalanceNegative          = infraerrors.BadRequest("BALANCE_NEGATIVE", "balance cannot be negative")
-	ErrInsufficientPerms        = infraerrors.Forbidden("INSUFFICIENT_PERMISSIONS", "insufficient permissions")
-	ErrUserSecurityStateChanged = infraerrors.Conflict("USER_SECURITY_STATE_CHANGED", "user security state changed; refresh and retry")
-	ErrNotifyCodeUserRateLimit  = infraerrors.TooManyRequests("NOTIFY_CODE_USER_RATE_LIMIT", "too many verification codes requested, please try again later")
-	ErrAvatarInvalid            = infraerrors.BadRequest("AVATAR_INVALID", "avatar must be a valid image data URL or http(s) URL")
-	ErrAvatarTooLarge           = infraerrors.BadRequest("AVATAR_TOO_LARGE", "avatar image must be 100KB or smaller")
-	ErrAvatarNotImage           = infraerrors.BadRequest("AVATAR_NOT_IMAGE", "avatar content must be an image")
-	ErrAvatarUnsupportedType    = infraerrors.BadRequest("AVATAR_UNSUPPORTED_TYPE", "avatar must be a PNG, JPEG or WebP image")
-	ErrIdentityProviderInvalid  = infraerrors.BadRequest("IDENTITY_PROVIDER_INVALID", "identity provider is invalid")
-	ErrIdentityRedirectInvalid  = infraerrors.BadRequest("IDENTITY_REDIRECT_INVALID", "identity redirect path is invalid")
-	ErrIdentityUnbindLastMethod = infraerrors.Conflict(
+	ErrUserNotFound              = infraerrors.NotFound("USER_NOT_FOUND", "user not found")
+	ErrPasswordIncorrect         = infraerrors.BadRequest("PASSWORD_INCORRECT", "current password is incorrect")
+	ErrPasswordChangeRateLimited = infraerrors.TooManyRequests("PASSWORD_CHANGE_RATE_LIMITED", "too many password verification attempts, please try again later")
+	ErrPasswordVerifyUnavailable = infraerrors.ServiceUnavailable("PASSWORD_VERIFY_UNAVAILABLE", "password verification is temporarily unavailable, please try again later")
+	ErrBalanceNegative           = infraerrors.BadRequest("BALANCE_NEGATIVE", "balance cannot be negative")
+	ErrInsufficientPerms         = infraerrors.Forbidden("INSUFFICIENT_PERMISSIONS", "insufficient permissions")
+	ErrUserSecurityStateChanged  = infraerrors.Conflict("USER_SECURITY_STATE_CHANGED", "user security state changed; refresh and retry")
+	ErrNotifyCodeUserRateLimit   = infraerrors.TooManyRequests("NOTIFY_CODE_USER_RATE_LIMIT", "too many verification codes requested, please try again later")
+	ErrAvatarInvalid             = infraerrors.BadRequest("AVATAR_INVALID", "avatar must be a valid image data URL or http(s) URL")
+	ErrAvatarTooLarge            = infraerrors.BadRequest("AVATAR_TOO_LARGE", "avatar image must be 100KB or smaller")
+	ErrAvatarNotImage            = infraerrors.BadRequest("AVATAR_NOT_IMAGE", "avatar content must be an image")
+	ErrAvatarUnsupportedType     = infraerrors.BadRequest("AVATAR_UNSUPPORTED_TYPE", "avatar must be a PNG, JPEG or WebP image")
+	ErrIdentityProviderInvalid   = infraerrors.BadRequest("IDENTITY_PROVIDER_INVALID", "identity provider is invalid")
+	ErrIdentityRedirectInvalid   = infraerrors.BadRequest("IDENTITY_REDIRECT_INVALID", "identity redirect path is invalid")
+	ErrIdentityUnbindLastMethod  = infraerrors.Conflict(
 		"IDENTITY_UNBIND_LAST_METHOD",
 		"bind another sign-in method before unbinding this provider",
 	)
@@ -202,10 +204,11 @@ func isSupportedStoredUserAvatar(avatar *UserAvatar) bool {
 
 // UserListFilters contains all filter options for listing users
 type UserListFilters struct {
-	Status    string // User status filter
-	Role      string // User role filter
-	Search    string // Search in email, username
-	GroupName string // Filter by allowed group name (fuzzy match)
+	Status          string // User status filter
+	ExcludeDisabled bool   // Exclude disabled users (users.status <> 'disabled')
+	Role            string // User role filter
+	Search          string // Search in email, username
+	GroupName       string // Filter by allowed group name (fuzzy match)
 	// APIKeyGroupID filters users who own at least one non-soft-deleted API key
 	// bound to this group (api_keys.group_id). 0 = no filter. Covers all three
 	// group types since it matches the key's group directly, not allowed_groups.
@@ -418,12 +421,13 @@ const (
 
 // UpdateProfileRequest 更新用户资料请求
 type UpdateProfileRequest struct {
-	Email                  *string  `json:"email"`
-	Username               *string  `json:"username"`
-	AvatarURL              *string  `json:"avatar_url"`
-	Concurrency            *int     `json:"concurrency"`
-	BalanceNotifyEnabled   *bool    `json:"balance_notify_enabled"`
-	BalanceNotifyThreshold *float64 `json:"balance_notify_threshold"`
+	Email                      *string  `json:"email"`
+	Username                   *string  `json:"username"`
+	AvatarURL                  *string  `json:"avatar_url"`
+	Concurrency                *int     `json:"concurrency"`
+	BalanceNotifyEnabled       *bool    `json:"balance_notify_enabled"`
+	BalanceNotifyThreshold     *float64 `json:"balance_notify_threshold"`
+	BalanceNotifyThresholdType *string  `json:"balance_notify_threshold_type"`
 }
 
 type UserAvatar struct {
@@ -467,9 +471,11 @@ const userLastActiveTouchL1MaxEntries = 16384
 type UserService struct {
 	userRepo                UserRepository
 	settingRepo             SettingRepository
+	subsiteSecurityReader   SubsiteSecurityReader
 	authCacheInvalidator    APIKeyAuthCacheInvalidator
 	billingCache            BillingCache
 	noEmailCacheInvalidator BalanceNotifyNoEmailCacheInvalidator
+	passwordLimiter         APIKeyPasswordAttemptLimiter
 	lastActiveTouchL1       sync.Map
 	lastActiveTouchL1Ops    atomic.Uint64
 	lastActiveTouchL1Mu     sync.Mutex
@@ -512,6 +518,61 @@ func (s *UserService) SetBalanceNotifyNoEmailCacheInvalidator(inv BalanceNotifyN
 		return
 	}
 	s.noEmailCacheInvalidator = inv
+}
+
+// SetSubsiteSecurityReader attaches the authoritative subsite security config
+// reader so identity binding summaries respect tenant-scoped OAuth settings.
+func (s *UserService) SetSubsiteSecurityReader(reader SubsiteSecurityReader) {
+	if s == nil {
+		return
+	}
+	s.subsiteSecurityReader = reader
+}
+
+// SetPasswordAttemptLimiter attaches an isolated per-user password-change attempt
+// limiter (password_change:verify:user:) for current-password verification.
+func (s *UserService) SetPasswordAttemptLimiter(limiter APIKeyPasswordAttemptLimiter) {
+	if s == nil {
+		return
+	}
+	s.passwordLimiter = limiter
+}
+
+// verifyPasswordWithAttemptBudget enforces per-user password verification rate
+// limiting with fail-closed semantics when the backing limiter store is unavailable.
+func verifyPasswordWithAttemptBudget(
+	ctx context.Context,
+	limiter APIKeyPasswordAttemptLimiter,
+	userID int64,
+	password string,
+	verify func() bool,
+) error {
+	if password == "" {
+		return ErrPasswordIncorrect
+	}
+	if limiter != nil {
+		allowed, retryAfter, err := limiter.Check(ctx, userID)
+		if err != nil {
+			return ErrPasswordVerifyUnavailable
+		}
+		if !allowed {
+			if retryAfter <= 0 {
+				retryAfter = time.Minute
+			}
+			seconds := int64(retryAfter / time.Second)
+			if retryAfter%time.Second > 0 {
+				seconds++
+			}
+			return ErrPasswordChangeRateLimited.WithMetadata(map[string]string{"retry_after": strconv.FormatInt(seconds, 10)})
+		}
+	}
+	if !verify() {
+		return ErrPasswordIncorrect
+	}
+	if limiter != nil {
+		limiter.Reset(ctx, userID)
+	}
+	return nil
 }
 
 // EnableAsyncLastActiveTouch offloads best-effort users.last_active_at updates
@@ -593,7 +654,16 @@ func (s *UserService) GetProfileIdentitySummaries(ctx context.Context, userID in
 }
 
 func (s *UserService) applyExplicitProviderAvailability(ctx context.Context, summaries *UserIdentitySummarySet) {
-	if s == nil || summaries == nil || s.settingRepo == nil {
+	if s == nil || summaries == nil {
+		return
+	}
+
+	if tenant, hasTenant := SubsiteTenantFromContext(ctx); hasTenant && tenant != nil && tenant.IsActive() {
+		s.applySubsiteProviderAvailability(ctx, tenant.ID, summaries)
+		return
+	}
+
+	if s.settingRepo == nil {
 		return
 	}
 
@@ -636,6 +706,125 @@ func (s *UserService) applyExplicitProviderAvailability(ctx context.Context, sum
 		openEnabled, mpEnabled, _ := parseWeChatConnectCapabilitySettings(settings, true, settings[SettingKeyWeChatConnectMode])
 		if !openEnabled && !mpEnabled {
 			disableIdentityBindAction(&summaries.WeChat)
+		}
+	}
+}
+
+func (s *UserService) applySubsiteProviderAvailability(ctx context.Context, subsiteID int64, summaries *UserIdentitySummarySet) {
+	disableAll := func() {
+		disableIdentityBindAction(&summaries.GitHub)
+		disableIdentityBindAction(&summaries.Google)
+		disableIdentityBindAction(&summaries.LinuxDo)
+		disableIdentityBindAction(&summaries.DingTalk)
+		disableIdentityBindAction(&summaries.OIDC)
+		disableIdentityBindAction(&summaries.WeChat)
+	}
+	if s.subsiteSecurityReader == nil || subsiteID <= 0 {
+		disableAll()
+		return
+	}
+	sec, err := s.subsiteSecurityReader.GetPublicSecurity(ctx, subsiteID)
+	if err != nil || sec == nil || sec.AdminDisabledOAuth {
+		disableAll()
+		return
+	}
+
+	var platformSettings map[string]string
+	platformLoaded := false
+	loadPlatformSettings := func() map[string]string {
+		if platformLoaded {
+			return platformSettings
+		}
+		platformLoaded = true
+		if s.settingRepo == nil {
+			return nil
+		}
+		loaded, loadErr := s.settingRepo.GetMultiple(ctx, []string{
+			SettingKeyLinuxDoConnectEnabled,
+			SettingKeyOIDCConnectEnabled,
+			SettingKeyWeChatConnectEnabled,
+			SettingKeyWeChatConnectOpenEnabled,
+			SettingKeyWeChatConnectMPEnabled,
+			SettingKeyWeChatConnectMobileEnabled,
+			SettingKeyWeChatConnectMode,
+			SettingKeyDingTalkConnectEnabled,
+			SettingKeyGitHubOAuthEnabled,
+			SettingKeyGoogleOAuthEnabled,
+		})
+		if loadErr != nil {
+			return nil
+		}
+		platformSettings = loaded
+		return platformSettings
+	}
+	isPlatformExplicitlyDisabled := func(provider string) bool {
+		settings := loadPlatformSettings()
+		if settings == nil {
+			return false
+		}
+		switch provider {
+		case SubsiteOAuthProviderGitHub:
+			raw, ok := settings[SettingKeyGitHubOAuthEnabled]
+			return ok && strings.TrimSpace(raw) != "" && raw != "true"
+		case SubsiteOAuthProviderGoogle:
+			raw, ok := settings[SettingKeyGoogleOAuthEnabled]
+			return ok && strings.TrimSpace(raw) != "" && raw != "true"
+		case SubsiteOAuthProviderLinuxDo:
+			raw, ok := settings[SettingKeyLinuxDoConnectEnabled]
+			return ok && strings.TrimSpace(raw) != "" && raw != "true"
+		case SubsiteOAuthProviderDingTalk:
+			raw, ok := settings[SettingKeyDingTalkConnectEnabled]
+			return ok && strings.TrimSpace(raw) != "" && raw != "true"
+		case SubsiteOAuthProviderOIDC:
+			raw, ok := settings[SettingKeyOIDCConnectEnabled]
+			return ok && strings.TrimSpace(raw) != "" && raw != "true"
+		case SubsiteOAuthProviderWeChat:
+			raw, ok := settings[SettingKeyWeChatConnectEnabled]
+			if !ok || strings.TrimSpace(raw) == "" {
+				return false
+			}
+			if raw != "true" {
+				return true
+			}
+			openEnabled, mpEnabled, _ := parseWeChatConnectCapabilitySettings(settings, true, settings[SettingKeyWeChatConnectMode])
+			return !openEnabled && !mpEnabled
+		default:
+			return true
+		}
+	}
+
+	providers := []struct {
+		key     string
+		summary *UserIdentitySummary
+	}{
+		{SubsiteOAuthProviderGitHub, &summaries.GitHub},
+		{SubsiteOAuthProviderGoogle, &summaries.Google},
+		{SubsiteOAuthProviderLinuxDo, &summaries.LinuxDo},
+		{SubsiteOAuthProviderDingTalk, &summaries.DingTalk},
+		{SubsiteOAuthProviderOIDC, &summaries.OIDC},
+		{SubsiteOAuthProviderWeChat, &summaries.WeChat},
+	}
+	for _, entry := range providers {
+		po, exists := sec.OAuthProviders[entry.key]
+		if !exists {
+			disableIdentityBindAction(entry.summary)
+			continue
+		}
+		switch normalizeSubsiteOAuthMode(po.Mode) {
+		case SubsiteOAuthModeCustom:
+			ready := po.Ready
+			if entry.key == SubsiteOAuthProviderWeChat {
+				ready = po.Ready && (po.OpenEnabled || po.MPEnabled)
+			}
+			if !ready {
+				disableIdentityBindAction(entry.summary)
+			}
+		case SubsiteOAuthModeInheritPlatform:
+			if isPlatformExplicitlyDisabled(entry.key) {
+				disableIdentityBindAction(entry.summary)
+			}
+		default:
+			disableIdentityBindAction(entry.summary)
 		}
 	}
 }
@@ -808,13 +997,32 @@ func (s *UserService) updateProfile(ctx context.Context, userID int64, req Updat
 		user.BalanceNotifyEnabled = *req.BalanceNotifyEnabled
 		fields.BalanceNotifySettings = true
 	}
+	if req.BalanceNotifyThresholdType != nil {
+		normalized := strings.ToLower(strings.TrimSpace(*req.BalanceNotifyThresholdType))
+		if normalized == "" {
+			normalized = thresholdTypeFixed
+		}
+		if normalized != thresholdTypeFixed && normalized != thresholdTypePercentage {
+			return nil, false, infraerrors.BadRequest("INVALID_BALANCE_THRESHOLD_TYPE", "Balance notify threshold type must be 'fixed' or 'percentage'")
+		}
+		user.BalanceNotifyThresholdType = normalized
+		fields.BalanceNotifySettings = true
+	}
 	if req.BalanceNotifyThreshold != nil {
-		if *req.BalanceNotifyThreshold <= 0 {
+		if err := ValidateBalanceLowNotifyThreshold(*req.BalanceNotifyThreshold); err != nil {
+			return nil, false, err
+		}
+		if *req.BalanceNotifyThreshold == 0 {
 			user.BalanceNotifyThreshold = nil // clear to system default
 		} else {
-			user.BalanceNotifyThreshold = req.BalanceNotifyThreshold
+			v := *req.BalanceNotifyThreshold
+			user.BalanceNotifyThreshold = &v
 		}
 		fields.BalanceNotifySettings = true
+	}
+	if fields.BalanceNotifySettings && normalizeUserThresholdType(user.BalanceNotifyThresholdType) == thresholdTypePercentage &&
+		user.BalanceNotifyThreshold != nil && *user.BalanceNotifyThreshold > 100 {
+		return nil, false, infraerrors.BadRequest("INVALID_BALANCE_THRESHOLD", "Percentage balance notify threshold must be between 0 and 100")
 	}
 
 	if err := s.userRepo.Update(ctx, user, fields); err != nil {
@@ -1360,9 +1568,11 @@ func (s *UserService) ChangePassword(ctx context.Context, userID int64, req Chan
 		return fmt.Errorf("get user: %w", err)
 	}
 
-	// 验证当前密码
-	if !user.CheckPassword(req.CurrentPassword) {
-		return ErrPasswordIncorrect
+	// 验证当前密码（先走按用户独立失败预算再做 bcrypt，Redis 异常时 fail-closed，成功清零）
+	if err := verifyPasswordWithAttemptBudget(ctx, s.passwordLimiter, user.ID, req.CurrentPassword, func() bool {
+		return user.CheckPassword(req.CurrentPassword)
+	}); err != nil {
+		return err
 	}
 
 	if err := user.SetPassword(req.NewPassword); err != nil {

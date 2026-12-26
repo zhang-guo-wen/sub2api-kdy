@@ -106,7 +106,7 @@ function mountRegister(options: { realAgreementPrompt?: boolean } = {}) {
 }
 
 async function clickStepAction(wrapper: ReturnType<typeof mountRegister>): Promise<void> {
-  await wrapper.get('.auth-step-footer .btn-primary').trigger('click')
+  await wrapper.get('[data-testid="register-step-primary"]').trigger('click')
   await flushPromises()
 }
 
@@ -409,6 +409,49 @@ describe('RegisterView invitation layout', () => {
     expect(showErrorMock).toHaveBeenCalledWith('auth.emailFormatInvalid')
     expect(wrapper.get('#email').classes()).toContain('input-error')
   })
+
+  it('shows the localized whitelist error when backend rejects with EMAIL_SUFFIX_NOT_ALLOWED', async () => {
+    getPublicSettingsMock.mockResolvedValueOnce({
+      ...publicSettings,
+      email_verify_enabled: false,
+      turnstile_enabled: false,
+      registration_email_suffix_whitelist: []
+    })
+    registerMock.mockRejectedValueOnce({
+      reason: 'EMAIL_SUFFIX_NOT_ALLOWED',
+      message: 'email suffix is not allowed, allowed suffixes: @qq.com'
+    })
+
+    const wrapper = mountRegister()
+    await flushPromises()
+    await wrapper.get('#email').setValue('user@blocked.example')
+    await wrapper.get('#password').setValue('secret-123')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(showErrorMock).toHaveBeenCalledWith('auth.emailSuffixNotAllowed')
+  })
+
+  it('shows the localized IP limit error when backend rejects with REGISTRATION_IP_LIMIT_EXCEEDED', async () => {
+    getPublicSettingsMock.mockResolvedValueOnce({
+      ...publicSettings,
+      email_verify_enabled: false,
+      turnstile_enabled: false
+    })
+    registerMock.mockRejectedValueOnce({
+      reason: 'REGISTRATION_IP_LIMIT_EXCEEDED',
+      message: 'registration limit reached for this IP address'
+    })
+
+    const wrapper = mountRegister()
+    await flushPromises()
+    await wrapper.get('#email').setValue('user@example.com')
+    await wrapper.get('#password').setValue('secret-123')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(showErrorMock).toHaveBeenCalledWith('auth.registrationIpLimitExceeded')
+  })
 })
 
 describe('RegisterView login agreement gate', () => {
@@ -468,7 +511,7 @@ describe('RegisterView login agreement gate', () => {
 
     await wrapper.get('#email').setValue('user@example.com')
     await wrapper.get('#password').setValue('secret-123')
-    await wrapper.get('.auth-step-footer .btn-primary').trigger('click')
+    await wrapper.get('[data-testid="register-step-primary"]').trigger('click')
     await flushPromises()
 
     expect(wrapper.get('button[type="submit"]').attributes('disabled')).toBeDefined()
@@ -488,7 +531,7 @@ describe('RegisterView login agreement gate', () => {
 
     await wrapper.get('#email').setValue('user@example.com')
     await wrapper.get('#password').setValue('secret-123')
-    await wrapper.get('.auth-step-footer .btn-primary').trigger('click')
+    await wrapper.get('[data-testid="register-step-primary"]').trigger('click')
     await flushPromises()
 
     expect(wrapper.get('button[type="submit"]').attributes('disabled')).toBeUndefined()
@@ -785,7 +828,7 @@ describe('RegisterView in-card email verification', () => {
     // 账号 -> 协议 -> 邮箱验证
     expect(wrapper.findAll('.auth-step-dot')).toHaveLength(3)
     expect(wrapper.get('[data-testid="register-verify-pane"]').attributes('data-pane-state')).toBe('active')
-    const continueButton = wrapper.get('.auth-step-footer .btn-primary')
+    const continueButton = wrapper.get('[data-testid="register-step-primary"]')
     expect(continueButton.attributes('disabled')).toBeDefined()
 
     await wrapper.get('[data-testid="registration-agreement"] input[type="checkbox"]').setValue(true)

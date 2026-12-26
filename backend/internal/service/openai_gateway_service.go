@@ -19,6 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/Wei-Shaw/sub2api/internal/platform/liveattestation"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/cespare/xxhash/v2"
@@ -63,7 +64,7 @@ const (
 	// 陈旧版本会被优先丢弃（HTTP 200 + 流内 server_is_overloaded）；非官方客户端配不出
 	// 官方身份时整体回退到本常量，因此它必须跟随官方 CLI 的当前发布版本，
 	// 落后多个版本会让这些请求稳定落在被优先丢弃的一侧。
-	codexCLIVersion = "0.177.3"
+	codexCLIVersion = "0.178.0"
 	// Codex 限额快照仅用于后台展示/诊断，不需要每个成功请求都立即落库。
 	openAICodexSnapshotPersistMinInterval = 30 * time.Second
 	// 配额自动暂停时，超过该时长仍未刷新的 used% 快照视为陈旧，不再据此暂停账号。
@@ -251,6 +252,13 @@ type OpenAIUsage struct {
 	// Anthropic passthrough/compat paths so type=6 (claude_refusal) always takes
 	// precedence over type=7 (upstream_zero_output).
 	Refusal bool `json:"-"`
+	// Per-turn service-tier metadata for multi-turn loops (e.g. server-side video_read)
+	// so each turn is priced using its own credential-resolved tier.
+	RequestedServiceTier  string `json:"-"`
+	ObservedServiceTier   string `json:"-"`
+	HasTurnServiceTier    bool   `json:"-"`
+	BillingServiceTier    string `json:"-"`
+	HasBillingServiceTier bool   `json:"-"`
 }
 
 // OpenAIForwardResult represents the result of forwarding
@@ -265,7 +273,11 @@ type OpenAIForwardResult struct {
 	// UpstreamHeaders 是直接上游的响应头，用于按账户配置解析上游请求标识。
 	UpstreamHeaders http.Header
 	Usage           OpenAIUsage
-	Model           string // 原始模型（用于响应和日志显示）
+	// TurnUsages preserves per-turn usage slices for server-side multi-turn loops
+	// (such as video_read) so context-tier pricing evaluates each turn individually
+	// while Usage retains the client-facing aggregate totals.
+	TurnUsages []OpenAIUsage
+	Model      string // 原始模型（用于响应和日志显示）
 	// BillingModel is the model used for cost calculation.
 	// When non-empty, CalculateCost uses this instead of Model.
 	// This is set by the Anthropic Messages conversion path where
@@ -304,6 +316,11 @@ type OpenAIForwardResult struct {
 	// returned after an upstream stream was opened. The provider may include
 	// input usage in response.failed, but this attempt must not charge the user.
 	NonBillableUpstreamError bool
+	// EvictStickySession requests the caller to clear session sticky affinity
+	// and skip clearing SIWC unsupported-capability state (e.g. when a Codex/SIWC
+	// upstream disguises an unsupported-input rejection as HTTP 200
+	// response.incomplete with reason="agent_task_unavailable").
+	EvictStickySession bool
 	// ForcedBillingCost replaces the computed usage cost when the provider
 	// rejected the request in a way that must still be charged once (e.g. Grok
 	// safety refusals). Zero means normal usage-based billing.
@@ -549,6 +566,16 @@ type OpenAIGatewayService struct {
 	openaiSIWCCapabilityCacheOnce       sync.Once
 	openaiSIWCCapabilityCache           *openAISIWCCapabilityCache
 	openaiSIWCCapabilityFailOpenLogAt   atomic.Int64
+	openaiFilesMemStoreOnce             sync.Once
+	openaiFilesMemStore                 *memOpenAIFilesCache
+	openaiFilesSpoolBudgetOnce          sync.Once
+	openaiFilesSpoolBudget              *openAIFileSpoolBudget
+	videoStageStore                     OpenAIVideoStageStore
+	videoBridgeExpander                 OpenAIVideoBridgeExpander
+	openaiVideoWorkingPoolOnce          sync.Once
+	openaiVideoWorkingPool              *openaivideo.WorkingPool
+	openaiVideoOptInCache               openAIVideoGroupOptInCache
+	openaiVideoToolSupportCache         openAIVideoToolSupportCache
 	modelAvailabilityDiagCache          modelAvailabilityDiagnosisCache
 	codexQuotaOverdraftOnce             sync.Once
 	codexQuotaOverdraft                 *CodexQuotaOverdraftCoordinator
@@ -568,6 +595,7 @@ type OpenAIGatewayService struct {
 	responseHeaderFilter                *responseheaders.CompiledHeaderFilter
 	codexSnapshotThrottle               *accountWriteThrottle
 	openAIModelsCache                   openAIModelsCache
+	codexGroupModelsETagCache           codexGroupModelsETagCache
 	modelsListCache                     *gocache.Cache
 	modelsListCacheTTL                  time.Duration
 	modelsListSF                        singleflight.Group
@@ -699,6 +727,12 @@ func NewOpenAIGatewayService(
 	return svc
 }
 
+// IsResponseHeaderForceRemoved reports whether the operator explicitly blocked
+// name via security.response_headers.force_remove.
+func (s *OpenAIGatewayService) IsResponseHeaderForceRemoved(name string) bool {
+	return s != nil && s.responseHeaderFilter != nil && s.responseHeaderFilter.IsForceRemoved(name)
+}
+
 // ResolveChannelMapping 解析渠道级模型映射（代理到 ChannelService）
 func (s *OpenAIGatewayService) ResolveChannelMapping(ctx context.Context, groupID int64, model string) ChannelMappingResult {
 	if s.channelService == nil {
@@ -713,15 +747,6 @@ func (s *OpenAIGatewayService) IsModelRestricted(ctx context.Context, groupID in
 		return false
 	}
 	return s.channelService.IsModelRestricted(ctx, groupID, model)
-}
-
-// ResolveChannelMappingAndRestrict 解析渠道映射。
-// 模型限制检查已移至调度阶段，restricted 始终返回 false。
-func (s *OpenAIGatewayService) ResolveChannelMappingAndRestrict(ctx context.Context, groupID *int64, model string) (ChannelMappingResult, bool) {
-	if s.channelService == nil {
-		return ChannelMappingResult{MappedModel: model}, false
-	}
-	return s.channelService.ResolveChannelMappingAndRestrict(ctx, groupID, model)
 }
 
 func (s *OpenAIGatewayService) isCodexImageGenerationBridgeEnabled(ctx context.Context, account *Account, apiKey *APIKey) bool {
@@ -1103,6 +1128,11 @@ func (s *OpenAIGatewayService) writeOpenAIWSFallbackErrorResponse(c *gin.Context
 	}
 
 	defer GuardUpstreamFinancialError(c, statusCode, []byte(upstreamMessage))()
+	var fallbackErr *openAIWSFallbackError
+	if errors.As(wsErr, &fallbackErr) && fallbackErr.Reason == "invalid_encrypted_content" &&
+		!IsUpstreamFinancialError(statusCode, []byte(upstreamMessage)) {
+		MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
+	}
 	setOpsUpstreamError(c, statusCode, upstreamMessage, "")
 	if account != nil {
 		proxyID, proxyName := opsUpstreamWSProxyAttribution(account)

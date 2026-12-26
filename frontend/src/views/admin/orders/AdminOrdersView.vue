@@ -7,20 +7,20 @@
         <template #left>
           <UInput
             v-model="orderSearch"
-            icon="i-lucide-search"
+            icon="i-kubai-search"
             class="w-56 sm:w-64"
             :placeholder="t('payment.admin.searchOrders')"
             @update:model-value="debounceLoadOrders"
           />
-          <Select v-model="orderFilters.status" :options="statusFilterOptions" class="w-36" @change="loadOrders" />
-          <Select v-model="orderFilters.payment_type" :options="paymentTypeFilterOptions" class="w-40" @change="loadOrders" />
-          <Select v-model="orderFilters.order_type" :options="orderTypeFilterOptions" class="w-40" @change="loadOrders" />
+          <Select v-model="orderFilters.status" :options="statusFilterOptions" class="w-36" @change="handleFilterChange" />
+          <Select v-model="orderFilters.payment_type" :options="paymentTypeFilterOptions" class="w-40" @change="handleFilterChange" />
+          <Select v-model="orderFilters.order_type" :options="orderTypeFilterOptions" class="w-40" @change="handleFilterChange" />
         </template>
         <template #right>
           <UButton
             color="neutral"
             variant="outline"
-            icon="i-lucide-refresh-cw"
+            icon="i-kubai-rotate-cw"
             square
             :disabled="ordersLoading"
             :ui="{ leadingIcon: ordersLoading ? 'animate-spin' : '' }"
@@ -36,20 +36,20 @@
         <template #actions="{ row }">
           <div class="flex items-center justify-end gap-0.5 whitespace-nowrap">
             <AdminRowAction :label="t('common.view')" icon="eye" @click="showOrderDetail(row)" />
-            <UButton v-if="row.status === 'PENDING'" color="warning" variant="ghost" size="xs" icon="i-lucide-x" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.orders.cancel')" @click="handleCancelOrder(row)" />
-            <UButton v-if="row.status === 'FAILED'" color="info" variant="ghost" size="xs" icon="i-lucide-rotate-cw" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.admin.retry')" @click="handleRetryOrder(row)" />
+            <UButton v-if="row.status === 'PENDING'" color="warning" variant="ghost" size="xs" icon="i-kubai-x" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.orders.cancel')" @click="handleCancelOrder(row)" />
+            <UButton v-if="row.status === 'FAILED'" color="info" variant="ghost" size="xs" icon="i-kubai-rotate-cw" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.admin.retry')" @click="handleRetryOrder(row)" />
             <template v-if="row.status === 'REFUND_REQUESTED'">
               <UBadge v-if="row.refund_amount" color="neutral" variant="subtle" class="tabular-nums" :label="`${creditedAmountSymbol}${row.refund_amount.toFixed(2)}`" />
-              <UButton color="primary" variant="ghost" size="xs" icon="i-lucide-check" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.admin.approveRefund')" :data-testid="`approve-refund-order-${row.id}`" @click="openRefundDialog(row)" />
-              <UButton color="error" variant="ghost" size="xs" icon="i-lucide-x" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.admin.rejectRefund')" :data-testid="`reject-refund-order-${row.id}`" @click="openRejectRefundDialog(row)" />
+              <UButton color="primary" variant="ghost" size="xs" icon="i-kubai-check" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.admin.approveRefund')" :data-testid="`approve-refund-order-${row.id}`" @click="openRefundDialog(row)" />
+              <UButton color="error" variant="ghost" size="xs" icon="i-kubai-x" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.admin.rejectRefund')" :data-testid="`reject-refund-order-${row.id}`" @click="openRejectRefundDialog(row)" />
             </template>
-            <UButton v-else-if="row.status === 'REFUND_FAILED'" color="primary" variant="ghost" size="xs" icon="i-lucide-rotate-cw" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.admin.retryRefund')" @click="openRefundDialog(row)" />
+            <UButton v-else-if="row.status === 'REFUND_FAILED'" color="primary" variant="ghost" size="xs" icon="i-kubai-rotate-cw" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.admin.retryRefund')" @click="openRefundDialog(row)" />
             <UButton
               v-else-if="row.status === 'REFUND_PENDING'"
               color="warning"
               variant="ghost"
               size="xs"
-              icon="i-lucide-refresh-cw"
+              icon="i-kubai-rotate-cw"
               class="max-sm:min-h-11 pointer-coarse:min-h-11"
               :disabled="refundQueryingIds.has(row.id)"
               :ui="{ leadingIcon: refundQueryingIds.has(row.id) ? 'animate-spin' : '' }"
@@ -61,7 +61,7 @@
               color="error"
               variant="ghost"
               size="xs"
-              icon="i-lucide-circle-dollar-sign"
+              icon="i-kubai-currency-dollar"
               class="max-sm:min-h-11 pointer-coarse:min-h-11"
               :label="t('payment.admin.refund')"
               @click="openRefundDialog(row)"
@@ -78,21 +78,21 @@
       :show="showDetailDialog"
       :order="selectedOrder"
       :audit-logs="orderAuditLogs"
-      @close="showDetailDialog = false"
+      @close="closeDetailDialog"
     >
       <template #footer>
         <template v-if="selectedOrder?.status === 'REFUND_REQUESTED'">
           <UButton
             color="error"
             variant="soft"
-            icon="i-lucide-x"
+            icon="i-kubai-x"
             :label="t('payment.admin.rejectRefund')"
             data-testid="detail-reject-refund-btn"
             @click="openRejectFromDetail"
           />
           <UButton
             color="primary"
-            icon="i-lucide-check"
+            icon="i-kubai-check"
             :label="t('payment.admin.approveRefund')"
             data-testid="detail-approve-refund-btn"
             @click="openApproveFromDetail"
@@ -122,7 +122,7 @@
           v-if="rejectTargetOrder.refund_request_reason"
           color="info"
           variant="subtle"
-          icon="i-lucide-info"
+          icon="i-kubai-info"
           :title="t('payment.admin.refundRequestReason')"
           :description="rejectTargetOrder.refund_request_reason"
         />
@@ -162,7 +162,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -244,9 +244,24 @@ const orderAuditLogs = ref<OrderAuditLogEntry[]>([])
 const creditedAmountSymbol = currencySymbol('USD')
 
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
+let detailRequestSeq = 0
+function clearDebounceTimer() {
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
+}
+function handleFilterChange() {
+  clearDebounceTimer()
+  orderPagination.page = 1
+  return loadOrders()
+}
 function debounceLoadOrders() {
-  if (debounceTimer) clearTimeout(debounceTimer)
-  debounceTimer = setTimeout(() => loadOrders(), 300)
+  clearDebounceTimer()
+  debounceTimer = setTimeout(() => {
+    debounceTimer = null
+    void handleFilterChange()
+  }, 300)
 }
 
 const isDefaultOrdersQuery = () => (
@@ -307,14 +322,21 @@ const paymentTypeFilterOptions = computed(() => buildOrderPaymentTypeFilterOptio
 const orderTypeFilterOptions = computed(() => buildOrderTypeFilterOptions(t))
 
 async function showOrderDetail(order: PaymentOrder) {
+  const seq = ++detailRequestSeq
   selectedOrder.value = order
   orderAuditLogs.value = []
   showDetailDialog.value = true
   try {
     const res = await adminPaymentAPI.getOrder(order.id)
+    if (seq !== detailRequestSeq || selectedOrder.value?.id !== order.id || !showDetailDialog.value) return
     selectedOrder.value = res.data.order
     orderAuditLogs.value = res.data.auditLogs
   } catch (_err: unknown) { /* keep cached order data */ }
+}
+
+function closeDetailDialog() {
+  detailRequestSeq++
+  showDetailDialog.value = false
 }
 
 async function handleCancelOrder(order: PaymentOrder) {
@@ -328,6 +350,7 @@ async function handleRetryOrder(order: PaymentOrder) {
 }
 
 function openRefundDialog(order: PaymentOrder) {
+  detailRequestSeq++
   selectedOrder.value = order
   refundRequireForce.value = false
   refundWarning.value = ''
@@ -335,6 +358,7 @@ function openRefundDialog(order: PaymentOrder) {
 }
 
 function closeRefundDialog() {
+  detailRequestSeq++
   showRefundDialog.value = false
   refundRequireForce.value = false
   refundWarning.value = ''
@@ -354,6 +378,7 @@ function closeRejectRefundDialog() {
 
 function openApproveFromDetail() {
   if (!selectedOrder.value) return
+  detailRequestSeq++
   const target = selectedOrder.value
   showDetailDialog.value = false
   openRefundDialog(target)
@@ -361,6 +386,7 @@ function openApproveFromDetail() {
 
 function openRejectFromDetail() {
   if (!selectedOrder.value) return
+  detailRequestSeq++
   const target = selectedOrder.value
   showDetailDialog.value = false
   openRejectRefundDialog(target)
@@ -497,6 +523,7 @@ watch(
   () => {
     const nextSearch = readRouteSearchQuery()
     if (nextSearch === orderSearch.value) return
+    clearDebounceTimer()
     orderSearch.value = nextSearch
     orderPagination.page = 1
     void loadOrders()
@@ -504,4 +531,8 @@ watch(
 )
 
 onMounted(() => void fetchOrders(hasLoadedOnce.value))
+onUnmounted(() => {
+  detailRequestSeq++
+  clearDebounceTimer()
+})
 </script>

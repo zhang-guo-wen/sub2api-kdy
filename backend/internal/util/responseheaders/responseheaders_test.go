@@ -217,6 +217,19 @@ func TestWriteFilteredHeadersReplacesExistingAndDeduplicatesXRequestID(t *testin
 		}
 	})
 
+	t.Run("collapses comma-joined single upstream X-Request-Id header into one", func(t *testing.T) {
+		dst := http.Header{}
+		dst.Set("X-Request-Id", "local-default-id")
+		src := http.Header{}
+		src.Set("X-Request-Id", "e6c82ae9-7fcd-4dec-b1e6-983f03a80e24, e248ffcb-6290-4248-b171-f98dd3e7e32a")
+
+		WriteFilteredHeaders(dst, src, nil)
+		vals := dst.Values("X-Request-Id")
+		if len(vals) != 1 || vals[0] != "e6c82ae9-7fcd-4dec-b1e6-983f03a80e24" {
+			t.Fatalf("expected single collapsed X-Request-Id, got %v", vals)
+		}
+	})
+
 	t.Run("preserves existing X-Request-Id when upstream omits it", func(t *testing.T) {
 		dst := http.Header{}
 		dst.Set("X-Request-Id", "4276cee5-69e9-497a-9318-f99c84625bac")
@@ -302,5 +315,30 @@ func TestWriteFilteredHeadersDeduplicatesRequestID(t *testing.T) {
 	vals := dst.Values("Request-Id")
 	if len(vals) != 1 || vals[0] != "req_upstream_1" {
 		t.Fatalf("expected single upstream Request-Id, got %v", vals)
+	}
+}
+
+func TestFilterHeadersAllowsCodexModelsETagAndOpenAIModelByDefault(t *testing.T) {
+	src := http.Header{}
+	src.Set("X-Models-Etag", `"etag-codex-v0180"`)
+	src.Set("Openai-Model", "gpt-6.3-astra")
+
+	filtered := FilterHeaders(src, CompileHeaderFilter(config.ResponseHeaderConfig{}))
+	if got := filtered.Get("X-Models-Etag"); got != `"etag-codex-v0180"` {
+		t.Fatalf("expected X-Models-Etag passthrough, got %q", got)
+	}
+	if got := filtered.Get("Openai-Model"); got != "gpt-6.3-astra" {
+		t.Fatalf("expected Openai-Model passthrough, got %q", got)
+	}
+
+	blocked := FilterHeaders(src, CompileHeaderFilter(config.ResponseHeaderConfig{
+		Enabled:     true,
+		ForceRemove: []string{"x-models-etag", "openai-model"},
+	}))
+	if got := blocked.Get("X-Models-Etag"); got != "" {
+		t.Fatalf("expected ForceRemove to block X-Models-Etag, got %q", got)
+	}
+	if got := blocked.Get("Openai-Model"); got != "" {
+		t.Fatalf("expected ForceRemove to block Openai-Model, got %q", got)
 	}
 }

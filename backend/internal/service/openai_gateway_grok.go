@@ -101,7 +101,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	requestedMaxOutputTokens := 0
 	ctx, releaseGrokSvc := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 		if inGrokStream && !hasEstimatedInputTokens && len(patchedBody) > 0 {
-			estimatedInputTokens, _ = estimateIncompleteResponsesInput(patchedBody, upstreamModel, originalModel)
+			estimatedInputTokens, _ = estimateIncompleteResponsesInputForContext(ctx, patchedBody, upstreamModel, originalModel)
 			requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(patchedBody, incompleteProtocolOpenAIResponses)
 			hasEstimatedInputTokens = true
 		}
@@ -331,8 +331,16 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 				reqMaxOut = extractRequestedMaxOutputTokensForProtocol(patchedBody, incompleteProtocolOpenAIResponses)
 			}
 			outputCap := resolveIncompleteOutputTokenCap(reqMaxOut, resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
-			applyIncompleteOpenAIStreamUsageWithCap(account, streamResult, patchedBody, estimatedInputTokens, hasEstimatedInputTokens, outputCap, upstreamModel, err)
+			applyIncompleteOpenAIStreamUsageWithCapForContext(ctx, account, streamResult, patchedBody, estimatedInputTokens, hasEstimatedInputTokens, outputCap, upstreamModel, err)
 			return preserveOpenAIStreamingResultOnError(buildForwardResult(), err)
+		}
+		if !nonBillableUpstreamError && usage != nil {
+			reqMaxOut := requestedMaxOutputTokens
+			if reqMaxOut <= 0 && len(patchedBody) > 0 {
+				reqMaxOut = extractRequestedMaxOutputTokensForProtocol(patchedBody, incompleteProtocolOpenAIResponses)
+			}
+			outputCap := resolveIncompleteOutputTokenCap(reqMaxOut, resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
+			fillDeliveredOpenAIOutputAndZeroInputUsageForContext(ctx, usage, 0, patchedBody, estimatedInputTokens, hasEstimatedInputTokens, outputCap, incompleteProtocolOpenAIResponses, upstreamModel, originalModel)
 		}
 	} else {
 		// The buffered body is closed the moment the client leaves.
@@ -346,7 +354,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 					usage = &OpenAIUsage{}
 				}
 				outputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(patchedBody, incompleteProtocolOpenAIResponses), resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
-				fillIncompleteStreamUsageWithCapForProtocol(usage, nonStreamResult.incompleteOutputTokens, patchedBody, 0, false, outputCap, false, incompleteProtocolOpenAIResponses, upstreamModel, originalModel)
+				fillIncompleteStreamUsageWithCapForContext(ctx, usage, nonStreamResult.incompleteOutputTokens, patchedBody, 0, false, outputCap, false, incompleteProtocolOpenAIResponses, upstreamModel, originalModel)
 				return buildForwardResult(), err
 			}
 			if clientErr := clientCtx.Err(); clientErr != nil {
@@ -371,6 +379,10 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		searchCount = nonStreamResult.searchCount
 		imageCount = nonStreamResult.imageCount
 		imageOutputSizes = nonStreamResult.imageOutputSizes
+		if !nonBillableUpstreamError && usage != nil {
+			outputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(patchedBody, incompleteProtocolOpenAIResponses), resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
+			fillDeliveredOpenAIOutputAndZeroInputUsageForContext(ctx, usage, 0, patchedBody, estimatedInputTokens, hasEstimatedInputTokens, outputCap, incompleteProtocolOpenAIResponses, upstreamModel, originalModel)
+		}
 	}
 
 	return buildForwardResult(), nil
@@ -1058,6 +1070,11 @@ func sanitizeGrokResponsesInput(body []byte) ([]byte, error) {
 // view_image tool in the same turn can make Grok announce a tool call without
 // actually calling it, so remove only that redundant automatic choice.
 func stripRedundantGrokViewImageTool(body []byte) ([]byte, error) {
+	// Check tools before materializing a potentially large input array.
+	tools := gjson.GetBytes(body, "tools")
+	if !tools.IsArray() {
+		return body, nil
+	}
 	input := gjson.GetBytes(body, "input")
 	if !input.IsArray() {
 		return body, nil
@@ -1083,10 +1100,6 @@ func stripRedundantGrokViewImageTool(body []byte) ([]byte, error) {
 		}
 	}
 
-	tools := gjson.GetBytes(body, "tools")
-	if !tools.IsArray() {
-		return body, nil
-	}
 	filtered := make([]json.RawMessage, 0, len(tools.Array()))
 	changed := false
 	for _, tool := range tools.Array() {
@@ -1136,6 +1149,11 @@ func grokResponsesToolDedupKey(tool gjson.Result) string {
 // input items. xAI's untagged ModelInput decoder 422s on those fields.
 // Compaction items stay unmodified per the compact contract.
 func sanitizeGrokReasoningNullContent(body []byte) ([]byte, error) {
+	// An explicit null value cannot be escaped in JSON. No decode is needed
+	// when the literal is absent; false positives use the normal parser.
+	if !bytes.Contains(body, []byte("null")) {
+		return body, nil
+	}
 	input := gjson.GetBytes(body, "input")
 	if !input.Exists() || (!input.IsArray() && !input.IsObject()) {
 		return body, nil

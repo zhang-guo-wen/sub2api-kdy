@@ -3,12 +3,13 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, ref } from 'vue'
 
 import UsageView from '../UsageView.vue'
+import DateRangePicker from '@/components/common/DateRangePicker.vue'
 
 const observerAuth = vi.hoisted(() => ({ isAdminObserver: false }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => observerAuth }))
 beforeEach(() => { observerAuth.isAdminObserver = false })
 
-const { list, exportList, createAdminExportJob, listAdminExportJobs, cancelAdminExportJob, downloadAdminExportJob, getStats, getSnapshotV2, getById, getModelStats, listErrorLogs, routeQuery } = vi.hoisted(() => {
+const { list, exportList, createAdminExportJob, listAdminExportJobs, cancelAdminExportJob, downloadAdminExportJob, getStats, getSnapshotV2, getById, getAccountById, getModelStats, listErrorLogs, routeQuery } = vi.hoisted(() => {
   vi.stubGlobal('localStorage', {
     getItem: vi.fn(() => null),
     setItem: vi.fn(),
@@ -25,6 +26,7 @@ const { list, exportList, createAdminExportJob, listAdminExportJobs, cancelAdmin
     getStats: vi.fn(),
     getSnapshotV2: vi.fn(),
     getById: vi.fn(),
+    getAccountById: vi.fn(),
     getModelStats: vi.fn(),
     listErrorLogs: vi.fn(),
     routeQuery: {} as Record<string, string>,
@@ -59,6 +61,9 @@ vi.mock('@/api/admin', () => ({
     },
     users: {
       getById,
+    },
+    accounts: {
+      getById: getAccountById,
     },
   },
 }))
@@ -112,6 +117,7 @@ vi.mock('vue-router', () => ({
 }))
 
 const AppLayoutStub = { template: '<div><slot /></div>' }
+const UsageSpendHeroStub = { template: '<div><slot name="controls" /></div>' }
 // 列设置现在是筛选卡「更多」菜单里的一项：页面通过 columnMenuItems 交给 UsageFilters 渲染。
 // 桩把这些菜单项画成 usage-column-toggle-<key> 按钮，测试点它就是真实的切换列。
 const UsageFiltersStub = defineComponent({
@@ -122,21 +128,36 @@ const UsageFiltersStub = defineComponent({
   emits: ['update:modelValue', 'date-range-change', 'query', 'refresh', 'reset', 'export', 'export-csv', 'cleanup'],
   setup(_, { expose }) {
     const userKeyword = ref('')
+    const accountKeyword = ref('')
+    const advancedOpen = ref(false)
     let userSearchRevision = 0
+    let accountSearchRevision = 0
     const setUserKeyword = (email: string) => {
       userSearchRevision += 1
       userKeyword.value = email
     }
+    const setAccountKeyword = (name: string) => {
+      accountSearchRevision += 1
+      accountKeyword.value = name
+    }
+    const setAdvancedOpen = (open: boolean) => {
+      advancedOpen.value = open
+    }
     expose({
       getUserSearchRevision: () => userSearchRevision,
+      getAccountSearchRevision: () => accountSearchRevision,
       setUserKeyword,
+      setAccountKeyword,
+      setAdvancedOpen,
       simulateUserInput: setUserKeyword,
     })
-    return { userKeyword }
+    return { userKeyword, accountKeyword, advancedOpen }
   },
   template: `
     <div>
       <span data-test="user-filter-label">{{ userKeyword }}</span>
+      <span data-test="account-filter-label">{{ accountKeyword }}</span>
+      <span data-test="advanced-open">{{ String(advancedOpen) }}</span>
       <button
         v-for="item in columnMenuItems"
         :key="item.value"
@@ -182,7 +203,7 @@ const mountRouteFilteredUsageView = () => mount(UsageView, {
     AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
     UsageTable: true, UsageCleanupDialog: true,
     UserBalanceHistoryModal: true, Pagination: true, Select: true,
-    DateRangePicker: true, Icon: true, TokenUsageTrend: true,
+    DateRangePicker: true, Icon: true, TokenUsageTrend: true, UsageSpendHero: UsageSpendHeroStub,
     ModelDistributionChart: true, GroupDistributionChart: true,
     EndpointDistributionChart: true, UserTokenRanking: true,
   } },
@@ -236,7 +257,7 @@ describe('admin UsageView route filters', () => {
     expect(exportList).not.toHaveBeenCalled()
     expect(createAdminExportJob).not.toHaveBeenCalled()
     expect(vm.activeTab).toBe('usage')
-    expect(vm.visibleColumns.map((column: { key: string }) => column.key)).not.toEqual(expect.arrayContaining(['ip_address', 'endpoint', 'request_id', 'response_msg_id']))
+    expect(vm.visibleColumns.map((column: { key: string }) => column.key)).not.toEqual(expect.arrayContaining(['user_balance', 'ip_address', 'endpoint', 'request_id', 'response_msg_id']))
     wrapper.unmount()
   })
 
@@ -403,6 +424,21 @@ describe('admin UsageView route filters', () => {
     expect(list).toHaveBeenCalledWith(expect.objectContaining({ user_id: 42 }), expect.anything())
     expect(wrapper.find('[data-test="user-filter-label"]').text()).toBe('42')
   })
+
+  it('hydrates routed account_id, expands advanced filters, and resolves account label (#1234)', async () => {
+    routeQuery.account_id = '7001'
+    getAccountById.mockResolvedValueOnce({ id: 7001, name: 'Primary-Anthropic' })
+
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+
+    expect(getAccountById).toHaveBeenCalledWith(7001)
+    expect(list).toHaveBeenCalledWith(expect.objectContaining({ account_id: 7001 }), expect.anything())
+    expect(wrapper.find('[data-test="account-filter-label"]').text()).toBe('Primary-Anthropic')
+    expect(wrapper.find('[data-test="advanced-open"]').text()).toBe('true')
+    expect((wrapper.vm as any).visibleColumns.map((c: { key: string }) => c.key)).toContain('user_balance')
+    wrapper.unmount()
+  })
 })
 
 describe('admin UsageView native compaction filter', () => {
@@ -515,7 +551,7 @@ describe('admin UsageView distribution metric toggles', () => {
         AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
         UsageTable: true, UsageCleanupDialog: true,
         UserBalanceHistoryModal: true, AuditLogModal: true, Pagination: true, Select: true,
-        DateRangePicker: true, Icon: true, TokenUsageTrend: true,
+        DateRangePicker: true, Icon: true, TokenUsageTrend: true, UsageSpendHero: UsageSpendHeroStub,
         ModelDistributionChart: ModelDistributionChartStub, GroupDistributionChart: GroupDistributionChartStub,
         EndpointDistributionChart: true, UserTokenRanking: true,
       } },
@@ -552,6 +588,7 @@ describe('admin UsageView distribution metric toggles', () => {
           DateRangePicker: true,
           Icon: true,
           TokenUsageTrend: true,
+          UsageSpendHero: UsageSpendHeroStub,
           ModelDistributionChart: ModelDistributionChartStub,
           GroupDistributionChart: GroupDistributionChartStub,
           UserTokenRanking: true,
@@ -623,6 +660,7 @@ describe('admin UsageView request ID column visibility', () => {
           DateRangePicker: true,
           Icon: true,
           TokenUsageTrend: true,
+          UsageSpendHero: UsageSpendHeroStub,
           ModelDistributionChart: true,
           GroupDistributionChart: true,
           EndpointDistributionChart: true,
@@ -664,6 +702,7 @@ describe('admin UsageView request ID column visibility', () => {
           DateRangePicker: true,
           Icon: true,
           TokenUsageTrend: true,
+          UsageSpendHero: UsageSpendHeroStub,
           ModelDistributionChart: true,
           GroupDistributionChart: true,
           EndpointDistributionChart: true,
@@ -724,6 +763,7 @@ describe('admin UsageView handleUserClick', () => {
           DateRangePicker: true,
           Icon: true,
           TokenUsageTrend: true,
+          UsageSpendHero: UsageSpendHeroStub,
           ModelDistributionChart: true,
           GroupDistributionChart: true,
           EndpointDistributionChart: true,
@@ -771,7 +811,7 @@ describe('admin UsageView errors tab filter forwarding', () => {
         AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
         UsageTable: true, UsageCleanupDialog: true,
         UserBalanceHistoryModal: true, AuditLogModal: true, Pagination: true, Select: true,
-        DateRangePicker: true, Icon: true, TokenUsageTrend: true,
+        DateRangePicker: true, Icon: true, TokenUsageTrend: true, UsageSpendHero: UsageSpendHeroStub,
         ModelDistributionChart: true, GroupDistributionChart: true, EndpointDistributionChart: true,
         UserTokenRanking: true, OpsErrorLogTable: true, OpsErrorDetailModal: true,
       } },
@@ -831,7 +871,7 @@ describe('admin UsageView ranking tab', () => {
         AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
         UsageTable: true, UsageCleanupDialog: true,
         UserBalanceHistoryModal: true, Pagination: true, Select: true,
-        DateRangePicker: true, Icon: true, TokenUsageTrend: true,
+        DateRangePicker: true, Icon: true, TokenUsageTrend: true, UsageSpendHero: UsageSpendHeroStub,
         ModelDistributionChart: true, GroupDistributionChart: true, EndpointDistributionChart: true,
         UserTokenRanking: UserTokenRankingStub, OpsErrorLogTable: true, OpsErrorDetailModal: true,
       } },
@@ -1010,7 +1050,7 @@ describe('admin UsageView refresh window', () => {
       AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
       UsageTable: true, UsageCleanupDialog: true,
       UserBalanceHistoryModal: true, Pagination: true, Select: true,
-      DateRangePicker: stub, Icon: true, TokenUsageTrend: true,
+      DateRangePicker: stub, Icon: true, TokenUsageTrend: true, UsageSpendHero: UsageSpendHeroStub,
       ModelDistributionChart: true, GroupDistributionChart: true,
       EndpointDistributionChart: true, UserTokenRanking: true,
     } },
@@ -1043,6 +1083,163 @@ describe('admin UsageView refresh window', () => {
     expect(after.start_date).toBe(initial.start_date)
     expect(after.end_date).toBe(initial.end_date)
     expect(list).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('slides an active preset window and forces fresh list/stats/model/charts reload when clicking Query without filter edits (#1366)', async () => {
+    const wrapper = mountWithSlider(
+      sliderDateRangeStub({ startDate: '2026-10-16T10:44:00', endDate: '2026-10-17T10:44:00' }),
+    )
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+
+    list.mockClear()
+    getStats.mockClear()
+    getModelStats.mockClear()
+    getSnapshotV2.mockClear()
+
+    const vm = wrapper.vm as any
+    vm.pagination.page = 3
+    wrapper.findComponent(UsageFiltersStub).vm.$emit('query')
+    await flushPromises()
+
+    expect(list).toHaveBeenCalledTimes(1)
+    expect(list).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        page: 1,
+        start_date: '2026-10-16T10:44:00',
+        end_date: '2026-10-17T10:44:00',
+      }),
+      expect.anything(),
+    )
+    expect(getStats).toHaveBeenCalledTimes(1)
+    expect(getStats).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        start_date: '2026-10-16T10:44:00',
+        end_date: '2026-10-17T10:44:00',
+        nocache: 1,
+      }),
+    )
+    expect(getModelStats).toHaveBeenCalledTimes(1)
+    expect(getModelStats).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        start_date: '2026-10-16T10:44:00',
+        end_date: '2026-10-17T10:44:00',
+        refresh: true,
+      }),
+    )
+    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(getSnapshotV2).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        start_date: '2026-10-16T10:44:00',
+        end_date: '2026-10-17T10:44:00',
+        refresh: true,
+      }),
+    )
+    expect(vm.filters.end_date).toBe('2026-10-17T10:44:00')
+    expect(vm.draftFilters.end_date).toBe('2026-10-17T10:44:00')
+    wrapper.unmount()
+  })
+
+  it('keeps a custom range untouched on Query while still forcing fresh list, stats, charts, and ranking reload (#1366)', async () => {
+    const rankingReloadSpy = vi.fn()
+    const ReloadableRankingStub = defineComponent({
+      setup(_, { expose }) {
+        expose({ reload: rankingReloadSpy })
+        return () => null
+      },
+    })
+    const wrapper = mount(UsageView, {
+      global: {
+        stubs: {
+          AppLayout: AppLayoutStub,
+          UsageStatsCards: true,
+          UsageFilters: UsageFiltersStub,
+          UsageTable: true,
+          UsageCleanupDialog: true,
+          UserBalanceHistoryModal: true,
+          Pagination: true,
+          Select: true,
+          DateRangePicker: sliderDateRangeStub(null),
+          Icon: true,
+          TokenUsageTrend: true,
+          UsageSpendHero: UsageSpendHeroStub,
+          ModelDistributionChart: true,
+          GroupDistributionChart: true,
+          EndpointDistributionChart: true,
+          UserTokenRanking: ReloadableRankingStub,
+        },
+      },
+    })
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+
+    // Mount the ranking tab once so rankingMounted is true
+    const tabs = wrapper.findAll('[data-testid="usage-detail-tab"]')
+    await tabs[2].trigger('click')
+    await flushPromises()
+
+    const initial = { ...(list.mock.calls.at(-1)?.[0] ?? {}) }
+    list.mockClear()
+    getStats.mockClear()
+    getModelStats.mockClear()
+    getSnapshotV2.mockClear()
+    rankingReloadSpy.mockClear()
+
+    wrapper.findComponent(UsageFiltersStub).vm.$emit('query')
+    await flushPromises()
+
+    expect(list).toHaveBeenCalledTimes(1)
+    expect(list.mock.calls[0][0].start_date).toBe(initial.start_date)
+    expect(list.mock.calls[0][0].end_date).toBe(initial.end_date)
+    expect(getStats).toHaveBeenCalledWith(expect.objectContaining({
+      start_date: initial.start_date,
+      end_date: initial.end_date,
+      nocache: 1,
+    }))
+    expect(getModelStats).toHaveBeenCalledWith(expect.objectContaining({ refresh: true }))
+    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ refresh: true }))
+    expect(rankingReloadSpy).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('advances the real DateRangePicker rolling 24h window to now when clicking Query minutes after page load (#1366)', async () => {
+    vi.setSystemTime(new Date(2026, 9, 17, 10, 0, 0))
+    const wrapper = mountWithSlider(DateRangePicker)
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+
+    expect(list).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        start_date: '2026-10-16T10:00:00',
+        end_date: '2026-10-17T10:00:00',
+      }),
+      expect.anything(),
+    )
+
+    // 15 minutes pass; new usage arrives after 10:00:00.
+    vi.setSystemTime(new Date(2026, 9, 17, 10, 15, 30))
+    list.mockClear()
+    getStats.mockClear()
+
+    wrapper.findComponent(UsageFiltersStub).vm.$emit('query')
+    await flushPromises()
+
+    expect(list).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        page: 1,
+        start_date: '2026-10-16T10:15:30',
+        end_date: '2026-10-17T10:15:30',
+      }),
+      expect.anything(),
+    )
+    expect(getStats).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        start_date: '2026-10-16T10:15:30',
+        end_date: '2026-10-17T10:15:30',
+        nocache: 1,
+      }),
+    )
     wrapper.unmount()
   })
 })

@@ -20,7 +20,7 @@
               color="warning"
               variant="subtle"
               size="sm"
-              icon="i-lucide-triangle-alert"
+              icon="i-kubai-triangle-alert"
               class="shrink-0"
               :title="t('channelMonitorV3.partialCoverage')"
               :aria-label="t('channelMonitorV3.partialCoverage')"
@@ -34,7 +34,7 @@
             color="neutral"
             variant="outline"
             size="sm"
-            icon="i-lucide-activity"
+            icon="i-kubai-activity"
             class="shrink-0 whitespace-nowrap sm:h-8"
             data-testid="channel-status-vendor-btn"
             :title="t('vendorStatus.buttonTitle')"
@@ -65,7 +65,7 @@
             size="sm"
             square
             class="shrink-0 justify-center sm:h-8 sm:w-8"
-            icon="i-lucide-refresh-cw"
+            icon="i-kubai-rotate-cw"
             :ui="{ leadingIcon: refreshing ? 'animate-spin motion-reduce:animate-none' : '' }"
             :disabled="loading || refreshing"
             :title="t('common.refresh')"
@@ -75,12 +75,11 @@
         </template>
       </UserPageHeader>
       <VendorStatusBanner @open-drawer="vendorDrawerOpen = true" />
-      <section class="signal-channel-toolbar flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg bg-default px-3 py-2.5 shadow-(--app-shadow-card) ring ring-default sm:px-4">
-        <div class="channel-range-switch rounded-lg" role="group" :aria-label="t('channelMonitorV2.timeRange')">
+      <section class="signal-channel-toolbar flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-default bg-default px-3 py-2.5 shadow-(--app-shadow-card) dark:border-accented/85 sm:px-4">
+        <div class="channel-range-switch rounded-xl" role="group" :aria-label="t('channelMonitorV2.timeRange')">
           <button v-for="option in ranges" :key="option.value" type="button" :aria-pressed="filter.range === option.value" @click="setRange(option.value)">{{ option.label }}</button>
         </div>
-        <span class="text-xs text-muted">{{ t('channelMonitorV3.description') }}</span>
-        <span v-if="snapshot" class="ml-auto text-xs font-medium tabular-nums text-muted">{{ t('channelMonitorV3.summary', { success: formatPercent(1 - (latestSnapshotMetrics?.error_rate ?? 0)), cache: formatPercent(latestSnapshotMetrics?.cache_rate ?? 0) }) }}</span>
+        <span v-if="snapshot" class="ml-auto text-xs font-medium tabular-nums text-muted">{{ t('channelMonitorV3.summary', { success: summarySuccessText, cache: summaryCacheText }) }}</span>
       </section>
 
       <div
@@ -94,14 +93,14 @@
           color="neutral"
           variant="subtle"
           size="xs"
-          icon="i-lucide-refresh-cw"
+          icon="i-kubai-rotate-cw"
           :label="t('channelMonitorV3.watchSubscriptionsRetry')"
           @click="loadWatchSubscriptions()"
         />
       </div>
 
       <div v-if="showLoadingGrid" class="signal-channel-loading-grid grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
-        <div v-for="i in 6" :key="i" class="h-60 animate-pulse rounded-[20px] bg-elevated motion-reduce:animate-none" />
+        <div v-for="i in 6" :key="i" class="h-60 animate-pulse rounded-xl border border-default/60 bg-elevated dark:border-accented/60 motion-reduce:animate-none" />
       </div>
       <div v-else-if="loading && !hasLoadedOnce" class="min-h-72" aria-busy="true" />
       <EmptyState v-else-if="rows.length === 0" :title="t('channelMonitorV3.emptyTitle')" :description="t('channelMonitorV3.emptyDescription')" />
@@ -199,7 +198,7 @@ import {
   isViewCacheGenerationCurrent,
   setViewCache,
 } from '@/utils/viewCache'
-import { formatMonitorPercent } from '@/features/channel-monitor-v2/monitorFormat'
+import { formatMonitorPercent, metricHasCacheSamples } from '@/features/channel-monitor-v2/monitorFormat'
 import { buildChannelStatusLayout, channelStatusLayoutBlockKey } from '@/features/channel-monitor-v2/channelStatusLayout'
 import type { GroupSignalSource } from '@/utils/groupRateSignals'
 
@@ -300,6 +299,16 @@ const latestSnapshotMetrics = computed(() => {
     .sort((a, b) => Date.parse(a.bucket_start) - Date.parse(b.bucket_start))
   return trend.at(-1)?.metrics ?? snapshot.value?.metrics
 })
+const summarySuccessText = computed(() => {
+  const m = latestSnapshotMetrics.value
+  if (!m || m.has_samples === false) return '-'
+  return formatPercent(1 - (m.error_rate ?? 0))
+})
+const summaryCacheText = computed(() => {
+  const m = latestSnapshotMetrics.value
+  if (!m || m.has_samples === false || !metricHasCacheSamples(m)) return '-'
+  return formatPercent(m.cache_rate ?? 0)
+})
 
 function formatPercent(value: number) { return formatMonitorPercent(value, locale.value || 'zh-CN') }
 function formatTime(value?: string) {
@@ -343,9 +352,8 @@ async function loadWatchSubscriptions() {
   }
   try {
     const ids = await groupWatchAPI.listSubscriptions()
-    if (!isViewCacheGenerationCurrent(cacheGen)) return
+    if (seq !== watchLoadSeq || !isViewCacheGenerationCurrent(cacheGen)) return
     setViewCache(MONITOR_WATCH_SUBS_CACHE_KEY, ids, { generation: cacheGen })
-    if (seq !== watchLoadSeq) return
     subscribedGroupIds.value = new Set(ids)
     watchSubscriptionsState.value = 'ready'
   } catch (error) {

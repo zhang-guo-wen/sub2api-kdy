@@ -4,7 +4,7 @@
        header component or <PageNavbar> / <PageToolbar> (see dashboardFrame.ts). -->
   <UDashboardNavbar
     as="header"
-    class="console-navbar signal-header relative z-40 bg-(--app-page-bg)/90 backdrop-blur-md"
+    class="console-navbar signal-header relative z-40 bg-(--app-page-bg)/98"
     :ui="{ right: 'gap-1.5 sm:gap-2', left: 'min-w-0 flex-1' }"
   >
     <!-- Phones: opens the sidebar drawer (UDashboardSidebarToggle). -->
@@ -13,11 +13,16 @@
     </template>
 
     <template #leading>
-      <UDashboardSidebarCollapse data-test="sidebar-collapse" class="-ms-1.5" />
+      <UDashboardSidebarCollapse
+        data-test="sidebar-collapse"
+        class="-ms-1.5"
+        :title="sidebarCollapseTitle"
+        :aria-label="sidebarCollapseTitle"
+      />
     </template>
 
     <template #title>
-      <span v-if="!titleClaim?.slot" class="truncate" :title="pageTitle">{{ pageTitle }}</span>
+      <span v-if="!titleClaim?.slot" class="min-w-0 truncate" :title="pageTitle">{{ pageTitle }}</span>
       <span :id="FRAME_TARGETS.title" class="console-navbar-target"></span>
     </template>
 
@@ -28,6 +33,14 @@
     <template #right>
       <span :id="FRAME_TARGETS.actions" class="console-navbar-actions"></span>
 
+      <!-- The sidebar search is inside a drawer below lg. -->
+      <UDashboardSearchButton
+        collapsed
+        :kbds="[]"
+        :label="t('common.search')"
+        data-test="header-search"
+        class="header-search size-10 shrink-0 justify-center rounded-xl lg:hidden"
+      />
       <AnnouncementBell v-if="user" class="header-bell" />
 
       <!-- Light / dark (UColorModeButton): the icon shows the mode in force on <html>. -->
@@ -37,31 +50,50 @@
         variant="ghost"
         square
         class="hidden sm:inline-flex"
-        :icon="colorMode.isDark.value ? 'i-lucide-moon' : 'i-lucide-sun'"
+        :icon="colorMode.isDark.value ? 'i-kubai-moon' : 'i-kubai-sun'"
         :title="themeToggleLabel"
         :aria-label="themeToggleLabel"
         @click="colorMode.toggle()"
       />
 
-      <!-- Balance; hover or focus shows available / frozen / total.
-           The ring around it shows the refresh: it flashes while the number is being fetched, then breathes
-           light green (see data-sync in the style block). -->
+      <!-- Balance; hidden on expanded desktop when the sidebar already displays the user's balance card.
+           Opens on 500ms hover (with 200ms leave buffer) or click/tap, and toggles closed cleanly on touch. -->
       <div
         v-if="showHeaderBalance"
+        ref="headerBalanceRef"
         class="header-balance group relative hidden items-center gap-1.5 sm:flex"
-        :class="{ 'header-balance--dismissed': balancePopoverDismissed }"
+        :class="[
+          hideHeaderBalanceOnExpandedDesktop ? 'lg:hidden' : '',
+          {
+            'header-balance--open': balancePopoverOpen,
+            'header-balance--dismissed': balancePopoverDismissed,
+          },
+        ]"
         tabindex="0"
+        role="button"
+        :aria-expanded="balancePopoverOpen"
         :data-sync="balanceSync"
         :aria-busy="balanceSync === 'loading'"
         :style="{ '--balance-flash': `${FLASH_CYCLE_MS}ms` }"
         :aria-label="`${balanceAvailableText} ${formatHeaderMoney(availableBalance)}`"
-        @mouseleave="balancePopoverDismissed = false"
-        @focusin="balancePopoverDismissed = false"
+        @mouseenter="onBalanceMouseEnter"
+        @mouseleave="onBalanceMouseLeave"
+        @click="onBalanceClick"
+        @keydown.enter.prevent="onBalanceClick"
+        @keydown.space.prevent="onBalanceClick"
+        @keydown.esc.stop="closeBalancePopover"
+        @focusout="onBalanceFocusOut"
       >
-        <UIcon name="i-lucide-wallet" class="size-4 shrink-0 text-dimmed" />
+        <UIcon name="i-kubai-wallet" class="size-4 shrink-0 text-dimmed" />
         <span class="header-balance-value">{{ formatHeaderMoney(availableBalance) }}</span>
         <span v-if="frozenBalance > 0" class="header-balance-frozen hidden xl:inline">{{ balanceFrozenLabel }}</span>
-        <div class="header-balance-detail">
+        <div
+          class="header-balance-detail"
+          data-testid="header-balance-detail"
+          @mouseenter="cancelBalanceCloseTimer"
+          @mouseleave="onBalanceMouseLeave"
+          @click.stop
+        >
           <div class="flex items-center justify-between">
             <span class="text-muted">{{ balanceAvailableText }}</span>
             <span class="font-medium text-highlighted">{{ formatHeaderMoney(availableBalance) }}</span>
@@ -111,7 +143,7 @@
     </template>
   </UDashboardNavbar>
 
-  <OperationsAreaNav class="px-4 pt-4 sm:px-6" />
+  <OperationsAreaNav />
 
   <!-- UDashboardToolbar: shown only while a page puts something in it (CSS :has below). -->
   <UDashboardToolbar
@@ -124,7 +156,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useLocale } from '@nuxt/ui/composables/useLocale'
@@ -149,6 +181,15 @@ const frame = useDashboardFrame()
 const user = computed(() => authStore.user)
 const isAdminRoute = computed(() => route.path === '/admin' || route.path.startsWith('/admin/'))
 const showHeaderBalance = computed(() => Boolean(user.value) && !(authStore.isAdmin && isAdminRoute.value))
+const sidebarShowsBalanceCard = computed(
+  () => Boolean(user.value) && !authStore.isAdmin && !authStore.isSimpleMode && !appStore.backendModeEnabled
+)
+const hideHeaderBalanceOnExpandedDesktop = computed(
+  () => sidebarShowsBalanceCard.value && !appStore.sidebarCollapsed
+)
+const isMacPlatform = typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '')
+const sidebarShortcutText = isMacPlatform ? '⌘\\' : 'Ctrl+\\'
+const sidebarCollapseTitle = computed(() => `${t('common.toggleMenu')} (${sidebarShortcutText})`)
 const balanceSync = useBalanceSyncIndicator(() => authStore.userSyncState)
 const availableBalance = computed(() => Number(user.value?.balance || 0))
 const frozenBalance = computed(() => Number(user.value?.frozen_balance || 0))
@@ -157,53 +198,143 @@ const subsiteBonusBalance = computed(() =>
   Number(user.value?.bonus_balance ?? user.value?.subsite_bonus_balance ?? 0)
 )
 const showSubsiteBonus = computed(() => subsiteBonusBalance.value > 0)
-const balanceAvailableText = computed(() => t('common.availableBalance') === 'common.availableBalance' ? '可用余额' : t('common.availableBalance'))
-const balanceFrozenText = computed(() => t('common.frozenBalance') === 'common.frozenBalance' ? '冻结金额' : t('common.frozenBalance'))
-const balanceTotalText = computed(() => t('common.totalBalance') === 'common.totalBalance' ? '总余额' : t('common.totalBalance'))
-const balanceSubsiteBonusText = computed(() => t('common.bonusBalance') === 'common.bonusBalance' ? '赠金余额' : t('common.bonusBalance'))
+const balanceAvailableText = computed(() => t('common.availableBalance'))
+const balanceFrozenText = computed(() => t('common.frozenBalance'))
+const balanceTotalText = computed(() => t('common.totalBalance'))
+const balanceSubsiteBonusText = computed(() => t('common.bonusBalance'))
 const balanceFrozenLabel = computed(() => `${balanceFrozenText.value} ${formatHeaderMoney(frozenBalance.value)}`)
-const headerT = (key: string, fallback: string) => {
-  const translated = t(key)
-  return translated === key ? fallback : translated
-}
-const quickRechargeHeading = computed(() => headerT('billing.rechargeChannels.quickHeading', '快捷充值'))
+const quickRechargeHeading = computed(() => t('common.quickRecharge.heading'))
 const headerRechargeLinks = computed(() => {
   if (!user.value || authStore.isAdmin || authStore.isSimpleMode || appStore.backendModeEnabled) return []
   const links: Array<{ to: string; label: string; icon: string; iconClass: string }> = []
   if (appStore.cachedPublicSettings?.payment_enabled !== false) {
     links.push({
       to: '/purchase',
-      label: headerT('billing.rechargeChannels.onlineTitle', '在线充值'),
-      icon: 'i-lucide-credit-card',
+      label: t('common.quickRecharge.online'),
+      icon: 'i-kubai-credit-card',
       iconClass: 'text-primary',
     })
   }
   if (appStore.cachedPublicSettings?.crypto_enabled === true) {
     links.push({
       to: '/deposit',
-      label: headerT('billing.rechargeChannels.usdtTitle', 'USDT 充值'),
-      icon: 'i-lucide-wallet',
+      label: t('common.quickRecharge.usdt'),
+      icon: 'i-kubai-wallet',
       iconClass: 'text-emerald-600 dark:text-emerald-400',
     })
   }
   links.push({
     to: '/redeem',
-    label: headerT('billing.useRedeemCode', '兑换码'),
-    icon: 'i-lucide-gift',
+    label: t('common.quickRecharge.redeemCode'),
+    icon: 'i-kubai-gift',
     iconClass: 'text-violet-600 dark:text-violet-400',
   })
   links.push({
     to: '/billing',
-    label: headerT('billing.title', '账单'),
-    icon: 'i-lucide-receipt',
+    label: t('common.quickRecharge.billing'),
+    icon: 'i-kubai-receipt',
     iconClass: 'text-toned',
   })
   return links
 })
 
+const BALANCE_HOVER_OPEN_DELAY_MS = 500
+const BALANCE_HOVER_CLOSE_DELAY_MS = 200
+const headerBalanceRef = ref<HTMLElement | null>(null)
+const balancePopoverOpen = ref(false)
 const balancePopoverDismissed = ref(false)
+let balanceOpenTimer: ReturnType<typeof setTimeout> | null = null
+let balanceCloseTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearBalanceTimers() {
+  if (balanceOpenTimer) {
+    clearTimeout(balanceOpenTimer)
+    balanceOpenTimer = null
+  }
+  if (balanceCloseTimer) {
+    clearTimeout(balanceCloseTimer)
+    balanceCloseTimer = null
+  }
+}
+
+function cancelBalanceCloseTimer() {
+  if (balanceCloseTimer) {
+    clearTimeout(balanceCloseTimer)
+    balanceCloseTimer = null
+  }
+}
+
+function isFineHoverPointer(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true
+  return window.matchMedia('(hover: hover) and (pointer: fine)').matches
+}
+
+function onBalanceMouseEnter() {
+  balancePopoverDismissed.value = false
+  if (!isFineHoverPointer()) return
+  cancelBalanceCloseTimer()
+  if (balancePopoverOpen.value) return
+  if (balanceOpenTimer) clearTimeout(balanceOpenTimer)
+  balanceOpenTimer = setTimeout(() => {
+    balanceOpenTimer = null
+    balancePopoverOpen.value = true
+  }, BALANCE_HOVER_OPEN_DELAY_MS)
+}
+
+function onBalanceMouseLeave() {
+  if (balanceOpenTimer) {
+    clearTimeout(balanceOpenTimer)
+    balanceOpenTimer = null
+  }
+  if (!balancePopoverOpen.value) return
+  cancelBalanceCloseTimer()
+  balanceCloseTimer = setTimeout(() => {
+    balanceCloseTimer = null
+    balancePopoverOpen.value = false
+  }, BALANCE_HOVER_CLOSE_DELAY_MS)
+}
+
+function onBalanceClick() {
+  clearBalanceTimers()
+  balancePopoverDismissed.value = false
+  balancePopoverOpen.value = !balancePopoverOpen.value
+}
+
+function closeBalancePopover() {
+  clearBalanceTimers()
+  balancePopoverOpen.value = false
+  balancePopoverDismissed.value = true
+}
+
+function onBalanceFocusOut(event: FocusEvent) {
+  const related = event.relatedTarget as Node | null
+  if (related && headerBalanceRef.value?.contains(related)) return
+  onBalanceMouseLeave()
+}
+
+function handleDocumentPointerDown(event: PointerEvent) {
+  if (!balancePopoverOpen.value) return
+  const target = event.target as Node | null
+  if (target && headerBalanceRef.value?.contains(target)) return
+  balancePopoverOpen.value = false
+}
+
+onMounted(() => {
+  if (typeof document !== 'undefined') {
+    document.addEventListener('pointerdown', handleDocumentPointerDown)
+  }
+})
+
+onBeforeUnmount(() => {
+  clearBalanceTimers()
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('pointerdown', handleDocumentPointerDown)
+  }
+})
 
 function blurHeaderBalance() {
+  clearBalanceTimers()
+  balancePopoverOpen.value = false
   balancePopoverDismissed.value = true
   if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
     document.activeElement.blur()
@@ -244,6 +375,17 @@ function formatHeaderMoney(value: number) {
 </script>
 
 <style>
+/* Align the operations toolbar strip with the 1440px centered content rail on wide displays. */
+.operations-area-nav ~ .console-toolbar {
+  padding-inline: max(1rem, calc((100% - 1440px) / 2));
+}
+
+@media (min-width: 640px) {
+  .operations-area-nav ~ .console-toolbar {
+    padding-inline: max(1.5rem, calc((100% - 1440px) / 2));
+  }
+}
+
 /* The toolbar row exists only while a page teleports something into it. */
 .console-toolbar:not(:has(> .console-toolbar-start:not(:empty), > .console-toolbar-end:not(:empty))) {
   display: none;
@@ -274,6 +416,12 @@ function formatHeaderMoney(value: number) {
   color: var(--ui-text-muted);
   font-size: 14px;
   white-space: nowrap;
+}
+
+/* Badges teleported into #trailing must stay intact while the page title truncates. */
+.console-navbar-trailing:not(:has(.user-page-header__status)) {
+  flex-shrink: 0;
+  overflow: visible;
 }
 
 .console-navbar-actions {
@@ -337,6 +485,13 @@ function formatHeaderMoney(value: number) {
 
   :is(.console-navbar.console-navbar, .console-toolbar.console-toolbar) .btn:has(> svg:only-child) {
     padding-inline: 6px;
+  }
+}
+
+/* Give teleported page actions priority on crowded mobile headers. */
+@media (max-width: 639px) {
+  .console-navbar-actions:not(:empty) + .header-search {
+    display: none;
   }
 }
 
@@ -413,14 +568,7 @@ function formatHeaderMoney(value: number) {
   height: 10px;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .console-navbar .header-balance:hover .header-balance-detail {
-    display: block;
-  }
-}
-
-.console-navbar .header-balance:focus-visible .header-balance-detail,
-.console-navbar .header-balance:focus-within .header-balance-detail {
+.console-navbar .header-balance.header-balance--open .header-balance-detail {
   display: block;
 }
 
@@ -462,7 +610,7 @@ function formatHeaderMoney(value: number) {
   box-shadow:
     inset 0 0 0 1px var(--balance-live),
     0 0 10px 0 color-mix(in oklab, var(--balance-live) 45%, transparent);
-  animation: balance-sync-breathe 3.6s ease-in-out infinite;
+  animation: balance-sync-breathe 3.6s ease-in-out 2 forwards;
 }
 
 /* One flash cycle starts and ends at its quietest; the breathing starts there too, so the hand-over has no jump. */
@@ -505,10 +653,16 @@ function formatHeaderMoney(value: number) {
     padding-top: env(safe-area-inset-top, 0px);
   }
 
-  /* A long page title truncates instead of pushing the bell and the avatar aside. */
+  /* A long page title truncates instead of pushing the bell, badge, and avatar aside. */
   .console-navbar [data-slot='title'] {
     min-width: 0;
+    flex: 0 1 auto;
     overflow: hidden;
+  }
+
+  .console-navbar-trailing {
+    flex-shrink: 0;
+    overflow: visible;
   }
 
   .console-navbar .header-bell > button {

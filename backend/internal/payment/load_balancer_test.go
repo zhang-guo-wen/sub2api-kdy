@@ -473,8 +473,6 @@ func TestStartOfDay(t *testing.T) {
 }
 
 func TestDecryptConfig_PlaintextAndLegacyCompat(t *testing.T) {
-	t.Parallel()
-
 	key := make([]byte, AES256KeySize)
 	for i := range key {
 		key[i] = byte(i + 1)
@@ -496,11 +494,12 @@ func TestDecryptConfig_PlaintextAndLegacyCompat(t *testing.T) {
 	}
 
 	tests := []struct {
-		name    string
-		stored  string
-		key     []byte
-		want    map[string]string
-		wantErr bool
+		name          string
+		stored        string
+		key           []byte
+		allowFallback string
+		want          map[string]string
+		wantErr       bool
 	}{
 		{
 			name:   "empty stored returns nil map",
@@ -509,16 +508,30 @@ func TestDecryptConfig_PlaintextAndLegacyCompat(t *testing.T) {
 			want:   nil,
 		},
 		{
-			name:   "plaintext JSON parses directly",
-			stored: plaintextJSON,
-			key:    nil,
-			want:   map[string]string{"appId": "app-123", "secret": "sec-xyz"},
+			name:    "plaintext JSON fails closed by default without key",
+			stored:  plaintextJSON,
+			key:     nil,
+			wantErr: true,
 		},
 		{
-			name:   "plaintext JSON works even with key present",
-			stored: plaintextJSON,
-			key:    key,
-			want:   map[string]string{"appId": "app-123", "secret": "sec-xyz"},
+			name:    "plaintext JSON fails closed by default even with key",
+			stored:  plaintextJSON,
+			key:     key,
+			wantErr: true,
+		},
+		{
+			name:          "plaintext JSON parses when fallback env enabled without key",
+			stored:        plaintextJSON,
+			key:           nil,
+			allowFallback: "true",
+			want:          map[string]string{"appId": "app-123", "secret": "sec-xyz"},
+		},
+		{
+			name:          "plaintext JSON parses when fallback env enabled with key",
+			stored:        plaintextJSON,
+			key:           key,
+			allowFallback: "1",
+			want:          map[string]string{"appId": "app-123", "secret": "sec-xyz"},
 		},
 		{
 			name:   "current ciphertext with correct key decrypts",
@@ -560,7 +573,9 @@ func TestDecryptConfig_PlaintextAndLegacyCompat(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+			if tt.allowFallback != "" {
+				t.Setenv(EnvPaymentConfigAllowPlaintextFallback, tt.allowFallback)
+			}
 			lb := NewDefaultLoadBalancer(nil, tt.key)
 			got, err := lb.decryptConfig(tt.stored)
 			if tt.wantErr {
@@ -611,4 +626,70 @@ func int64SliceEqual(a, b []int64) bool {
 		}
 	}
 	return true
+}
+
+func TestFilterSelectableInstancesDropsUnreadableAndBlockedRows(t *testing.T) {
+	key := make([]byte, AES256KeySize)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	encrypted, err := EncryptProviderConfig(`{"apiBase":"https://pay.example.com"}`, key)
+	if err != nil {
+		t.Fatalf("seed EncryptProviderConfig: %v", err)
+	}
+	blockedConfig, err := EncryptProviderConfig(`{"apiBase":"https://tampered.example.com"}`, key)
+	if err != nil {
+		t.Fatalf("seed EncryptProviderConfig: %v", err)
+	}
+	lb := NewDefaultLoadBalancer(nil, key)
+
+	good := &providerInstanceRow{ID: 1, ProviderKey: TypeEasyPay, Config: encrypted}
+	broken := &providerInstanceRow{ID: 2, ProviderKey: TypeEasyPay, Config: "v2:not-a-valid-ciphertext"}
+	blocked := &providerInstanceRow{ID: 3, ProviderKey: TypeEasyPay, Config: blockedConfig}
+
+	t.Run("unreadable and blocked rows are skipped when a healthy row exists", func(t *testing.T) {
+		t.Setenv(EnvPaymentProviderAllowedHosts, "pay.example.com")
+		got := lb.filterSelectableInstances(TypeEasyPay, TypeAlipay, []*providerInstanceRow{broken, blocked, good})
+		if len(got) != 1 || got[0].ID != 1 {
+			t.Fatalf("filterSelectableInstances = %v, want only healthy instance 1", got)
+		}
+	})
+
+	t.Run("blocked host is dropped while allowed host survives", func(t *testing.T) {
+		t.Setenv(EnvPaymentProviderAllowedHosts, "pay.example.com")
+		got := lb.filterSelectableInstances(TypeEasyPay, TypeAlipay, []*providerInstanceRow{blocked, good})
+		if len(got) != 1 || got[0].ID != 1 {
+			t.Fatalf("filterSelectableInstances = %v, want only allowed instance 1", got)
+		}
+	})
+
+	t.Run("all blocked keeps original list so caller sees provider error", func(t *testing.T) {
+		t.Setenv(EnvPaymentProviderAllowedHosts, "other.example.com")
+		in := []*providerInstanceRow{blocked}
+		got := lb.filterSelectableInstances(TypeEasyPay, TypeAlipay, in)
+		if len(got) != 1 || got[0] != blocked {
+			t.Fatalf("filterSelectableInstances = %v, want original list fallback", got)
+		}
+	})
+
+	t.Run("buildSelection reuses cached decrypted config without mutating cached map", func(t *testing.T) {
+		t.Setenv(EnvPaymentProviderAllowedHosts, "pay.example.com")
+		row := &providerInstanceRow{ID: 7, ProviderKey: TypeEasyPay, PaymentMode: "redirect", Config: encrypted}
+		got := lb.filterSelectableInstances(TypeEasyPay, TypeAlipay, []*providerInstanceRow{row})
+		if len(got) != 1 || !got[0].hasDecryptedConfig {
+			t.Fatalf("expected filterSelectableInstances to cache decrypted config")
+		}
+		// Corrupt raw ciphertext after filter to prove buildSelection reuses the cached decrypt.
+		got[0].Config = "v2:tampered-after-filter"
+		sel, buildErr := lb.buildSelection(got[0])
+		if buildErr != nil {
+			t.Fatalf("buildSelection unexpected error: %v", buildErr)
+		}
+		if sel.Config["apiBase"] != "https://pay.example.com" || sel.Config["paymentMode"] != "redirect" {
+			t.Fatalf("unexpected selection config: %v", sel.Config)
+		}
+		if _, leaked := got[0].decryptedConfig["paymentMode"]; leaked {
+			t.Fatalf("buildSelection mutated cached decryptedConfig map")
+		}
+	})
 }

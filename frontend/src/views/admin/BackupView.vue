@@ -89,7 +89,7 @@
     </SettingsSection>
 
     <!-- GitHub Releases Storage Config -->
-    <SettingsSection :title="t('admin.backup.github.title')">
+    <SettingsSection :title="t('admin.backup.github.title')" :help="t('admin.backup.github.securityNotice')">
       <template #description>
         {{ t('admin.backup.github.descriptionPrefix') }}
         <UButton variant="link" class="p-0 align-baseline" @click="showGitHubGuide = true">
@@ -119,14 +119,6 @@
       </template>
       <SettingPanel hide-summary>
         <SettingGroup>
-          <div class="px-4 py-3">
-            <UAlert
-              color="info"
-              variant="subtle"
-              icon="i-lucide-shield-check"
-              :description="t('admin.backup.github.securityNotice')"
-            />
-          </div>
           <SettingRow
             :label="t('admin.backup.github.repository')"
             :in-summary="false"
@@ -336,18 +328,17 @@
           </SettingRow>
           <SettingRow
             :label="t('admin.backup.schedule.storageProvider')"
-            :hint="t('admin.backup.schedule.storageProviderHint')"
+            :hint="[t('admin.backup.schedule.storageProviderHint'), t('admin.backup.schedule.storageGitHubNotice')]"
             :in-summary="false"
-            default-open
             test-id="schedule-storage-provider-row"
           >
             <template #status>
-              <div v-if="isGitHubTargetSelected" class="flex flex-col gap-2 pb-2">
+              <div v-if="isGitHubTargetSelected && (!githubConfigured || !hasDraftOrPersistedAgeEncryption)" class="flex flex-col gap-2 pb-2">
                 <UAlert
                   v-if="!githubConfigured"
                   color="warning"
                   variant="subtle"
-                  icon="i-lucide-triangle-alert"
+                  icon="i-kubai-triangle-alert"
                   :description="t('admin.backup.schedule.storageGitHubMissingConfig')"
                   data-testid="schedule-github-missing-alert"
                 />
@@ -355,15 +346,9 @@
                   v-if="!hasDraftOrPersistedAgeEncryption"
                   color="warning"
                   variant="subtle"
-                  icon="i-lucide-lock"
+                  icon="i-kubai-lock"
                   :description="t('admin.backup.schedule.storageGitHubNeedsAge')"
                   data-testid="schedule-github-needs-age-alert"
-                />
-                <UAlert
-                  color="info"
-                  variant="subtle"
-                  icon="i-lucide-github"
-                  :description="t('admin.backup.schedule.storageGitHubNotice')"
                 />
               </div>
             </template>
@@ -380,7 +365,6 @@
             :label="t('admin.backup.schedule.criticalOnly')"
             :hint="scheduleCriticalHints"
             :on="effectiveScheduleCriticalOnly"
-            default-open
             test-id="schedule-critical-only-row"
           >
             <template #control>
@@ -445,36 +429,31 @@
               >
                 {{ t('admin.backup.schedule.ageStatusUnsaved') }}
               </UBadge>
+              <HelpTooltip
+                trigger="auto"
+                width-class="w-80"
+                :aria-label="t('admin.backup.schedule.ageRecipients')"
+                @click.stop
+              >
+                <span v-if="serverAgeEncryptionForced" class="mb-1.5 block font-medium text-highlighted" data-testid="schedule-age-server-forced-hint">
+                  {{ t('admin.backup.schedule.ageServerForcedNotice', { count: serverAgeRecipientCount || 1 }) }}
+                </span>
+                <span class="block">{{ t('admin.backup.schedule.ageRecipientsHint') }}</span>
+                <span class="mt-1.5 block font-medium text-toned">{{ t('admin.backup.schedule.ageKeygenHint') }}</span>
+                <code class="mt-0.5 block overflow-x-auto rounded bg-elevated px-2 py-1 font-mono text-[11px] text-highlighted">age-keygen -o backup-key.txt</code>
+                <span class="mt-1.5 block font-medium text-toned">{{ t('admin.backup.schedule.ageDecryptHint') }}</span>
+                <code class="mt-0.5 block overflow-x-auto rounded bg-elevated px-2 py-1 font-mono text-[11px] text-highlighted">age -d -i backup-key.txt backup.critical.sql.gz.age | gunzip | psql -v ON_ERROR_STOP=1 -1 -d &lt;empty_db&gt;</code>
+              </HelpTooltip>
             </template>
             <template #status>
-              <div v-if="ageRecipientsClientError || serverAgeEncryptionForced" class="flex flex-col gap-2 pb-2">
+              <div v-if="ageRecipientsClientError" class="flex flex-col gap-2 pb-2">
                 <UAlert
-                  v-if="ageRecipientsClientError"
                   color="error"
                   variant="subtle"
-                  icon="i-lucide-shield-alert"
+                  icon="i-kubai-shield-alert"
                   :description="ageRecipientsClientError"
                   data-testid="schedule-age-error-alert"
                 />
-                <UAlert
-                  v-if="serverAgeEncryptionForced"
-                  color="info"
-                  variant="subtle"
-                  icon="i-lucide-lock"
-                  :description="t('admin.backup.schedule.ageServerForcedNotice', { count: serverAgeRecipientCount || 1 })"
-                  data-testid="schedule-age-server-forced-alert"
-                />
-              </div>
-            </template>
-            <template #hint>
-              <div class="space-y-2">
-                <p>{{ t('admin.backup.schedule.ageRecipientsHint') }}</p>
-                <div class="space-y-1 text-xs">
-                  <p class="text-toned">{{ t('admin.backup.schedule.ageKeygenHint') }}</p>
-                  <code class="block overflow-x-auto rounded bg-elevated px-2.5 py-1.5 font-mono text-xs text-highlighted">age-keygen -o backup-key.txt</code>
-                  <p class="pt-1 text-toned">{{ t('admin.backup.schedule.ageDecryptHint') }}</p>
-                  <code class="block overflow-x-auto rounded bg-elevated px-2.5 py-1.5 font-mono text-xs text-highlighted">age -d -i backup-key.txt backup.critical.sql.gz.age | gunzip | psql -v ON_ERROR_STOP=1 -1 -d &lt;empty_db&gt;</code>
-                </div>
               </div>
             </template>
             <template #fields>
@@ -518,22 +497,10 @@
           </SettingRow>
           <SettingRow
             :label="t('admin.backup.schedule.disableCleanup')"
-            :hint="t('admin.backup.schedule.disableCleanupHint')"
+            :hint="[t('admin.backup.schedule.disableCleanupHint'), t('admin.backup.schedule.disableCleanupActiveNotice')]"
             :on="Boolean(scheduleForm.disable_cleanup)"
-            :default-open="Boolean(scheduleForm.disable_cleanup)"
             test-id="schedule-disable-cleanup-row"
           >
-            <template #status>
-              <UAlert
-                v-if="scheduleForm.disable_cleanup"
-                color="success"
-                variant="subtle"
-                icon="i-lucide-archive"
-                class="mb-2"
-                :description="t('admin.backup.schedule.disableCleanupActiveNotice')"
-                data-testid="schedule-disable-cleanup-alert"
-              />
-            </template>
             <template #control>
               <Toggle
                 :model-value="Boolean(scheduleForm.disable_cleanup)"
@@ -613,10 +580,10 @@
         <UInput v-model.number="manualExpireDays" type="number" min="0" class="w-36" :aria-label="t('admin.backup.operations.expireDays')">
           <template #trailing><span class="text-xs text-muted">{{ t('admin.backup.operations.expireDays') }}</span></template>
         </UInput>
-        <UButton color="neutral" variant="outline" icon="i-lucide-refresh-cw" :loading="loadingBackups" :disabled="loadingBackups" @click="loadBackups">
+        <UButton color="neutral" variant="outline" icon="i-kubai-rotate-cw" :loading="loadingBackups" :disabled="loadingBackups" @click="loadBackups">
           {{ loadingBackups ? t('common.loading') : t('common.refresh') }}
         </UButton>
-        <UButton icon="i-lucide-database-backup" :loading="creatingBackup" :disabled="creatingBackup" @click="createBackup">
+        <UButton icon="i-kubai-database-backup" :loading="creatingBackup" :disabled="creatingBackup" @click="createBackup">
           {{ creatingBackup ? t('admin.backup.operations.backing') : t('admin.backup.operations.createBackup') }}
         </UButton>
       </template>
@@ -683,7 +650,14 @@
   </div>
 
   <!-- Cloudflare R2 Setup Guide -->
-  <BaseDialog :show="showR2Guide" :title="t('admin.backup.r2Guide.title')" width="wide" @close="showR2Guide = false">
+  <BaseDialog
+    :show="showR2Guide"
+    :title="t('admin.backup.r2Guide.title')"
+    :help="t('admin.backup.r2Guide.freeTier')"
+    help-width-class="w-72"
+    width="wide"
+    @close="showR2Guide = false"
+  >
     <div class="space-y-5 text-sm">
       <p class="text-muted">{{ t('admin.backup.r2Guide.intro') }}</p>
       <section>
@@ -700,7 +674,8 @@
       <section>
         <p class="mb-2 flex items-center gap-2 font-medium text-highlighted">
           <UBadge color="primary" variant="subtle" size="sm" class="size-5 justify-center rounded-full p-0">2</UBadge>
-          {{ t('admin.backup.r2Guide.step2.title') }}
+          <span>{{ t('admin.backup.r2Guide.step2.title') }}</span>
+          <HelpTooltip trigger="auto" :content="t('admin.backup.r2Guide.step2.warning')" :aria-label="t('admin.backup.r2Guide.step2.title')" />
         </p>
         <ol class="ml-7 list-decimal space-y-1 text-toned">
           <li>{{ t('admin.backup.r2Guide.step2.line1') }}</li>
@@ -708,7 +683,6 @@
           <li>{{ t('admin.backup.r2Guide.step2.line3') }}</li>
           <li>{{ t('admin.backup.r2Guide.step2.line4') }}</li>
         </ol>
-        <UAlert color="warning" variant="subtle" icon="i-lucide-triangle-alert" class="mt-2 ml-7 w-auto" :description="t('admin.backup.r2Guide.step2.warning')" />
       </section>
       <section>
         <p class="mb-2 flex items-center gap-2 font-medium text-highlighted">
@@ -730,7 +704,6 @@
           </template>
         </dl>
       </section>
-      <UAlert color="success" variant="subtle" icon="i-lucide-circle-check" :description="t('admin.backup.r2Guide.freeTier')" />
     </div>
     <template #footer>
       <div class="flex justify-end">
@@ -740,7 +713,14 @@
   </BaseDialog>
 
   <!-- GitHub Private Releases Setup Guide -->
-  <BaseDialog :show="showGitHubGuide" :title="t('admin.backup.githubGuide.title')" width="wide" @close="showGitHubGuide = false">
+  <BaseDialog
+    :show="showGitHubGuide"
+    :title="t('admin.backup.githubGuide.title')"
+    :help="t('admin.backup.githubGuide.limitsNote')"
+    help-width-class="w-72"
+    width="wide"
+    @close="showGitHubGuide = false"
+  >
     <div class="space-y-5 text-sm">
       <p class="text-muted">{{ t('admin.backup.githubGuide.intro') }}</p>
       <section>
@@ -776,7 +756,6 @@
           <li>{{ t('admin.backup.githubGuide.step3.line2') }}</li>
         </ol>
       </section>
-      <UAlert color="info" variant="subtle" icon="i-lucide-github" :description="t('admin.backup.githubGuide.limitsNote')" />
     </div>
     <template #footer>
       <div class="flex justify-end">
@@ -786,15 +765,19 @@
   </BaseDialog>
 
   <!-- 分卷下载链接 -->
-  <BaseDialog :show="downloadPartsModalOpen" :title="t('admin.backup.actions.downloadParts')" @close="closeDownloadParts">
-    <p class="mb-3 text-sm text-muted">{{ t('admin.backup.actions.downloadPartsHint') }}</p>
+  <BaseDialog
+    :show="downloadPartsModalOpen"
+    :title="t('admin.backup.actions.downloadParts')"
+    :description="t('admin.backup.actions.downloadPartsHint')"
+    @close="closeDownloadParts"
+  >
     <div class="divide-y divide-default">
       <div v-for="part in downloadParts" :key="part.index" class="flex items-center justify-between gap-3 py-2">
         <span class="text-sm text-toned">
           {{ t('admin.backup.actions.partLabel', { index: part.index }) }}
           <span class="ml-2 text-xs tabular-nums text-muted">{{ formatSize(part.size_bytes) }}</span>
         </span>
-        <UButton :to="part.url" rel="noopener" color="neutral" variant="outline" size="xs" icon="i-lucide-download">
+        <UButton :to="part.url" rel="noopener" color="neutral" variant="outline" size="xs" icon="i-kubai-download">
           {{ t('admin.backup.actions.download') }}
         </UButton>
       </div>
@@ -809,34 +792,27 @@
   <BaseDialog
     :show="!!restoreTargetId"
     :title="t('admin.backup.actions.restore')"
+    :description="t('admin.backup.actions.restoreConfirm')"
     width="narrow"
     :close-on-click-outside="!restoringId"
     :close-on-escape="!restoringId"
     @close="closeRestoreDialog"
   >
-    <div class="space-y-4">
-      <UAlert
-        color="warning"
-        variant="subtle"
-        icon="i-lucide-triangle-alert"
-        :description="t('admin.backup.actions.restoreConfirm')"
+    <form id="backup-restore-form" class="space-y-2" @submit.prevent="submitRestoreBackup">
+      <label for="backup-restore-password" class="input-label">
+        {{ t('admin.backup.actions.restorePasswordPrompt') }}
+      </label>
+      <UInput
+        id="backup-restore-password"
+        v-model="restorePassword"
+        type="password"
+        autocomplete="current-password"
+        class="w-full"
+        :placeholder="t('common.password')"
+        data-testid="backup-restore-password-input"
+        autofocus
       />
-      <form id="backup-restore-form" class="space-y-2" @submit.prevent="submitRestoreBackup">
-        <label for="backup-restore-password" class="input-label">
-          {{ t('admin.backup.actions.restorePasswordPrompt') }}
-        </label>
-        <UInput
-          id="backup-restore-password"
-          v-model="restorePassword"
-          type="password"
-          autocomplete="current-password"
-          class="w-full"
-          :placeholder="t('common.password')"
-          data-testid="backup-restore-password-input"
-          autofocus
-        />
-      </form>
-    </div>
+    </form>
     <template #footer>
       <div class="flex justify-end gap-2">
         <UButton color="neutral" variant="outline" :disabled="!!restoringId" data-testid="backup-restore-cancel" @click="closeRestoreDialog">
@@ -875,6 +851,7 @@ import type {
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Select from '@/components/common/Select.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import SettingsSection from '@/views/admin/settings/SettingsSection.vue'
@@ -932,7 +909,7 @@ const storageProviderOptions = computed(() => [
   {
     value: 's3' as BackupStorageProvider,
     label: t('admin.backup.schedule.storageS3'),
-    icon: 'i-lucide-hard-drive',
+    icon: 'i-kubai-hard-drive',
     iconClass: 'text-sky-500',
   },
   {
@@ -947,7 +924,7 @@ const manualStorageProviderOptions = computed(() => [
   {
     value: 's3' as BackupStorageProvider,
     label: t('admin.backup.scope.s3'),
-    icon: 'i-lucide-hard-drive',
+    icon: 'i-kubai-hard-drive',
     iconClass: 'text-sky-500',
   },
   {

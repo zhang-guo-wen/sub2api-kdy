@@ -429,6 +429,12 @@ type APIKeyService struct {
 	// blacklist. nil means ipquality.ClassifyDatacenterIPs; tests inject a
 	// deterministic classifier instead of standing up the lookup endpoint.
 	datacenterClassifier datacenterIPClassifier
+	// Per-key anti-amplification guard for manual BlockDatacenterIPs requests.
+	datacenterBlockMu       sync.Mutex
+	datacenterBlockInFlight map[int64]struct{}
+	datacenterBlockLastAt   map[int64]time.Time
+	datacenterBlockCooldown time.Duration
+	datacenterBlockNow      func() time.Time
 }
 
 type APIKeyAuthLookupMetrics struct {
@@ -587,6 +593,20 @@ func (s *APIKeyService) ApplySubsiteRuntimeGroupConstraints(ctx context.Context,
 	applySubsiteRuntimeGroupConstraints(ctx, s.subsiteService, apiKey)
 }
 
+// ResolveSelfOperatedSnapshot captures the request-start self-operated snapshot
+// for apiKey, honoring L2 per-user subsite_user_group_rates overrides.
+func (s *APIKeyService) ResolveSelfOperatedSnapshot(ctx context.Context, apiKey *APIKey) *SubsiteSelfOperatedSnapshot {
+	var subsiteSvc *SubsiteService
+	if s != nil {
+		subsiteSvc = s.subsiteService
+	}
+	var group *Group
+	if apiKey != nil {
+		group = apiKey.Group
+	}
+	return ResolveSubsiteSelfOperatedSnapshotForAPIKey(ctx, subsiteSvc, apiKey, group)
+}
+
 // OverlaySubsiteGroupForAPIKey overlays subsite DisplayName, Description, and
 // L1 retail RateMultiplier on a cloned Group copy attached to a user-facing APIKey.
 func (s *APIKeyService) OverlaySubsiteGroupForAPIKey(ctx context.Context, key *APIKey) {
@@ -659,6 +679,9 @@ func (s *APIKeyService) overlaySubsiteGroupForUser(ctx context.Context, user *Us
 		cloned.Name = proj.DisplayName
 		cloned.Description = proj.Description
 		cloned.RateMultiplier = proj.L1Rate
+		if proj.CCSPreferredModel != "" {
+			cloned.CCSPreferredModel = proj.CCSPreferredModel
+		}
 	}
 	if proj.AllowImageGeneration != nil && !*proj.AllowImageGeneration {
 		cloned.AllowImageGeneration = false
@@ -822,6 +845,9 @@ func (s *APIKeyService) FilterAndOverlaySubsitePlazaGroups(
 					pg.Name = proj.DisplayName
 					pg.Description = proj.Description
 					pg.RateMultiplier = proj.L1Rate
+					if proj.CCSPreferredModel != "" {
+						pg.CCSPreferredModel = proj.CCSPreferredModel
+					}
 					if proj.HasCustomImageRate {
 						pg.ImageRateIndependent = true
 						pg.ImageRateMultiplier = proj.EffectiveImageRate
@@ -870,6 +896,7 @@ func (s *APIKeyService) FilterAndOverlaySubsitePlazaGroups(
 				ImageRateMultiplier:     pg.ImageRateMultiplier,
 				SubsiteID:               pg.SubsiteID,
 				SelfOperatedFundingMode: pg.SelfOperatedFundingMode,
+				CCSPreferredModel:       pg.CCSPreferredModel,
 				SortOrder:               pg.SortOrder,
 			})
 			if !allowed {
@@ -883,6 +910,7 @@ func (s *APIKeyService) FilterAndOverlaySubsitePlazaGroups(
 			}
 			pg.Name = overlaid.Name
 			pg.Description = overlaid.Description
+			pg.CCSPreferredModel = overlaid.CCSPreferredModel
 			pg.RateMultiplier = overlaid.RateMultiplier
 			pg.ImageRateIndependent = overlaid.ImageRateIndependent
 			pg.ImageRateMultiplier = overlaid.ImageRateMultiplier
@@ -1757,6 +1785,8 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		fields.Name = true
 	}
 
+	replaceRoutes := false
+	var pendingRouteIDs []int64
 	if req.GroupID != nil || req.GroupIDs != nil {
 		user, err := s.userRepo.GetByID(ctx, userID)
 		if err != nil {
@@ -1777,10 +1807,9 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 			apiKey.GroupID = primaryGroupID
 			fields.GroupID = true
 		}
-		if err := s.replaceAPIKeyGroupRoutes(ctx, apiKey.ID, routeIDs); err != nil {
-			return nil, err
-		}
-		apiKey.RouteGroupIDs = persistedRouteGroupIDs(routeIDs)
+		replaceRoutes = true
+		pendingRouteIDs = persistedRouteGroupIDs(routeIDs)
+		apiKey.RouteGroupIDs = pendingRouteIDs
 		if primaryGroup != nil {
 			// 轮换/编辑回执也要带分组，前端才会用新分组渲染「使用密钥」向导。
 			apiKey.Group = primaryGroup
@@ -1880,7 +1909,25 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		fields.Status = true
 	}
 
-	if err := s.apiKeyRepo.Update(ctx, apiKey, fields); err != nil {
+	if replaceRoutes {
+		if atomicUpdater, ok := s.apiKeyRepo.(interface {
+			UpdateWithGroupRoutes(ctx context.Context, key *APIKey, fields APIKeyUpdateFields, groupIDs []int64) error
+		}); ok {
+			if err := atomicUpdater.UpdateWithGroupRoutes(ctx, apiKey, fields, pendingRouteIDs); err != nil {
+				s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+				return nil, fmt.Errorf("update api key: %w", err)
+			}
+		} else {
+			if err := s.apiKeyRepo.Update(ctx, apiKey, fields); err != nil {
+				s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+				return nil, fmt.Errorf("update api key: %w", err)
+			}
+			if err := s.replaceAPIKeyGroupRoutes(ctx, apiKey.ID, pendingRouteIDs); err != nil {
+				s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+				return nil, fmt.Errorf("update api key routes: %w", err)
+			}
+		}
+	} else if err := s.apiKeyRepo.Update(ctx, apiKey, fields); err != nil {
 		s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
 		return nil, fmt.Errorf("update api key: %w", err)
 	}

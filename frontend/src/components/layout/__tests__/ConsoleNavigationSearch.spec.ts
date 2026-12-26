@@ -39,7 +39,7 @@ async function render(role: 'user' | 'admin', simpleMode = false, userId = role 
   })
   // The trigger is the sidebar's UDashboardSearchButton; the palette also opens with Ctrl/⌘ K.
   await pressCtrlK()
-  return { wrapper, push }
+  return { wrapper, push, router }
 }
 
 async function pressCtrlK() {
@@ -101,6 +101,89 @@ describe('console navigation search', () => {
     await flushPromises()
     expect(push).toHaveBeenCalledWith('/admin/accounts')
     expect(wrapper.find('input').exists()).toBe(false)
+  })
+
+  it('matches terms in any order and restores typing focus when cleared', async () => {
+    const { wrapper } = await render('user')
+    expect(wrapper.get('.console-search-result').text()).toContain('commandPalette.currentPage')
+    await search('  KEY    api ')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(1)
+    expect(wrapper.get('.console-search-result').text()).toContain('nav.apiKeys')
+    const clear = wrapper.get('[data-test="palette-clear-input"]')
+    ;(clear.element as HTMLButtonElement).focus()
+    await clear.trigger('click')
+    expect(document.activeElement).toBe(wrapper.get('input').element)
+    expect((wrapper.get('input').element as HTMLInputElement).value).toBe('')
+    expect(wrapper.find('[data-test="palette-clear-input"]').exists()).toBe(false)
+  })
+
+  it('keeps recents local to the shell, excludes the current page and rechecks visibility', async () => {
+    const { wrapper, router } = await render('user')
+    await router.push('/teams?view=members')
+    await router.push('/keys')
+    await flushPromises()
+    expect(wrapper.text()).toContain('commandPalette.groups.recent')
+    const destinations = () => wrapper.findAll('.console-search-result').map(el => el.text())
+    expect(destinations()[0]).toContain('nav.teams')
+    expect(destinations().filter(label => label.includes('nav.teams'))).toHaveLength(1)
+    expect(wrapper.text()).not.toContain('view=members')
+    await search('/keys')
+    expect(wrapper.text()).not.toContain('commandPalette.groups.recent')
+    await search('')
+    useAppStore().cachedPublicSettings!.teams_enabled = false
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('nav.teams')
+    useAuthStore().user!.id = 900099
+    await flushPromises()
+    expect(wrapper.find('[data-test="palette"]').exists()).toBe(false)
+    await pressCtrlK()
+    expect(wrapper.text()).not.toContain('commandPalette.groups.recent')
+  })
+
+  it('resets search history and closes the palette on a tenant change without carrying over the previous route', async () => {
+    const { wrapper, router } = await render('user')
+    await router.push('/usage')
+    await search('tokens')
+    useAuthStore().user!.tenant_isolated = true
+    await flushPromises()
+    expect(wrapper.find('[data-test="palette"]').exists()).toBe(false)
+    await router.push('/keys')
+    await pressCtrlK()
+    expect((wrapper.get('input').element as HTMLInputElement).value).toBe('')
+    expect(wrapper.text()).not.toContain('commandPalette.groups.recent')
+  })
+
+  it('clears local search state and closes the palette when a fresh session belongs to the same user', async () => {
+    const { wrapper, router } = await render('user')
+    const auth = useAuthStore()
+    await router.push('/usage')
+    await search('tokens')
+    auth.user = { ...auth.user!, balance: 20 }
+    await flushPromises()
+    expect((wrapper.get('input').element as HTMLInputElement).value).toBe('tokens')
+
+    auth.setAuthFromResponse({ user: { ...auth.user! }, access_token: '', token_type: 'Bearer' })
+    await flushPromises()
+    expect(wrapper.find('[data-test="palette"]').exists()).toBe(false)
+    await pressCtrlK()
+    expect((wrapper.get('input').element as HTMLInputElement).value).toBe('')
+    expect(wrapper.text()).not.toContain('commandPalette.groups.recent')
+    auth.$dispose()
+  })
+
+  it('tracks the embedded plaza by path but never replays arbitrary query fields', async () => {
+    const { wrapper, router, push } = await render('user')
+    useAppStore().cachedPublicSettings!.model_plaza_enabled = true
+    await router.push('/model-plaza?embedded=1&filter=private')
+    await search('plaza')
+    expect(wrapper.get('.console-search-result').text()).toContain('commandPalette.currentPage')
+    await search('')
+    await router.push('/keys')
+    await flushPromises()
+    const first = wrapper.get('.console-search-result')
+    expect(first.text()).toContain('nav.modelPlaza')
+    await first.trigger('click')
+    expect(push).toHaveBeenLastCalledWith('/model-plaza?embedded=1')
   })
 
   it('keeps an empty query result open and ignores Enter', async () => {
@@ -241,6 +324,9 @@ describe('console navigation search', () => {
       subsite_id: 101,
     } as NonNullable<typeof app.cachedPublicSettings>
     auth.user = { id: 900001, role: 'user', owns_subsite: true } as NonNullable<typeof auth.user>
+    await flushPromises()
+    expect(wrapper.find('[data-test="palette"]').exists()).toBe(false)
+    await pressCtrlK()
 
     await search('subsite')
     expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
@@ -271,6 +357,9 @@ describe('console navigation search', () => {
         tenant_active: true,
       },
     } as NonNullable<typeof auth.user>
+    await flushPromises()
+    expect(wrapper.find('[data-test="palette"]').exists()).toBe(false)
+    await pressCtrlK()
 
     await search('/subscriptions')
     expect(wrapper.text()).not.toContain('nav.mySubscriptions')
@@ -386,5 +475,110 @@ describe('console navigation search', () => {
     await search('')
     await search('/infinite-canvas')
     expect(wrapper.findAll('.console-search-result')).toHaveLength(1)
+  })
+
+  it('renders UKbd shortcut hints in quick actions and footer, and clears query from the empty state', async () => {
+    const pageSearch = document.createElement('input')
+    pageSearch.type = 'search'
+    document.body.appendChild(pageSearch)
+    try {
+      const { wrapper } = await render('user')
+      const footer = wrapper.get('[data-testid="command-palette-footer"]')
+      expect(footer.findAll('kbd').length).toBeGreaterThanOrEqual(5)
+
+      const toggleAction = wrapper
+        .findAll('[data-slot="item"]')
+        .find((item) => item.text().includes('commandPalette.actions.toggleTheme'))
+      expect(toggleAction).toBeTruthy()
+      expect(toggleAction!.findAll('kbd').map((el) => el.text())).toContain('D')
+
+      const searchAction = wrapper
+        .findAll('[data-slot="item"]')
+        .find((item) => item.text().includes('commandPalette.actions.focusSearch'))
+      expect(searchAction).toBeTruthy()
+      expect(searchAction!.findAll('kbd').map((el) => el.text())).toContain('/')
+
+      await search('non-existent-route-xyz')
+      await vi.waitFor(() => expect(wrapper.find('[data-testid="command-palette-empty"]').exists()).toBe(true))
+      await wrapper.get('[data-testid="command-palette-clear"]').trigger('click')
+      await flushPromises()
+      expect((wrapper.get('input').element as HTMLInputElement).value).toBe('')
+    } finally {
+      pageSearch.remove()
+    }
+  })
+
+  it('toggles theme on global "d" shortcut outside inputs and ignores it inside inputs or while palette is open', async () => {
+    await render('user')
+    // While palette is open, pressing "d" must not toggle theme
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true, cancelable: true }))
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+
+    // Close palette and press "d" on document body -> toggles to dark, then back to light
+    await pressCtrlK()
+    const darkEvent = new KeyboardEvent('keydown', { key: 'd', bubbles: true, cancelable: true })
+    document.dispatchEvent(darkEvent)
+    expect(darkEvent.defaultPrevented).toBe(true)
+    expect(document.documentElement.classList.contains('dark')).toBe(true)
+    expect(localStorage.getItem('theme')).toBe('dark')
+
+    // Focused input blocks "d"
+    const input = document.createElement('input')
+    document.body.appendChild(input)
+    try {
+      input.focus()
+      const blockedEvent = new KeyboardEvent('keydown', { key: 'd', bubbles: true, cancelable: true })
+      input.dispatchEvent(blockedEvent)
+      expect(blockedEvent.defaultPrevented).toBe(false)
+      expect(document.documentElement.classList.contains('dark')).toBe(true)
+    } finally {
+      input.remove()
+    }
+
+    // Pressing "d" again outside inputs switches back to light
+    const lightEvent = new KeyboardEvent('keydown', { key: 'd', bubbles: true, cancelable: true })
+    document.dispatchEvent(lightEvent)
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+    expect(localStorage.getItem('theme')).toBe('light')
+  })
+
+  it('focuses visible page search input on global "/" shortcut and leaves "/" alone when no search input exists or an input is focused', async () => {
+    await render('user')
+    await pressCtrlK()
+
+    // No page search input present -> "/" is not swallowed
+    const noTargetEvent = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true })
+    document.dispatchEvent(noTargetEvent)
+    expect(noTargetEvent.defaultPrevented).toBe(false)
+
+    const pageSearch = document.createElement('input')
+    pageSearch.type = 'search'
+    const otherInput = document.createElement('textarea')
+    document.body.appendChild(pageSearch)
+    document.body.appendChild(otherInput)
+    try {
+      // Pressing "/" outside inputs focuses pageSearch
+      pageSearch.readOnly = true
+      const locked = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true })
+      document.dispatchEvent(locked)
+      expect(locked.defaultPrevented).toBe(false)
+      pageSearch.setAttribute('data-page-search', '')
+      pageSearch.addEventListener('focus', () => { pageSearch.readOnly = false }, { once: true })
+      const focusEvent = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true })
+      document.dispatchEvent(focusEvent)
+      expect(focusEvent.defaultPrevented).toBe(true)
+      expect(document.activeElement).toBe(pageSearch)
+
+      // While another editable control is focused, "/" must not hijack focus
+      otherInput.focus()
+      const blockedEvent = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true })
+      otherInput.dispatchEvent(blockedEvent)
+      expect(blockedEvent.defaultPrevented).toBe(false)
+      expect(document.activeElement).toBe(otherInput)
+    } finally {
+      pageSearch.remove()
+      otherInput.remove()
+    }
   })
 })

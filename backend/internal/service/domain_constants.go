@@ -29,16 +29,21 @@ const (
 
 // Affiliate rebate settings
 const (
-	AffiliateRebateRateDefault          = 20.0
-	AffiliateRebateRateMin              = 0.0
-	AffiliateRebateRateMax              = 100.0
-	AffiliateEnabledDefault             = false // 邀请返利总开关默认关闭
-	AffiliateRebateFreezeHoursDefault   = 0     // 0 = 不冻结（向后兼容）
-	AffiliateRebateFreezeHoursMax       = 720   // 最大 30 天
-	AffiliateRebateDurationDaysDefault  = 0     // 0 = 永久有效
-	AffiliateRebateDurationDaysMax      = 3650  // ~10 年
-	AffiliateRebatePerInviteeCapDefault = 0.0   // 0 = 无上限
-	AdminRechargeRebateEnabledDefault   = false // 管理员充值默认不产生返利
+	AffiliateRebateRateDefault            = 20.0
+	AffiliateRebateRateMin                = 0.0
+	AffiliateRebateRateMax                = 100.0
+	AffiliateEnabledDefault               = false // 邀请返利总开关默认关闭
+	AffiliateRebateFreezeHoursDefault     = 0     // 0 = 不冻结（向后兼容）
+	AffiliateRebateFreezeHoursMax         = 720   // 最大 30 天
+	AffiliateRebateDurationDaysDefault    = 0     // 0 = 永久有效
+	AffiliateRebateDurationDaysMax        = 3650  // ~10 年
+	AffiliateRebatePerInviteeCapDefault   = 0.0   // 0 = 无上限
+	AdminRechargeRebateEnabledDefault     = true  // 管理员加余额默认参与返利（扣余额自动扣回返利）
+	AffiliateWithdrawalEnabledDefault     = false // 邀请返利提现默认关闭（蓝绿切流后由超管开启）
+	AffiliateWithdrawalAutoApproveDefault = false // 邀请返利提现自动审核默认关闭（仅跳第一道门，仍须人工打款后确认打款）
+	AffiliateMinWithdrawalAmountDefault   = 10.0  // 邀请返利最低提现金额默认 10
+	AffiliateMinWithdrawalAmountMin       = 1.0
+	AffiliateMinWithdrawalAmountMax       = 100000.0
 )
 
 // Platform constants
@@ -236,25 +241,31 @@ const (
 	// 白名单非空时，是否放行非白名单域名按主域名限量注册（每域名 1 个账户）。
 	// 默认 false：非白名单域名直接拒绝（白名单严格模式）。
 	SettingKeyRegistrationEmailDomainQuotaEnabled = "registration_email_domain_quota_enabled"
-	SettingKeyRegistrationEmailBlacklist          = "registration_email_blacklist"     // 注册邮箱精确黑名单（JSON 数组，按收件箱身份匹配；不进 SystemSettings，由专用接口读写）
-	SettingKeyPromoCodeEnabled                    = "promo_code_enabled"               // 是否启用优惠码功能
-	SettingKeyPasswordResetEnabled                = "password_reset_enabled"           // 是否启用忘记密码功能（需要先开启邮件验证）
-	SettingKeyFrontendURL                         = "frontend_url"                     // 前端基础URL，用于生成邮件中的重置密码链接
-	SettingKeyInvitationCodeEnabled               = "invitation_code_enabled"          // 是否启用邀请码注册
-	SettingKeyAffiliateEnabled                    = "affiliate_enabled"                // 邀请返利功能总开关
-	SettingKeyAffiliateRebateRate                 = "affiliate_rebate_rate"            // 邀请返利比例（百分比，0-100）
-	SettingKeyAffiliateRebateFreezeHours          = "affiliate_rebate_freeze_hours"    // 返利冻结期（小时，0=不冻结）
-	SettingKeyAffiliateRebateDurationDays         = "affiliate_rebate_duration_days"   // 返利有效期（天，0=永久）
-	SettingKeyAffiliateRebatePerInviteeCap        = "affiliate_rebate_per_invitee_cap" // 单人返利上限（0=无上限）
-	SettingKeyAffiliateAdminRechargeEnabled       = "affiliate_admin_recharge_enabled" // 管理员充值是否产生返利
-	SettingKeyRiskControlEnabled                  = "risk_control_enabled"             // 是否启用风控中心入口与审计链路
-	SettingKeyContentModerationConfig             = "content_moderation_config"        // 内容审计配置（JSON）
-	SettingKeyCyberSessionBlockEnabled            = "cyber_session_block_enabled"      // cyber 命中后会话级自动屏蔽总开关(默认关)
-	SettingKeyCyberSessionBlockTTLSeconds         = "cyber_session_block_ttl_seconds"  // 会话屏蔽 TTL 秒数(默认 3600)
-	SettingKeyLoginAgreementEnabled               = "login_agreement_enabled"          // 登录前是否要求同意条款
-	SettingKeyLoginAgreementMode                  = "login_agreement_mode"             // 条款确认展示模式：modal / checkbox
-	SettingKeyLoginAgreementUpdatedAt             = "login_agreement_updated_at"       // 条款更新日期（展示用）
-	SettingKeyLoginAgreementDocuments             = "login_agreement_documents"        // 条款文档列表（JSON，Markdown 内容）
+	SettingKeyRegistrationEmailBlacklist          = "registration_email_blacklist"       // 注册邮箱精确黑名单（JSON 数组，按收件箱身份匹配；不进 SystemSettings，由专用接口读写）
+	SettingKeyRegistrationIPLimitEnabled          = "registration_ip_limit_enabled"      // 是否开启同 IP 注册数量限制
+	SettingKeyRegistrationIPLimitCount            = "registration_ip_limit_count"        // 同 IP 允许注册账号数量上限（1-1000，默认 3）
+	SettingKeyRegistrationIPLimitWindowHours      = "registration_ip_limit_window_hours" // 同 IP 注册统计时间窗口（小时，0=永久，默认 24）
+	SettingKeyPromoCodeEnabled                    = "promo_code_enabled"                 // 是否启用优惠码功能
+	SettingKeyPasswordResetEnabled                = "password_reset_enabled"             // 是否启用忘记密码功能（需要先开启邮件验证）
+	SettingKeyFrontendURL                         = "frontend_url"                       // 前端基础URL，用于生成邮件中的重置密码链接
+	SettingKeyInvitationCodeEnabled               = "invitation_code_enabled"            // 是否启用邀请码注册
+	SettingKeyAffiliateEnabled                    = "affiliate_enabled"                  // 邀请返利功能总开关
+	SettingKeyAffiliateRebateRate                 = "affiliate_rebate_rate"              // 邀请返利比例（百分比，0-100）
+	SettingKeyAffiliateRebateFreezeHours          = "affiliate_rebate_freeze_hours"      // 返利冻结期（小时，0=不冻结）
+	SettingKeyAffiliateRebateDurationDays         = "affiliate_rebate_duration_days"     // 返利有效期（天，0=永久）
+	SettingKeyAffiliateRebatePerInviteeCap        = "affiliate_rebate_per_invitee_cap"   // 单人返利上限（0=无上限）
+	SettingKeyAffiliateAdminRechargeEnabled       = "affiliate_admin_recharge_enabled"   // 管理员充值是否产生返利
+	SettingKeyAffiliateWithdrawalEnabled          = "affiliate_withdrawal_enabled"       // 邀请返利提现开关（默认关闭）
+	SettingKeyAffiliateWithdrawalAutoApprove      = "affiliate_withdrawal_auto_approve"  // 邀请返利提现自动审核通过开关（默认关闭）
+	SettingKeyAffiliateMinWithdrawalAmount        = "affiliate_min_withdrawal_amount"    // 邀请返利最低提现金额（默认 10.0）
+	SettingKeyRiskControlEnabled                  = "risk_control_enabled"               // 是否启用风控中心入口与审计链路
+	SettingKeyContentModerationConfig             = "content_moderation_config"          // 内容审计配置（JSON）
+	SettingKeyCyberSessionBlockEnabled            = "cyber_session_block_enabled"        // cyber 命中后会话级自动屏蔽总开关(默认关)
+	SettingKeyCyberSessionBlockTTLSeconds         = "cyber_session_block_ttl_seconds"    // 会话屏蔽 TTL 秒数(默认 3600)
+	SettingKeyLoginAgreementEnabled               = "login_agreement_enabled"            // 登录前是否要求同意条款
+	SettingKeyLoginAgreementMode                  = "login_agreement_mode"               // 条款确认展示模式：modal / checkbox
+	SettingKeyLoginAgreementUpdatedAt             = "login_agreement_updated_at"         // 条款更新日期（展示用）
+	SettingKeyLoginAgreementDocuments             = "login_agreement_documents"          // 条款文档列表（JSON，Markdown 内容）
 
 	// 邮件服务设置
 	SettingKeySMTPHost             = "smtp_host"              // SMTP服务器地址
@@ -411,6 +422,7 @@ const (
 	SettingKeyCustomEndpoints             = "custom_endpoints"              // 自定义端点列表（JSON 数组）
 	SettingKeyTicketAdminEmail            = "ticket_admin_email"            // 工单通知管理员邮箱（为空时回退到首个管理员账号邮箱）
 	SettingKeyTicketMinBalance            = "ticket_min_balance"            // 发起工单最低余额门槛（元，默认 20；<=0 表示关闭）
+	SettingKeyTicketDailyLimit            = "ticket_daily_limit"            // 每用户每日新建工单上限（默认 1；0 表示不限制，仍受分钟级限流保护）
 
 	// 默认配置
 	SettingKeyDefaultConcurrency   = "default_concurrency"    // 新用户默认并发量
@@ -566,6 +578,10 @@ const (
 	// default interval (hours) for periodic upstream model whitelist auto-sync.
 	SettingKeyModelWhitelistAutoSyncSettings = "model_whitelist_auto_sync_settings"
 
+	// SettingKeyAPIKeyAccountCreateDefaults stores the global default configuration
+	// automatically applied when creating new custom/upstream API-key accounts (#1256).
+	SettingKeyAPIKeyAccountCreateDefaults = "apikey_account_create_defaults"
+
 	// SettingKeyOllamaCloudUsageSettings stores the opt-in global runner switch and interval.
 	SettingKeyOllamaCloudUsageSettings = "ollama_cloud_usage_settings"
 
@@ -696,6 +712,8 @@ const (
 	// SettingKeyBillingInflightReservationEnabled 余额模式「在途预留」运行时开关（默认 false）。
 	// 空值时回退到部署配置 billing.inflight_reservation.enabled。
 	SettingKeyBillingInflightReservationEnabled = "billing_inflight_reservation_enabled"
+	// SettingKeyBillingPricingGuardSettings 缺失定价守卫与回退策略配置（JSON，默认 legacy + default）。
+	SettingKeyBillingPricingGuardSettings = "billing_pricing_guard_settings"
 	// SettingKeyEnableClientDatelineNormalization 是否对 Anthropic OAuth/SetupToken 账号
 	// 的 /v1/messages 请求体做客户端 dateline 归一化（默认 true）。
 	// 归一化把 system prompt / <system-reminder> 块中 "Today's date is …" 语句里的
@@ -732,9 +750,12 @@ const (
 	SettingKeyOpenAIAllowClaudeCodeCodexPlugin = "openai_allow_claude_code_codex_plugin"
 
 	// 余额不足提醒
-	SettingKeyBalanceLowNotifyEnabled     = "balance_low_notify_enabled"      // 全局开关
-	SettingKeyBalanceLowNotifyThreshold   = "balance_low_notify_threshold"    // 默认阈值（USD）
-	SettingKeyBalanceLowNotifyRechargeURL = "balance_low_notify_recharge_url" // 充值页面 URL
+	SettingKeyBalanceLowNotifyEnabled         = "balance_low_notify_enabled"          // 全局开关
+	SettingKeyBalanceLowNotifyThreshold       = "balance_low_notify_threshold"        // 默认阈值（USD）
+	SettingKeyBalanceLowNotifyRechargeURL     = "balance_low_notify_recharge_url"     // 充值页面 URL
+	SettingKeyBalanceLowNotifyCooldownMinutes = "balance_low_notify_cooldown_minutes" // 重复提醒冷却分钟（最低 30，默认 30）
+	SettingKeyBalanceLowNotifyRunwayEnabled   = "balance_low_notify_runway_enabled"   // 预计耗尽阶梯提醒总开关（默认开启）
+	SettingKeyBalanceLowNotifyRunwayTiers     = "balance_low_notify_runway_tiers"     // 预计耗尽提醒档位 CSV（默认 60,30,20,10,5）
 
 	// 订阅到期提醒
 	SettingKeySubscriptionExpiryNotifyEnabled = "subscription_expiry_notify_enabled" // 订阅到期提醒全局开关，默认开启
@@ -782,23 +803,42 @@ const SettingKeyUsageUserRankingEnabled = "usage_user_ranking_enabled"
 // custom subsite domains. Empty value falls back to cfg.Subsite.CnameTarget.
 const SettingKeySubsiteCnameTarget = "subsite_cname_target"
 
+// Isolated neutral wildcard base-domain provisioning settings for subsites (Issue #1034).
+const (
+	SettingKeySubsiteWildcardBaseDomains      = "subsite_wildcard_base_domains"
+	SettingKeySubsiteWildcardMaxPerSubsite    = "subsite_wildcard_max_per_subsite"
+	SettingKeySubsiteWildcardReservedPrefixes = "subsite_wildcard_reserved_prefixes"
+
+	SubsiteDefaultWildcardMaxPerSubsite       = 1
+	SubsiteMinWildcardMaxPerSubsite           = 1
+	SubsiteMaxWildcardMaxPerSubsite           = 10
+	SubsiteMaxWildcardBaseDomains             = 10
+	SubsiteMaxWildcardReservedPrefixesPerBase = 200
+)
+
 // Subsite self-application configuration keys and defaults.
 const (
-	SettingKeySubsiteSelfApplyEnabled       = "subsite_self_apply_enabled"
-	SettingKeySubsiteApplyAutoApprove       = "subsite_apply_auto_approve"
-	SettingKeySubsiteApplyMinTotalRecharged = "subsite_apply_min_total_recharged"
-	SettingKeySubsiteApplyBalanceFee        = "subsite_apply_balance_fee"
-	SettingKeySubsiteMinWithdrawalAmount    = "subsite_min_withdrawal_amount"
+	SettingKeySubsiteSelfApplyEnabled            = "subsite_self_apply_enabled"
+	SettingKeySubsiteApplyAutoApprove            = "subsite_apply_auto_approve"
+	SettingKeySubsiteApplyMinTotalRecharged      = "subsite_apply_min_total_recharged"
+	SettingKeySubsiteApplyBalanceFee             = "subsite_apply_balance_fee"
+	SettingKeySubsiteMinWithdrawalAmount         = "subsite_min_withdrawal_amount"
+	SettingKeySubsiteWithdrawalAutoApprove       = "subsite_withdrawal_auto_approve"
+	SettingKeySubsiteDefaultRebateMode           = "subsite_default_rebate_mode"
+	SettingKeySubsiteDefaultCommissionFreezeDays = "subsite_default_commission_freeze_days"
 )
 
 const (
-	SubsiteDefaultSelfApplyEnabled       = true
+	SubsiteDefaultSelfApplyEnabled       = false
 	SubsiteDefaultApplyAutoApprove       = true
 	SubsiteDefaultApplyMinTotalRecharged = 1000.0
 	SubsiteDefaultApplyBalanceFee        = 188.0
 	SubsiteDefaultMinWithdrawalAmount    = 10.0
+	SubsiteDefaultWithdrawalAutoApprove  = false
 	SubsiteMinWithdrawalAmountMin        = 1.0
 	SubsiteMinWithdrawalAmountMax        = 100000.0
+	SubsiteCommissionFreezeDaysMin       = 0
+	SubsiteCommissionFreezeDaysMax       = 365
 )
 
 // Teams feature flag key and default.
@@ -807,10 +847,11 @@ const (
 	TeamsEnabledDefault    = true
 )
 
-// Subsite feature flag key and default (defaults to true for backwards compatibility).
+// Subsite feature flag key and default (opt-in: disabled by default on fresh installs;
+// existing deployments with subsites are preserved via migration 512).
 const (
 	SettingKeySubsiteEnabled = "subsite_enabled"
-	SubsiteEnabledDefault    = true
+	SubsiteEnabledDefault    = false
 )
 
 // Issue #953 feature switches (opt-out defaults to true for backwards compatibility).
@@ -842,3 +883,7 @@ const (
 	SettingKeyMaxOutputTokensCapEnabled = "max_output_tokens_cap_enabled"
 	SettingKeyMaxOutputTokensGlobalCap  = "max_output_tokens_global_cap"
 )
+
+// Sanitized in-app release changelog JSON override (Issue #1072).
+// Empty value falls back to the embedded sanitized release notes for the current build.
+const SettingKeyReleaseChangelog = "release_changelog"

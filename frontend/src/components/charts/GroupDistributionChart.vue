@@ -1,7 +1,10 @@
 <template>
-  <UCard :ui="{ header: 'flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5', body: 'p-4 sm:p-5' }">
+  <UCard
+    class="rounded-2xl shadow-xs dark:shadow-none"
+    :ui="{ root: 'rounded-2xl', header: 'flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 sm:px-6', body: 'p-5 sm:p-6' }"
+  >
     <template #header>
-      <h3 class="text-xs font-medium uppercase text-muted">
+      <h3 :class="layout === 'table' ? 'text-sm font-semibold text-highlighted' : 'text-xs font-medium uppercase text-muted'">
         {{ t('admin.dashboard.groupDistribution') }}
       </h3>
       <UTabs
@@ -9,9 +12,10 @@
         :model-value="metric"
         :items="metricItems"
         :content="false"
+        :variant="layout === 'table' ? 'link' : 'pill'"
         color="neutral"
         size="xs"
-        :ui="segmentedTabsUi"
+        :ui="layout === 'table' ? underlineTabsUi : segmentedTabsUi"
         @update:model-value="onMetricChange"
       />
     </template>
@@ -21,6 +25,7 @@
     </div>
     <DistributionPanel
       v-else-if="displayGroupStats.length > 0 && chartData"
+      :layout="layout"
       :chart-data="chartData"
       :chart-options="doughnutOptions"
       :rows="displayGroupStats"
@@ -32,13 +37,16 @@
     >
       <template #group-cell="{ row }">
         <span
-          class="inline-flex max-w-[150px] @lg:max-w-[180px] items-center gap-1 truncate font-medium"
-          :class="row.original.deleted ? 'text-dimmed line-through' : enableBreakdown && row.original.group_id > 0 ? 'text-primary' : 'text-highlighted'"
+          class="inline-flex items-center gap-1 truncate font-medium"
+          :class="[
+            layout === 'table' ? 'max-w-[200px] @md:max-w-[280px] @lg:max-w-[340px]' : 'max-w-[150px] @lg:max-w-[180px]',
+            row.original.deleted ? 'text-dimmed line-through' : enableBreakdown && row.original.group_id > 0 ? 'text-primary' : 'text-highlighted'
+          ]"
           :title="row.original.group_name || String(row.original.group_id)"
         >
           <UIcon
             v-if="enableBreakdown && row.original.group_id > 0"
-            :name="expandedKey === `group-${row.original.group_id}` ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'"
+            :name="expandedKey === `group-${row.original.group_id}` ? 'i-kubai-chevron-down' : 'i-kubai-chevron-right'"
             class="size-3 shrink-0"
           />
           <span class="truncate">{{ row.original.group_name || t('admin.dashboard.noGroup') }}</span>
@@ -70,7 +78,7 @@ import type { TableColumn } from '@nuxt/ui'
 import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import UserBreakdownSubTable from './UserBreakdownSubTable.vue'
 import DistributionPanel from './DistributionPanel.vue'
-import { chartTooltipStyle, doughnutDataset, segmentedTabsUi, useChartTheme } from './chartTheme'
+import { chartTooltipStyle, doughnutDataset, segmentedTabsUi, underlineTabsUi, useChartTheme } from './chartTheme'
 import type { GroupStat, UserBreakdownItem } from '@/types'
 
 ChartJS.register(ArcElement, Tooltip, Legend)
@@ -87,6 +95,7 @@ const props = withDefaults(defineProps<{
   showMetricToggle?: boolean
   enableBreakdown?: boolean
   showAccountCost?: boolean
+  layout?: 'doughnut' | 'table'
   startDate?: string
   endDate?: string
   filters?: Record<string, any>
@@ -96,6 +105,7 @@ const props = withDefaults(defineProps<{
   showMetricToggle: false,
   enableBreakdown: true,
   showAccountCost: true,
+  layout: 'doughnut',
 })
 
 const emit = defineEmits<{

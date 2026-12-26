@@ -8,13 +8,14 @@ import type {
 } from '@/api/subsiteAdmin'
 import type { GroupPlatform } from '@/types'
 import { extractApiErrorMessage, extractI18nErrorMessage } from './apiError'
+import type { UiBadgeColor } from './payoutFormat'
 import { hasUnsafeControlOrBackslash, isForbiddenSvgUrl, sanitizeHttpsUrl } from './url'
 
 export { isForbiddenSvgUrl }
+export type { UiBadgeColor }
 
 export type SubsiteTranslateFn = (key: string, params?: Record<string, unknown>) => string
 
-export type UiBadgeColor = 'primary' | 'secondary' | 'success' | 'info' | 'warning' | 'error' | 'neutral'
 export type SubsiteDnsProvider = 'cloudflare' | 'aliyun' | 'dnspod' | 'other'
 export type SubsiteDnsHostMode = 'prefix' | 'full'
 
@@ -161,10 +162,69 @@ export function subsiteLedgerAmountTone(
   return 'amount-positive'
 }
 
+export const SUBSITE_COMMISSION_LEDGER_SOURCE_TYPES = [
+  'usage',
+  'media',
+  'batch_image',
+  'video',
+  'ws',
+  'tool',
+  'main_site_invite_rebate',
+  'subsite_invite_rebate',
+  'affiliate_wallet_merge',
+  'affiliate_rebate_reversal',
+  'invite_rebate_excess',
+  'invite_rebate_reversal',
+  'refund_reversal',
+  'thaw',
+  'transfer_to_balance',
+  'withdrawal_request',
+  'withdrawal_refund',
+  'redeem_code_issue',
+  'redeem_code_revoke',
+  'sub_user_transfer',
+  'admin_adjust',
+] as const
+
+export type SubsiteCommissionLedgerSourceType = (typeof SUBSITE_COMMISSION_LEDGER_SOURCE_TYPES)[number]
+
+export function subsiteCommissionSourceTypeColor(sourceType: string | null | undefined): UiBadgeColor {
+  switch ((sourceType || '').trim()) {
+    case 'usage':
+    case 'media':
+    case 'batch_image':
+    case 'video':
+    case 'ws':
+    case 'tool':
+      return 'success'
+    case 'main_site_invite_rebate':
+    case 'subsite_invite_rebate':
+    case 'affiliate_wallet_merge':
+      return 'primary'
+    case 'thaw':
+    case 'withdrawal_refund':
+    case 'redeem_code_revoke':
+      return 'info'
+    case 'transfer_to_balance':
+    case 'withdrawal_request':
+    case 'redeem_code_issue':
+    case 'sub_user_transfer':
+      return 'warning'
+    case 'affiliate_rebate_reversal':
+    case 'invite_rebate_excess':
+    case 'invite_rebate_reversal':
+    case 'refund_reversal':
+      return 'error'
+    case 'admin_adjust':
+    default:
+      return 'neutral'
+  }
+}
+
 export function formatSubsiteUsd(value: number | null | undefined, digits = 2): string {
   const num = Number(value ?? 0)
   if (!Number.isFinite(num)) return '$0.00'
-  return `$${num.toFixed(digits)}`
+  return num < 0 ? `-$${Math.abs(num).toFixed(digits)}` : `$${num.toFixed(digits)}`
 }
 
 /**
@@ -336,6 +396,11 @@ export function sanitizeSubsiteContactUrl(raw: string): string {
   return sanitizeHttpsUrl(raw)
 }
 
+export {
+  validateSupportContactInput as validateSubsiteContactInput,
+  sanitizeSupportContactText as sanitizeSubsiteContactText,
+} from './url'
+
 const KNOWN_DOMAIN_ERROR_CODES = new Set<SubsiteDomainErrorCode>([
   'dns_not_resolved',
   'disallowed_address',
@@ -470,4 +535,51 @@ export function summarizeAuditDetail(detail: Record<string, unknown> | string | 
   } catch {
     return '—'
   }
+}
+
+const SUBSITE_WILDCARD_PREFIX_RE = /^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])$/
+
+const SUBSITE_WILDCARD_RESERVED_PREFIXES = new Set([
+  'www', 'api', 'admin', 'mail', 'email', 'smtp', 'imap', 'pop', 'pop3', 'mx',
+  'ns', 'ns1', 'ns2', 'dns', 'edge', 'cf', 'cdn', 'cdn1', 'cdn2', 'static',
+  'assets', 'img', 'image', 'images', 'media', 'files', 'file', 'upload', 'uploads', 'download',
+  'us', 'eu', 'uk', 'cn', 'hk', 'jp', 'sg', 'kr', 'au',
+  'app', 'apps', 'web', 'site', 'portal', 'panel', 'console', 'dashboard', 'manage', 'manager', 'control',
+  'pay', 'payment', 'payments', 'billing', 'checkout', 'invoice', 'order', 'orders',
+  'auth', 'oauth', 'sso', 'login', 'signin', 'signup', 'register', 'account', 'accounts',
+  'status', 'health', 'metrics', 'monitor', 'monitoring', 'ops',
+  'docs', 'doc', 'help', 'support', 'ticket', 'tickets', 'faq',
+  'blog', 'news', 'about', 'legal', 'privacy', 'terms', 'security', 'abuse',
+  'postmaster', 'hostmaster', 'webmaster', 'administrator', 'root',
+  'system', 'sys', 'internal', 'intranet', 'private', 'public',
+  'vpn', 'proxy', 'gateway', 'gw', 'relay', 'node', 'nodes', 'cluster',
+  'staging', 'stage', 'dev', 'devel', 'test', 'testing', 'qa',
+  'beta', 'alpha', 'demo', 'sandbox', 'preview', 'canary',
+  'local', 'localhost', 'ftp', 'sftp', 'ssh', 'git', 'repo',
+  'webhook', 'webhooks', 'callback', 'callbacks', 'ws', 'wss', 'mcp',
+  'subsite', 'subsites', 'platform', 'official', 'main', 'master', 'primary',
+  'verify', 'acme', 'letsencrypt', 'caddy', 'nginx', 'cloudflare', 'safeline',
+])
+
+export interface WildcardPrefixValidationResult {
+  valid: boolean
+  normalized: string
+  reason?: 'invalid' | 'reserved'
+}
+
+export function validateSubsiteWildcardPrefix(raw: string): WildcardPrefixValidationResult {
+  if (typeof raw !== 'string' || hasUnsafeControlOrBackslash(raw)) {
+    return { valid: false, normalized: '', reason: 'invalid' }
+  }
+  const normalized = raw.trim().toLowerCase()
+  if (!normalized) {
+    return { valid: false, normalized: '', reason: 'invalid' }
+  }
+  if (SUBSITE_WILDCARD_RESERVED_PREFIXES.has(normalized) || normalized.startsWith('xn--')) {
+    return { valid: false, normalized, reason: 'reserved' }
+  }
+  if (normalized.length < 3 || normalized.length > 32 || !SUBSITE_WILDCARD_PREFIX_RE.test(normalized)) {
+    return { valid: false, normalized, reason: 'invalid' }
+  }
+  return { valid: true, normalized }
 }

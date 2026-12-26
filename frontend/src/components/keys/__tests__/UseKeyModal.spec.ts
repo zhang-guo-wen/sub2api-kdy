@@ -96,7 +96,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -142,7 +143,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -236,7 +238,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -278,9 +281,9 @@ describe('UseKeyModal', () => {
     expect(parsedSettings.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe('1')
     expect(parsedSettings.env).not.toHaveProperty('CLAUDE_CODE_ATTRIBUTION_HEADER')
     expect(wrapper.text()).toContain('keys.useKeyModal.claudeSettingsHint')
-    expect(wrapper.text()).toContain('keys.useKeyModal.grok.claudeNote')
-    expect(wrapper.find('nav[aria-label="Client"]').classes()).toContain('min-w-max')
-    expect(wrapper.find('nav[aria-label="Client"]').element.parentElement?.classList.contains('overflow-x-auto')).toBe(true)
+    expect(wrapper.get('[data-dialog-help]').attributes('data-dialog-help')).toContain('keys.useKeyModal.grok.claudeNote')
+    expect(wrapper.find('nav[aria-label="keys.useKeyModal.clientTabsAria"]').classes()).toContain('min-w-max')
+    expect(wrapper.find('nav[aria-label="keys.useKeyModal.clientTabsAria"]').element.parentElement?.classList.contains('overflow-x-auto')).toBe(true)
 
     const cmdTab = wrapper.findAll('button').find(
       (button) => button.text().trim() === 'Windows CMD'
@@ -340,7 +343,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -401,7 +405,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -445,7 +450,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -499,7 +505,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -548,7 +555,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -597,7 +605,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -635,7 +644,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -670,7 +680,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -721,7 +732,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -756,7 +768,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -843,7 +856,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -917,7 +931,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -1057,7 +1072,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -1110,7 +1126,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -1153,7 +1170,8 @@ describe('UseKeyModal', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -1210,7 +1228,7 @@ describe('UseKeyModal', () => {
         },
         global: {
           stubs: {
-            BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+            BaseDialog: { props: ['help'], template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>' },
             Icon: { template: '<span />' },
             Select: SelectStub
           }
@@ -1259,7 +1277,8 @@ describe('UseKeyModal no-group warning', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -1308,7 +1327,8 @@ describe('UseKeyModal no-group warning', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -1322,7 +1342,7 @@ describe('UseKeyModal no-group warning', () => {
     expect(clientPanel.attributes('role')).toBe('tabpanel')
     expect(clientPanel.attributes('aria-labelledby')).toBe('use-key-client-tab-codex')
 
-    const clientTabs = wrapper.findAll('nav[aria-label="Client"] [role="tab"]')
+    const clientTabs = wrapper.findAll('nav[aria-label="keys.useKeyModal.clientTabsAria"] [role="tab"]')
     expect(clientTabs.length).toBeGreaterThan(0)
     for (const tab of clientTabs) {
       expect(tab.attributes('id')).toMatch(/^use-key-client-tab-/)
@@ -1333,7 +1353,7 @@ describe('UseKeyModal no-group warning', () => {
     expect(shellPanel.attributes('role')).toBe('tabpanel')
     expect(shellPanel.attributes('aria-labelledby')).toBe('use-key-shell-tab-unix')
 
-    const shellTabs = wrapper.findAll('nav[aria-label="Tabs"] [role="tab"]')
+    const shellTabs = wrapper.findAll('nav[aria-label="keys.useKeyModal.shellTabsAria"] [role="tab"]')
     expect(shellTabs.length).toBe(2)
     for (const tab of shellTabs) {
       expect(tab.attributes('id')).toMatch(/^use-key-shell-tab-/)
@@ -1362,7 +1382,8 @@ describe('UseKeyModal no-group warning', () => {
       global: {
         stubs: {
           BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
+            props: ['help'],
+            template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>'
           },
           Icon: {
             template: '<span />'
@@ -1406,7 +1427,7 @@ describe('UseKeyModal no-group warning', () => {
         },
         global: {
           stubs: {
-            BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+            BaseDialog: { props: ['help'], template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>' },
             Icon: { template: '<span />' },
             Select: SelectStub,
           },
@@ -1431,12 +1452,12 @@ describe('UseKeyModal no-group warning', () => {
       expect(grokCodexCode).toContain('env_key = "PARTNER_CLOUD_AI_API_KEY"')
       expect(grokCodexCode).toContain('base_url = "https://partner.example.test/v1"')
       expect(grokCodexCode).not.toMatch(/sub2api/i)
-      expect(grokWrapper.text()).toContain('keys.useKeyModal.grok.codexNote[envKey=PARTNER_CLOUD_AI_API_KEY]')
+      expect(grokWrapper.get('[data-dialog-help]').attributes('data-dialog-help')).toContain('keys.useKeyModal.grok.codexNote[envKey=PARTNER_CLOUD_AI_API_KEY]')
 
       const windowsCodexTab = grokWrapper.findAll('button').find((b) => b.text().trim() === 'Windows')!
       await windowsCodexTab.trigger('click')
       await nextTick()
-      expect(grokWrapper.text()).toContain('keys.useKeyModal.grok.codexNoteWindows[envKey=PARTNER_CLOUD_AI_API_KEY]')
+      expect(grokWrapper.get('[data-dialog-help]').attributes('data-dialog-help')).toContain('keys.useKeyModal.grok.codexNoteWindows[envKey=PARTNER_CLOUD_AI_API_KEY]')
 
       // OpenCode tab
       const opencodeTab = grokWrapper.findAll('button').find((b) =>
@@ -1467,7 +1488,7 @@ describe('UseKeyModal no-group warning', () => {
         },
         global: {
           stubs: {
-            BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+            BaseDialog: { props: ['help'], template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>' },
             Icon: { template: '<span />' },
             Select: SelectStub,
           },
@@ -1484,7 +1505,7 @@ describe('UseKeyModal no-group warning', () => {
       expect(dsCodexCode).toContain('env_key = "RELAY_PARTNER_TEST_API_KEY"')
       expect(dsCodexCode).toContain('base_url = "https://relay.partner.test/v1"')
       expect(dsCodexCode).not.toMatch(/sub2api/i)
-      expect(deepseekWrapper.text()).toContain('keys.useKeyModal.deepseek.codexNote[envKey=RELAY_PARTNER_TEST_API_KEY]')
+      expect(deepseekWrapper.get('[data-dialog-help]').attributes('data-dialog-help')).toContain('keys.useKeyModal.deepseek.codexNote[envKey=RELAY_PARTNER_TEST_API_KEY]')
       deepseekWrapper.unmount()
 
       for (const [platform, noteKey] of [
@@ -1503,7 +1524,7 @@ describe('UseKeyModal no-group warning', () => {
           },
           global: {
             stubs: {
-              BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+              BaseDialog: { props: ['help'], template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>' },
               Icon: { template: '<span />' },
               Select: SelectStub,
             },
@@ -1516,7 +1537,7 @@ describe('UseKeyModal no-group warning', () => {
         await nextTick()
         const code = w.findAll('pre code').map((el) => el.text()).join('\n')
         expect(code).toContain('env_key = "RELAY_PARTNER_TEST_API_KEY"')
-        expect(w.text()).toContain(`${noteKey}[envKey=RELAY_PARTNER_TEST_API_KEY]`)
+        expect(w.get('[data-dialog-help]').attributes('data-dialog-help')).toContain(`${noteKey}[envKey=RELAY_PARTNER_TEST_API_KEY]`)
         w.unmount()
       }
 
@@ -1536,7 +1557,7 @@ describe('UseKeyModal no-group warning', () => {
         },
         global: {
           stubs: {
-            BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+            BaseDialog: { props: ['help'], template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>' },
             Icon: { template: '<span />' },
             Select: SelectStub,
           },
@@ -1557,7 +1578,7 @@ describe('UseKeyModal no-group warning', () => {
         },
         global: {
           stubs: {
-            BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+            BaseDialog: { props: ['help'], template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>' },
             Icon: { template: '<span />' },
             Select: SelectStub,
           },
@@ -1695,6 +1716,59 @@ describe('UseKeyModal no-group warning', () => {
     expect(code).not.toContain('evil.test')
     expect(code).not.toContain('whoami')
     expect(code).not.toContain('flash-image')
+    wrapper.unmount()
+  })
+
+  it('renders dedicated DeepSeek Claude Code and Codex 1.7.0 setup snippets', async () => {
+    const wrapper = mount(UseKeyModal, {
+      props: {
+        show: true,
+        apiKey: 'demo-ds-key',
+        baseUrl: 'https://example.com/v1',
+        platform: 'deepseek',
+      },
+      global: {
+        stubs: {
+          BaseDialog: { props: ['help'], template: '<div :data-dialog-help="help"><slot /><slot name="footer" /></div>' },
+          Icon: { template: '<span />' },
+          Select: SelectStub,
+        },
+      },
+    })
+
+    // Default tab for deepseek is Claude Code: must emit /anthropic + deepseek-flash[1m] + effort/compact vars.
+    const claudeBlocks = wrapper.findAll('pre code').map((c) => c.text())
+    const unixExport = claudeBlocks.find((c) => c.startsWith('export ANTHROPIC_BASE_URL'))!
+    expect(unixExport).toContain('export ANTHROPIC_BASE_URL="https://example.com/anthropic"')
+    expect(unixExport).toContain('export ANTHROPIC_AUTH_TOKEN="demo-ds-key"')
+    expect(unixExport).toContain('export ANTHROPIC_MODEL="deepseek-flash[1m]"')
+    expect(unixExport).toContain('export ANTHROPIC_DEFAULT_OPUS_MODEL="deepseek-flash[1m]"')
+    expect(unixExport).toContain('export ANTHROPIC_DEFAULT_SONNET_MODEL="deepseek-flash[1m]"')
+    expect(unixExport).toContain('export ANTHROPIC_DEFAULT_HAIKU_MODEL="deepseek-flash[1m]"')
+    expect(unixExport).toContain('export CLAUDE_CODE_SUBAGENT_MODEL="deepseek-flash[1m]"')
+    expect(unixExport).toContain('export CLAUDE_CODE_EFFORT_LEVEL="max"')
+    expect(unixExport).toContain('export CLAUDE_CODE_AUTO_COMPACT_WINDOW="786432"')
+    const settingsJson = JSON.parse(claudeBlocks.find((c) => c.includes('"$schema"'))!)
+    expect(settingsJson.env.ANTHROPIC_BASE_URL).toBe('https://example.com/anthropic')
+    expect(settingsJson.env.ANTHROPIC_MODEL).toBe('deepseek-flash[1m]')
+    expect(settingsJson.env.CLAUDE_CODE_EFFORT_LEVEL).toBe('max')
+    expect(settingsJson.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('786432')
+
+    // Switch to Codex tab: default deepseek-flash + Codex 1.7.0 config.toml fields without standalone_web_search.
+    const codexTab = wrapper.findAll('button').find((b) => b.text().includes('keys.useKeyModal.cliTabs.codexCli'))!
+    await codexTab.trigger('click')
+    await nextTick()
+    const codexToml = wrapper.findAll('pre code').map((c) => c.text()).find((c) => c.includes('wire_api = "responses"'))!
+    expect(codexToml).toContain('model = "deepseek-flash"')
+    expect(codexToml).toContain('review_model = "deepseek-flash"')
+    expect(codexToml).not.toContain('model = "deepseek-v4-pro"')
+    expect(codexToml).toContain('preferred_auth_method = "apikey"')
+    expect(codexToml).toContain('forced_login_method = "api"')
+    expect(codexToml).toContain('model_reasoning_effort = "high"')
+    expect(codexToml).toContain('show_raw_agent_reasoning = true')
+    expect(codexToml).toContain('suppress_unstable_features_warning = true')
+    expect(codexToml).toContain('[desktop]\nenabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "ultra", "max"]')
+    expect(codexToml).not.toContain('standalone_web_search')
     wrapper.unmount()
   })
 })

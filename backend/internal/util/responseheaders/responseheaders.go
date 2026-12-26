@@ -47,6 +47,10 @@ var defaultAllowed = map[string]struct{}{
 	// Codex uses this response header to avoid estimating reasoning tokens a
 	// second time when upstream usage already includes them.
 	"x-reasoning-included": {},
+	// Codex uses x-models-etag for catalog hot-refresh and openai-model to
+	// observe the resolved upstream model slug.
+	"x-models-etag": {},
+	"openai-model":  {},
 	// Kimi/Moonshot reports prompt-cache writes per TTL bucket in these
 	// response headers. Clients use them to verify cache warm-up.
 	"msh-usage-cache-write-tokens-5m": {},
@@ -164,10 +168,18 @@ func WritePreparedHeaders(dst http.Header, filtered http.Header) {
 	for key, values := range filtered {
 		if strings.EqualFold(key, "x-request-id") || strings.EqualFold(key, "request-id") {
 			// Replace default correlation headers cleanly and collapse
-			// duplicate upstream values so clients receive strictly one value.
+			// duplicate upstream values (including comma-joined single-header
+			// duplicates) so clients receive strictly one value.
+			set := false
 			for _, value := range values {
-				if v := strings.TrimSpace(value); v != "" {
-					dst.Set(key, v)
+				for _, part := range strings.Split(value, ",") {
+					if v := strings.TrimSpace(part); v != "" {
+						dst.Set(key, v)
+						set = true
+						break
+					}
+				}
+				if set {
 					break
 				}
 			}

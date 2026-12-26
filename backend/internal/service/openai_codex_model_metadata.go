@@ -221,12 +221,12 @@ func groupCodexModelMetadata(
 			if !codexExplicitModelMappingClaims(*account, modelID) {
 				continue
 			}
-			lookupModel = account.GetMappedModel(modelID)
+			lookupModel = account.mappedModelForRequest(modelID)
 		} else {
 			if !account.IsModelSupported(upstreamModel) {
 				continue
 			}
-			lookupModel = account.GetMappedModel(upstreamModel)
+			lookupModel = account.mappedModelForRequest(upstreamModel)
 		}
 		if strings.TrimSpace(lookupModel) != modelID {
 			publicAlias = true
@@ -245,6 +245,11 @@ func groupCodexModelMetadata(
 		candidates = append(candidates, metadata)
 	}
 	if len(candidates) == 0 {
+		if platform == PlatformAnthropic {
+			return codexModelMetadataOverride{
+				inputModalitiesConflict: true,
+			}, true
+		}
 		return codexModelMetadataOverride{}, false
 	}
 	metadata := intersectUpstreamModelMetadata(modelID, candidates)
@@ -252,6 +257,19 @@ func groupCodexModelMetadata(
 		metadata = codexModelMetadataOverride{UpstreamModelMetadata: UpstreamModelMetadata{
 			CodexToolCapabilities: metadata.CodexToolCapabilities,
 		}}
+	}
+	if platform == PlatformAnthropic {
+		filtered := filterAnthropicCodexInputModalities(metadata.InputModalities)
+		if len(filtered) == 0 {
+			// Anthropic-platform descriptors accept only text/image input; an
+			// empty or missing result must fail closed to ["text"] instead of
+			// falling back to builtin descriptor defaults (e.g. image/audio).
+			// Capable Claude models are upgraded via imageInputModels afterward.
+			metadata.InputModalities = nil
+			metadata.inputModalitiesConflict = true
+		} else {
+			metadata.InputModalities = filtered
+		}
 	}
 	if publicAlias {
 		metadata.DisplayName = modelID
@@ -264,9 +282,12 @@ func codexExplicitModelTargetsConflict(accounts []Account, modelID string) bool 
 	targets := make(map[string]struct{})
 	for i := range accounts {
 		account := &accounts[i]
-		mappedModel, matched := account.ResolveMappedModel(modelID)
-		mappedModel = strings.TrimSpace(mappedModel)
-		if !matched || mappedModel == "" {
+		_, matched := account.ResolveMappedModel(modelID)
+		if !matched {
+			continue
+		}
+		mappedModel := strings.TrimSpace(account.mappedModelForRequest(modelID))
+		if mappedModel == "" {
 			continue
 		}
 		targets[strings.TrimSpace(account.Platform)+"\x00"+mappedModel] = struct{}{}
@@ -281,9 +302,12 @@ func codexExplicitModelTargetsConflictForPlatform(accounts []Account, platform, 
 		if account.Platform != platform {
 			continue
 		}
-		mappedModel, matched := account.ResolveMappedModel(modelID)
-		mappedModel = strings.TrimSpace(mappedModel)
-		if !matched || mappedModel == "" {
+		_, matched := account.ResolveMappedModel(modelID)
+		if !matched {
+			continue
+		}
+		mappedModel := strings.TrimSpace(account.mappedModelForRequest(modelID))
+		if mappedModel == "" {
 			continue
 		}
 		targets[mappedModel] = struct{}{}
@@ -571,6 +595,29 @@ func applyUpstreamModelMetadataToCodexDescriptor(
 		descriptor.MaxContextWindow = metadata.MaxContextWindow
 		descriptor.ContextWindow = min(descriptor.ContextWindow, metadata.MaxContextWindow)
 	}
+}
+
+func ensureCodexImageInputModality(modalities []string) []string {
+	normalized := normalizeCodexInputModalities(modalities)
+	out := make([]string, 0, len(normalized)+2)
+	out = append(out, "text", "image")
+	for _, m := range normalized {
+		if m == "text" || m == "image" {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func filterAnthropicCodexInputModalities(modalities []string) []string {
+	out := make([]string, 0, len(modalities))
+	for _, m := range normalizeCodexInputModalities(modalities) {
+		if m == "text" || m == "image" {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func configuredCodexReasoningLevelDescription(level string) string {

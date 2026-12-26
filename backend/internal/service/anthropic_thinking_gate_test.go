@@ -277,3 +277,324 @@ func TestForwardAsChatCompletionsRewritesSynthesizedThinkingForOpus55(t *testing
 	require.False(t, gjson.GetBytes(wire, "thinking.budget_tokens").Exists())
 	require.Equal(t, "claude-opus-5-5", gjson.GetBytes(wire, "model").String())
 }
+
+// 端到端：非透传 Anthropic apikey 账号绝不自动吞掉空签名或缺失签名的 thinking 块，
+// 必须原样转发给上游并返回上游 400 错误。
+func TestForwardAnthropicAPIKeyPreservesEmptyAndMissingSignatureThinkingBlocks(t *testing.T) {
+	cases := []struct {
+		name      string
+		body      string
+		expectSig bool
+		errMsg    string
+	}{
+		{
+			name:      "empty signature preserved and upstream 400 returned",
+			body:      `{"model":"claude-opus-4-6","max_tokens":64,"stream":false,"messages":[{"role":"user","content":[{"type":"text","text":"q"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":""},{"type":"text","text":"a"}]},{"role":"user","content":[{"type":"text","text":"q2"}]}]}`,
+			expectSig: true,
+			errMsg:    `{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid signature in thinking block"}}`,
+		},
+		{
+			name:      "missing signature field preserved and upstream 400 returned",
+			body:      `{"model":"claude-opus-4-6","max_tokens":64,"stream":false,"messages":[{"role":"user","content":[{"type":"text","text":"q"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"t"},{"type":"text","text":"a"}]},{"role":"user","content":[{"type":"text","text":"q2"}]}]}`,
+			expectSig: false,
+			errMsg:    `{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0.thinking.signature: Field required"}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			c.Request.Header.Set("Content-Type", "application/json")
+
+			upstream := &anthropicHTTPUpstreamRecorder{
+				resp: &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(tc.errMsg)),
+				},
+			}
+			cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+			svc := &GatewayService{
+				cfg:                  cfg,
+				responseHeaderFilter: compileResponseHeaderFilter(cfg),
+				httpUpstream:         upstream,
+				rateLimitService:     &RateLimitService{},
+				deferredService:      &DeferredService{},
+			}
+			account := &Account{
+				ID: 8, Name: "anthropic-non-passthrough", Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+				Concurrency: 1,
+				Credentials: map[string]any{"api_key": "k", "base_url": "https://api.anthropic.com"},
+				Status:      StatusActive, Schedulable: true,
+			}
+
+			parsed := &ParsedRequest{Body: NewRequestBodyRef([]byte(tc.body)), Model: "claude-opus-4-6"}
+			_, err := svc.Forward(context.Background(), c, account, parsed)
+			require.Error(t, err)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+
+			wire := upstream.lastBody
+			require.NotEmpty(t, wire)
+			require.Equal(t, "thinking", gjson.GetBytes(wire, "messages.1.content.0.type").String(),
+				"empty/missing-signature thinking block must NOT be stripped before forwarding on Anthropic accounts")
+			require.Equal(t, tc.expectSig, gjson.GetBytes(wire, "messages.1.content.0.signature").Exists())
+		})
+	}
+}
+
+// 端到端：OAuth Anthropic 账号即使默认开启签名整流，收到空签名 400 也不能降级 thinking 后重试成 200。
+func TestForwardOAuthAnthropicPreservesSignature400WithoutDowngradeRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstream := &anthropicHTTPUpstreamRecorder{
+		respQueue: []*http.Response{
+			{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid signature in thinking block"}}`)),
+			},
+			{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}`)),
+			},
+		},
+	}
+	cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+	svc := &GatewayService{
+		cfg:                  cfg,
+		responseHeaderFilter: compileResponseHeaderFilter(cfg),
+		httpUpstream:         upstream,
+		rateLimitService:     &RateLimitService{},
+		deferredService:      &DeferredService{},
+		settingService:       newThinkingRewriteEnabledSettingService(t),
+	}
+	account := &Account{
+		ID: 9, Name: "anthropic-oauth", Platform: PlatformAnthropic, Type: AccountTypeOAuth,
+		Concurrency: 1,
+		Credentials: map[string]any{"access_token": "test-oauth-token"},
+		Status:      StatusActive, Schedulable: true,
+	}
+	body := `{"model":"claude-opus-4-6","max_tokens":64,"stream":false,"messages":[{"role":"user","content":[{"type":"text","text":"q"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":""},{"type":"text","text":"a"}]},{"role":"user","content":[{"type":"text","text":"q2"}]}]}`
+	parsed := &ParsedRequest{Body: NewRequestBodyRef([]byte(body)), Model: "claude-opus-4-6"}
+
+	ctx := SetClaudeCodeClient(context.Background(), true)
+	_, err := svc.Forward(ctx, c, account, parsed)
+	require.Error(t, err)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Equal(t, 1, upstream.calls, "Anthropic signature 400 must not trigger a downgrade retry")
+	require.Equal(t, "thinking", gjson.GetBytes(upstream.lastBody, "messages.1.content.0.type").String(),
+		"OAuth Anthropic account wire body must keep the unsigned thinking block")
+}
+
+// 端到端（工单 #492）：即使请求整流器默认关闭（AnthropicThinkingRewriteEnabled=false），
+// /v1/chat/completions 与 /v1/responses 经跨协议桥发往 APIKey / OAuth 账号的
+// claude-opus-5-6 / claude-sonnet-5-6 / claude-fable-5 以及映射后的目标模型，
+// 均必须直接生成 adaptive thinking（不得生成 enabled+budget_tokens）且清理不兼容的 temperature。
+func TestForwardAsChatCompletionsAndResponses_AdaptiveOnlyWithRewriteOff(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	newSSEOK := func(model string) *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader(strings.Join([]string{
+				`event: message_start`,
+				`data: {"type":"message_start","message":{"id":"msg_492","type":"message","role":"assistant","content":[],"model":"` + model + `","usage":{"input_tokens":5,"output_tokens":0}}}`,
+				``,
+				`event: content_block_start`,
+				`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}`,
+				``,
+				`event: message_delta`,
+				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`,
+				``,
+				`event: message_stop`,
+				`data: {"type":"message_stop"}`,
+				``,
+			}, "\n"))),
+		}
+	}
+
+	cases := []struct {
+		name           string
+		endpoint       string
+		account        *Account
+		body           string
+		wantModel      string
+		wantThinkType  string
+		wantEffort     string
+		wantTempExists bool
+		wantTemp       float64
+	}{
+		{
+			name:     "cc_apikey_opus_5_6_reasoning_effort_and_temp",
+			endpoint: "/v1/chat/completions",
+			account: &Account{
+				ID: 4921, Name: "anthropic-apikey", Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+				Concurrency: 1, Credentials: map[string]any{"api_key": "k", "base_url": "https://api.anthropic.com"},
+				Status: StatusActive, Schedulable: true,
+			},
+			body:           `{"model":"claude-opus-5-6","stream":false,"reasoning_effort":"high","temperature":0.7,"messages":[{"role":"user","content":"hi"}]}`,
+			wantModel:      "claude-opus-5-6",
+			wantThinkType:  "adaptive",
+			wantEffort:     "high",
+			wantTempExists: false,
+		},
+		{
+			name:     "cc_apikey_sonnet_5_6_nested_reasoning_effort",
+			endpoint: "/v1/chat/completions",
+			account: &Account{
+				ID: 4922, Name: "anthropic-apikey", Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+				Concurrency: 1, Credentials: map[string]any{"api_key": "k", "base_url": "https://api.anthropic.com"},
+				Status: StatusActive, Schedulable: true,
+			},
+			body:           `{"model":"claude-sonnet-5-6","stream":false,"reasoning":{"effort":"xhigh"},"temperature":0.5,"messages":[{"role":"user","content":"hi"}]}`,
+			wantModel:      "claude-sonnet-5-6",
+			wantThinkType:  "adaptive",
+			wantEffort:     "max",
+			wantTempExists: false,
+		},
+		{
+			name:     "cc_apikey_explicit_enabled_thinking_on_fable_5",
+			endpoint: "/v1/chat/completions",
+			account: &Account{
+				ID: 4923, Name: "anthropic-apikey", Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+				Concurrency: 1, Credentials: map[string]any{"api_key": "k", "base_url": "https://api.anthropic.com"},
+				Status: StatusActive, Schedulable: true,
+			},
+			body:           `{"model":"claude-fable-5","stream":false,"thinking":{"type":"enabled","budget_tokens":10000},"temperature":0.4,"messages":[{"role":"user","content":"hi"}]}`,
+			wantModel:      "claude-fable-5",
+			wantThinkType:  "adaptive",
+			wantEffort:     "",
+			wantTempExists: false,
+		},
+		{
+			name:     "cc_apikey_mapped_alias_to_opus_5_6",
+			endpoint: "/v1/chat/completions",
+			account: &Account{
+				ID: 4924, Name: "anthropic-apikey-mapped", Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+				Concurrency: 1,
+				Credentials: map[string]any{
+					"api_key":       "k",
+					"base_url":      "https://api.anthropic.com",
+					"model_mapping": map[string]any{"my-opus-alias": "claude-opus-5-6"},
+				},
+				Status: StatusActive, Schedulable: true,
+			},
+			body:           `{"model":"my-opus-alias","stream":false,"reasoning_effort":"medium","temperature":0.6,"messages":[{"role":"user","content":"hi"}]}`,
+			wantModel:      "claude-opus-5-6",
+			wantThinkType:  "adaptive",
+			wantEffort:     "medium",
+			wantTempExists: false,
+		},
+		{
+			name:     "cc_oauth_mimicry_keeps_adaptive_and_temp_1",
+			endpoint: "/v1/chat/completions",
+			account: &Account{
+				ID: 4925, Name: "anthropic-oauth", Platform: PlatformAnthropic, Type: AccountTypeOAuth,
+				Concurrency: 1, Credentials: map[string]any{"access_token": "tok"},
+				Status: StatusActive, Schedulable: true,
+			},
+			body:           `{"model":"claude-opus-5-6","stream":false,"reasoning_effort":"high","temperature":0.3,"messages":[{"role":"user","content":"hi"}]}`,
+			wantModel:      "claude-opus-5-6",
+			wantThinkType:  "adaptive",
+			wantEffort:     "high",
+			wantTempExists: true,
+			wantTemp:       1,
+		},
+		{
+			name:     "responses_apikey_opus_5_6_adaptive_and_drops_topk",
+			endpoint: "/v1/responses",
+			account: &Account{
+				ID: 4926, Name: "anthropic-apikey-resp", Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+				Concurrency: 1, Credentials: map[string]any{"api_key": "k", "base_url": "https://api.anthropic.com"},
+				Status: StatusActive, Schedulable: true,
+			},
+			body:           `{"model":"claude-opus-5-6","stream":false,"reasoning":{"effort":"high"},"temperature":0.7,"top_k":40,"input":"hi"}`,
+			wantModel:      "claude-opus-5-6",
+			wantThinkType:  "adaptive",
+			wantEffort:     "high",
+			wantTempExists: false,
+		},
+		{
+			name:     "cc_apikey_legacy_sonnet_4_5_keeps_enabled",
+			endpoint: "/v1/chat/completions",
+			account: &Account{
+				ID: 4927, Name: "anthropic-apikey-legacy", Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+				Concurrency: 1, Credentials: map[string]any{"api_key": "k", "base_url": "https://api.anthropic.com"},
+				Status: StatusActive, Schedulable: true,
+			},
+			body:           `{"model":"claude-sonnet-4-5","stream":false,"reasoning_effort":"high","temperature":0.7,"messages":[{"role":"user","content":"hi"}]}`,
+			wantModel:      "claude-sonnet-4-5",
+			wantThinkType:  "enabled",
+			wantEffort:     "high",
+			wantTempExists: false,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, tc.endpoint, nil)
+			c.Request.Header.Set("Content-Type", "application/json")
+
+			upstream := &anthropicHTTPUpstreamRecorder{resp: newSSEOK(tc.wantModel)}
+			cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+			// Default settingService keeps AnthropicThinkingRewriteEnabled == false.
+			svc := &GatewayService{
+				cfg:                  cfg,
+				responseHeaderFilter: compileResponseHeaderFilter(cfg),
+				httpUpstream:         upstream,
+				rateLimitService:     &RateLimitService{},
+				deferredService:      &DeferredService{},
+				settingService:       newAnthropicThinkingRewriteService(t, &anthropicThinkingRewriteRepo{}),
+			}
+
+			if tc.endpoint == "/v1/responses" {
+				_, err := svc.ForwardAsResponses(context.Background(), c, tc.account, []byte(tc.body), nil)
+				require.NoError(t, err)
+			} else {
+				_, err := svc.ForwardAsChatCompletions(context.Background(), c, tc.account, []byte(tc.body), nil)
+				require.NoError(t, err)
+			}
+
+			wire := upstream.lastBody
+			require.NotEmpty(t, wire)
+			require.Equal(t, tc.wantModel, gjson.GetBytes(wire, "model").String())
+			require.Equal(t, tc.wantThinkType, gjson.GetBytes(wire, "thinking.type").String())
+			if tc.wantThinkType == "adaptive" {
+				require.False(t, gjson.GetBytes(wire, "thinking.budget_tokens").Exists())
+			} else {
+				require.Greater(t, gjson.GetBytes(wire, "thinking.budget_tokens").Int(), int64(0))
+			}
+			if tc.wantEffort != "" {
+				require.Equal(t, tc.wantEffort, gjson.GetBytes(wire, "output_config.effort").String())
+			}
+			require.Equal(t, tc.wantTempExists, gjson.GetBytes(wire, "temperature").Exists())
+			if tc.wantTempExists {
+				require.Equal(t, tc.wantTemp, gjson.GetBytes(wire, "temperature").Float())
+			}
+			require.False(t, gjson.GetBytes(wire, "top_k").Exists())
+		})
+	}
+}
+
+func TestRectifyThinkingBudgetSkipsAdaptiveOnlyModels(t *testing.T) {
+	t.Parallel()
+
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5"} {
+		body := []byte(`{"model":"` + model + `","max_tokens":4096,"thinking":{"type":"disabled"},"messages":[]}`)
+		got, applied := RectifyThinkingBudget(body)
+		require.False(t, applied, "model=%s must never be rectified to thinking.type=enabled", model)
+		require.Equal(t, string(body), string(got))
+	}
+}

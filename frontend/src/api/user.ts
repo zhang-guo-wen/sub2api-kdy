@@ -11,12 +11,15 @@ import {
 } from './auth'
 import type {
   User,
+  BalanceNotifyStatus,
   ChangePasswordRequest,
   UserAuthProvider,
   UserAffiliateDetail,
   UserAffiliateCode,
   UserAffiliateCodeQuota,
   AffiliateTransferResponse,
+  ListUserAffiliateRecordsParams,
+  UserAffiliateRecordsResponse,
   PlatformQuotasResponse,
   CreateUserPersonalApiKeyRequest,
   UpdateUserPersonalApiKeyPermissionsRequest,
@@ -44,8 +47,17 @@ export async function updateProfile(profile: {
   avatar_url?: string | null
   balance_notify_enabled?: boolean
   balance_notify_threshold?: number | null
+  balance_notify_threshold_type?: 'fixed' | 'percentage'
 }): Promise<User> {
   const { data } = await apiClient.put<User>('/user', profile)
+  return data
+}
+
+/**
+ * Get real-time balance alert & exhaustion countdown status (Redis-backed, zero usage_logs scan).
+ */
+export async function getBalanceNotifyStatus(): Promise<BalanceNotifyStatus> {
+  const { data } = await apiClient.get<BalanceNotifyStatus>('/user/balance-notify/status')
   return data
 }
 
@@ -64,6 +76,35 @@ export async function changePassword(
   }
 
   const { data } = await apiClient.put<{ message: string }>('/user/password', payload)
+  return data
+}
+
+export interface OAuthPasswordSetCodeResponse {
+  email_masked: string
+  expires_in_minutes: number
+  cooldown_seconds: number
+}
+
+/**
+ * Send a purpose-isolated email verification code to an authenticated OAuth user's
+ * verified inbox so they can set or reset their local password without an old password.
+ */
+export async function sendPasswordEmailCode(): Promise<OAuthPasswordSetCodeResponse> {
+  const { data } = await apiClient.post<OAuthPasswordSetCodeResponse>('/user/password/email-code')
+  return data
+}
+
+/**
+ * Set or reset the authenticated OAuth user's local password using a 6-digit email OTP.
+ */
+export async function setPasswordByEmail(
+  verifyCode: string,
+  newPassword: string
+): Promise<{ message: string }> {
+  const { data } = await apiClient.put<{ message: string }>('/user/password/email', {
+    verify_code: verifyCode,
+    new_password: newPassword,
+  })
   return data
 }
 
@@ -184,6 +225,28 @@ export async function startOAuthBinding(
 
 export async function getAffiliateDetail(): Promise<UserAffiliateDetail> {
   const { data } = await apiClient.get<UserAffiliateDetail>('/user/aff')
+  return data
+}
+
+export async function getAffiliateRecords(
+  params: ListUserAffiliateRecordsParams = {},
+): Promise<UserAffiliateRecordsResponse> {
+  const { data } = await apiClient.get<UserAffiliateRecordsResponse>('/user/aff/records', {
+    params: {
+      page: params.page ?? 1,
+      page_size: params.page_size ?? 20,
+      action: params.action || undefined,
+      source_type: params.source_type || undefined,
+      status: params.status || undefined,
+      source_user_id: params.source_user_id !== undefined ? params.source_user_id : undefined,
+      search: params.search?.trim() || undefined,
+      start_at: params.start_at || undefined,
+      end_at: params.end_at || undefined,
+      timezone: params.timezone || undefined,
+      sort_by: params.sort_by || undefined,
+      sort_order: params.sort_order || undefined,
+    },
+  })
   return data
 }
 
@@ -400,7 +463,10 @@ export async function getSubsiteBonusSummary(params?: {
 export const userAPI = {
   getProfile,
   updateProfile,
+  getBalanceNotifyStatus,
   changePassword,
+  sendPasswordEmailCode,
+  setPasswordByEmail,
   sendNotifyEmailCode,
   verifyNotifyEmail,
   removeNotifyEmail,
@@ -417,6 +483,7 @@ export const userAPI = {
   buildOAuthBindingStartURL,
   startOAuthBinding,
   getAffiliateDetail,
+  getAffiliateRecords,
   transferAffiliateQuota,
   createUserAffiliateCode,
   deleteUserAffiliateCode,

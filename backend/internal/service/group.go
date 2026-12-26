@@ -133,9 +133,20 @@ type Group struct {
 	// are scrubbed with clientprivacy before being returned to clients.
 	// Defaults to true only for OpenAI groups.
 	RedactUpstreamErrors bool `json:"redact_upstream_errors"`
-	AllowLive            bool
-	ForceOpenAIFast      bool // 强制 OpenAI 网关请求使用 service_tier=priority
-	FreeOpenAIFast       bool // OpenAI Fast 请求按 Standard 价格向用户计费
+	// AutoPriorityByRateEnabled controls whether bound account priorities are
+	// automatically reordered (1..N by lowest effective cost rate multiplier)
+	// whenever a bound account's effective rate multiplier changes. Default false.
+	AutoPriorityByRateEnabled bool `json:"auto_priority_by_rate_enabled"`
+	// StrictMessagesValidation enforces strict POST /v1/messages parameter
+	// validation (including rejecting unknown top-level fields with HTTP 400).
+	// Default false so general clients sending extension fields are unaffected.
+	StrictMessagesValidation bool `json:"strict_messages_validation"`
+	// CCSPreferredModel is an optional preset default model ID suggested first
+	// when end users click "Import to CCS" with a key bound to this group.
+	CCSPreferredModel string `json:"ccs_preferred_model,omitempty"`
+	AllowLive         bool
+	ForceOpenAIFast   bool // 强制 OpenAI 网关请求使用 service_tier=priority
+	FreeOpenAIFast    bool // OpenAI Fast 请求按 Standard 价格向用户计费
 	// OpenAIFastMultiplier / OpenAIUltrafastMultiplier 是叠加在分组倍率上的服务档位倍率：
 	// nil 沿用官方档位价（Fast 通常 2x，GPT-5.5 为 2.5x，UltraFast 6x）；1 表示不加价。
 	OpenAIFastMultiplier        *float64

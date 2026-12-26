@@ -73,8 +73,22 @@ func ValidateModelWhitelistAutoSyncExtra(extra map[string]any) error {
 		enabled = flag
 	}
 
+	useGlobalDefaultInterval := false
+	if value, ok := config["use_global_default_interval"]; ok && value != nil {
+		flag, ok := value.(bool)
+		if !ok {
+			return errModelWhitelistAutoSyncInvalid
+		}
+		useGlobalDefaultInterval = flag
+	}
+
 	interval := modelWhitelistAutoSyncDefaultIntervalHours
-	if value, ok := config["interval_hours"]; ok && value != nil {
+	if useGlobalDefaultInterval {
+		if value, ok := config["interval_hours"]; ok && value != nil {
+			return errModelWhitelistAutoSyncInvalid
+		}
+		delete(config, "interval_hours")
+	} else if value, ok := config["interval_hours"]; ok && value != nil {
 		parsed, ok := modelWhitelistAutoSyncHours(value)
 		if !ok || parsed < modelWhitelistAutoSyncMinIntervalHours || parsed > modelWhitelistAutoSyncMaxIntervalHours {
 			return errModelWhitelistAutoSyncInvalid
@@ -92,7 +106,12 @@ func ValidateModelWhitelistAutoSyncExtra(extra map[string]any) error {
 	}
 
 	config["enabled"] = enabled
-	config["interval_hours"] = interval
+	if useGlobalDefaultInterval {
+		config["use_global_default_interval"] = true
+	} else {
+		delete(config, "use_global_default_interval")
+		config["interval_hours"] = interval
+	}
 	config["mode"] = mode
 	extra[ModelWhitelistAutoSyncExtraKey] = config
 	return nil
@@ -101,9 +120,10 @@ func ValidateModelWhitelistAutoSyncExtra(extra map[string]any) error {
 // ModelWhitelistAutoSyncConfigView is the read-only projection returned by the
 // admin endpoint. Field names match what the batch-edit UI writes.
 type ModelWhitelistAutoSyncConfigView struct {
-	Enabled       bool   `json:"enabled"`
-	IntervalHours int    `json:"interval_hours"`
-	Mode          string `json:"mode"`
+	Enabled                  bool   `json:"enabled"`
+	IntervalHours            int    `json:"interval_hours"`
+	UseGlobalDefaultInterval bool   `json:"use_global_default_interval,omitempty"`
+	Mode                     string `json:"mode"`
 }
 
 // ModelWhitelistAutoSyncConfigFromExtra returns the stored configuration with
@@ -127,9 +147,14 @@ func ModelWhitelistAutoSyncConfigFromExtra(extra map[string]any) (ModelWhitelist
 	if value, ok := config["enabled"].(bool); ok {
 		view.Enabled = value
 	}
-	if value, ok := config["interval_hours"]; ok && value != nil {
-		if parsed, valid := modelWhitelistAutoSyncHours(value); valid {
-			view.IntervalHours = parsed
+	if value, ok := config["use_global_default_interval"].(bool); ok && value {
+		view.UseGlobalDefaultInterval = true
+	}
+	if !view.UseGlobalDefaultInterval {
+		if value, ok := config["interval_hours"]; ok && value != nil {
+			if parsed, valid := modelWhitelistAutoSyncHours(value); valid {
+				view.IntervalHours = parsed
+			}
 		}
 	}
 	if value, ok := config["mode"].(string); ok && value != "" {
@@ -173,6 +198,8 @@ func managedAccountExtraKeysPreservedOnUpdate() []string {
 		grokBillingExtraKey,
 		UpstreamBillingProbeEnabledExtraKey,
 		UpstreamBillingRateSyncEnabledExtraKey,
+		UpstreamBillingProbeIntervalMinutesExtraKey,
+		UpstreamBillingProbeBalanceIntervalMinutesExtraKey,
 		CustomUsageExtraKey,
 		UpstreamBillingProbeExtraKey,
 		OllamaCloudUsageSessionExtraKey,
@@ -186,6 +213,13 @@ func managedAccountExtraKeysPreservedOnUpdate() []string {
 		UpstreamBalanceAlertExtraKey,
 		UpstreamBalanceAlertStateExtraKey,
 		UpstreamBalancePauseExtraKey,
+		ChanshuiQualityPausesExtraKey,
+		OpenAIMultimodalSupportedExtraKey,
+		OpenAIMultimodalCheckedAtExtraKey,
+		OpenAIMultimodalLastStatusExtraKey,
+		OpenAIMultimodalLastErrorExtraKey,
+		OpenAIMultimodalNextProbeAtExtraKey,
+		OpenAIMultimodalProbeFailuresExtraKey,
 	}
 }
 
@@ -197,11 +231,22 @@ func preserveManagedAccountExtra(account *Account, normalizedExtra map[string]an
 	}
 	delete(normalizedExtra, UpstreamBalanceAlertStateExtraKey)
 	delete(normalizedExtra, UpstreamBalancePauseExtraKey)
+	delete(normalizedExtra, ChanshuiQualityPausesExtraKey)
+	delete(normalizedExtra, OpenAIMultimodalSupportedExtraKey)
+	delete(normalizedExtra, OpenAIMultimodalCheckedAtExtraKey)
+	delete(normalizedExtra, OpenAIMultimodalLastStatusExtraKey)
+	delete(normalizedExtra, OpenAIMultimodalLastErrorExtraKey)
+	delete(normalizedExtra, OpenAIMultimodalNextProbeAtExtraKey)
+	delete(normalizedExtra, OpenAIMultimodalProbeFailuresExtraKey)
 	for _, key := range managedAccountExtraKeysPreservedOnUpdate() {
 		// Explicitly supplied administrator configs are intentional updates.
 		// Preserve runtime snapshots and server-owned pause markers, while
 		// honoring explicit edits to opt-in policy keys.
-		if key == ModelWhitelistAutoSyncExtraKey || key == UpstreamRateGuardExtraKey || key == UpstreamBalanceAlertExtraKey {
+		if key == ModelWhitelistAutoSyncExtraKey ||
+			key == UpstreamRateGuardExtraKey ||
+			key == UpstreamBalanceAlertExtraKey ||
+			key == UpstreamBillingProbeIntervalMinutesExtraKey ||
+			key == UpstreamBillingProbeBalanceIntervalMinutesExtraKey {
 			if _, provided := normalizedExtra[key]; provided {
 				continue
 			}

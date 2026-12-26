@@ -14,6 +14,7 @@ import (
 	"log"
 	"math"
 	mathrand "math/rand"
+	"mime"
 	"net/http"
 	"regexp"
 	"sort"
@@ -82,6 +83,25 @@ type GeminiMessagesCompatService struct {
 	cfg                       *config.Config
 	responseHeaderFilter      *responseheaders.CompiledHeaderFilter
 	asyncSessionWrites        gatewayAsyncWritePool
+}
+
+func (s *GeminiMessagesCompatService) proxyRepository() ProxyRepository {
+	if s != nil && s.tokenProvider != nil && s.tokenProvider.geminiOAuthService != nil {
+		return s.tokenProvider.geminiOAuthService.proxyRepo
+	}
+	return nil
+}
+
+func resolvePassthroughSSEContentType(headers http.Header) string {
+	if headers != nil {
+		if ct := strings.TrimSpace(headers.Get("Content-Type")); ct != "" && !strings.ContainsAny(ct, "\r\n") {
+			mediaType, _, err := mime.ParseMediaType(ct)
+			if err == nil && mediaType == "text/event-stream" {
+				return ct
+			}
+		}
+	}
+	return "text/event-stream; charset=utf-8"
 }
 
 // EnableAsyncSessionWrites starts the bounded sharded background pool for
@@ -165,7 +185,7 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx co
 	ctx = withSchedulerRequestMode(ctx, s.accountRepo, s.schedulerSnapshot)
 	// 1. 确定目标平台和调度模式
 	// Determine target platform and scheduling mode
-	platform, useMixedScheduling, hasForcePlatform, err := s.resolvePlatformAndSchedulingMode(ctx, groupID)
+	platform, useMixedScheduling, hasForcePlatform, schedGroup, err := s.resolvePlatformAndSchedulingModeWithGroup(ctx, groupID)
 	if err != nil {
 		return nil, err
 	}
@@ -186,15 +206,18 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx co
 	}
 	// 强制平台模式下，分组中找不到账户时回退查询全部
 	if len(accounts) == 0 && groupID != nil && hasForcePlatform {
+		schedGroup = nil
 		accounts, err = s.listSchedulableAccountPtrsOnce(ctx, nil, platform, hasForcePlatform)
 		if err != nil {
 			return nil, fmt.Errorf("query accounts failed: %w", err)
 		}
+	} else if schedGroup == nil && groupID != nil && hasForcePlatform {
+		schedGroup = s.schedulingGroupForRequest(ctx, groupID)
 	}
 	accounts = applySchedulerFreshnessForRequestPtrs(ctx, s.accountRepo, s.schedulerSnapshot, accounts)
 	// 4. 按优先级 + LRU 选择最佳账号
 	// Select best account by priority + LRU
-	selected := s.selectBestGeminiAccount(ctx, accounts, requestedModel, excludedIDs, platform, useMixedScheduling)
+	selected := s.selectBestGeminiAccount(ctx, accounts, requestedModel, excludedIDs, platform, useMixedScheduling, schedGroup)
 
 	if selected == nil {
 		if requestedModel != "" {
@@ -222,10 +245,15 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx co
 // resolvePlatformAndSchedulingMode resolves target platform and scheduling mode.
 // Returns: platform name, whether to use mixed scheduling, whether force platform, error.
 func (s *GeminiMessagesCompatService) resolvePlatformAndSchedulingMode(ctx context.Context, groupID *int64) (platform string, useMixedScheduling bool, hasForcePlatform bool, err error) {
+	platform, useMixedScheduling, hasForcePlatform, _, err = s.resolvePlatformAndSchedulingModeWithGroup(ctx, groupID)
+	return platform, useMixedScheduling, hasForcePlatform, err
+}
+
+func (s *GeminiMessagesCompatService) resolvePlatformAndSchedulingModeWithGroup(ctx context.Context, groupID *int64) (platform string, useMixedScheduling bool, hasForcePlatform bool, schedGroup *Group, err error) {
 	// 优先检查 context 中的强制平台（/antigravity 路由）
 	forcePlatform, hasForcePlatform := ctx.Value(ctxkey.ForcePlatform).(string)
 	if hasForcePlatform && forcePlatform != "" {
-		return forcePlatform, false, true, nil
+		return forcePlatform, false, true, nil, nil
 	}
 
 	if groupID != nil {
@@ -235,27 +263,27 @@ func (s *GeminiMessagesCompatService) resolvePlatformAndSchedulingMode(ctx conte
 			group = ctxGroup
 		} else if schedulerSnapshotOnlyFromContext(ctx) {
 			if s.schedulerSnapshot == nil {
-				return "", false, false, ErrSchedulerCacheNotReady
+				return "", false, false, nil, ErrSchedulerCacheNotReady
 			}
 			group, err = s.schedulerSnapshot.GetGroupByIDLite(ctx, *groupID)
 			if err != nil || group == nil {
 				if err == nil {
 					err = ErrSchedulerCacheNotReady
 				}
-				return "", false, false, err
+				return "", false, false, nil, err
 			}
 		} else {
 			group, err = s.groupRepo.GetByIDLite(ctx, *groupID)
 			if err != nil {
-				return "", false, false, fmt.Errorf("get group failed: %w", err)
+				return "", false, false, nil, fmt.Errorf("get group failed: %w", err)
 			}
 		}
 		// gemini 分组支持混合调度（包含启用了 mixed_scheduling 的 antigravity 账户）
-		return group.Platform, group.Platform == PlatformGemini, false, nil
+		return group.Platform, group.Platform == PlatformGemini, false, group, nil
 	}
 
 	// 无分组时只使用原生 gemini 平台
-	return PlatformGemini, true, false, nil
+	return PlatformGemini, true, false, nil, nil
 }
 
 // tryStickySessionHit 尝试从粘性会话获取账号。
@@ -394,6 +422,29 @@ func (s *GeminiMessagesCompatService) passesRateLimitPreCheckWithCache(ctx conte
 	return ok
 }
 
+func (s *GeminiMessagesCompatService) schedulingGroupForRequest(ctx context.Context, groupID *int64) *Group {
+	if s == nil || groupID == nil || *groupID <= 0 {
+		return nil
+	}
+	if ctxGroup, ok := ctx.Value(ctxkey.Group).(*Group); ok && IsGroupContextValid(ctxGroup) && ctxGroup.ID == *groupID {
+		return ctxGroup
+	}
+	if s.schedulerSnapshot != nil {
+		if group, err := s.schedulerSnapshot.GetGroupByIDLite(ctx, *groupID); err == nil && group != nil {
+			return group
+		}
+		return nil
+	}
+	if s.groupRepo == nil || schedulerSnapshotOnlyFromContext(ctx) {
+		return nil
+	}
+	group, err := s.groupRepo.GetByIDLite(ctx, *groupID)
+	if err != nil {
+		return nil
+	}
+	return group
+}
+
 // selectBestGeminiAccount 从候选账号中选择最佳账号（优先级 + LRU + OAuth 优先）。
 // 返回 nil 表示无可用账号。
 //
@@ -406,6 +457,7 @@ func (s *GeminiMessagesCompatService) selectBestGeminiAccount(
 	excludedIDs map[int64]struct{},
 	platform string,
 	useMixedScheduling bool,
+	schedGroup *Group,
 ) *Account {
 	var selected *Account
 	precheckResult := s.buildPreCheckUsageResultMap(ctx, accounts, requestedModel)
@@ -431,7 +483,7 @@ func (s *GeminiMessagesCompatService) selectBestGeminiAccount(
 			continue
 		}
 
-		if s.isBetterGeminiAccount(acc, selected) {
+		if s.isBetterGeminiAccount(acc, selected, schedGroup) {
 			selected = acc
 		}
 	}
@@ -456,13 +508,12 @@ func (s *GeminiMessagesCompatService) buildPreCheckUsageResultMap(ctx context.Co
 //
 // isBetterGeminiAccount checks if candidate is better than current.
 // Rules: higher priority (lower value) wins; same priority: never used (OAuth > non-OAuth) > least recently used.
-func (s *GeminiMessagesCompatService) isBetterGeminiAccount(candidate, current *Account) bool {
+func (s *GeminiMessagesCompatService) isBetterGeminiAccount(candidate, current *Account, group *Group) bool {
 	// 优先级更高（数值更小）
-	if candidate.Priority < current.Priority {
-		return true
-	}
-	if candidate.Priority > current.Priority {
-		return false
+	candPrio := schedulingPriorityKeyForGroup(candidate, group)
+	currPrio := schedulingPriorityKeyForGroup(current, group)
+	if candPrio != currPrio {
+		return candPrio.less(currPrio)
 	}
 
 	// 同优先级，比较最后使用时间
@@ -690,6 +741,7 @@ func (s *GeminiMessagesCompatService) SelectAccountForAIStudioEndpoints(ctx cont
 		}
 	}
 
+	schedGroup := s.schedulingGroupForRequest(ctx, groupID)
 	var selected *Account
 	for _, acc := range accounts {
 		if acc == nil {
@@ -709,9 +761,11 @@ func (s *GeminiMessagesCompatService) SelectAccountForAIStudioEndpoints(ctx cont
 			continue
 		}
 
-		if acc.Priority < selected.Priority {
+		accPrio := schedulingPriorityKeyForGroup(acc, schedGroup)
+		selPrio := schedulingPriorityKeyForGroup(selected, schedGroup)
+		if accPrio.less(selPrio) {
 			selected = acc
-		} else if acc.Priority == selected.Priority {
+		} else if accPrio == selPrio {
 			switch {
 			case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
 				selected = acc
@@ -765,9 +819,9 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	geminiReq = applyOutboundMaxOutputTokensCap(ctx, c, s.settingServiceForOutboundCap(), nil, account, geminiReq, incompleteProtocolGemini, mappedModel, originalModel)
 	originalClaudeBody := body
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := ResolveAccountProxyURL(ctx, account, s.proxyRepository())
+	if err != nil {
+		return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Account proxy unavailable")
 	}
 
 	var requestIDHeader string
@@ -1296,6 +1350,9 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		streamRes, err := s.handleStreamingResponse(c, resp, startTime, originalModel)
 		popRelease()
 		if err != nil {
+			if errors.Is(err, streamengine.ErrStreamIntervalTimeout) && s.rateLimitService != nil && !geminiClientGoneCtx(ctx, c) {
+				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
+			}
 			// Read failures and locally synthesized failures keep their existing nil
 			// result behavior; only an observed provider error or balance hold abort
 			// preserves partial usage for settlement.
@@ -1487,9 +1544,9 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		body = applyOutboundMaxOutputTokensCap(ctx, c, s.settingServiceForOutboundCap(), nil, account, body, incompleteProtocolGemini, mappedModel, originalModel)
 	}
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := ResolveAccountProxyURL(ctx, account, s.proxyRepository())
+	if err != nil {
+		return nil, s.writeGoogleError(c, http.StatusBadGateway, "Account proxy unavailable")
 	}
 
 	useUpstreamStream := stream
@@ -1500,6 +1557,10 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		upstreamAction = "streamGenerateContent"
 	}
 	forceAIStudio := action == "countTokens"
+	if action == "countTokens" {
+		// Unbilled token-counting probes must not feed failures into the account circuit breaker.
+		ctx = context.WithValue(ctx, ctxkey.SkipAccountCircuitBreaker, true)
+	}
 
 	var requestIDHeader string
 	var buildReq func(ctx context.Context) (*http.Request, string, error)
@@ -1950,8 +2011,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	nonBillableUpstreamError := false
 	incompleteStream := false
 	policyRefusalBilled := false
-	partialOnError := false
-	streamFinished := false
 	// clientGone: the client left after the upstream accepted the request. The upstream
 	// body is closed by the deferred close above, with no drain window, and the request
 	// is billed from what was observed plus the estimates (gemini_family_incomplete_usage.go).
@@ -2001,8 +2060,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			nonBillableUpstreamError = streamRes.nonBillableUpstreamError
 			incompleteStream = streamRes.incompleteStream
 			policyRefusalBilled = streamRes.policyRefusalBilled
-			partialOnError = streamRes.partialOnError
-			streamFinished = streamRes.finished
 		}
 	} else {
 		if useUpstreamStream {
@@ -2113,12 +2170,12 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		applyIncompleteGeminiUsageWithCapForProtocol(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, incompleteProtocolGemini, originalModel)
 	}
 
-	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
-	if clientGone || balanceAborted || (partialOnError && !streamFinished) {
-		// The model-name floor of one image only holds for a request that ran to the
-		// end; a client that left or an upstream stream that broke before finishReason
-		// bills only the images it really received.
-		imageCount = observedGeminiImageOutputs(c)
+	// Never infer an image charge from a model name on the native API:
+	// countTokens, explicit text-only requests, NO_IMAGE and empty-image
+	// responses must only bill actually observed non-thought image outputs.
+	imageCount := observedGeminiImageOutputs(c)
+	if action == "countTokens" {
+		imageCount = 0
 	}
 
 	responseModel := observedUpstreamResponseModel(c)
@@ -2314,10 +2371,7 @@ func (s *GeminiMessagesCompatService) writeGeminiNativeUpstreamError(c *gin.Cont
 		}
 		return fmt.Errorf("gemini upstream error: %d message=%s", resp.StatusCode, upstreamMsg)
 	}
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "application/json"
-	}
+	contentType := ResolvePassthroughJSONContentType(resp.Header)
 	MarkResponseCommitted(c)
 	c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, respBody))
 	if upstreamMsg == "" {
@@ -2345,8 +2399,11 @@ func sleepGeminiBackoff(ctx context.Context, attempt int) {
 }
 
 var (
-	retryInRegex = regexp.MustCompile(`Please retry in ([0-9.]+)s`)
+	retryInRegex           = regexp.MustCompile(`Please retry in ([0-9.]+)s`)
+	geminiSubsecondRetryRE = regexp.MustCompile(`Please retry in ([0-9.]+(?:ms|us|µs|μs|ns))[.,]?(?:\s|$)`)
 )
+
+const geminiRetryInfoMaxDelay = 15 * time.Minute
 
 func sanitizeUpstreamErrorMessage(msg string) string {
 	if msg == "" {
@@ -2652,7 +2709,75 @@ func (s *GeminiMessagesCompatService) writeGeminiMessagesSignalError(c *gin.Cont
 	return errors.New("upstream response failed: Gemini upstream returned an error event")
 }
 
+// geminiSSELineSource adapts bounded readSSELineLimited reads to
+// streamengine.LineSource so Gemini compat streaming paths reuse StartLinePump
+// (panic recovery, monotonic read activity tracking, and clean body close on Stop).
+type geminiSSELineSource struct {
+	reader    *bufio.Reader
+	lineLimit int
+	line      []byte
+	err       error
+	done      bool
+}
+
+func (s *geminiSSELineSource) Scan() bool {
+	if s.done {
+		return false
+	}
+	line, err := readSSELineLimited(s.reader, s.lineLimit)
+	if err != nil && !errors.Is(err, io.EOF) {
+		s.done = true
+		s.err = err
+		return false
+	}
+	if len(line) > 0 {
+		s.line = line
+		if errors.Is(err, io.EOF) {
+			s.done = true
+		}
+		return true
+	}
+	s.done = true
+	return false
+}
+
+func (s *geminiSSELineSource) Bytes() []byte { return s.line }
+func (s *geminiSSELineSource) Err() error    { return s.err }
+
+func startGeminiCompatLinePump(body io.ReadCloser, lineLimit int, component, label string) *streamengine.LinePump {
+	return streamengine.StartLinePump(streamengine.LinePumpConfig{
+		Source: &geminiSSELineSource{
+			reader:    bufio.NewReader(body),
+			lineLimit: lineLimit,
+		},
+		Closer:     body,
+		PanicError: errGatewaySSEPanic,
+		OnPanic: func(recovered any) {
+			logSSEReaderPanic(component, label, recovered)
+		},
+		OnShutdownTimeout: func() {
+			logger.LegacyPrintf(component, "[%s] stream reader did not exit after upstream body close", label)
+		},
+	})
+}
+
 func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) (*geminiStreamResult, error) {
+	streamInterval := time.Duration(0)
+	if s != nil && s.cfg != nil {
+		streamInterval = streamengine.ResolveDataIntervalTimeout(s.cfg.Gateway.StreamDataIntervalTimeout, false)
+	}
+	keepaliveInterval := s.streamKeepaliveInterval()
+	return s.handleStreamingResponseWithIntervals(c, resp, startTime, originalModel, streamInterval, keepaliveInterval)
+}
+
+func (s *GeminiMessagesCompatService) handleStreamingResponseWithIntervals(
+	c *gin.Context,
+	resp *http.Response,
+	startTime time.Time,
+	originalModel string,
+	streamInterval time.Duration,
+	keepaliveInterval time.Duration,
+) (*geminiStreamResult, error) {
 	// 上游已确认 2xx 才开始允许 pre-header 心跳写下游（Messages 入口有 gate）。
 	ArmOpenAIStreamSSEKeepalive(c)
 	c.Header("Content-Type", "text/event-stream")
@@ -2696,6 +2821,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	}
 	writeSSE(c.Writer, "message_start", messageStart)
 	flusher.Flush()
+	lastDownstreamWriteAt := time.Now()
 
 	var firstTokenMs *int
 	var usage ClaudeUsage
@@ -2715,6 +2841,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	openBlockIndex := -1
 	openBlockType := ""
 	var seenText geminiTextDelta
+	var seenThought geminiTextDelta
 	openToolIndex := -1
 	openToolID := ""
 	openToolName := ""
@@ -2750,49 +2877,31 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	}
 
 	lineLimit := resolveGeminiSSELineLimit(s.cfg)
-	reader := bufio.NewReader(resp.Body)
-	var parser openAICompatSSEFrameParser
-	for {
-		if tracker.failed || geminiClientGone(c) {
-			return goneResult()
-		}
-		line, readErr := readSSELineStringLimited(reader, lineLimit)
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			if tracker.failed || geminiClientGone(c) {
-				return goneResult()
-			}
-			if nonBillableUpstreamError {
-				return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs, nonBillableUpstreamError: true}, s.writeGeminiMessagesSignalError(c, errorSignal, true)
-			}
-			return nil, fmt.Errorf("stream read error: %w", normalizeNonClientCancelError(readErr))
-		}
+	pump := startGeminiCompatLinePump(resp.Body, lineLimit, "service.gemini_messages_compat", "GeminiMessagesCompat")
+	defer pump.Stop()
 
-		trimmed := strings.TrimRight(line, "\r\n")
-		if !sawDataEvent && !strings.HasPrefix(trimmed, "data:") && !strings.HasPrefix(trimmed, "event:") {
-			fallback.AddLine(trimmed)
-		}
-		frame, ready := parser.AddLine(trimmed)
-		if errors.Is(readErr, io.EOF) && !ready {
-			frame, ready = parser.Finish()
-		}
-		if !ready {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			continue
-		}
+	watchdog := streamengine.NewIntervalTimer(streamInterval)
+	defer watchdog.Stop()
+
+	keepalive := streamengine.NewKeepaliveTimer(keepaliveInterval)
+	defer keepalive.Stop()
+
+	var clientDone <-chan struct{}
+	if c != nil && c.Request != nil {
+		clientDone = c.Request.Context().Done()
+	}
+
+	var parser openAICompatSSEFrameParser
+	processFrame := func(frame openAICompatSSEFrame) (*geminiStreamResult, error, bool) {
 		payload := strings.TrimSpace(frame.Data)
 		if payload == "" || payload == "[DONE]" {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			continue
+			return nil, nil, false
 		}
 
 		sawDataEvent = true
 		unwrappedBytes, err := unwrapGeminiResponse([]byte(payload))
 		if err != nil {
-			continue
+			return nil, nil, false
 		}
 		observer := upstreamResponseModelObserverFromContext(c)
 		if observer == nil {
@@ -2803,7 +2912,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 
 		var geminiResp map[string]any
 		if err := json.Unmarshal(unwrappedBytes, &geminiResp); err != nil {
-			continue
+			return nil, nil, false
 		}
 
 		signal := geminiParsedResponseSignal(geminiResp, unwrappedBytes, frame.EventType)
@@ -2824,6 +2933,82 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 
 		parts := extractGeminiParts(geminiResp)
 		for _, part := range parts {
+			if thoughtText, isThought := geminiPartThoughtText(part); isThought {
+				if isGeminiThoughtPart(part) {
+					if thoughtText != "" {
+						delta := seenThought.next(thoughtText)
+						if delta != "" {
+							if openToolIndex >= 0 {
+								writeSSE(c.Writer, "content_block_stop", map[string]any{
+									"type":  "content_block_stop",
+									"index": openToolIndex,
+								})
+								openToolIndex = -1
+								openToolName = ""
+								seenToolJSON.reset()
+							}
+							meter.addText(delta)
+							if openBlockType != "thinking" {
+								if openBlockIndex >= 0 {
+									writeSSE(c.Writer, "content_block_stop", map[string]any{
+										"type":  "content_block_stop",
+										"index": openBlockIndex,
+									})
+								}
+								openBlockType = "thinking"
+								openBlockIndex = nextBlockIndex
+								nextBlockIndex++
+								writeSSE(c.Writer, "content_block_start", map[string]any{
+									"type":  "content_block_start",
+									"index": openBlockIndex,
+									"content_block": map[string]any{
+										"type":     "thinking",
+										"thinking": "",
+									},
+								})
+							}
+							if firstTokenMs == nil {
+								ms := int(time.Since(startTime).Milliseconds())
+								firstTokenMs = &ms
+							}
+							writeSSE(c.Writer, "content_block_delta", map[string]any{
+								"type":  "content_block_delta",
+								"index": openBlockIndex,
+								"delta": map[string]any{
+									"type":     "thinking_delta",
+									"thinking": delta,
+								},
+							})
+							flusher.Flush()
+							lastDownstreamWriteAt = time.Now()
+							if topUpErr := streamBalanceGuard.ObserveStreamingOutput(streamCtx, len(delta)); topUpErr != nil {
+								res, abortErr := balanceAbortResult(unwrappedBytes, topUpErr)
+								return res, abortErr, true
+							}
+						}
+					}
+					if sig, ok := part["thoughtSignature"].(string); ok && sig != "" && openBlockType == "thinking" && openBlockIndex >= 0 {
+						writeSSE(c.Writer, "content_block_delta", map[string]any{
+							"type":  "content_block_delta",
+							"index": openBlockIndex,
+							"delta": map[string]any{
+								"type":      "signature_delta",
+								"signature": sig,
+							},
+						})
+						flusher.Flush()
+						lastDownstreamWriteAt = time.Now()
+					}
+					continue
+				}
+				meter.addText(thoughtText)
+				if topUpErr := streamBalanceGuard.ObserveStreamingOutput(streamCtx, len(thoughtText)); topUpErr != nil {
+					res, abortErr := balanceAbortResult(unwrappedBytes, topUpErr)
+					return res, abortErr, true
+				}
+				continue
+			}
+
 			if text, ok := part["text"].(string); ok && text != "" {
 				// Close an open tool_use block before starting text, mirroring
 				// the functionCall branch (which closes open text blocks) and
@@ -2881,19 +3066,13 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					},
 				})
 				flusher.Flush()
+				lastDownstreamWriteAt = time.Now()
 				// 文本/思考增量计量：累加已发字节作 token 上界，跨预扣窗口时补扣。补扣
 				// 失败中止上游流并保留已交付输出估算，避免退回已交付内容费用。
 				// tracker 为 nil 时逐增量零开销。
 				if topUpErr := streamBalanceGuard.ObserveStreamingOutput(streamCtx, len(delta)); topUpErr != nil {
-					return balanceAbortResult(unwrappedBytes, topUpErr)
-				}
-				continue
-			}
-
-			if thoughtText, ok := part["thought"].(string); ok && thoughtText != "" {
-				meter.addText(thoughtText)
-				if topUpErr := streamBalanceGuard.ObserveStreamingOutput(streamCtx, len(thoughtText)); topUpErr != nil {
-					return balanceAbortResult(unwrappedBytes, topUpErr)
+					res, abortErr := balanceAbortResult(unwrappedBytes, topUpErr)
+					return res, abortErr, true
 				}
 				continue
 			}
@@ -2976,9 +3155,11 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					})
 				}
 				flusher.Flush()
+				lastDownstreamWriteAt = time.Now()
 				if observedToolBytes > 0 {
 					if topUpErr := streamBalanceGuard.ObserveStreamingOutput(streamCtx, observedToolBytes); topUpErr != nil {
-						return balanceAbortResult(unwrappedBytes, topUpErr)
+						res, abortErr := balanceAbortResult(unwrappedBytes, topUpErr)
+						return res, abortErr, true
 					}
 				}
 			}
@@ -2986,7 +3167,8 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 				if code, ok := ec["code"].(string); ok && code != "" {
 					meter.addText(code)
 					if topUpErr := streamBalanceGuard.ObserveStreamingOutput(streamCtx, len(code)); topUpErr != nil {
-						return balanceAbortResult(unwrappedBytes, topUpErr)
+						res, abortErr := balanceAbortResult(unwrappedBytes, topUpErr)
+						return res, abortErr, true
 					}
 				}
 			}
@@ -2994,7 +3176,8 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 				if output, ok := cer["output"].(string); ok && output != "" {
 					meter.addText(output)
 					if topUpErr := streamBalanceGuard.ObserveStreamingOutput(streamCtx, len(output)); topUpErr != nil {
-						return balanceAbortResult(unwrappedBytes, topUpErr)
+						res, abortErr := balanceAbortResult(unwrappedBytes, topUpErr)
+						return res, abortErr, true
 					}
 				}
 			}
@@ -3004,10 +3187,112 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			usage = *u
 		}
 		nonBillableUpstreamError = geminiNativeErrorBillingSignal(nonBillableUpstreamError, signal)
+		return nil, nil, false
+	}
 
-		// Process the final unterminated event at EOF as well.
-		if errors.Is(readErr, io.EOF) {
-			break
+streamLoop:
+	for {
+		if tracker.failed || geminiClientGone(c) {
+			return goneResult()
+		}
+		select {
+		case <-clientDone:
+			return goneResult()
+
+		case ev, ok := <-pump.Events():
+			if !ok {
+				if frame, ready := parser.Finish(); ready {
+					if res, err, stop := processFrame(frame); stop {
+						return res, err
+					}
+				}
+				break streamLoop
+			}
+			if ev.Err != nil {
+				readErr := ev.Err
+				pump.Release(ev)
+				if errors.Is(readErr, streamengine.ErrStreamPanic) {
+					directOutcome.MarkFailed()
+					if !tracker.failed && !geminiClientGone(c) {
+						writeSSE(c.Writer, "error", map[string]any{
+							"type": "error",
+							"error": map[string]any{
+								"type":    "api_error",
+								"message": "Upstream stream reader panicked",
+							},
+						})
+						flusher.Flush()
+					}
+					return nil, readErr
+				}
+				if tracker.failed || geminiClientGone(c) {
+					return goneResult()
+				}
+				if nonBillableUpstreamError {
+					return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs, nonBillableUpstreamError: true}, s.writeGeminiMessagesSignalError(c, errorSignal, true)
+				}
+				return nil, fmt.Errorf("stream read error: %w", normalizeNonClientCancelError(readErr))
+			}
+
+			trimmed := strings.TrimRight(string(ev.Line), "\r\n")
+			pump.Release(ev)
+			if !sawDataEvent && !strings.HasPrefix(trimmed, "data:") && !strings.HasPrefix(trimmed, "event:") {
+				fallback.AddLine(trimmed)
+			}
+			if frame, ready := parser.AddLine(trimmed); ready {
+				if res, err, stop := processFrame(frame); stop {
+					return res, err
+				}
+			}
+
+		case <-watchdog.C():
+			if tracker.failed || geminiClientGone(c) {
+				return goneResult()
+			}
+			if !pump.QueueDrained() {
+				watchdog.Rearm(pump.SinceLastRead())
+				continue
+			}
+			if !watchdog.Expired(pump.SinceLastRead()) {
+				continue
+			}
+			_ = resp.Body.Close()
+			directOutcome.MarkFailed()
+			if nonBillableUpstreamError {
+				return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs, nonBillableUpstreamError: true}, s.writeGeminiMessagesSignalError(c, errorSignal, true)
+			}
+			if !tracker.failed && !geminiClientGone(c) {
+				MarkOpsStreamErrorValue(c, OpsStreamError{
+					ErrType:         "stream_timeout",
+					Code:            "stream_data_interval_timeout",
+					Message:         "Upstream stream data interval timeout",
+					IntendedStatus:  http.StatusGatewayTimeout,
+					CountTowardsSLA: true,
+				})
+				writeSSE(c.Writer, "error", map[string]any{
+					"type": "error",
+					"error": map[string]any{
+						"type":    "stream_timeout",
+						"message": "Upstream stream data interval timeout",
+					},
+				})
+				flusher.Flush()
+			}
+			return nil, streamengine.ErrStreamIntervalTimeout
+
+		case <-keepalive.C():
+			if tracker.failed || geminiClientGone(c) {
+				return goneResult()
+			}
+			if !keepalive.Ready(lastDownstreamWriteAt) {
+				continue
+			}
+			if _, writeErr := c.Writer.Write(SSEKeepalivePayloadAnthropicPing); writeErr != nil || tracker.failed {
+				return goneResult()
+			}
+			flusher.Flush()
+			lastDownstreamWriteAt = time.Now()
+			keepalive.ResetInterval()
 		}
 	}
 
@@ -3212,7 +3497,13 @@ func collectGeminiSSEObservedWithLimits(ctx context.Context, body io.Reader, isO
 	var parser openAICompatSSEFrameParser
 	var last map[string]any
 	var lastWithParts map[string]any
+	var lastSeq int
+	var lastWithPartsSeq int
+	var maxImages int
+	var tailMeta geminiCollectTailMeta
 	var collectedTextParts []string
+	var collectedThoughtParts []string
+	var collectedThoughtSignature string
 	usage := &ClaudeUsage{}
 	stats := geminiSSECollectStats{fallback: &geminiSSEFallbackBody{}}
 	sawFinishReason := false
@@ -3262,6 +3553,8 @@ func collectGeminiSSEObservedWithLimits(ctx context.Context, body io.Reader, isO
 						stats.errorSignal = signal
 					}
 					last = parsed
+					lastSeq = stats.dataEvents
+					tailMeta.observe(parsed)
 					if u := extractGeminiUsage(rawBytes); u != nil {
 						usage = u
 					}
@@ -3269,8 +3562,22 @@ func collectGeminiSSEObservedWithLimits(ctx context.Context, body io.Reader, isO
 						stats.hasFinalOutput = true
 					}
 					if parts := extractGeminiParts(parsed); len(parts) > 0 {
-						lastWithParts = parsed
+						// A trailing text or usage chunk must not evict an earlier image.
+						if images := countGeminiImageOutputs(rawBytes); images >= maxImages {
+							maxImages = images
+							lastWithParts = parsed
+							lastWithPartsSeq = stats.dataEvents
+						}
 						for _, part := range parts {
+							if isGeminiThoughtPart(part) {
+								if text, ok := part["text"].(string); ok && text != "" {
+									collectedThoughtParts = append(collectedThoughtParts, text)
+								}
+								if sig, ok := part["thoughtSignature"].(string); ok && sig != "" {
+									collectedThoughtSignature = sig
+								}
+								continue
+							}
 							if text, ok := part["text"].(string); ok && text != "" {
 								collectedTextParts = append(collectedTextParts, text)
 							}
@@ -3288,7 +3595,47 @@ func collectGeminiSSEObservedWithLimits(ctx context.Context, body io.Reader, isO
 			break
 		}
 	}
-	return mergeCollectedTextParts(pickGeminiCollectResult(last, lastWithParts), collectedTextParts), usage, stats, nil
+	return mergeCollectedGeminiParts(pickGeminiCollectResultWithTailMeta(last, lastWithParts, maxImages > 0 && lastSeq != lastWithPartsSeq, tailMeta), collectedTextParts, collectedThoughtParts, collectedThoughtSignature), usage, stats, nil
+}
+
+type geminiCollectTailMeta struct {
+	usageMetadata     any
+	modelVersion      any
+	responseID        any
+	finishReason      any
+	safetyRatings     any
+	groundingMetadata any
+}
+
+func (m *geminiCollectTailMeta) observe(parsed map[string]any) {
+	if v, ok := parsed["usageMetadata"]; ok && v != nil {
+		m.usageMetadata = v
+	}
+	if v, ok := parsed["modelVersion"]; ok && v != nil {
+		m.modelVersion = v
+	}
+	if v, ok := parsed["responseId"]; ok && v != nil {
+		m.responseID = v
+	}
+	candidates, ok := parsed["candidates"].([]any)
+	if !ok || len(candidates) == 0 {
+		return
+	}
+	cand, ok := candidates[0].(map[string]any)
+	if !ok {
+		return
+	}
+	if v, ok := cand["finishReason"]; ok && v != nil {
+		if s, isStr := v.(string); !isStr || strings.TrimSpace(s) != "" {
+			m.finishReason = v
+		}
+	}
+	if v, ok := cand["safetyRatings"]; ok && v != nil {
+		m.safetyRatings = v
+	}
+	if v, ok := cand["groundingMetadata"]; ok && v != nil {
+		m.groundingMetadata = v
+	}
 }
 
 func pickGeminiCollectResult(last map[string]any, lastWithParts map[string]any) map[string]any {
@@ -3301,52 +3648,105 @@ func pickGeminiCollectResult(last map[string]any, lastWithParts map[string]any) 
 	return map[string]any{}
 }
 
-// mergeCollectedTextParts merges all collected text chunks into the final response.
-// This fixes the issue where non-streaming responses only returned the last chunk
-// instead of the complete aggregated text.
-func mergeCollectedTextParts(response map[string]any, textParts []string) map[string]any {
-	if len(textParts) == 0 {
+func pickGeminiCollectResultWithTailMeta(last map[string]any, lastWithParts map[string]any, preserveTailMeta bool, tailMeta geminiCollectTailMeta) map[string]any {
+	if lastWithParts != nil {
+		if !preserveTailMeta || last == nil {
+			return lastWithParts
+		}
+		result := make(map[string]any, len(lastWithParts)+3)
+		for k, v := range lastWithParts {
+			result[k] = v
+		}
+		if tailMeta.usageMetadata != nil {
+			result["usageMetadata"] = tailMeta.usageMetadata
+		}
+		if tailMeta.modelVersion != nil {
+			result["modelVersion"] = tailMeta.modelVersion
+		}
+		if tailMeta.responseID != nil {
+			result["responseId"] = tailMeta.responseID
+		}
+		if tailMeta.finishReason != nil || tailMeta.safetyRatings != nil || tailMeta.groundingMetadata != nil {
+			if origCandidates, ok := result["candidates"].([]any); ok && len(origCandidates) > 0 {
+				if origCand, ok := origCandidates[0].(map[string]any); ok {
+					candidatesCopy := make([]any, len(origCandidates))
+					copy(candidatesCopy, origCandidates)
+					candCopy := make(map[string]any, len(origCand)+3)
+					for k, v := range origCand {
+						candCopy[k] = v
+					}
+					if tailMeta.finishReason != nil {
+						candCopy["finishReason"] = tailMeta.finishReason
+					}
+					if tailMeta.safetyRatings != nil {
+						candCopy["safetyRatings"] = tailMeta.safetyRatings
+					}
+					if tailMeta.groundingMetadata != nil {
+						candCopy["groundingMetadata"] = tailMeta.groundingMetadata
+					}
+					candidatesCopy[0] = candCopy
+					result["candidates"] = candidatesCopy
+				}
+			}
+		}
+		return result
+	}
+	if last != nil {
+		return last
+	}
+	return map[string]any{}
+}
+
+// mergeCollectedGeminiParts merges all collected text and thought chunks into
+// the final response, retaining any collected thoughtSignature on the thought part.
+func mergeCollectedGeminiParts(response map[string]any, textParts []string, thoughtParts []string, thoughtSignature string) map[string]any {
+	if len(textParts) == 0 && len(thoughtParts) == 0 {
 		return response
 	}
 
-	// Join all text parts
 	mergedText := strings.Join(textParts, "")
+	mergedThought := strings.Join(thoughtParts, "")
 
-	// Deep copy response
-	result := make(map[string]any)
+	// Shallow copy response / candidate / content so caller maps are not mutated.
+	result := make(map[string]any, len(response)+1)
 	for k, v := range response {
 		result[k] = v
 	}
 
-	// Get or create candidates
-	candidates, ok := result["candidates"].([]any)
-	if !ok || len(candidates) == 0 {
+	var candidates []any
+	if origCandidates, ok := result["candidates"].([]any); ok && len(origCandidates) > 0 {
+		candidates = make([]any, len(origCandidates))
+		copy(candidates, origCandidates)
+	} else {
 		candidates = []any{map[string]any{}}
 	}
 
-	// Get first candidate
-	candidate, ok := candidates[0].(map[string]any)
-	if !ok {
-		candidate = make(map[string]any)
-		candidates[0] = candidate
+	candidate := make(map[string]any)
+	if origCand, ok := candidates[0].(map[string]any); ok {
+		for k, v := range origCand {
+			candidate[k] = v
+		}
 	}
+	candidates[0] = candidate
 
-	// Get or create content
-	content, ok := candidate["content"].(map[string]any)
-	if !ok {
-		content = map[string]any{"role": "model"}
-		candidate["content"] = content
+	content := make(map[string]any)
+	if origContent, ok := candidate["content"].(map[string]any); ok {
+		for k, v := range origContent {
+			content[k] = v
+		}
+	} else {
+		content["role"] = "model"
 	}
+	candidate["content"] = content
 
-	// Get existing parts
 	existingParts, ok := content["parts"].([]any)
 	if !ok {
 		existingParts = []any{}
 	}
 
-	// Find and update first text part, or create new one
-	newParts := make([]any, 0, len(existingParts)+1)
-	textUpdated := false
+	newParts := make([]any, 0, len(existingParts)+2)
+	textUpdated := len(textParts) == 0
+	thoughtUpdated := len(thoughtParts) == 0
 
 	for _, p := range existingParts {
 		pm, ok := p.(map[string]any)
@@ -3354,9 +3754,25 @@ func mergeCollectedTextParts(response map[string]any, textParts []string) map[st
 			newParts = append(newParts, p)
 			continue
 		}
+		if isGeminiThoughtPart(pm) {
+			if _, hasText := pm["text"]; hasText && !thoughtUpdated {
+				newPart := make(map[string]any, len(pm)+1)
+				for k, v := range pm {
+					newPart[k] = v
+				}
+				newPart["text"] = mergedThought
+				if thoughtSignature != "" {
+					newPart["thoughtSignature"] = thoughtSignature
+				}
+				newParts = append(newParts, newPart)
+				thoughtUpdated = true
+			} else if _, hasText := pm["text"]; !hasText || len(thoughtParts) == 0 {
+				newParts = append(newParts, pm)
+			}
+			continue
+		}
 		if _, hasText := pm["text"]; hasText && !textUpdated {
-			// Replace with merged text
-			newPart := make(map[string]any)
+			newPart := make(map[string]any, len(pm))
 			for k, v := range pm {
 				newPart[k] = v
 			}
@@ -3370,6 +3786,13 @@ func mergeCollectedTextParts(response map[string]any, textParts []string) map[st
 
 	if !textUpdated {
 		newParts = append([]any{map[string]any{"text": mergedText}}, newParts...)
+	}
+	if !thoughtUpdated {
+		thoughtPart := map[string]any{"text": mergedThought, "thought": true}
+		if thoughtSignature != "" {
+			thoughtPart["thoughtSignature"] = thoughtSignature
+		}
+		newParts = append([]any{thoughtPart}, newParts...)
 	}
 
 	content["parts"] = newParts
@@ -3536,10 +3959,7 @@ func (s *GeminiMessagesCompatService) handleNativeNonStreamingResponse(c *gin.Co
 
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "application/json"
-	}
+	contentType := ResolvePassthroughJSONContentType(resp.Header)
 	c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, respBody))
 
 	if u := extractGeminiUsage(respBody); u != nil {
@@ -3806,10 +4226,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponseWithIntervals
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
 
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "text/event-stream; charset=utf-8"
-	}
+	contentType := resolvePassthroughSSEContentType(resp.Header)
 	c.Header("Content-Type", contentType)
 
 	flusher, ok := c.Writer.(http.Flusher)
@@ -4221,9 +4638,9 @@ func (s *GeminiMessagesCompatService) ForwardAIStudioGET(ctx context.Context, ac
 	}
 	fullURL := strings.TrimRight(normalizedBaseURL, "/") + path
 
-	var proxyURL string
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := ResolveAccountProxyURL(ctx, account, s.proxyRepository())
+	if err != nil {
+		return nil, fmt.Errorf("resolve account proxy: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
@@ -4294,6 +4711,19 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
 					for _, part := range parts {
 						pm, ok := part.(map[string]any)
 						if !ok {
+							continue
+						}
+						if isGeminiThoughtPart(pm) {
+							if text, ok := pm["text"].(string); ok && text != "" {
+								block := map[string]any{
+									"type":     "thinking",
+									"thinking": text,
+								}
+								if sig, ok := pm["thoughtSignature"].(string); ok && sig != "" {
+									block["signature"] = sig
+								}
+								contentBlocks = append(contentBlocks, block)
+							}
 							continue
 						}
 						if text, ok := pm["text"].(string); ok && text != "" {
@@ -4386,14 +4816,27 @@ func extractGeminiUsage(data []byte) *ClaudeUsage {
 	cached := usage.Get("cachedContentTokenCount")
 	thoughts := usage.Get("thoughtsTokenCount")
 
-	// 从 candidatesTokensDetails 提取 IMAGE 模态 token 数
-	var imageTokens gjson.Result
+	// 从 candidatesTokensDetails / candidates_tokens_details 提取并累加全部 IMAGE 模态 token 数
+	var imageOutputTokens int
+	var hasImageTokens bool
 	candidateDetails := usage.Get("candidatesTokensDetails")
+	if !candidateDetails.Exists() {
+		candidateDetails = usage.Get("candidates_tokens_details")
+	}
 	if candidateDetails.Exists() {
 		candidateDetails.ForEach(func(_, detail gjson.Result) bool {
-			if detail.Get("modality").String() == "IMAGE" {
-				imageTokens = detail.Get("tokenCount")
-				return false
+			if !strings.EqualFold(strings.TrimSpace(detail.Get("modality").String()), "IMAGE") {
+				return true
+			}
+			tc := detail.Get("tokenCount")
+			if !tc.Exists() || tc.Type == gjson.Null {
+				tc = detail.Get("token_count")
+			}
+			if tc.Exists() && tc.Type != gjson.Null {
+				hasImageTokens = true
+				if v := int(tc.Int()); v > 0 {
+					imageOutputTokens += v
+				}
 			}
 			return true
 		})
@@ -4402,7 +4845,7 @@ func extractGeminiUsage(data []byte) *ClaudeUsage {
 	// A frame without usage counters must not replace usage already seen in the stream.
 	// Explicit zeroes are valid counters.
 	if prompt.Type == gjson.Null && cand.Type == gjson.Null && cached.Type == gjson.Null &&
-		thoughts.Type == gjson.Null && imageTokens.Type == gjson.Null {
+		thoughts.Type == gjson.Null && !hasImageTokens {
 		return nil
 	}
 
@@ -4414,7 +4857,7 @@ func extractGeminiUsage(data []byte) *ClaudeUsage {
 		InputTokens:          max(int(prompt.Int())-cacheReadTokens, 0),
 		OutputTokens:         int(cand.Int() + thoughts.Int()),
 		CacheReadInputTokens: cacheReadTokens,
-		ImageOutputTokens:    int(imageTokens.Int()),
+		ImageOutputTokens:    imageOutputTokens,
 	}
 }
 
@@ -4461,6 +4904,9 @@ func (s *GeminiMessagesCompatService) handleGeminiUpstreamError(ctx context.Cont
 	isCodeAssist := account.IsGeminiCodeAssist()
 
 	resetAt := ParseGeminiRateLimitResetTime(body)
+	if resetAt == nil && account.IsGemini() && account.Type == AccountTypeAPIKey {
+		resetAt = parseGeminiSubsecondRetryResetTime(body)
+	}
 	if resetAt == nil {
 		// 根据账号类型使用不同的默认重置时间
 		var ra time.Time
@@ -4508,24 +4954,41 @@ func ParseGeminiRateLimitResetTime(body []byte) *int64 {
 		}
 	}
 
-	// 遍历 error.details 查找 quotaResetDelay
+	// 遍历 error.details 查找 quotaResetDelay 与 google.rpc.RetryInfo.retryDelay。
+	// quotaResetDelay 权威优先于 RetryInfo（后者有 15m 上限）：遇到 RetryInfo 先暂存不早停，
+	// 防止无序 details 数组中前置 RetryInfo 截断后置的 ErrorInfo.metadata.quotaResetDelay。
 	var found *int64
+	var retryInfoFound *int64
 	gjson.GetBytes(body, "error.details").ForEach(func(_, detail gjson.Result) bool {
 		v := detail.Get("metadata.quotaResetDelay").String()
-		if v == "" {
-			return true
+		if v != "" {
+			if dur, err := time.ParseDuration(v); err == nil {
+				// Use ceil to avoid undercounting fractional seconds (e.g. 10.1s should not become 10s),
+				// which can affect scheduling decisions around thresholds (like 10s).
+				ts := time.Now().Unix() + int64(math.Ceil(dur.Seconds()))
+				found = &ts
+				return false
+			}
 		}
-		if dur, err := time.ParseDuration(v); err == nil {
-			// Use ceil to avoid undercounting fractional seconds (e.g. 10.1s should not become 10s),
-			// which can affect scheduling decisions around thresholds (like 10s).
-			ts := time.Now().Unix() + int64(math.Ceil(dur.Seconds()))
-			found = &ts
-			return false
+		if retryInfoFound == nil && detail.Get("@type").String() == googleRPCTypeRetryInfo {
+			if retryDelay := strings.TrimSpace(detail.Get("retryDelay").String()); retryDelay != "" {
+				if dur, err := time.ParseDuration(retryDelay); err == nil && dur > 0 {
+					deadline := time.Now().Add(min(dur, geminiRetryInfoMaxDelay))
+					ts := deadline.Unix()
+					if deadline.Nanosecond() != 0 {
+						ts++
+					}
+					retryInfoFound = &ts
+				}
+			}
 		}
 		return true
 	})
 	if found != nil {
 		return found
+	}
+	if retryInfoFound != nil {
+		return retryInfoFound
 	}
 
 	// 第二阶段：regex 回退匹配 "Please retry in Xs"
@@ -4538,6 +5001,24 @@ func ParseGeminiRateLimitResetTime(body []byte) *int64 {
 	}
 
 	return nil
+}
+
+func parseGeminiSubsecondRetryResetTime(body []byte) *int64 {
+	msg := gjson.GetBytes(body, "error.message")
+	match := geminiSubsecondRetryRE.FindStringSubmatch(msg.Str)
+	if match == nil {
+		return nil
+	}
+	dur, err := time.ParseDuration(match[1])
+	if err != nil || dur <= 0 {
+		return nil
+	}
+	deadline := time.Now().Add(min(dur, geminiRetryInfoMaxDelay))
+	ts := deadline.Unix()
+	if deadline.Nanosecond() != 0 {
+		ts++
+	}
+	return &ts
 }
 
 func looksLikeGeminiDailyQuota(message string) bool {
@@ -4617,6 +5098,29 @@ func extractGeminiFinishReason(geminiResp map[string]any) string {
 	return ""
 }
 
+func isGeminiThoughtPart(part map[string]any) bool {
+	if part == nil {
+		return false
+	}
+	thought, ok := part["thought"].(bool)
+	return ok && thought
+}
+
+// geminiPartThoughtText extracts thought text from either Google's native
+// {"text":"...", "thought":true} format or legacy {"thought":"..."} relays.
+// The bool reports whether the part is a thought part (even with empty text)
+// so callers never leak thought parts into regular content text.
+func geminiPartThoughtText(part map[string]any) (string, bool) {
+	if isGeminiThoughtPart(part) {
+		text, _ := part["text"].(string)
+		return text, true
+	}
+	if thoughtText, ok := part["thought"].(string); ok && thoughtText != "" {
+		return thoughtText, true
+	}
+	return "", false
+}
+
 func extractGeminiParts(geminiResp map[string]any) []map[string]any {
 	if candidates, ok := geminiResp["candidates"].([]any); ok && len(candidates) > 0 {
 		if cand, ok := candidates[0].(map[string]any); ok {
@@ -4684,6 +5188,10 @@ func mapGeminiFinishReasonToClaudeStopReason(finishReason string) string {
 }
 
 func convertClaudeMessagesToGeminiGenerateContent(body []byte) ([]byte, error) {
+	return buildGeminiGenerateContent(body, stripClaudeBillingHeaderLine)
+}
+
+func buildGeminiGenerateContent(body []byte, filterSystemText func(string) string) ([]byte, error) {
 	var req map[string]any
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, err
@@ -4691,7 +5199,7 @@ func convertClaudeMessagesToGeminiGenerateContent(body []byte) ([]byte, error) {
 
 	toolUseIDToName := make(map[string]string)
 
-	systemText := extractClaudeSystemText(req["system"])
+	systemText := extractClaudeSystemText(req["system"], filterSystemText)
 	contents, err := convertClaudeMessagesToGeminiContents(req["messages"], toolUseIDToName)
 	if err != nil {
 		return nil, err
@@ -4748,9 +5256,26 @@ func stripGeminiFunctionIDs(req map[string]any) {
 	}
 }
 
-func extractClaudeSystemText(system any) string {
+func stripClaudeBillingHeaderLine(text string) string {
+	if !strings.HasPrefix(text, claudeCodeBillingHeaderPrefix+": ") {
+		return text
+	}
+	end := strings.IndexAny(text, "\r\n")
+	if end < 0 {
+		return ""
+	}
+	if strings.HasPrefix(text[end:], "\r\n") {
+		end++
+	}
+	return text[end+1:]
+}
+
+func extractClaudeSystemText(system any, filter func(string) string) string {
 	switch v := system.(type) {
 	case string:
+		if filter != nil {
+			v = filter(v)
+		}
 		return strings.TrimSpace(v)
 	case []any:
 		var parts []string
@@ -4762,7 +5287,11 @@ func extractClaudeSystemText(system any) string {
 			if t, _ := pm["type"].(string); t != "text" {
 				continue
 			}
-			if text, ok := pm["text"].(string); ok && strings.TrimSpace(text) != "" {
+			text, _ := pm["text"].(string)
+			if filter != nil {
+				text = filter(text)
+			}
+			if strings.TrimSpace(text) != "" {
 				parts = append(parts, text)
 			}
 		}
@@ -4815,6 +5344,21 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
 							parts = append(parts, map[string]any{"text": text})
 						}
 					}
+				case "thinking":
+					thinking, _ := bm["thinking"].(string)
+					if strings.TrimSpace(thinking) == "" {
+						continue
+					}
+					part := map[string]any{
+						"text":    thinking,
+						"thought": true,
+					}
+					if sig, ok := bm["signature"].(string); ok {
+						if sig = strings.TrimSpace(sig); sig != "" {
+							part["thoughtSignature"] = sig
+						}
+					}
+					parts = append(parts, part)
 				case "tool_use":
 					id, _ := bm["id"].(string)
 					name, _ := bm["name"].(string)

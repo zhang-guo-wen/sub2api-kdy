@@ -99,12 +99,14 @@ func RegisterAdminRoutes(
 			upstreamMonitor.GET("/rate-changes", h.Admin.UpstreamMonitor.RateChanges)
 			upstreamMonitor.GET("/trend", h.Admin.UpstreamMonitor.Trend)
 			upstreamMonitor.GET("/alerts", h.Admin.UpstreamMonitor.Alerts)
+			upstreamMonitor.POST("/alerts/ack-batch", h.Admin.UpstreamMonitor.AckAlertsBatch)
 			upstreamMonitor.POST("/alerts/:id/ack", h.Admin.UpstreamMonitor.AckAlert)
 			upstreamMonitor.GET("/alert-rules", h.Admin.UpstreamMonitor.ListAlertRules)
 			upstreamMonitor.PUT("/alert-rules", h.Admin.UpstreamMonitor.SaveAlertRule)
 			upstreamMonitor.DELETE("/alert-rules/:id", h.Admin.UpstreamMonitor.DeleteAlertRule)
 			upstreamMonitor.GET("/export", h.Admin.UpstreamMonitor.Export)
 			upstreamMonitor.POST("/sample", h.Admin.UpstreamMonitor.Sample)
+			upstreamMonitor.POST("/probe-unhealthy", h.Admin.UpstreamMonitor.ProbeUnhealthy)
 		}
 
 		if h.Admin.UpstreamChannel != nil {
@@ -217,7 +219,7 @@ func RegisterAdminRoutes(
 		registerGroupQualityCheckRoutes(admin, h)
 
 		// 渠道管理
-		registerChannelRoutes(admin, h)
+		registerChannelRoutes(admin, h, panelRateLimiter)
 
 		// 渠道监控
 		registerChannelMonitorV2Routes(admin, h, settingService)
@@ -233,6 +235,9 @@ func RegisterAdminRoutes(
 
 		// 分站管理（Super-Admin）
 		registerAdminSubsiteRoutes(admin, h)
+
+		// 统一提现管理（分站佣金 + 主站邀请返利）
+		registerAdminWithdrawalRoutes(admin, h, panelRateLimiter)
 
 		// 团队管理（Super-Admin）
 		registerAdminTeamRoutes(admin, h)
@@ -394,6 +399,7 @@ func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		ops.GET("/dashboard/snapshot-v2", h.Admin.Ops.GetDashboardSnapshotV2)
 		ops.GET("/dashboard/overview", h.Admin.Ops.GetDashboardOverview)
 		ops.GET("/dashboard/throughput-trend", h.Admin.Ops.GetDashboardThroughputTrend)
+		ops.GET("/dashboard/system-metrics-trend", h.Admin.Ops.GetDashboardSystemMetricsTrend)
 		ops.GET("/dashboard/latency-histogram", h.Admin.Ops.GetDashboardLatencyHistogram)
 		ops.GET("/dashboard/error-trend", h.Admin.Ops.GetDashboardErrorTrend)
 		ops.GET("/dashboard/error-distribution", h.Admin.Ops.GetDashboardErrorDistribution)
@@ -463,6 +469,8 @@ func registerUserManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers, s
 		// 窗口）。限流挂在 step-up 之后、处理器之前：每个管理员每分钟 3 次、每小时 20 次
 		// （被自重置/新鲜度检查拒绝的请求也计数，那也是一次对这个高危接口的尝试）。
 		users.POST("/:id/reset-2fa", gin.HandlerFunc(stepUpAuth), panelRateLimiter.Admin2FAReset(), h.Admin.User.ResetUser2FA)
+		// 管理员发送一次性密码重置链接（仅邮件投递，不返回明文链接），必须过 step-up 2FA 与按管理员限流。
+		users.POST("/:id/send-password-reset", gin.HandlerFunc(stepUpAuth), panelRateLimiter.AdminPasswordReset(), h.Admin.User.SendPasswordResetLink)
 		// 解除账号登录失败锁定：清除该用户邮箱在 Redis 中的连续登录失败计数。
 		users.POST("/:id/unlock-login", gin.HandlerFunc(stepUpAuth), h.Admin.User.UnlockUserLogin)
 
@@ -530,12 +538,17 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.POST("/:id/custom-usage-query", customUsage.Query)
 		accounts.POST("/custom-usage-batch", customUsage.Batch)
 		accounts.GET("", h.Admin.Account.List)
+		accounts.GET("/upstream-hosts", h.Admin.Account.ListUpstreamHosts)
 		accounts.GET("/upstream-billing-rates", h.Admin.Account.GetUpstreamBillingRates)
+		accounts.GET("/create-defaults", h.Admin.Account.GetAPIKeyAccountCreateDefaults)
+		accounts.PUT("/create-defaults", h.Admin.Account.UpdateAPIKeyAccountCreateDefaults)
 		accounts.GET("/upstream-billing-probe/settings", h.Admin.Account.GetUpstreamBillingProbeSettings)
 		accounts.PUT("/upstream-billing-probe/settings", h.Admin.Account.UpdateUpstreamBillingProbeSettings)
+		accounts.POST("/upstream-billing-probe/apply-defaults", h.Admin.Account.ApplyUpstreamBillingProbeDefaults)
 		accounts.POST("/upstream-billing-probe/batch", h.Admin.Account.ProbeUpstreamBillingBatch)
 		accounts.GET("/model-whitelist-auto-sync/settings", h.Admin.Account.GetModelWhitelistAutoSyncSettings)
 		accounts.PUT("/model-whitelist-auto-sync/settings", h.Admin.Account.UpdateModelWhitelistAutoSyncSettings)
+		accounts.POST("/model-whitelist-auto-sync/apply-defaults", h.Admin.Account.ApplyModelWhitelistAutoSyncDefaults)
 		accounts.GET("/ollama-cloud-usage/settings", h.Admin.Account.GetOllamaCloudUsageSettings)
 		accounts.PUT("/ollama-cloud-usage/settings", h.Admin.Account.UpdateOllamaCloudUsageSettings)
 		accounts.GET("/:id", h.Admin.Account.GetByID)
@@ -556,6 +569,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.PUT("/:id/grok-media-eligibility", h.Admin.Account.UpdateGrokMediaEligibility)
 		accounts.PUT("/:id/upstream-billing-probe", h.Admin.Account.SetUpstreamBillingProbeEnabled)
 		accounts.POST("/:id/upstream-billing-probe", h.Admin.Account.ProbeUpstreamBilling)
+		accounts.POST("/:id/multimodal-probe", h.Admin.Account.ProbeOpenAIMultimodal)
 
 		// 上游失败现场：SUB2API_DEBUG_DUMP_DIR 打开时落盘的 txt，可直接下载。
 		// dump 内含客户端请求体与上游响应体（用户提示词、工具结果），与
@@ -988,7 +1002,7 @@ func registerTLSFingerprintProfileRoutes(admin *gin.RouterGroup, h *handler.Hand
 	}
 }
 
-func registerChannelRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerChannelRoutes(admin *gin.RouterGroup, h *handler.Handlers, panelRateLimiter *middleware.PanelRateLimiter) {
 	channels := admin.Group("/channels")
 	{
 		channels.GET("", h.Admin.Channel.List)
@@ -997,7 +1011,9 @@ func registerChannelRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		channels.GET("/:id/operations", h.Admin.Channel.OperationsCatalog)
 		channels.POST("/:id/operations", h.Admin.Channel.MutateOperations)
 		channels.GET("/pricing/sync-models", h.Admin.Channel.SyncPricingModels)
+		channels.GET("/pricing/integrity", panelRateLimiter.Heavy(), h.Admin.Channel.PricingIntegrity)
 		channels.POST("/pricing/sync-upstream-time-pricing", h.Admin.Channel.SyncUpstreamTimePricing)
+		channels.POST("/billing-preview", h.Admin.Channel.PreviewBillingResolution)
 		channels.POST("/domestic-pricing-batch", h.Admin.Channel.DomesticPricingBatch)
 		channels.GET("/:id", h.Admin.Channel.GetByID)
 		channels.POST("", h.Admin.Channel.Create)
@@ -1060,6 +1076,7 @@ func registerAdminSubsiteRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		subsites.POST("/withdrawals/:id/mark-paid", h.Admin.Subsite.MarkWithdrawalPaid)
 		subsites.POST("/withdrawals/:id/reject", h.Admin.Subsite.RejectWithdrawal)
 		subsites.GET("/:id", h.Admin.Subsite.Get)
+		subsites.GET("/:id/commission-ledger", h.Admin.Subsite.ListSubsiteCommissionLedger)
 		subsites.POST("/:id/approve", h.Admin.Subsite.Approve)
 		subsites.POST("/:id/suspend", h.Admin.Subsite.Suspend)
 		subsites.POST("/:id/resume", h.Admin.Subsite.Resume)
@@ -1075,6 +1092,29 @@ func registerAdminSubsiteRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		subsites.GET("/:id/user-migrations", h.Admin.Subsite.ListUserMigrationBatches)
 		subsites.GET("/:id/user-migrations/:batch_id", h.Admin.Subsite.GetUserMigrationBatch)
 		subsites.POST("/:id/user-migrations/:batch_id/rollback", h.Admin.Subsite.RollbackUserMigration)
+	}
+}
+
+// registerAdminWithdrawalRoutes 注册超管统一提现工作台与配置路由（/api/v1/admin/withdrawals*）。
+// GET 由 adminroutepolicy free:withdrawals 放行真人会话（拒绝机器凭据），
+// POST/PUT 由 mutating:withdrawals 强制执行 Step-Up 2FA 门控。
+func registerAdminWithdrawalRoutes(admin *gin.RouterGroup, h *handler.Handlers, panelRateLimiter *middleware.PanelRateLimiter) {
+	if h == nil || h.Admin == nil || h.Admin.Subsite == nil {
+		return
+	}
+	heavy := gin.HandlerFunc(func(c *gin.Context) { c.Next() })
+	if panelRateLimiter != nil {
+		heavy = panelRateLimiter.Heavy()
+	}
+	withdrawals := admin.Group("/withdrawals")
+	{
+		withdrawals.GET("", heavy, h.Admin.Subsite.ListUnifiedWithdrawals)
+		withdrawals.GET("/config", h.Admin.Subsite.GetWithdrawalConfig)
+		withdrawals.PUT("/config", h.Admin.Subsite.UpdateWithdrawalConfig)
+		withdrawals.GET("/:id/alipay-qr", h.Admin.Subsite.GetWithdrawalAlipayQR)
+		withdrawals.POST("/:id/approve", h.Admin.Subsite.ApproveWithdrawal)
+		withdrawals.POST("/:id/mark-paid", h.Admin.Subsite.MarkWithdrawalPaid)
+		withdrawals.POST("/:id/reject", h.Admin.Subsite.RejectWithdrawal)
 	}
 }
 

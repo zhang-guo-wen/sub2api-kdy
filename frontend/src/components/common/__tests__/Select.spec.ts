@@ -405,8 +405,8 @@ describe('Select remote search', () => {
 describe('Select option icons', () => {
   it('renders option icons and custom icon classes in both trigger and dropdown options', async () => {
     const options = [
-      { value: null, label: 'Personal', icon: 'i-lucide-user' },
-      { value: 1, label: 'Team: Alpha', icon: 'i-lucide-users-round', iconClass: 'text-primary' },
+      { value: null, label: 'Personal', icon: 'i-kubai-user' },
+      { value: 1, label: 'Team: Alpha', icon: 'i-kubai-users-round', iconClass: 'text-primary' },
     ]
     const { wrapper, dropdown } = await openSelect({ modelValue: null, options })
 
@@ -442,7 +442,7 @@ describe('Select option icons', () => {
     const { wrapper } = await openSelect(
       {
         modelValue: null,
-        options: [{ value: null, label: 'Personal', icon: 'i-lucide-user' }],
+        options: [{ value: null, label: 'Personal', icon: 'i-kubai-user' }],
       },
       {
         selected: '<template #selected="{ option }"><span class="custom-selected">{{ option?.label }}</span></template>',
@@ -455,7 +455,7 @@ describe('Select option icons', () => {
 
   it('renders brand PlatformIcon SVG when option specifies platformIcon', async () => {
     const options = [
-      { value: '', label: 'All Platforms', icon: 'i-lucide-layers' },
+      { value: '', label: 'All Platforms', icon: 'i-kubai-layers' },
       { value: 'anthropic', label: 'Anthropic', platformIcon: 'anthropic' },
       { value: 'openai', label: 'OpenAI', platformIcon: 'openai' },
     ]
@@ -464,5 +464,128 @@ describe('Select option icons', () => {
     expect(wrapper.find('.select-value-icon.platform-icon--anthropic').exists()).toBe(true)
     expect(dropdown!.querySelector('.select-option-icon.platform-icon--anthropic')).not.toBeNull()
     expect(dropdown!.querySelector('.select-option-icon.platform-icon--openai')).not.toBeNull()
+  })
+
+  it('supports a custom filterOption predicate when searchable', async () => {
+    const { dropdown } = await openSelect({
+      searchable: true,
+      modelValue: null,
+      options: [
+        { value: 'relay-a.example.com', label: 'relay-a.example.com' },
+        { value: 'relay-b.example.com', label: 'relay-b.example.com' },
+      ],
+      filterOption: (opt: { value: string }, query: string) =>
+        opt.value === query.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase(),
+    })
+
+    const input = dropdown!.querySelector<HTMLInputElement>('.select-search-input')!
+    input.value = 'https://RELAY-A.example.com/v1'
+    input.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    expect(optionLabels(dropdown)).toEqual(['relay-a.example.com'])
+  })
+})
+
+describe('Select mobile bottom sheet (<=639px)', () => {
+  const originalMatchMedia = window.matchMedia
+
+  afterEach(() => {
+    window.matchMedia = originalMatchMedia
+  })
+
+  function stubNarrowViewport() {
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes('max-width: 639px'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })) as unknown as typeof window.matchMedia
+  }
+
+  it('opens a bottom sheet with 44px rows and multi-select clear/done footer on <=639px viewports', async () => {
+    stubNarrowViewport()
+    const wrapper = mount(Select, {
+      attachTo: document.body,
+      props: {
+        multiple: true,
+        searchable: true,
+        modelValue: ['a'],
+        options: [
+          { value: 'a', label: 'Alpha' },
+          { value: 'b', label: 'Beta' },
+        ],
+      },
+    })
+    unmountWrapper = () => wrapper.unmount()
+
+    await wrapper.get('[data-test="select-mobile-trigger"]').trigger('click')
+    await nextTick()
+
+    const sheet = document.body.querySelector<HTMLElement>('[data-test="select-mobile-sheet"]')
+    expect(sheet).not.toBeNull()
+    expect(sheet!.querySelector('.select-search-input')).not.toBeNull()
+
+    const options = Array.from(sheet!.querySelectorAll<HTMLButtonElement>('[role="option"]'))
+    expect(options).toHaveLength(2)
+    expect(options[0].className).toContain('min-h-11')
+
+    options[1].click()
+    await nextTick()
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([['a', 'b']])
+
+    const clearBtn = document.body.querySelector<HTMLButtonElement>('[data-test="select-mobile-clear"]')!
+    clearBtn.click()
+    await nextTick()
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([[]])
+  })
+
+  it('shares one matchMedia pair across multiple mounted Select instances and debounces local search on >50 options', async () => {
+    vi.useFakeTimers()
+    const matchMediaSpy = vi.fn((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }))
+    window.matchMedia = matchMediaSpy as unknown as typeof window.matchMedia
+
+    const manyOptions = Array.from({ length: 60 }, (_, i) => ({
+      value: `opt-${i}`,
+      label: `Model Option ${i}`,
+    }))
+    const w1 = mount(Select, { props: { modelValue: 'opt-5', options: manyOptions, searchable: true } })
+    const w2 = mount(Select, { props: { modelValue: 'opt-10', options: manyOptions, searchable: true } })
+    const w3 = mount(Select, { props: { modelValue: 'opt-20', options: manyOptions, searchable: true } })
+
+    // 3 mounted Select instances share a single pair of matchMedia queries (2 calls total, not 6).
+    expect(matchMediaSpy).toHaveBeenCalledTimes(2)
+    expect(w1.get('button').text()).toContain('Model Option 5')
+
+    await w1.get('button').trigger('click')
+    await nextTick()
+    const dropdown = document.body.querySelector<HTMLElement>('.select-dropdown-portal')!
+    const input = dropdown.querySelector<HTMLInputElement>('.select-search-input')!
+    input.value = 'Model Option 42'
+    input.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    // Within the 100ms debounce window, the full list is not synchronously re-filtered yet.
+    expect(optionLabels(dropdown)).toHaveLength(60)
+    await vi.advanceTimersByTimeAsync(100)
+    await nextTick()
+    expect(optionLabels(dropdown)).toEqual(['Model Option 42'])
+
+    w1.unmount()
+    w2.unmount()
+    w3.unmount()
   })
 })

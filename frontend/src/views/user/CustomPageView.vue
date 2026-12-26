@@ -16,7 +16,7 @@
             <div
               class="mx-auto mb-4 flex size-12 items-center justify-center rounded-lg bg-elevated ring ring-default"
             >
-              <UIcon name="i-lucide-link" class="size-6 text-dimmed" />
+              <UIcon name="i-kubai-link" class="size-6 text-dimmed" />
             </div>
             <h3 class="text-base font-semibold text-highlighted">
               {{ t('customPage.notFoundTitle') }}
@@ -83,7 +83,7 @@
             <div
               class="mx-auto mb-4 flex size-12 items-center justify-center rounded-lg bg-elevated ring ring-default"
             >
-              <UIcon name="i-lucide-link" class="size-6 text-dimmed" />
+              <UIcon name="i-kubai-link" class="size-6 text-dimmed" />
             </div>
             <h3 class="text-base font-semibold text-highlighted">
               {{ t('customPage.notConfiguredTitle') }}
@@ -112,7 +112,7 @@
             @dragstart.prevent
             @click="handleOpenButtonClick"
           >
-            <UIcon name="i-lucide-external-link" class="size-4" />
+            <UIcon name="i-kubai-external-link" class="size-4" />
             {{ t('customPage.openInNewTab') }}
           </a>
           <iframe
@@ -140,6 +140,7 @@ import AppLayout from '@/components/layout/AppLayout.vue'
 import { buildApiUrl } from '@/api/client'
 import { buildEmbeddedUrl, detectTheme } from '@/utils/embedded-url'
 import { sanitizeMarkdownHtml } from '@/utils/sanitize'
+import { writeClipboardText } from '@/utils/clipboard'
 import { marked } from 'marked'
 
 interface TocItem {
@@ -390,14 +391,9 @@ function injectCopyButtons() {
     btn.textContent = t('customPage.copyCode')
     btn.addEventListener('click', async () => {
       const code = pre.querySelector('code')?.textContent ?? pre.textContent ?? ''
-      try {
-        await navigator.clipboard.writeText(code)
-        btn.textContent = t('customPage.copiedCode')
-        setTimeout(() => { btn.textContent = t('customPage.copyCode') }, 2000)
-      } catch {
-        btn.textContent = t('customPage.copyCodeFailed')
-        setTimeout(() => { btn.textContent = t('customPage.copyCode') }, 2000)
-      }
+      const ok = await writeClipboardText(code)
+      btn.textContent = t(ok ? 'customPage.copiedCode' : 'customPage.copyCodeFailed')
+      setTimeout(() => { btn.textContent = t('customPage.copyCode') }, 2000)
     })
     pre.style.position = 'relative'
     pre.appendChild(btn)

@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/streamengine"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/zerooutputdiag"
 	"github.com/Wei-Shaw/sub2api/internal/util/clientprivacy"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -62,13 +63,15 @@ func decodeOpenAIWSHTTPBridgeLoweredTools(raw json.RawMessage) []any {
 	return tools
 }
 
+// Both callers supply an already-normalized object (json.Marshal in
+// prepareOpenAIWSHTTPBridgeBody / tool adaptation). It has unique keys. Only
+// copy tools; unmarshalling every raw field would copy the full conversation.
 func openAIWSHTTPBridgeRawField(body []byte, name string) (json.RawMessage, bool) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
+	value := gjson.Get(openAIWSPayloadStringView(body), name)
+	if !value.Exists() {
 		return nil, false
 	}
-	raw, present := fields[name]
-	return append(json.RawMessage(nil), raw...), present
+	return json.RawMessage(value.Raw), true
 }
 
 func openAIWSHTTPBridgeToolUpstreamName(account *Account) string {
@@ -117,6 +120,105 @@ func (s *OpenAIGatewayService) shouldBridgeOpenAIWSHTTP(account *Account, payloa
 	}
 	threshold := s.openAIWSHTTPBridgeThresholdBytes()
 	return threshold > 0 && int64(payloadBytes) >= threshold
+}
+
+// UsesOpenAIWSHTTPBridge reports whether Responses WebSocket ingress for this
+// account bridges each turn over stateless upstream HTTP rather than holding a
+// stateful upstream WebSocket session.
+func (s *OpenAIGatewayService) UsesOpenAIWSHTTPBridge(account *Account) bool {
+	if account == nil {
+		return false
+	}
+	if account.Platform == PlatformGrok {
+		return true
+	}
+	if s == nil || s.cfg == nil || !s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled {
+		return false
+	}
+	return account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault) == OpenAIWSIngressModeHTTPBridge
+}
+
+// CheckOpenAIWSHTTPBridgeStickyRebind verifies on turn > 1 of an HTTP-bridge
+// WebSocket connection whether the canonical Redis sticky binding for
+// (groupID, sessionHash) has moved to a different healthy account in the same
+// group. Stateful upstream WebSocket modes (ctx_pool / passthrough / dedicated)
+// are never disturbed.
+//
+// When the binding still points to currentAccount, its TTL is refreshed so
+// long-lived active connections do not expire out of sticky routing. When the
+// binding has expired, it is re-anchored via CAS only if unbound.
+func (s *OpenAIGatewayService) CheckOpenAIWSHTTPBridgeStickyRebind(
+	ctx context.Context,
+	groupID *int64,
+	platform string,
+	sessionHash string,
+	currentAccount *Account,
+	requestedModel string,
+	excludedIDs map[int64]struct{},
+	requiredTransport OpenAIUpstreamTransport,
+	requiredCapability OpenAIEndpointCapability,
+) (int64, bool) {
+	if s == nil || s.cache == nil || currentAccount == nil || strings.TrimSpace(sessionHash) == "" {
+		return 0, false
+	}
+	if !s.UsesOpenAIWSHTTPBridge(currentAccount) {
+		return 0, false
+	}
+
+	canonicalAccountID, err := s.getLiveStickySessionAccountID(ctx, groupID, sessionHash)
+	if err != nil {
+		if errors.Is(err, ErrStickySessionNotFound) && !gatewayProfitControlGateActive(ctx) && !preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
+			_ = s.setStickySessionAccountIDUnlessRebound(ctx, groupID, sessionHash, currentAccount.ID, nil, s.openAIStickySessionTTL())
+		}
+		return 0, false
+	}
+	if canonicalAccountID <= 0 {
+		if !gatewayProfitControlGateActive(ctx) && !preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
+			_ = s.setStickySessionAccountIDUnlessRebound(ctx, groupID, sessionHash, currentAccount.ID, nil, s.openAIStickySessionTTL())
+		}
+		return 0, false
+	}
+	if canonicalAccountID == currentAccount.ID {
+		_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, s.openAIStickySessionTTL())
+		return 0, false
+	}
+	if excludedIDs != nil {
+		if _, excluded := excludedIDs[canonicalAccountID]; excluded {
+			return 0, false
+		}
+	}
+
+	platform = NormalizeOpenAICompatiblePlatform(platform)
+	target, err := s.getSchedulableAccount(ctx, canonicalAccountID)
+	if err != nil || target == nil {
+		return 0, false
+	}
+	if shouldClearStickySession(target, requestedModel) {
+		return 0, false
+	}
+	if !s.openAIAccountMatchesSchedulingGroup(target, groupID) {
+		return 0, false
+	}
+	if !isOpenAICompatibleAccountEligibleForRequest(withoutOpenAISIWCCapabilityMask(ctx, OpenAISIWCCapabilityNativeCompaction), target, platform, requestedModel, false, requiredCapability) {
+		return 0, false
+	}
+	if s.isOpenAIAccountRequestRuntimeBlocked(ctx, target, requestedModel, false) {
+		return 0, false
+	}
+	if s.needsUpstreamChannelRestrictionCheck(ctx, groupID) &&
+		s.isUpstreamModelRestrictedByChannel(ctx, *groupID, target, requestedModel, false) {
+		return 0, false
+	}
+	if !parentHealthyForShadow(target, s.parentAccountLookup(ctx)) {
+		return 0, false
+	}
+	if !s.isOpenAIAccountTransportCompatible(target, requiredTransport) {
+		return 0, false
+	}
+	if _, vetoed, _ := s.ProfitControlVetoLatest(ctx, target); vetoed {
+		return 0, false
+	}
+	return canonicalAccountID, true
 }
 
 func (s *OpenAIGatewayService) shouldBridgeOpenAIWSPassthroughFirstMessage(account *Account, payload []byte) bool {
@@ -586,6 +688,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				if errors.Is(err, errOpenAIRequestNotSent) {
 					return nil, clientErr
 				}
+				if zoCap := zerooutputdiag.CaptureFrom(ctx); zoCap != nil && !zoCap.HasHTTPAttempt() {
+					zoCap.MarkNonHTTPRequestWritten()
+				}
 				return newClientGoneOpenAIForwardResult(
 					c, account, body, originalModel, originalModel, actualModel, nil, true, turnStart,
 				), clientErr
@@ -629,13 +734,13 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			return nil, fmt.Errorf("%s %s", grokContentPolicyRejectionPrefix, extractUpstreamErrorMessage(respBody))
 		}
 		markOpenAICyberPolicyEvent(c, respBody, resp.StatusCode, nil)
-		if resp.StatusCode == http.StatusBadRequest &&
-			extractUpstreamErrorCode(respBody) == openAIWSFallbackReasonInvalidEncryptedContent {
+		invalidEncrypted := isOpenAIInvalidEncryptedContentError(resp.StatusCode, "", respBody)
+		if invalidEncrypted {
 			s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(
-				c, body, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn,
+				c, body, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn, extractUpstreamErrorMessage(respBody),
 			)
 		}
-		retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody)
+		retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBodyForAccount(account, resp.StatusCode, body, respBody)
 		if retryErr != nil {
 			return nil, fmt.Errorf("normalize websocket http bridge rejected field retry: %w", retryErr)
 		}
@@ -686,6 +791,12 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if IsGrokModerationRefusalResponse(account.Platform, resp.StatusCode, respBody) {
 			return nil, fmt.Errorf("%s %s", grokContentPolicyRejectionPrefix, upstreamMsg)
 		}
+		if invalidEncrypted {
+			if !IsUpstreamFinancialError(resp.StatusCode, respBody) {
+				MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
+			}
+			return nil, fmt.Errorf("%w: upstream http bridge error: status=%d message=%s", ErrOpenAIInvalidEncryptedContent, resp.StatusCode, upstreamMsg)
+		}
 		return nil, fmt.Errorf("upstream http bridge error: status=%d message=%s", resp.StatusCode, upstreamMsg)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -695,6 +806,15 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	}
 	if account.Platform == PlatformGrok {
 		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, resolveGrokWSUpstreamModel(account, body, originalModel)), account, resp.Header, resp.StatusCode)
+	}
+	bridgeZOCap := zerooutputdiag.CaptureFrom(ctx)
+	// When the real HTTPUpstream transport is active, zerooutputdiag.StartAttempt
+	// + ObserveResponse + captureBody already track status, headers, and SSE frames.
+	// Fall back to explicit non-HTTP observation only when no HTTP attempt was
+	// recorded (e.g. direct/mocked HTTPUpstream implementations).
+	observeBridgeFramesDirectly := bridgeZOCap != nil && !bridgeZOCap.HasHTTPAttempt()
+	if observeBridgeFramesDirectly {
+		bridgeZOCap.MarkNonHTTPRequestWritten()
 	}
 
 	responseID := ""
@@ -783,6 +903,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	if hasResponsesClientToolMapping(clientToolMapping) {
 		resp.Body = newResponsesClientToolStreamBody(resp.Body, clientToolMapping, maxLineSize)
 	}
+	nativeReasoning := s.newDeepSeekNativeReasoningRecorder(c, account)
 	scanner := bufio.NewScanner(resp.Body)
 	scanBuf := streamengine.GetScannerBuf64K()
 	streamengine.AttachScannerBuffer(scanner, scanBuf[:], maxLineSize)
@@ -858,8 +979,18 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			upstreamMessage = normalized
 		}
 		eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
+		if nativeReasoning != nil {
+			nativeReasoning.ObserveFrame(parseOpenAISSEDataFrame(upstreamMessage, eventType))
+		}
+		s.observeOpenAICompactionSSEFrame(ctx, account, originalModel, mappedModel, eventType, upstreamMessage)
+		if sanitized, changed := sanitizeOpenAICompactionSSEDataForClient(upstreamMessage, eventType); changed {
+			upstreamMessage = sanitized
+		}
 		responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
 		turnOutput.ObserveEvent(eventType, upstreamMessage)
+		if observeBridgeFramesDirectly {
+			bridgeZOCap.ObserveNonHTTPPayload(eventType, upstreamMessage)
+		}
 		if responseID == "" && eventResponseID != "" {
 			responseID = eventResponseID
 		}
@@ -942,7 +1073,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				}
 				if reason, _ := classifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMessage); reason == openAIWSFallbackReasonInvalidEncryptedContent {
 					s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(
-						c, body, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn,
+						c, body, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn, errMessage,
 					)
 				}
 			}
@@ -1180,6 +1311,11 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 }
 
 func resolveGrokWSCacheIdentity(c *gin.Context, account *Account, seedPayload, currentPayload []byte, originalModel string) (string, error) {
+	// Same exclusions as resolveGrokCacheIdentity. Do not reparse and
+	// normalize the conversation seed when cache routing is inapplicable.
+	if getAPIKeyIDFromContext(c) <= 0 || isOpenAIResponsesCompactPath(c) {
+		return "", nil
+	}
 	body, err := prepareOpenAIWSHTTPBridgeBody(account, seedPayload)
 	if err != nil {
 		return "", err
@@ -1199,7 +1335,7 @@ func resolveGrokWSUpstreamModel(account *Account, body []byte, originalModel str
 	// body model differs from the client-facing model. Only resolve from the
 	// original model when the body still carries that original value.
 	if account != nil && originalModel != "" && (upstreamModel == "" || upstreamModel == originalModel) {
-		if mappedModel := normalizeOpenAIModelForUpstream(account, account.GetMappedModel(originalModel)); mappedModel != "" {
+		if mappedModel := normalizeOpenAIModelForUpstream(account, account.mappedModelForRequest(originalModel)); mappedModel != "" {
 			upstreamModel = mappedModel
 		}
 	}

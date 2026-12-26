@@ -5,6 +5,7 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
 import { adminAPI } from '@/api/admin'
 import { opsAPI } from '@/api/admin/ops'
@@ -600,9 +601,9 @@ function cancelDelete() {
 <template>
   <section class="card p-6">
     <div class="mb-4 flex flex-wrap items-start justify-between gap-3 sm:gap-4">
-      <div>
+      <div class="flex items-center gap-1.5">
         <h3 class="text-sm font-bold text-highlighted">{{ t('admin.ops.alertRules.title') }}</h3>
-        <p class="mt-1 text-xs text-muted">{{ t('admin.ops.alertRules.description') }}</p>
+        <HelpTooltip :content="t('admin.ops.alertRules.description')" width-class="w-72" />
       </div>
 
       <div class="flex items-center gap-2">
@@ -614,9 +615,7 @@ function cancelDelete() {
           :disabled="loading"
           @click="load"
         >
-          <svg class="h-3.5 w-3.5" :class="{ 'animate-spin motion-reduce:animate-none': loading }" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-          </svg>
+          <UIcon name="i-kubai-rotate-cw" class="size-3.5" :class="{ 'animate-spin motion-reduce:animate-none': loading }" aria-hidden="true" />
           {{ t('common.refresh') }}
         </button>
       </div>
@@ -629,9 +628,9 @@ function cancelDelete() {
         class="rounded-xl border border-default bg-muted p-4"
       >
         <div class="flex items-start justify-between gap-3">
-          <div class="min-w-0">
+          <div class="flex min-w-0 items-center gap-1">
             <p class="text-xs font-bold text-highlighted">{{ item.title }}</p>
-            <p class="mt-0.5 text-[11px] leading-relaxed text-muted">{{ item.hint }}</p>
+            <HelpTooltip v-if="item.hint" :content="item.hint" />
           </div>
           <span
             class="shrink-0 rounded-md bg-default px-2 py-1 font-mono text-[11px] font-bold tabular-nums text-default ring-1 ring-default"
@@ -684,7 +683,7 @@ function cancelDelete() {
     </div>
 
     <div v-else class="max-h-[520px] overflow-hidden rounded-xl border border-default">
-      <div class="max-h-[520px] overflow-y-auto overscroll-contain">
+      <div class="max-h-[520px] overflow-x-auto overflow-y-auto overscroll-contain">
         <div v-if="!isDesktopViewport" class="divide-y divide-muted">
           <div v-for="row in sortedRules" :key="row.id" class="space-y-2 p-4">
             <div class="flex items-start justify-between gap-2">
@@ -793,20 +792,22 @@ function cancelDelete() {
           </div>
 
           <div>
-            <label class="input-label">{{ t('admin.ops.alertRules.form.metric') }}</label>
-            <Select v-model="draft!.metric_type" :options="metricOptions" />
-            <div v-if="selectedMetricDefinition" class="mt-1 space-y-0.5 text-xs text-muted">
-              <p>{{ selectedMetricDefinition.description }}</p>
-              <p>
-                {{
-                  t('admin.ops.alertRules.hints.recommended', {
-                    operator: selectedMetricDefinition.recommendedOperator,
-                    threshold: selectedMetricDefinition.recommendedThreshold,
-                    unit: selectedMetricDefinition.unit || ''
-                  })
-                }}
-              </p>
+            <div class="mb-1 flex items-center gap-1">
+              <label class="input-label mb-0">{{ t('admin.ops.alertRules.form.metric') }}</label>
+              <HelpTooltip v-if="selectedMetricDefinition" width-class="w-72">
+                <p>{{ selectedMetricDefinition.description }}</p>
+                <p class="mt-1.5">
+                  {{
+                    t('admin.ops.alertRules.hints.recommended', {
+                      operator: selectedMetricDefinition.recommendedOperator,
+                      threshold: selectedMetricDefinition.recommendedThreshold,
+                      unit: selectedMetricDefinition.unit || ''
+                    })
+                  }}
+                </p>
+              </HelpTooltip>
             </div>
+            <Select v-model="draft!.metric_type" :options="metricOptions" />
           </div>
 
           <div>
@@ -815,10 +816,13 @@ function cancelDelete() {
           </div>
 
           <div class="md:col-span-2">
-            <label class="input-label">
-              {{ t('admin.ops.alertRules.form.groupId') }}
-              <span v-if="isGroupMetricSelected" class="ml-1 text-red-500">*</span>
-            </label>
+            <div class="mb-1 flex items-center gap-1">
+              <label class="input-label mb-0">
+                {{ t('admin.ops.alertRules.form.groupId') }}
+                <span v-if="isGroupMetricSelected" class="ml-1 text-red-500">*</span>
+              </label>
+              <HelpTooltip :content="isGroupMetricSelected ? t('admin.ops.alertRules.hints.groupRequired') : t('admin.ops.alertRules.hints.groupOptional')" />
+            </div>
             <Select
               v-model="draftGroupId"
               :options="groupOptions"
@@ -826,9 +830,6 @@ function cancelDelete() {
               :placeholder="t('admin.ops.alertRules.form.groupPlaceholder')"
               :error="isGroupMetricSelected && !draftGroupId"
             />
-            <p class="mt-1 text-xs text-muted">
-              {{ isGroupMetricSelected ? t('admin.ops.alertRules.hints.groupRequired') : t('admin.ops.alertRules.hints.groupOptional') }}
-            </p>
           </div>
 
           <div>

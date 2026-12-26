@@ -49,15 +49,23 @@ const (
 	TicketMessagePageSize              = ticket.TicketMessagePageSize
 	TicketMaxPendingAttachmentsPerUser = ticket.TicketMaxPendingAttachmentsPerUser
 	TicketImageOnlyContent             = ticket.TicketImageOnlyContent
+	DefaultTicketMinCreateBalance      = ticket.DefaultTicketMinCreateBalance
+	MaxTicketMinCreateBalance          = ticket.MaxTicketMinCreateBalance
+	DefaultTicketDailyLimit            = ticket.DefaultTicketDailyLimit
+	MaxTicketDailyLimit                = ticket.MaxTicketDailyLimit
 )
 
 var (
+	TicketDailyLimitError       = ticket.DailyLimitError
+	TicketDailyLimitFromContext = ticket.TicketDailyLimitFromContext
+	WithTicketDailyLimit        = ticket.WithTicketDailyLimit
 	ErrTicketNotFound           = ticket.ErrTicketNotFound
 	ErrTicketClosed             = ticket.ErrTicketClosed
 	ErrTicketClientConflict     = ticket.ErrTicketClientConflict
 	ErrTicketDailyLimit         = ticket.ErrTicketDailyLimit
 	ErrTicketRateLimit          = ticket.ErrTicketRateLimit
 	ErrTicketReadCursor         = ticket.ErrTicketReadCursor
+	ErrTicketMessageNotFound    = ticket.ErrTicketMessageNotFound
 	ErrTicketAttachmentNotFound = ticket.ErrTicketAttachmentNotFound
 	ErrTicketAttachmentInvalid  = ticket.ErrTicketAttachmentInvalid
 )
@@ -70,6 +78,8 @@ type (
 	TicketStats                 = ticket.TicketStats
 	TicketActor                 = ticket.TicketActor
 	TicketFilter                = ticket.TicketFilter
+	TicketStatsFilter           = ticket.TicketStatsFilter
+	ScopedTicketStatsRepository = ticket.ScopedTicketStatsRepository
 	CreateTicketInput           = ticket.CreateTicketInput
 	AdminCreateTicketInput      = ticket.AdminCreateTicketInput
 	ReplyTicketInput            = ticket.ReplyTicketInput
@@ -99,32 +109,39 @@ type (
 
 // Invoice aliases for internal/repository.
 const (
-	InvoiceStatusPendingReview   = subinvoice.InvoiceStatusPendingReview
-	InvoiceStatusSubmitting      = subinvoice.InvoiceStatusSubmitting
-	InvoiceStatusQueued          = subinvoice.InvoiceStatusQueued
-	InvoiceStatusUnknown         = subinvoice.InvoiceStatusUnknown
-	InvoiceStatusPending         = subinvoice.InvoiceStatusPending
-	InvoiceStatusCompleted       = subinvoice.InvoiceStatusCompleted
-	InvoiceStatusRejected        = subinvoice.InvoiceStatusRejected
-	InvoiceStatusCancelled       = subinvoice.InvoiceStatusCancelled
-	InvoiceRedFlushNone          = subinvoice.InvoiceRedFlushNone
-	InvoiceRedFlushCompleted     = subinvoice.InvoiceRedFlushCompleted
-	SettingKeyInvoiceEnabled     = subinvoice.SettingKeyInvoiceEnabled
-	SettingKeyInvoiceAPIBaseURL  = subinvoice.SettingKeyInvoiceAPIBaseURL
-	SettingKeyInvoiceDefaultItem = subinvoice.SettingKeyInvoiceDefaultItem
-	MaxOrdersPerInvoiceRequest   = subinvoice.MaxOrdersPerInvoiceRequest
+	InvoiceStatusPendingReview               = subinvoice.InvoiceStatusPendingReview
+	InvoiceStatusSubmitting                  = subinvoice.InvoiceStatusSubmitting
+	InvoiceStatusQueued                      = subinvoice.InvoiceStatusQueued
+	InvoiceStatusUnknown                     = subinvoice.InvoiceStatusUnknown
+	InvoiceStatusPending                     = subinvoice.InvoiceStatusPending
+	InvoiceStatusCompleted                   = subinvoice.InvoiceStatusCompleted
+	InvoiceStatusRejected                    = subinvoice.InvoiceStatusRejected
+	InvoiceStatusCancelled                   = subinvoice.InvoiceStatusCancelled
+	InvoiceRedFlushNone                      = subinvoice.InvoiceRedFlushNone
+	InvoiceRedFlushCompleted                 = subinvoice.InvoiceRedFlushCompleted
+	SettingKeyInvoiceEnabled                 = subinvoice.SettingKeyInvoiceEnabled
+	SettingKeyInvoiceAPIBaseURL              = subinvoice.SettingKeyInvoiceAPIBaseURL
+	SettingKeyInvoiceDefaultItem             = subinvoice.SettingKeyInvoiceDefaultItem
+	SettingKeyInvoiceAutoApproveEnabled      = subinvoice.SettingKeyInvoiceAutoApproveEnabled
+	SettingKeyInvoiceAutoApproveMaxAmountCNY = subinvoice.SettingKeyInvoiceAutoApproveMaxAmountCNY
+	MaxOrdersPerInvoiceRequest               = subinvoice.MaxOrdersPerInvoiceRequest
 )
 
 var (
-	ErrInvoiceDisabled                 = subinvoice.ErrInvoiceDisabled
-	ErrInvoiceOrderAlreadyUsed         = subinvoice.ErrInvoiceOrderAlreadyUsed
-	ErrInvoiceIdempConflict            = subinvoice.ErrInvoiceIdempConflict
-	ErrRedeemTypeUnsupported           = subinvoice.ErrRedeemTypeUnsupported
-	ComputeInvoiceFee                  = subinvoice.ComputeInvoiceFee
-	InvoiceCurrencyFromSnapshotJSON    = subinvoice.InvoiceCurrencyFromSnapshotJSON
-	IsInvoiceEligiblePaymentChannel    = subinvoice.IsInvoiceEligiblePaymentChannel
-	SameInvoiceIdempotencyPayloadItems = subinvoice.SameInvoiceIdempotencyPayloadItems
-	ValidateRedeemCodeForInvoice       = subinvoice.ValidateRedeemCodeForInvoice
+	ErrInvoiceDisabled                            = subinvoice.ErrInvoiceDisabled
+	ErrInvoiceOrderAlreadyUsed                    = subinvoice.ErrInvoiceOrderAlreadyUsed
+	ErrInvoiceIdempConflict                       = subinvoice.ErrInvoiceIdempConflict
+	ErrRedeemTypeUnsupported                      = subinvoice.ErrRedeemTypeUnsupported
+	ComputeInvoiceFee                             = subinvoice.ComputeInvoiceFee
+	ComputeInvoiceFeeWithOptions                  = subinvoice.ComputeInvoiceFeeWithOptions
+	InvoiceCurrencyFromSnapshotJSON               = subinvoice.InvoiceCurrencyFromSnapshotJSON
+	InvoiceCurrencyFromSnapshotJSONForChannel     = subinvoice.InvoiceCurrencyFromSnapshotJSONForChannel
+	IsDomesticCNYPaymentChannel                   = subinvoice.IsDomesticCNYPaymentChannel
+	IsInvoiceEligiblePaymentChannel               = subinvoice.IsInvoiceEligiblePaymentChannel
+	SameInvoiceIdempotencyPayloadItems            = subinvoice.SameInvoiceIdempotencyPayloadItems
+	SameInvoiceIdempotencyPayloadItemsWithOptions = subinvoice.SameInvoiceIdempotencyPayloadItemsWithOptions
+	ValidateRedeemCodeForInvoice                  = subinvoice.ValidateRedeemCodeForInvoice
+	IsScrubbedPaymentShadowCandidate              = subinvoice.IsScrubbedPaymentShadowCandidate
 )
 
 type (
@@ -139,6 +156,7 @@ type (
 	CreateInvoiceRequestAtomicInput = subinvoice.CreateInvoiceRequestAtomicInput
 	ApplyUpstreamStateInput         = subinvoice.ApplyUpstreamStateInput
 	InvoiceRepository               = subinvoice.InvoiceRepository
+	PaymentShadowRedeemFinder       = subinvoice.PaymentShadowRedeemFinder
 	InvoiceConfigTxRepository       = subinvoice.InvoiceConfigTxRepository
 	InvoiceConfigTxProvider         = subinvoice.InvoiceConfigTxProvider
 	InvoiceActiveSampleReader       = subinvoice.InvoiceActiveSampleReader

@@ -93,6 +93,9 @@ CREATE TABLE IF NOT EXISTS groups (
 	return_requested_model BOOLEAN NOT NULL DEFAULT FALSE,
 	save_response_msg_id BOOLEAN NOT NULL DEFAULT FALSE,
 	redact_upstream_errors BOOLEAN NOT NULL DEFAULT FALSE,
+	auto_priority_by_rate_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+	strict_messages_validation BOOLEAN NOT NULL DEFAULT FALSE,
+	ccs_preferred_model VARCHAR(128) NOT NULL DEFAULT '',
 	allow_live BOOLEAN NOT NULL DEFAULT FALSE,
 	force_openai_fast BOOLEAN NOT NULL DEFAULT FALSE,
 	free_openai_fast BOOLEAN NOT NULL DEFAULT FALSE,
@@ -236,6 +239,15 @@ CREATE TABLE IF NOT EXISTS user_allowed_groups (
 	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	PRIMARY KEY (user_id, group_id)
 );
+
+CREATE TABLE IF NOT EXISTS user_registration_ips (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ip_key TEXT NOT NULL,
+	raw_ip TEXT NOT NULL DEFAULT '',
+	user_id INTEGER NOT NULL UNIQUE,
+	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_user_registration_ips_ip_created ON user_registration_ips (ip_key, created_at DESC);
 `
 
 // EnsureCoreHubSQLiteTables ensures groups, api_keys, accounts, account_groups,

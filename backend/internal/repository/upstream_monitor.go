@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 )
 
 type upstreamMonitorRepository struct{ db *sql.DB }
@@ -25,10 +26,12 @@ WITH src AS (
          a.extra->>'upstream_billing_rate_sync_enabled' AS rate_sync_text
   FROM accounts a
   WHERE a.deleted_at IS NULL
+    AND a.subsite_id IS NULL
     AND ($1 = '' OR a.platform = $1)
     AND ($2 = '' OR a.type = $2)
-    AND ($3 = '' OR a.status = $3)
+    AND (($3 = '' AND ($7::bigint > 0 OR a.status <> 'disabled')) OR $3 = 'all' OR ($3 <> '' AND $3 <> 'all' AND a.status = $3))
     AND ($4 = '' OR a.name ILIKE '%' || $4 || '%' OR COALESCE(a.notes,'') ILIKE '%' || $4 || '%' OR ($6::bigint > 0 AND a.id = $6::bigint))
+    AND ($7::bigint = 0 OR a.id = $7::bigint)
 ), shaped AS (
   SELECT id, name, notes, platform, type, status, rate_sync_text,
     NULLIF(probe->>'upstream_kind','') AS upstream_kind,
@@ -60,9 +63,53 @@ WITH src AS (
   FROM shaped
 )`
 
-const upstreamMonitorOverviewCTE = `
-WITH shaped AS (
-  SELECT id, name, COALESCE(notes, '') AS notes, platform, type, status,
+func upstreamMonitorCanonicalSiteSQL(rawExpr string) string {
+	return `CASE
+  WHEN ` + rawExpr + ` ~* '^https?://' THEN
+    LOWER(substring(` + rawExpr + ` FROM '^(https?)://')) || '://' ||
+    CASE
+      WHEN ` + rawExpr + ` ~* '^https://' THEN
+        regexp_replace(
+          regexp_replace(LOWER(regexp_replace(regexp_replace(` + rawExpr + `, '^https?://([^/@]*@)?', '', 'i'), '[/?#].*$', '')), '\.(:[0-9]+)?$', '\1'),
+          ':443$', ''
+        )
+      ELSE
+        regexp_replace(
+          regexp_replace(LOWER(regexp_replace(regexp_replace(` + rawExpr + `, '^https?://([^/@]*@)?', '', 'i'), '[/?#].*$', '')), '\.(:[0-9]+)?$', '\1'),
+          ':80$', ''
+        )
+    END ||
+    regexp_replace(
+      regexp_replace(
+        COALESCE(substring(regexp_replace(` + rawExpr + `, '[?#].*$', '') FROM '^https?://[^/]+(/.*)$'), ''),
+        '/+$', ''
+      ),
+      '/(v1|v1beta)$', '', 'i'
+    )
+  WHEN ` + rawExpr + ` IS NOT NULL AND ` + rawExpr + ` <> '' AND ` + rawExpr + ` !~ '[/?#\\@[:space:]]' THEN
+    LOWER(regexp_replace(` + rawExpr + `, '\.(:[0-9]+)?$', '\1'))
+  ELSE ''
+END`
+}
+
+var upstreamMonitorOverviewCTE = `
+WITH raw_src AS (
+  SELECT id, name, COALESCE(notes, '') AS notes, platform, type, status, extra,
+    COALESCE(
+      NULLIF(BTRIM(credentials ->> 'base_url'), ''),
+      NULLIF(BTRIM(credentials -> 'api_base_urls' ->> 'chat_completions'), ''),
+      NULLIF(BTRIM(credentials -> 'api_base_urls' ->> 'responses'), ''),
+      NULLIF(BTRIM(extra ->> 'upstream_billing_site'), '')
+    ) AS raw_site_url
+  FROM accounts
+  WHERE deleted_at IS NULL
+    AND subsite_id IS NULL
+    AND status <> 'disabled'
+), src AS (
+  SELECT id, name, notes, platform, type, status, extra, raw_site_url
+  FROM raw_src
+), shaped AS (
+  SELECT id, name, notes, platform, type, status,
     NULLIF(extra->'upstream_billing_probe'->>'upstream_kind','') AS upstream_kind,
     NULLIF(extra->'upstream_billing_probe'->'balance'->'data'->>'remaining','') AS balance_text,
     NULLIF(extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_balance','') AS wallet_balance_text,
@@ -80,9 +127,16 @@ WITH shaped AS (
     NULLIF(extra->'upstream_billing_probe'->>'last_error','') AS rate_error,
     NULLIF(extra->'upstream_billing_probe'->>'synced_rate_multiplier','') AS rate_synced_text,
     extra->>'upstream_billing_rate_sync_enabled' AS rate_sync_text,
-    extra->'upstream_billing_probe'->'balance' AS balance_json
-  FROM accounts
-  WHERE deleted_at IS NULL
+    extra->'upstream_billing_probe'->'balance' AS balance_json,
+    COALESCE(BTRIM(extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_group_key'), '') AS wallet_group_key,
+    COALESCE(BTRIM(extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_route_identity'), '') AS wallet_route_identity,
+    CASE
+      WHEN BTRIM(COALESCE(NULLIF(BTRIM(extra->>'upstream_billing_user_id'), ''), NULLIF(BTRIM(extra->'upstream_billing_probe'->'balance'->'data'->>'upstream_billing_user_id'), ''), '')) ~ '^[1-9][0-9]{0,17}$'
+      THEN BTRIM(COALESCE(NULLIF(BTRIM(extra->>'upstream_billing_user_id'), ''), NULLIF(BTRIM(extra->'upstream_billing_probe'->'balance'->'data'->>'upstream_billing_user_id'), ''), ''))
+      ELSE ''
+    END AS upstream_user_id,
+    ` + upstreamMonitorCanonicalSiteSQL("raw_site_url") + ` AS upstream_site
+  FROM src
 ), valued AS (
   SELECT *,
     CASE WHEN balance_text ~ '^-?[0-9]+(\.[0-9]+)?$' THEN balance_text::numeric END AS balance_num,
@@ -93,6 +147,160 @@ WITH shaped AS (
     ) AS effective_balance_num
   FROM shaped
 )`
+
+func upstreamMonitorMainAccountExistsSQL(accountIDExpr string) string {
+	return "EXISTS (SELECT 1 FROM accounts monitor_owner WHERE monitor_owner.id = " + accountIDExpr + " AND monitor_owner.subsite_id IS NULL AND monitor_owner.deleted_at IS NULL AND monitor_owner.status <> 'disabled')"
+}
+
+func upstreamMonitorNormUnitSQL(expr string) string {
+	return "CASE WHEN NULLIF(UPPER(BTRIM(COALESCE(" + expr + ", ''))), '') IS NULL THEN 'USD' " +
+		"WHEN UPPER(BTRIM(COALESCE(" + expr + ", ''))) = 'RMB' THEN 'CNY' " +
+		"ELSE UPPER(BTRIM(COALESCE(" + expr + ", ''))) END"
+}
+
+const upstreamMonitorEligibleBalanceCond = `v.effective_balance_num IS NOT NULL
+  AND v.effective_balance_num >= 0
+  AND COALESCE(v.balance_status, '') NOT IN ('', 'failed', 'unsupported', 'pending')
+  AND NOT (
+    COALESCE(v.unlimited_text, 'false') = 'true'
+    AND (v.balance_num IS NOT NULL OR v.wallet_balance_num IS NULL OR COALESCE(v.wallet_status, '') = 'unlimited')
+  )`
+
+const upstreamMonitorWalletScopeGuard = `(
+  v.balance_num IS NULL
+  OR LOWER(BTRIM(COALESCE(v.balance_json->'data'->>'mode', ''))) = 'unrestricted'
+  OR LOWER(BTRIM(COALESCE(v.balance_json->'data'->>'balance_scope', ''))) = 'wallet'
+  OR (v.wallet_balance_num IS NOT NULL AND ABS(v.balance_num - v.wallet_balance_num) <= 0.000001)
+)`
+
+const upstreamMonitorWalletDedupKeySQL = `CASE
+  WHEN ` + upstreamMonitorWalletScopeGuard + ` THEN
+    CASE
+      WHEN v.upstream_user_id <> '' AND v.upstream_site <> '' THEN
+        'site:' || v.upstream_site || '|uid:' || v.upstream_user_id
+      WHEN v.wallet_group_key LIKE 'u1:%' THEN
+        'wgrp:' || v.wallet_group_key
+      WHEN v.wallet_route_identity <> '' THEN
+        'proof:' || v.wallet_route_identity
+      ELSE
+        'acct:' || v.id::text
+    END
+  ELSE
+    'acct:' || v.id::text
+END`
+
+const upstreamMonitorWalletDedupTierSQL = `CASE
+  WHEN ` + upstreamMonitorWalletScopeGuard + ` THEN
+    CASE
+      WHEN v.upstream_user_id <> '' AND v.upstream_site <> '' THEN 'exact'
+      WHEN v.wallet_group_key LIKE 'u1:%' THEN 'exact'
+      ELSE 'account'
+    END
+  ELSE 'account'
+END`
+
+func upstreamMonitorHostFromSiteSQL(siteExpr string) string {
+	return `regexp_replace(regexp_replace(` + siteExpr + `, '^https?://', ''), '/.*$', '')`
+}
+
+func upstreamMonitorNonOfficialHostCondSQL(hostExpr string) string {
+	return `(` + hostExpr + ` <> '' AND NOT (` + hostExpr + ` ~* '(^|\.)(openai\.com|anthropic\.com|googleapis\.com|x\.ai|grok\.com|deepseek\.com|moonshot\.cn|moonshot\.ai|kimi\.com|bigmodel\.cn|volces\.com|aliyuncs\.com|minimaxi\.com|minimax\.io|minimax\.chat|ollama\.com)(:[0-9]+)?$'))`
+}
+
+func upstreamMonitorBalanceDedupKeySQL(mode string) string {
+	hostExpr := upstreamMonitorHostFromSiteSQL("v.upstream_site")
+	nonOfficialHost := upstreamMonitorNonOfficialHostCondSQL(hostExpr)
+	switch service.NormalizeUpstreamBalanceDedupMode(mode) {
+	case service.UpstreamBalanceDedupModeAccount:
+		return `'acct:' || v.id::text`
+	case service.UpstreamBalanceDedupModeWallet:
+		return upstreamMonitorWalletDedupKeySQL
+	default:
+		return `CASE
+  WHEN v.upstream_user_id <> '' AND v.upstream_site <> '' THEN
+    'host:' || ` + hostExpr + ` || '|uid:' || v.upstream_user_id
+  WHEN v.wallet_group_key LIKE 'u1:%' THEN
+    'wgrp:' || v.wallet_group_key
+  WHEN ` + nonOfficialHost + ` THEN
+    'host:' || ` + hostExpr + `
+  WHEN ` + upstreamMonitorWalletScopeGuard + ` AND v.wallet_route_identity <> '' THEN
+    'proof:' || v.wallet_route_identity
+  ELSE
+    'acct:' || v.id::text
+END`
+	}
+}
+
+func upstreamMonitorBalanceDedupTierSQL(mode string) string {
+	hostExpr := upstreamMonitorHostFromSiteSQL("v.upstream_site")
+	nonOfficialHost := upstreamMonitorNonOfficialHostCondSQL(hostExpr)
+	switch service.NormalizeUpstreamBalanceDedupMode(mode) {
+	case service.UpstreamBalanceDedupModeAccount:
+		return `'account'`
+	case service.UpstreamBalanceDedupModeWallet:
+		return upstreamMonitorWalletDedupTierSQL
+	default:
+		return `CASE
+  WHEN v.upstream_user_id <> '' AND v.upstream_site <> '' THEN 'exact'
+  WHEN v.wallet_group_key LIKE 'u1:%' THEN 'exact'
+  WHEN ` + nonOfficialHost + ` THEN 'site'
+  ELSE 'account'
+END`
+	}
+}
+
+func upstreamMonitorCurrencyDedupModeSQL(mode string) string {
+	switch service.NormalizeUpstreamBalanceDedupMode(mode) {
+	case service.UpstreamBalanceDedupModeAccount:
+		return `'account'`
+	case service.UpstreamBalanceDedupModeWallet:
+		return `CASE
+    WHEN COUNT(*) FILTER (WHERE dedup_tier = 'exact') = COUNT(*) THEN 'exact'
+    WHEN COUNT(*) FILTER (WHERE dedup_tier = 'account') = COUNT(*) THEN 'account'
+    ELSE 'partial'
+  END`
+	default:
+		return `CASE
+    WHEN COUNT(*) FILTER (WHERE dedup_tier = 'exact') = COUNT(*) THEN 'exact'
+    WHEN COUNT(*) FILTER (WHERE dedup_tier IN ('exact', 'site')) = COUNT(*) THEN 'site'
+    WHEN COUNT(*) FILTER (WHERE dedup_tier = 'account') = COUNT(*) THEN 'account'
+    ELSE 'partial'
+  END`
+	}
+}
+
+func upstreamMonitorSiteKeySQL() string {
+	hostExpr := upstreamMonitorHostFromSiteSQL("v.upstream_site")
+	nonOfficialHost := upstreamMonitorNonOfficialHostCondSQL(hostExpr)
+	return `CASE
+  WHEN ` + nonOfficialHost + ` THEN ` + hostExpr + `
+  ELSE 'acct:' || v.id::text
+END`
+}
+
+const upstreamMonitorReceivedTsSQL = `CASE
+  WHEN v.balance_received_at ~ '^(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]+)?([Zz]|[+-](0[0-9]|1[0-4]):[0-5][0-9])$' THEN
+    CASE
+      WHEN substring(v.balance_received_at FROM 6 FOR 2) NOT IN ('02','04','06','09','11')
+        OR (substring(v.balance_received_at FROM 6 FOR 2) IN ('04','06','09','11') AND substring(v.balance_received_at FROM 9 FOR 2)::int <= 30)
+        OR (substring(v.balance_received_at FROM 6 FOR 2) = '02' AND substring(v.balance_received_at FROM 9 FOR 2)::int <= CASE WHEN (substring(v.balance_received_at FROM 1 FOR 4)::int % 400 = 0 OR (substring(v.balance_received_at FROM 1 FOR 4)::int % 4 = 0 AND substring(v.balance_received_at FROM 1 FOR 4)::int % 100 <> 0)) THEN 29 ELSE 28 END)
+      THEN
+        make_timestamp(
+          substring(v.balance_received_at FROM 1 FOR 4)::int,
+          substring(v.balance_received_at FROM 6 FOR 2)::int,
+          substring(v.balance_received_at FROM 9 FOR 2)::int,
+          substring(v.balance_received_at FROM 12 FOR 2)::int,
+          substring(v.balance_received_at FROM 15 FOR 2)::int,
+          (substring(v.balance_received_at FROM 18 FOR 2) || '.' ||
+           rpad(regexp_replace(substring(v.balance_received_at FROM 20), '^\.?([0-9]{0,6}).*$', '\1'), 6, '0'))::double precision
+        ) - CASE
+          WHEN LOWER(right(v.balance_received_at, 1)) = 'z' THEN INTERVAL '0'
+          ELSE (CASE WHEN left(right(v.balance_received_at, 6), 1) = '-' THEN -1 ELSE 1 END) *
+            (substring(right(v.balance_received_at, 5) FROM 1 FOR 2)::int * INTERVAL '1 hour' +
+             right(v.balance_received_at, 2)::int * INTERVAL '1 minute')
+        END
+    END
+END`
 
 const upstreamMonitorSelectColumns = `
   v.id, v.name, v.notes, v.platform, v.type, v.status, v.upstream_kind,
@@ -124,7 +332,7 @@ func upstreamMonitorOrder(sort string) string {
 func (r *upstreamMonitorRepository) ListAccounts(ctx context.Context, filter service.UpstreamMonitorFilter) ([]service.UpstreamMonitorAccount, int64, error) {
 	search := strings.TrimSpace(filter.Search)
 	searchID, _ := parsePositiveSearchID(search)
-	args := []any{filter.Platform, filter.AccountType, filter.AccountStatus, search, filter.BalanceStatus, searchID}
+	args := []any{filter.Platform, filter.AccountType, filter.AccountStatus, search, filter.BalanceStatus, searchID, filter.AccountID}
 	var total int64
 	if err := r.db.QueryRowContext(ctx, upstreamMonitorListCTE+`
 SELECT COUNT(*) FROM valued v WHERE TRUE`+upstreamMonitorStatusFilter, args...).Scan(&total); err != nil {
@@ -146,7 +354,7 @@ LEFT JOIN upstream_monitor_state st ON st.account_id = v.id
 LEFT JOIN upstream_monitor_alert_rules ar ON ar.account_id = v.id
 WHERE TRUE` + upstreamMonitorStatusFilter + `
 ORDER BY ` + orderClause + `
-LIMIT $7 OFFSET $8`
+LIMIT $8 OFFSET $9`
 	rows, err := r.db.QueryContext(ctx, query, pageArgs...)
 	if err != nil {
 		return nil, 0, err
@@ -224,16 +432,22 @@ func scanUpstreamMonitorAccount(row scannable) (service.UpstreamMonitorAccount, 
 }
 
 func (r *upstreamMonitorRepository) Overview(ctx context.Context, now time.Time) (service.UpstreamMonitorOverview, error) {
-	overview := service.UpstreamMonitorOverview{GeneratedAt: now}
+	return r.OverviewWithDedupMode(ctx, now, service.UpstreamBalanceDedupModeSite)
+}
+
+func (r *upstreamMonitorRepository) OverviewWithDedupMode(ctx context.Context, now time.Time, dedupMode string) (service.UpstreamMonitorOverview, error) {
+	mode := service.NormalizeUpstreamBalanceDedupMode(dedupMode)
+	overview := service.UpstreamMonitorOverview{GeneratedAt: now, DedupMode: mode}
 	err := r.db.QueryRowContext(ctx, upstreamMonitorOverviewCTE+`
 SELECT
   COUNT(*),
-  COUNT(*) FILTER (WHERE v.effective_balance_num IS NOT NULL AND COALESCE(v.balance_status, '') NOT IN ('', 'failed', 'unsupported', 'pending')),
+  COUNT(*) FILTER (WHERE `+upstreamMonitorEligibleBalanceCond+`),
   COUNT(*) FILTER (WHERE v.balance_status = 'ok' AND (v.balance_fresh_until IS NULL OR v.balance_fresh_until::timestamptz >= NOW())),
   COUNT(*) FILTER (WHERE v.balance_status = 'pending'),
   COUNT(*) FILTER (WHERE v.balance_status = 'failed'),
   COUNT(*) FILTER (WHERE v.balance_status = 'unsupported'),
-  COUNT(*) FILTER (WHERE COALESCE(v.balance_status,'unknown') = 'stale' OR (v.balance_status = 'ok' AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW())),
+  COUNT(*) FILTER (WHERE v.balance_status = 'stale' OR (v.balance_status = 'ok' AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW())),
+  COUNT(*) FILTER (WHERE COALESCE(v.balance_status, '') NOT IN ('ok', 'pending', 'failed', 'unsupported', 'stale')),
   COUNT(*) FILTER (WHERE v.rate_text IS NOT NULL)
 FROM valued v`).Scan(
 		&overview.TotalAccounts,
@@ -243,6 +457,7 @@ FROM valued v`).Scan(
 		&overview.Failed,
 		&overview.Unsupported,
 		&overview.Stale,
+		&overview.Unknown,
 		&overview.RateKnown,
 	)
 	if err != nil {
@@ -250,12 +465,56 @@ FROM valued v`).Scan(
 	}
 
 	currencyRows, err := r.db.QueryContext(ctx, upstreamMonitorOverviewCTE+`
-SELECT COALESCE(v.unit,''), SUM(v.effective_balance_num)::float8, COUNT(*)
-FROM valued v
-WHERE v.effective_balance_num IS NOT NULL
-  AND COALESCE(v.balance_status, '') NOT IN ('', 'failed', 'unsupported', 'pending')
-GROUP BY COALESCE(v.unit,'')
-ORDER BY SUM(v.effective_balance_num) DESC`)
+, eligible AS (
+  SELECT
+    v.id,
+    v.effective_balance_num,
+    `+upstreamMonitorNormUnitSQL("v.raw_unit")+` AS norm_unit,
+    `+upstreamMonitorBalanceDedupKeySQL(mode)+` AS wallet_dedup_key,
+    `+upstreamMonitorBalanceDedupTierSQL(mode)+` AS dedup_tier,
+    `+upstreamMonitorSiteKeySQL()+` AS site_key,
+    `+upstreamMonitorReceivedTsSQL+` AS received_ts
+  FROM (
+    SELECT v.*,
+      CASE
+        WHEN v.balance_num IS NOT NULL THEN
+          COALESCE(
+            NULLIF(UPPER(BTRIM(COALESCE(v.balance_json->'data'->>'unit', ''))), ''),
+            NULLIF(UPPER(BTRIM(COALESCE(v.balance_json->'data'->>'currency', ''))), ''),
+            NULLIF(UPPER(BTRIM(COALESCE(v.balance_json->'data'->>'wallet_unit', ''))), '')
+          )
+        ELSE
+          COALESCE(
+            NULLIF(UPPER(BTRIM(COALESCE(v.balance_json->'data'->>'wallet_unit', ''))), ''),
+            NULLIF(UPPER(BTRIM(COALESCE(v.balance_json->'data'->>'unit', ''))), ''),
+            NULLIF(UPPER(BTRIM(COALESCE(v.balance_json->'data'->>'currency', ''))), '')
+          )
+      END AS raw_unit
+    FROM valued v
+    WHERE `+upstreamMonitorEligibleBalanceCond+`
+  ) v
+), ranked AS (
+  SELECT
+    norm_unit,
+    effective_balance_num,
+    dedup_tier,
+    site_key,
+    ROW_NUMBER() OVER (
+      PARTITION BY norm_unit, wallet_dedup_key
+      ORDER BY received_ts DESC NULLS LAST, id ASC
+    ) AS wallet_rn
+  FROM eligible
+)
+SELECT
+  norm_unit,
+  SUM(CASE WHEN wallet_rn = 1 THEN effective_balance_num ELSE 0 END)::float8,
+  COUNT(*),
+  COUNT(*) FILTER (WHERE wallet_rn = 1),
+  COUNT(DISTINCT site_key),
+  `+upstreamMonitorCurrencyDedupModeSQL(mode)+` AS dedup_mode
+FROM ranked
+GROUP BY norm_unit
+ORDER BY SUM(CASE WHEN wallet_rn = 1 THEN effective_balance_num ELSE 0 END) DESC, norm_unit ASC`)
 	if err != nil {
 		return overview, err
 	}
@@ -263,9 +522,14 @@ ORDER BY SUM(v.effective_balance_num) DESC`)
 	overview.Currencies = make([]service.UpstreamCurrencyTotal, 0, 4)
 	for currencyRows.Next() {
 		var total service.UpstreamCurrencyTotal
-		if err := currencyRows.Scan(&total.Unit, &total.Total, &total.Accounts); err != nil {
+		if err := currencyRows.Scan(&total.Unit, &total.Total, &total.Accounts, &total.UniqueWallets, &total.UniqueSites, &total.DedupMode); err != nil {
 			return overview, err
 		}
+		if total.Accounts > total.UniqueWallets && total.UniqueWallets > 0 {
+			total.CollapsedAccounts = total.Accounts - total.UniqueWallets
+		}
+		overview.UniqueWallets += total.UniqueWallets
+		overview.UniqueSites += total.UniqueSites
 		overview.Currencies = append(overview.Currencies, total)
 	}
 	if err := currencyRows.Err(); err != nil {
@@ -277,21 +541,23 @@ SELECT`+upstreamMonitorSelectColumns+`
 FROM valued v
 LEFT JOIN upstream_monitor_state st ON st.account_id = v.id
 LEFT JOIN upstream_monitor_alert_rules ar ON ar.account_id = v.id
-WHERE v.balance_status IS NOT NULL AND v.balance_status <> 'pending' AND (COALESCE(v.balance_status,'unknown') <> 'ok'
-   OR (v.balance_status = 'ok' AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW()))
+WHERE COALESCE(v.balance_status, 'unknown') NOT IN ('pending', 'unsupported')
+  AND (
+    COALESCE(v.balance_status, 'unknown') <> 'ok'
+    OR (v.balance_status = 'ok' AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW())
+  )
 ORDER BY CASE
-    WHEN COALESCE(v.balance_status,'unknown') = 'failed' THEN 0
-    WHEN COALESCE(v.balance_status,'unknown') = 'unsupported' THEN 1
-    WHEN COALESCE(v.balance_status,'unknown') = 'stale' THEN 2
-    WHEN v.balance_status = 'ok' AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW() THEN 3
-    ELSE 4 END,
+    WHEN COALESCE(v.balance_status, 'unknown') = 'failed' THEN 0
+    WHEN COALESCE(v.balance_status, 'unknown') = 'stale' THEN 1
+    WHEN v.balance_status = 'ok' AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW() THEN 2
+    ELSE 3 END,
   v.name ASC, v.id ASC
-LIMIT 5`)
+LIMIT 50`)
 	if err != nil {
 		return overview, err
 	}
 	defer func() { _ = attentionRows.Close() }()
-	overview.Attention = make([]service.UpstreamMonitorAccount, 0, 5)
+	overview.Attention = make([]service.UpstreamMonitorAccount, 0, 50)
 	for attentionRows.Next() {
 		item, err := scanUpstreamMonitorAccount(attentionRows)
 		if err != nil {
@@ -304,11 +570,15 @@ LIMIT 5`)
 	}
 
 	if err := r.db.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM upstream_rate_changes WHERE changed_at >= NOW() - INTERVAL '24 hours'`).Scan(&overview.RateChanges24h); err != nil {
+SELECT COUNT(*) FROM upstream_rate_changes c
+WHERE c.changed_at >= NOW() - INTERVAL '24 hours'
+  AND `+upstreamMonitorMainAccountExistsSQL("c.account_id")).Scan(&overview.RateChanges24h); err != nil {
 		return overview, err
 	}
 	var lastSample sql.NullTime
-	if err := r.db.QueryRowContext(ctx, `SELECT MAX(sampled_at) FROM upstream_balance_samples`).Scan(&lastSample); err != nil {
+	if err := r.db.QueryRowContext(ctx, `
+SELECT MAX(s.sampled_at) FROM upstream_balance_samples s
+WHERE `+upstreamMonitorMainAccountExistsSQL("s.account_id")).Scan(&lastSample); err != nil {
 		return overview, err
 	}
 	if lastSample.Valid {
@@ -320,10 +590,11 @@ SELECT COUNT(*) FROM upstream_rate_changes WHERE changed_at >= NOW() - INTERVAL 
 
 func (r *upstreamMonitorRepository) BalanceHistory(ctx context.Context, accountID int64, from time.Time) ([]service.UpstreamMonitorPoint, error) {
 	rows, err := r.db.QueryContext(ctx, `
-SELECT balance::float8, COALESCE(unit,''), sampled_at
-FROM upstream_balance_samples
-WHERE account_id = $1 AND sampled_at >= $2
-ORDER BY sampled_at ASC
+SELECT s.balance::float8, COALESCE(s.unit,''), s.sampled_at
+FROM upstream_balance_samples s
+WHERE s.account_id = $1 AND s.sampled_at >= $2
+  AND `+upstreamMonitorMainAccountExistsSQL("s.account_id")+`
+ORDER BY s.sampled_at ASC
 LIMIT 5000`, accountID, from)
 	if err != nil {
 		return nil, err
@@ -344,9 +615,10 @@ LIMIT 5000`, accountID, from)
 func (r *upstreamMonitorRepository) RateChanges(ctx context.Context, filter service.UpstreamRateFilter) ([]service.UpstreamRateChange, int64, error) {
 	var total int64
 	if err := r.db.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM upstream_rate_changes
-WHERE changed_at >= $1 AND ($2 = 0 OR account_id = $2)
-  AND ($3::numeric = 0 OR (old_rate > 0 AND ABS((new_rate - old_rate) / old_rate) * 100 >= $3))`,
+SELECT COUNT(*) FROM upstream_rate_changes c
+WHERE c.changed_at >= $1 AND ($2 = 0 OR c.account_id = $2)
+  AND `+upstreamMonitorMainAccountExistsSQL("c.account_id")+`
+  AND ($3::numeric = 0 OR (c.old_rate > 0 AND ABS((c.new_rate - c.old_rate) / c.old_rate) * 100 >= $3))`,
 		filter.From, filter.AccountID, filter.MinPct).Scan(&total); err != nil {
 		return nil, 0, err
 	}
@@ -358,6 +630,7 @@ SELECT c.id, c.account_id, COALESCE(a.name,''), c.old_rate::float8, c.new_rate::
 FROM upstream_rate_changes c
 LEFT JOIN accounts a ON a.id = c.account_id
 WHERE c.changed_at >= $1 AND ($2 = 0 OR c.account_id = $2)
+  AND `+upstreamMonitorMainAccountExistsSQL("c.account_id")+`
   AND ($3::numeric = 0 OR (c.old_rate > 0 AND ABS((c.new_rate - c.old_rate) / c.old_rate) * 100 >= $3))
 ORDER BY c.changed_at DESC, c.id DESC
 LIMIT $4 OFFSET $5`,
@@ -381,27 +654,63 @@ LIMIT $4 OFFSET $5`,
 
 func (r *upstreamMonitorRepository) ListProbeSnapshots(ctx context.Context) ([]service.UpstreamProbeSnapshot, error) {
 	rows, err := r.db.QueryContext(ctx, `
+WITH probe_src AS (
+  SELECT a.id, a.extra,
+    COALESCE(
+      NULLIF(BTRIM(a.credentials ->> 'base_url'), ''),
+      NULLIF(BTRIM(a.credentials -> 'api_base_urls' ->> 'chat_completions'), ''),
+      NULLIF(BTRIM(a.credentials -> 'api_base_urls' ->> 'responses'), ''),
+      NULLIF(BTRIM(a.extra ->> 'upstream_billing_site'), '')
+    ) AS raw_site_url
+  FROM accounts a
+  WHERE a.deleted_at IS NULL AND a.subsite_id IS NULL AND a.status <> 'disabled' AND a.extra ? 'upstream_billing_probe'
+)
 SELECT a.id,
   COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'balance'->>'status',''),''),
-  CASE WHEN COALESCE(a.extra->'upstream_billing_probe'->'balance'->>'status','') NOT IN ('', 'failed', 'unsupported', 'pending')
-    THEN COALESCE(
+  CASE
+    WHEN COALESCE(a.extra->'upstream_billing_probe'->'balance'->>'status','') IN ('', 'failed', 'unsupported', 'pending') THEN ''
+    WHEN COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'unlimited',''), 'false') = 'true'
+      AND (
+        NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'remaining','') IS NOT NULL
+        OR NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_balance','') IS NULL
+        OR COALESCE(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_status','') = 'unlimited'
+      ) THEN ''
+    ELSE COALESCE(
       NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'remaining',''),
       NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_balance',''),
       ''
     )
-    ELSE ''
   END,
-  CASE WHEN COALESCE(a.extra->'upstream_billing_probe'->'balance'->>'status','') NOT IN ('', 'failed', 'unsupported', 'pending')
-    AND NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'remaining','') IS NULL
-    AND NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_balance','') IS NOT NULL
-    THEN 'wallet'
+  CASE
+    WHEN COALESCE(a.extra->'upstream_billing_probe'->'balance'->>'status','') IN ('', 'failed', 'unsupported', 'pending') THEN ''
+    WHEN (
+      (NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'remaining','') IS NULL
+        AND NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_balance','') IS NOT NULL)
+      OR LOWER(BTRIM(COALESCE(a.extra->'upstream_billing_probe'->'balance'->'data'->>'balance_scope',''))) = 'wallet'
+      OR LOWER(BTRIM(COALESCE(a.extra->'upstream_billing_probe'->'balance'->'data'->>'mode',''))) = 'unrestricted'
+      OR (
+        NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'remaining','') ~ '^-?[0-9]+(\.[0-9]+)?$'
+        AND NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_balance','') ~ '^-?[0-9]+(\.[0-9]+)?$'
+        AND ABS((a.extra->'upstream_billing_probe'->'balance'->'data'->>'remaining')::numeric - (a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_balance')::numeric) <= 0.000001
+      )
+    ) THEN 'wallet'
     ELSE ''
   END,
   COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'unit',''), NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_unit',''), ''),
+  COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'unlimited',''), 'false') = 'true',
+  COALESCE(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_status',''),
+  COALESCE(BTRIM(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_group_key'),''),
+  COALESCE(BTRIM(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_route_identity'),''),
+  CASE
+    WHEN BTRIM(COALESCE(NULLIF(BTRIM(a.extra->>'upstream_billing_user_id'), ''), NULLIF(BTRIM(a.extra->'upstream_billing_probe'->'balance'->'data'->>'upstream_billing_user_id'), ''), '')) ~ '^[1-9][0-9]{0,17}$'
+    THEN BTRIM(COALESCE(NULLIF(BTRIM(a.extra->>'upstream_billing_user_id'), ''), NULLIF(BTRIM(a.extra->'upstream_billing_probe'->'balance'->'data'->>'upstream_billing_user_id'), ''), ''))::bigint
+    ELSE 0
+  END,
+  `+upstreamMonitorCanonicalSiteSQL("a.raw_site_url")+`,
   COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'data'->>'effective_rate_multiplier',''),''),
   COALESCE((a.extra->'upstream_billing_probe'->'balance')::text,'')
-FROM accounts a
-WHERE a.deleted_at IS NULL AND a.extra ? 'upstream_billing_probe'`)
+FROM probe_src a
+ORDER BY a.id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +718,11 @@ WHERE a.deleted_at IS NULL AND a.extra ? 'upstream_billing_probe'`)
 	items := make([]service.UpstreamProbeSnapshot, 0, 256)
 	for rows.Next() {
 		var item service.UpstreamProbeSnapshot
-		if err := rows.Scan(&item.AccountID, &item.BalanceStatus, &item.BalanceText, &item.BalanceScope, &item.Unit, &item.RateText, &item.BalanceJSON); err != nil {
+		if err := rows.Scan(
+			&item.AccountID, &item.BalanceStatus, &item.BalanceText, &item.BalanceScope, &item.Unit,
+			&item.Unlimited, &item.WalletStatus, &item.WalletGroupKey, &item.WalletRouteIdentity, &item.WalletUserID, &item.UpstreamSite,
+			&item.RateText, &item.BalanceJSON,
+		); err != nil {
 			return nil, err
 		}
 		item.Usage = service.ParseUpstreamUsageSummary(item.BalanceJSON)
@@ -420,8 +733,9 @@ WHERE a.deleted_at IS NULL AND a.extra ? 'upstream_billing_probe'`)
 
 func (r *upstreamMonitorRepository) LoadSampleStates(ctx context.Context) (map[int64]service.UpstreamMonitorState, error) {
 	rows, err := r.db.QueryContext(ctx, `
-SELECT account_id, last_balance::float8, COALESCE(last_unit,''), last_rate::float8, last_sample_at
-FROM upstream_monitor_state`)
+SELECT s.account_id, s.last_balance::float8, COALESCE(s.last_unit,''), s.last_rate::float8, s.last_sample_at
+FROM upstream_monitor_state s
+WHERE `+upstreamMonitorMainAccountExistsSQL("s.account_id"))
 	if err != nil {
 		return nil, err
 	}
@@ -464,23 +778,28 @@ func (r *upstreamMonitorRepository) ApplySamples(ctx context.Context, writes []s
 	defer func() { _ = tx.Rollback() }()
 
 	for _, write := range writes {
+		normUnit := service.NormalizeUpstreamUnit(write.Unit)
 		if write.SampledAt != nil {
 			if _, err := tx.ExecContext(ctx, `
 INSERT INTO upstream_balance_samples(account_id, balance, unit, spend, sampled_at)
-VALUES ($1, $2, $3, $4, $5)`, write.AccountID, write.Balance, write.Unit, write.Spend, *write.SampledAt); err != nil {
+VALUES ($1, $2, $3, $4, $5)`, write.AccountID, write.Balance, normUnit, write.Spend, *write.SampledAt); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `
 INSERT INTO upstream_monitor_daily(day, account_id, unit, spend, balance_close, updated_at)
 VALUES ($1::date, $2, $3, $4, $5, NOW())
 ON CONFLICT (day, account_id) DO UPDATE SET
-  spend = upstream_monitor_daily.spend + EXCLUDED.spend,
-  unit = EXCLUDED.unit,
+  spend = CASE
+    WHEN `+upstreamMonitorNormUnitSQL("upstream_monitor_daily.unit")+` = `+upstreamMonitorNormUnitSQL("EXCLUDED.unit")+`
+    THEN upstream_monitor_daily.spend + EXCLUDED.spend
+    ELSE EXCLUDED.spend
+  END,
+  unit = `+upstreamMonitorNormUnitSQL("EXCLUDED.unit")+`,
   balance_close = EXCLUDED.balance_close,
   updated_at = NOW()`,
 				service.UpstreamBeijingDay(*write.SampledAt),
 				write.AccountID,
-				write.Unit,
+				normUnit,
 				write.Spend,
 				write.Balance,
 			); err != nil {
@@ -493,7 +812,7 @@ ON CONFLICT (day, account_id) DO UPDATE SET
 		}
 		stateUnit := write.BalanceStateUnit
 		if stateUnit == "" {
-			stateUnit = write.Unit
+			stateUnit = normUnit
 		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO upstream_monitor_state(account_id, last_balance, last_unit, last_rate, last_sample_at, updated_at)
@@ -548,14 +867,20 @@ func nullableUpstreamFloat(ok bool, value float64) any {
 func (r *upstreamMonitorRepository) SpendTotals(ctx context.Context, today time.Time) ([]service.UpstreamSpendTotal, error) {
 	day := service.UpstreamBeijingDay(today)
 	rows, err := r.db.QueryContext(ctx, `
-SELECT unit,
+WITH normalized AS (
+  SELECT d.day, `+upstreamMonitorNormUnitSQL("d.unit")+` AS norm_unit, d.spend
+  FROM upstream_monitor_daily d
+  WHERE d.day >= $1::date - 29
+    AND d.spend >= 0
+    AND `+upstreamMonitorMainAccountExistsSQL("d.account_id")+`
+)
+SELECT norm_unit,
   COALESCE(SUM(spend) FILTER (WHERE day = $1::date), 0)::float8,
   COALESCE(SUM(spend) FILTER (WHERE day >= $1::date - 6), 0)::float8,
   COALESCE(SUM(spend) FILTER (WHERE day >= $1::date - 29), 0)::float8
-FROM upstream_monitor_daily
-WHERE day >= $1::date - 29
-GROUP BY unit
-ORDER BY unit ASC`, day)
+FROM normalized
+GROUP BY norm_unit
+ORDER BY norm_unit ASC`, day)
 	if err != nil {
 		return nil, err
 	}
@@ -574,21 +899,76 @@ ORDER BY unit ASC`, day)
 func (r *upstreamMonitorRepository) OpenAlertCount(ctx context.Context, since time.Time) (int64, error) {
 	var total int64
 	err := r.db.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM upstream_monitor_alerts
-WHERE acked_at IS NULL AND created_at >= $1`, since).Scan(&total)
+SELECT COUNT(*) FROM upstream_monitor_alerts al
+WHERE al.acked_at IS NULL AND al.created_at >= $1
+  AND `+upstreamMonitorMainAccountExistsSQL("al.account_id"), since).Scan(&total)
 	return total, err
 }
 
-func (r *upstreamMonitorRepository) Trend(ctx context.Context, from time.Time) ([]service.UpstreamTrendPoint, error) {
+func (r *upstreamMonitorRepository) OpenAlertCountsByKind(ctx context.Context, since time.Time) (map[string]int, error) {
 	rows, err := r.db.QueryContext(ctx, `
-SELECT to_char(day, 'YYYY-MM-DD'), unit,
-  COALESCE(SUM(spend), 0)::float8,
-  SUM(balance_close)::float8,
-  COUNT(*) FILTER (WHERE balance_close IS NOT NULL)
-FROM upstream_monitor_daily
-WHERE day >= $1::date
-GROUP BY day, unit
-ORDER BY day ASC, unit ASC`, service.UpstreamBeijingDay(from))
+SELECT al.kind, COUNT(*)
+FROM upstream_monitor_alerts al
+WHERE al.acked_at IS NULL AND al.created_at >= $1
+  AND `+upstreamMonitorMainAccountExistsSQL("al.account_id")+`
+GROUP BY al.kind`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	counts := make(map[string]int, 5)
+	for rows.Next() {
+		var kind string
+		var count int
+		if err := rows.Scan(&kind, &count); err != nil {
+			return nil, err
+		}
+		counts[kind] = count
+	}
+	return counts, rows.Err()
+}
+
+func (r *upstreamMonitorRepository) Trend(ctx context.Context, from time.Time) ([]service.UpstreamTrendPoint, error) {
+	return r.TrendWithDedupMode(ctx, from, service.UpstreamBalanceDedupModeSite)
+}
+
+func (r *upstreamMonitorRepository) TrendWithDedupMode(ctx context.Context, from time.Time, dedupMode string) ([]service.UpstreamTrendPoint, error) {
+	mode := service.NormalizeUpstreamBalanceDedupMode(dedupMode)
+	rows, err := r.db.QueryContext(ctx, upstreamMonitorOverviewCTE+`, daily AS (
+  SELECT
+    d.day,
+    `+upstreamMonitorNormUnitSQL("d.unit")+` AS norm_unit,
+    d.spend,
+    CASE
+      WHEN d.balance_close IS NOT NULL AND d.balance_close >= 0 THEN d.balance_close
+    END AS valid_close,
+    `+upstreamMonitorBalanceDedupKeySQL(mode)+` AS wallet_dedup_key,
+    d.updated_at,
+    d.account_id
+  FROM upstream_monitor_daily d
+  JOIN valued v ON v.id = d.account_id
+  WHERE d.day >= $1::date
+), ranked AS (
+  SELECT
+    day,
+    norm_unit,
+    spend,
+    valid_close,
+    ROW_NUMBER() OVER (
+      PARTITION BY day, norm_unit, wallet_dedup_key
+      ORDER BY (valid_close IS NOT NULL) DESC, updated_at DESC, account_id ASC
+    ) AS wallet_rn
+  FROM daily
+)
+SELECT
+  to_char(day, 'YYYY-MM-DD'),
+  norm_unit,
+  COALESCE(SUM(CASE WHEN spend >= 0 THEN spend ELSE 0 END), 0)::float8,
+  SUM(CASE WHEN wallet_rn = 1 THEN valid_close ELSE NULL END)::float8,
+  COUNT(*) FILTER (WHERE wallet_rn = 1 AND valid_close IS NOT NULL)
+FROM ranked
+GROUP BY day, norm_unit
+ORDER BY day ASC, norm_unit ASC`, service.UpstreamBeijingDay(from))
 	if err != nil {
 		return nil, err
 	}
@@ -611,9 +991,10 @@ ORDER BY day ASC, unit ASC`, service.UpstreamBeijingDay(from))
 
 func (r *upstreamMonitorRepository) LoadAlertRules(ctx context.Context) (map[int64]service.UpstreamAlertRule, error) {
 	rows, err := r.db.QueryContext(ctx, `
-SELECT account_id, threshold::float8, COALESCE(unit,''), rate_min_pct::float8,
-  usage_min_pct::float8, expire_days, enabled, updated_at
-FROM upstream_monitor_alert_rules`)
+SELECT r.account_id, r.threshold::float8, COALESCE(r.unit,''), r.rate_min_pct::float8,
+  r.usage_min_pct::float8, r.expire_days, r.enabled, r.updated_at
+FROM upstream_monitor_alert_rules r
+WHERE `+upstreamMonitorMainAccountExistsSQL("r.account_id"))
 	if err != nil {
 		return nil, err
 	}
@@ -633,7 +1014,9 @@ FROM upstream_monitor_alert_rules`)
 func (r *upstreamMonitorRepository) UpsertAlertRule(ctx context.Context, rule service.UpstreamAlertRule) (service.UpstreamAlertRule, error) {
 	err := r.db.QueryRowContext(ctx, `
 INSERT INTO upstream_monitor_alert_rules(account_id, threshold, unit, rate_min_pct, usage_min_pct, expire_days, enabled, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+SELECT $1::bigint, $2::numeric, $3::varchar, $4::numeric, $5::numeric, $6::integer, $7::boolean, NOW()
+FROM accounts monitor_owner
+WHERE monitor_owner.id = $1::bigint AND monitor_owner.subsite_id IS NULL AND monitor_owner.deleted_at IS NULL AND monitor_owner.status <> 'disabled'
 ON CONFLICT (account_id) DO UPDATE SET
   threshold = EXCLUDED.threshold,
   unit = EXCLUDED.unit,
@@ -647,11 +1030,16 @@ RETURNING account_id, threshold::float8, COALESCE(unit,''), rate_min_pct::float8
 		rule.AccountID, rule.Threshold, rule.Unit, rule.RateMinPct, rule.UsageMinPct, rule.ExpireDays, rule.Enabled,
 	).Scan(&rule.AccountID, &rule.Threshold, &rule.Unit, &rule.RateMinPct,
 		&rule.UsageMinPct, &rule.ExpireDays, &rule.Enabled, &rule.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return rule, service.ErrAccountNotFound
+	}
 	return rule, err
 }
 
 func (r *upstreamMonitorRepository) DeleteAlertRule(ctx context.Context, accountID int64) error {
-	_, err := r.db.ExecContext(ctx, `DELETE FROM upstream_monitor_alert_rules WHERE account_id = $1`, accountID)
+	_, err := r.db.ExecContext(ctx, `
+DELETE FROM upstream_monitor_alert_rules r
+WHERE r.account_id = $1 AND `+upstreamMonitorMainAccountExistsSQL("r.account_id"), accountID)
 	return err
 }
 
@@ -672,7 +1060,8 @@ SELECT $1::bigint, $2::varchar, $3, $4, $5, $6, $7, $8, $9, $10
 WHERE NOT EXISTS (
   SELECT 1 FROM upstream_monitor_alerts
   WHERE account_id = $1::bigint AND kind = $2::varchar AND created_at >= $11::timestamptz
-)`,
+)
+AND `+upstreamMonitorMainAccountExistsSQL("$1::bigint"),
 			alert.AccountID, alert.Kind, alert.Level,
 			nullableUpstreamFloat(alert.Balance != nil, floatValue(alert.Balance)),
 			nullableUpstreamFloat(alert.Threshold != nil, floatValue(alert.Threshold)),
@@ -695,11 +1084,12 @@ WHERE NOT EXISTS (
 
 func (r *upstreamMonitorRepository) Alerts(ctx context.Context, filter service.UpstreamAlertFilter) ([]service.UpstreamAlert, int64, error) {
 	args := []any{filter.From, filter.AccountID, filter.Kind, filter.Acked}
-	const where = `
+	where := `
 WHERE al.created_at >= $1
   AND ($2 = 0 OR al.account_id = $2)
   AND ($3 = '' OR al.kind = $3)
-  AND ($4 = '' OR ($4 = 'open' AND al.acked_at IS NULL) OR ($4 = 'acked' AND al.acked_at IS NOT NULL))`
+  AND ($4 = '' OR ($4 = 'open' AND al.acked_at IS NULL) OR ($4 = 'acked' AND al.acked_at IS NOT NULL))
+  AND ` + upstreamMonitorMainAccountExistsSQL("al.account_id")
 	var total int64
 	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM upstream_monitor_alerts al`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
@@ -745,14 +1135,113 @@ LIMIT $5 OFFSET $6`, pageArgs...)
 
 func (r *upstreamMonitorRepository) AckAlert(ctx context.Context, id int64) error {
 	_, err := r.db.ExecContext(ctx, `
-UPDATE upstream_monitor_alerts SET acked_at = NOW() WHERE id = $1 AND acked_at IS NULL`, id)
+UPDATE upstream_monitor_alerts al SET acked_at = NOW()
+WHERE al.id = $1 AND al.acked_at IS NULL
+  AND `+upstreamMonitorMainAccountExistsSQL("al.account_id"), id)
 	return err
+}
+
+func (r *upstreamMonitorRepository) AckAlertsBatch(ctx context.Context, req service.UpstreamAlertAckBatchRequest, before *time.Time) (int64, error) {
+	var ids any = pq.Array([]int64{})
+	if len(req.IDs) > 0 {
+		ids = pq.Array(req.IDs)
+	}
+	var beforeArg any
+	if before != nil {
+		beforeArg = before.UTC()
+	}
+	rows, err := r.db.QueryContext(ctx, `
+UPDATE upstream_monitor_alerts al SET acked_at = NOW()
+WHERE al.acked_at IS NULL
+  AND (cardinality($1::bigint[]) = 0 OR al.id = ANY($1::bigint[]))
+  AND ($2 = '' OR al.kind = $2)
+  AND ($3::bigint = 0 OR al.account_id = $3::bigint)
+  AND ($4::timestamptz IS NULL OR al.created_at < $4::timestamptz)
+  AND `+upstreamMonitorMainAccountExistsSQL("al.account_id")+`
+RETURNING al.id`, ids, req.Kind, req.AccountID, beforeArg)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = rows.Close() }()
+	var acked int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return acked, err
+		}
+		acked++
+	}
+	return acked, rows.Err()
+}
+
+func (r *upstreamMonitorRepository) FilterMainSiteActiveAccountIDs(ctx context.Context, ids []int64) ([]int64, error) {
+	if len(ids) == 0 {
+		return []int64{}, nil
+	}
+	rows, err := r.db.QueryContext(ctx, `
+SELECT a.id
+FROM accounts a
+WHERE a.id = ANY($1::bigint[])
+  AND a.subsite_id IS NULL
+  AND a.deleted_at IS NULL
+  AND a.status <> 'disabled'
+ORDER BY a.id ASC`, pq.Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]int64, 0, len(ids))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+func (r *upstreamMonitorRepository) ListUnhealthyAccountIDs(ctx context.Context, statuses []string, limit int) ([]int64, error) {
+	if len(statuses) == 0 || limit <= 0 {
+		return []int64{}, nil
+	}
+	rows, err := r.db.QueryContext(ctx, upstreamMonitorOverviewCTE+`
+SELECT v.id
+FROM valued v
+WHERE (
+  (CASE
+    WHEN v.balance_status = 'ok' AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW() THEN 'stale'
+    WHEN COALESCE(v.balance_status, '') IN ('ok', 'pending', 'failed', 'unsupported', 'stale') THEN v.balance_status
+    ELSE 'unknown'
+  END) = ANY($1::text[])
+)
+ORDER BY CASE
+    WHEN COALESCE(v.balance_status, 'unknown') = 'failed' THEN 0
+    WHEN COALESCE(v.balance_status, 'unknown') = 'stale' THEN 1
+    WHEN v.balance_status = 'ok' AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW() THEN 2
+    WHEN COALESCE(v.balance_status, 'unknown') = 'unknown' THEN 3
+    ELSE 4 END,
+  v.name ASC, v.id ASC
+LIMIT $2`, pq.Array(statuses), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	ids := make([]int64, 0, limit)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func (r *upstreamMonitorRepository) ListAccountsForExport(ctx context.Context, filter service.UpstreamMonitorFilter, limit int) ([]service.UpstreamMonitorAccount, error) {
 	search := strings.TrimSpace(filter.Search)
 	searchID, _ := parsePositiveSearchID(search)
-	args := []any{filter.Platform, filter.AccountType, filter.AccountStatus, search, filter.BalanceStatus, searchID, limit}
+	args := []any{filter.Platform, filter.AccountType, filter.AccountStatus, search, filter.BalanceStatus, searchID, filter.AccountID, limit}
 	orderClause := upstreamMonitorOrder(filter.Sort)
 	if searchID > 0 {
 		orderClause = "(v.id = $6::bigint) DESC, " + orderClause
@@ -764,7 +1253,7 @@ LEFT JOIN upstream_monitor_state st ON st.account_id = v.id
 LEFT JOIN upstream_monitor_alert_rules ar ON ar.account_id = v.id
 WHERE TRUE`+upstreamMonitorStatusFilter+`
 ORDER BY `+orderClause+`
-LIMIT $7`, args...)
+LIMIT $8`, args...)
 	if err != nil {
 		return nil, err
 	}

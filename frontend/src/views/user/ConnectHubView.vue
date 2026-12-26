@@ -24,7 +24,7 @@
               class="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-xl px-3 text-[13.5px] font-medium text-muted transition-colors hover:bg-elevated hover:text-highlighted"
             >
               <span>{{ t('connectHub.officialWebsite') }}</span>
-              <UIcon name="i-lucide-arrow-up-right" class="size-3.5" aria-hidden="true" />
+              <UIcon name="i-kubai-arrow-up-right" class="size-3.5" aria-hidden="true" />
             </a>
           </div>
           <p class="max-w-2xl text-[14.5px] leading-7 text-muted">
@@ -116,7 +116,7 @@
               color="neutral"
               variant="outline"
               size="sm"
-              icon="i-lucide-lock-open"
+              icon="i-kubai-lock-open"
               class="rounded-xl"
               data-testid="connect-unlock-key-btn"
               v-on="revealApiKeyDialog.prefetchHandlers"
@@ -128,7 +128,7 @@
               color="neutral"
               variant="ghost"
               size="sm"
-              icon="i-lucide-plus"
+              icon="i-kubai-plus"
               class="rounded-xl"
               data-testid="connect-create-key-secondary"
               v-on="createApiKeyModal.prefetchHandlers"
@@ -165,14 +165,14 @@
                 class="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-default bg-default px-3 text-xs font-medium text-highlighted transition-colors hover:bg-elevated"
                 @click="onExternalDeeplinkClick('magpie', fallbackNotice.deeplink, fallbackNotice.webUrl)"
               >
-                <UIcon name="i-lucide-rotate-cw" class="size-3" aria-hidden="true" />
+                <UIcon name="i-kubai-rotate-cw" class="size-3" aria-hidden="true" />
                 <span>{{ t('connectHub.magpie.retryOpen') }}</span>
               </a>
               <UButton
                 color="neutral"
                 variant="soft"
                 size="xs"
-                :icon="copiedId === 'magpie-deeplink' ? 'i-lucide-check' : 'i-lucide-copy'"
+                :icon="copiedId === 'magpie-deeplink' ? 'i-kubai-check' : 'i-kubai-copy'"
                 @click="copyText('magpie-deeplink', fallbackNotice.deeplink)"
               >
                 {{ copiedId === 'magpie-deeplink' ? t('connectHub.magpie.deeplinkCopied') : t('connectHub.magpie.copyDeeplink') }}
@@ -186,7 +186,7 @@
                 class="inline-flex min-h-8 items-center gap-1 rounded-lg border border-default bg-default px-3 text-xs font-medium text-toned transition-colors hover:bg-elevated hover:text-highlighted"
               >
                 <span>{{ t('connectHub.magpie.openWebImport') }}</span>
-                <UIcon name="i-lucide-external-link" class="size-3" aria-hidden="true" />
+                <UIcon name="i-kubai-external-link" class="size-3" aria-hidden="true" />
               </a>
             </div>
           </div>
@@ -198,9 +198,6 @@
             <h2 class="text-[17px] font-semibold tracking-[-0.015em] text-highlighted">
               {{ t('connectHub.magpie.agentsSectionTitle') }}
             </h2>
-            <p class="mt-1 text-[13.5px] leading-6 text-muted">
-              {{ t('connectHub.magpie.agentsSectionDesc') }}
-            </p>
           </div>
           <ConnectAgentGrid :items="agentCards" preferred-tool="magpie" />
         </section>
@@ -226,7 +223,7 @@
               class="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-xl px-3 text-[13.5px] font-medium text-muted transition-colors hover:bg-elevated hover:text-highlighted"
             >
               <span>{{ t('connectHub.officialWebsite') }}</span>
-              <UIcon name="i-lucide-arrow-up-right" class="size-3.5" aria-hidden="true" />
+              <UIcon name="i-kubai-arrow-up-right" class="size-3.5" aria-hidden="true" />
             </a>
           </div>
           <p class="max-w-2xl text-[14.5px] leading-7 text-muted">
@@ -303,7 +300,7 @@
               color="neutral"
               variant="outline"
               size="sm"
-              icon="i-lucide-lock-open"
+              icon="i-kubai-lock-open"
               class="rounded-xl"
               data-testid="connect-ccs-unlock-key-btn"
               @click="openUnlockDialog"
@@ -314,7 +311,7 @@
               color="neutral"
               variant="ghost"
               size="sm"
-              icon="i-lucide-plus"
+              icon="i-kubai-plus"
               class="rounded-xl"
               data-testid="connect-ccs-create-key-secondary"
               @click="openCreateModal"
@@ -342,9 +339,6 @@
             <h2 class="text-[17px] font-semibold tracking-[-0.015em] text-highlighted">
               {{ t('connectHub.ccSwitch.selectAgentTitle') }}
             </h2>
-            <p class="mt-1 text-[13.5px] leading-6 text-muted">
-              {{ t('connectHub.ccSwitch.selectAgentDesc') }}
-            </p>
           </div>
           <ConnectAgentGrid :items="agentCards" preferred-tool="cc-switch" />
         </section>
@@ -369,7 +363,7 @@
               class="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-xl px-3 text-[13.5px] font-medium text-muted transition-colors hover:bg-elevated hover:text-highlighted"
             >
               <span>{{ t('connectHub.officialWebsite') }}</span>
-              <UIcon name="i-lucide-arrow-up-right" class="size-3.5" aria-hidden="true" />
+              <UIcon name="i-kubai-arrow-up-right" class="size-3.5" aria-hidden="true" />
             </a>
           </div>
           <p class="max-w-2xl text-[14.5px] leading-7 text-muted">
@@ -419,9 +413,6 @@
                 <h2 class="text-[16px] font-semibold text-highlighted">
                   {{ t('connectHub.agent.step1Title', { name: activeVariantLabel }) }}
                 </h2>
-                <p class="mt-1 text-[13.5px] leading-6 text-muted">
-                  {{ t('connectHub.agent.step1Desc') }}
-                </p>
               </div>
 
               <div class="overflow-hidden rounded-2xl border border-default bg-default shadow-(--app-shadow-card)">
@@ -448,7 +439,7 @@
                     variant="ghost"
                     size="xs"
                     class="shrink-0"
-                    :icon="copiedId === 'install-cmd' ? 'i-lucide-check' : 'i-lucide-copy'"
+                    :icon="copiedId === 'install-cmd' ? 'i-kubai-check' : 'i-kubai-copy'"
                     :aria-label="copiedId === 'install-cmd' ? t('common.copied') : t('common.copy')"
                     data-testid="connect-copy-install"
                     @click="copyText('install-cmd', activeInstallTab.command)"
@@ -521,7 +512,7 @@
                   color="neutral"
                   variant="outline"
                   size="xs"
-                  icon="i-lucide-lock-open"
+                  icon="i-kubai-lock-open"
                   class="shrink-0 rounded-xl"
                   data-testid="connect-unlock-key-btn"
                   @click="openUnlockDialog"
@@ -532,7 +523,7 @@
                   color="neutral"
                   variant="ghost"
                   size="xs"
-                  icon="i-lucide-plus"
+                  icon="i-kubai-plus"
                   class="shrink-0 rounded-xl"
                   data-testid="connect-create-key-secondary"
                   @click="openCreateModal"
@@ -667,14 +658,14 @@
                         class="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-default bg-default px-3 text-xs font-medium text-highlighted transition-colors hover:bg-elevated"
                         @click="onExternalDeeplinkClick('cc-switch', fallbackNotice.deeplink)"
                       >
-                        <UIcon name="i-lucide-rotate-cw" class="size-3" aria-hidden="true" />
+                        <UIcon name="i-kubai-rotate-cw" class="size-3" aria-hidden="true" />
                         <span>{{ t('connectHub.ccSwitch.retryOpen') }}</span>
                       </a>
                       <UButton
                         color="neutral"
                         variant="soft"
                         size="xs"
-                        :icon="copiedId === 'ccs-deeplink' ? 'i-lucide-check' : 'i-lucide-copy'"
+                        :icon="copiedId === 'ccs-deeplink' ? 'i-kubai-check' : 'i-kubai-copy'"
                         @click="copyText('ccs-deeplink', fallbackNotice.deeplink)"
                       >
                         {{ copiedId === 'ccs-deeplink' ? t('connectHub.ccSwitch.deeplinkCopied') : t('connectHub.ccSwitch.copyDeeplink') }}
@@ -752,14 +743,14 @@
                         class="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-default bg-default px-3 text-xs font-medium text-highlighted transition-colors hover:bg-elevated"
                         @click="onExternalDeeplinkClick('magpie', fallbackNotice.deeplink, fallbackNotice.webUrl)"
                       >
-                        <UIcon name="i-lucide-rotate-cw" class="size-3" aria-hidden="true" />
+                        <UIcon name="i-kubai-rotate-cw" class="size-3" aria-hidden="true" />
                         <span>{{ t('connectHub.magpie.retryOpen') }}</span>
                       </a>
                       <UButton
                         color="neutral"
                         variant="soft"
                         size="xs"
-                        :icon="copiedId === 'magpie-deeplink' ? 'i-lucide-check' : 'i-lucide-copy'"
+                        :icon="copiedId === 'magpie-deeplink' ? 'i-kubai-check' : 'i-kubai-copy'"
                         @click="copyText('magpie-deeplink', fallbackNotice.deeplink)"
                       >
                         {{ copiedId === 'magpie-deeplink' ? t('connectHub.magpie.deeplinkCopied') : t('connectHub.magpie.copyDeeplink') }}
@@ -772,7 +763,7 @@
                         class="inline-flex min-h-8 items-center gap-1 rounded-lg border border-default bg-default px-3 text-xs font-medium text-toned transition-colors hover:bg-elevated hover:text-highlighted"
                       >
                         <span>{{ t('connectHub.magpie.openWebImport') }}</span>
-                        <UIcon name="i-lucide-external-link" class="size-3" aria-hidden="true" />
+                        <UIcon name="i-kubai-external-link" class="size-3" aria-hidden="true" />
                       </a>
                     </div>
                   </div>
@@ -823,7 +814,7 @@
                           color="neutral"
                           variant="ghost"
                           size="xs"
-                          :icon="maskKey ? 'i-lucide-eye' : 'i-lucide-eye-off'"
+                          :icon="maskKey ? 'i-kubai-eye' : 'i-kubai-eye-off'"
                           @click="maskKey = !maskKey"
                         >
                           {{ maskKey ? t('connectHub.agent.showPlainKey') : t('connectHub.agent.hidePlainKey') }}
@@ -832,7 +823,7 @@
                           color="neutral"
                           variant="soft"
                           size="xs"
-                          :icon="copiedId === 'manual-snippet' ? 'i-lucide-check' : 'i-lucide-copy'"
+                          :icon="copiedId === 'manual-snippet' ? 'i-kubai-check' : 'i-kubai-copy'"
                           data-testid="connect-copy-manual"
                           @click="copyText('manual-snippet', activeManualRawCode)"
                         >
@@ -905,7 +896,7 @@
                     color="neutral"
                     variant="ghost"
                     size="xs"
-                    :icon="copiedId === 'launch-cmd' ? 'i-lucide-check' : 'i-lucide-copy'"
+                    :icon="copiedId === 'launch-cmd' ? 'i-kubai-check' : 'i-kubai-copy'"
                     data-testid="connect-copy-launch"
                     @click="copyText('launch-cmd', activeLaunchCommand)"
                   >
@@ -949,7 +940,7 @@
           class="inline-flex items-center gap-1.5 font-medium text-highlighted transition-colors hover:text-primary"
         >
           <span>{{ t('connectHub.openFullDocs') }}</span>
-          <UIcon name="i-lucide-arrow-right" class="size-3.5" aria-hidden="true" />
+          <UIcon name="i-kubai-arrow-right" class="size-3.5" aria-hidden="true" />
         </router-link>
       </footer>
     </div>
@@ -992,6 +983,7 @@
       :show="showCcsImportModal && !hideCcsImport"
       :api-key="liveApiKey"
       :platform="activeKeyPlatform"
+      :preferred-model="activeKeyPreferredModel"
       :base-url="endpointOrigin"
       :site-name="siteName"
       :default-app="activeCcSwitchApp"
@@ -1159,6 +1151,7 @@ const selectedKeyId = ref<number | null>(null)
 const liveApiKey = ref('')
 const activeKeyName = ref('')
 const activeKeyPlatform = ref<GroupPlatform | null>(null)
+const activeKeyPreferredModel = ref('')
 const maskKey = ref(true)
 
 const hasLiveKey = computed(() => liveApiKey.value.trim().length > 0)
@@ -1359,6 +1352,7 @@ const directCcSwitchDeeplink = computed(() => {
     apiKey: key,
     usageScript,
     app: activeCcSwitchApp.value,
+    model: activeKeyPreferredModel.value || undefined,
   })
 })
 
@@ -1475,6 +1469,7 @@ function applyKey(item: ApiKey, secret: string) {
   liveApiKey.value = secret
   activeKeyName.value = item.name
   activeKeyPlatform.value = item.group?.platform ?? null
+  activeKeyPreferredModel.value = (item.group?.ccs_preferred_model ?? '').trim()
 }
 
 async function hydrateFromEphemeralStore(
@@ -1597,6 +1592,7 @@ function onSelectKeyPicked(value: string | number | boolean | null) {
     liveApiKey.value = ''
     activeKeyName.value = ''
     activeKeyPlatform.value = item?.group?.platform ?? null
+    activeKeyPreferredModel.value = (item?.group?.ccs_preferred_model ?? '').trim()
   }
 }
 
@@ -1814,6 +1810,7 @@ watch(
     liveApiKey.value = ''
     activeKeyName.value = ''
     activeKeyPlatform.value = null
+    activeKeyPreferredModel.value = ''
     maskKey.value = true
     fallbackNotice.value = null
     clearFallbackWatch()

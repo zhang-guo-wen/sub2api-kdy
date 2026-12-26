@@ -2,24 +2,22 @@
   <BaseDialog
     :show="show"
     :title="t('admin.tlsFingerprintProfiles.title')"
+    :help="t('admin.tlsFingerprintProfiles.description')"
+    help-width-class="w-72"
     width="wide"
     @close="$emit('close')"
   >
     <div class="space-y-4">
-      <!-- Toolbar: short description + create -->
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <p class="text-sm text-muted">
-          {{ t('admin.tlsFingerprintProfiles.description') }}
-        </p>
-        <UButton icon="i-lucide-plus" :label="t('admin.tlsFingerprintProfiles.createProfile')" @click="showCreateModal = true" />
+      <div class="flex justify-end">
+        <UButton icon="i-kubai-plus" :label="t('admin.tlsFingerprintProfiles.createProfile')" @click="showCreateModal = true" />
       </div>
 
       <div v-if="loading" class="flex items-center justify-center py-8">
-        <UIcon name="i-lucide-loader-circle" class="size-6 animate-spin text-dimmed" />
+        <UIcon name="i-kubai-loader-circle" class="size-6 animate-spin text-dimmed" />
       </div>
 
       <div v-else-if="profiles.length === 0" class="flex flex-col items-center gap-1 py-10 text-center">
-        <UIcon name="i-lucide-shield" class="mb-2 size-8 text-dimmed" />
+        <UIcon name="i-kubai-shield" class="mb-2 size-8 text-dimmed" />
         <h4 class="text-sm font-medium text-highlighted">
           {{ t('admin.tlsFingerprintProfiles.noProfiles') }}
         </h4>
@@ -41,7 +39,7 @@
           </template>
           <template #grease-cell="{ row }">
             <UIcon
-              :name="row.original.enable_grease ? 'i-lucide-check' : 'i-lucide-minus'"
+              :name="row.original.enable_grease ? 'i-kubai-check' : 'i-kubai-minus'"
               :class="['size-4', row.original.enable_grease ? 'text-success' : 'text-dimmed']"
               :aria-label="row.original.enable_grease ? t('admin.tlsFingerprintProfiles.form.enableGrease') : undefined"
             />
@@ -70,7 +68,7 @@
                 color="neutral"
                 variant="ghost"
                 size="xs"
-                icon="i-lucide-pencil"
+                icon="i-kubai-pencil"
                 square
                 :aria-label="t('common.edit')"
                 :title="t('common.edit')"
@@ -80,7 +78,7 @@
                 color="neutral"
                 variant="ghost"
                 size="xs"
-                icon="i-lucide-trash-2"
+                icon="i-kubai-trash"
                 square
                 :aria-label="t('common.delete')"
                 :title="t('common.delete')"
@@ -108,7 +106,7 @@
     >
       <UForm :state="form" class="space-y-4" @submit="handleSubmit">
         <!-- Paste YAML -->
-        <UFormField :label="t('admin.tlsFingerprintProfiles.form.pasteYaml')">
+        <HintFormField :label="t('admin.tlsFingerprintProfiles.form.pasteYaml')" :hint="t('admin.tlsFingerprintProfiles.form.pasteYamlHint')">
           <UTextarea
             v-model="yamlInput"
             :rows="4"
@@ -116,16 +114,11 @@
             :placeholder="t('admin.tlsFingerprintProfiles.form.pasteYamlPlaceholder')"
             @paste="handleYamlPaste"
           />
-          <template #help>
-            <div class="flex flex-wrap items-center gap-2">
-              <UButton color="neutral" variant="outline" size="xs" :label="t('admin.tlsFingerprintProfiles.form.parseYaml')" @click="parseYamlInput" />
-              <span>
-                {{ t('admin.tlsFingerprintProfiles.form.pasteYamlHint') }}
-                <a href="https://tls.sub2api.org" target="_blank" rel="noopener noreferrer" class="text-primary underline">{{ t('admin.tlsFingerprintProfiles.form.openCollector') }}</a>
-              </span>
-            </div>
-          </template>
-        </UFormField>
+          <div class="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted">
+            <UButton color="neutral" variant="outline" size="xs" :label="t('admin.tlsFingerprintProfiles.form.parseYaml')" @click="parseYamlInput" />
+            <a href="https://tls.sub2api.org" target="_blank" rel="noopener noreferrer" class="text-primary underline">{{ t('admin.tlsFingerprintProfiles.form.openCollector') }}</a>
+          </div>
+        </HintFormField>
 
         <USeparator />
 
@@ -148,11 +141,13 @@
           </UFormField>
         </div>
 
-        <USwitch
-          v-model="form.enable_grease"
-          :label="t('admin.tlsFingerprintProfiles.form.enableGrease')"
-          :description="t('admin.tlsFingerprintProfiles.form.enableGreaseHint')"
-        />
+        <div class="flex items-center gap-1">
+          <USwitch
+            v-model="form.enable_grease"
+            :label="t('admin.tlsFingerprintProfiles.form.enableGrease')"
+          />
+          <HelpTooltip :content="t('admin.tlsFingerprintProfiles.form.enableGreaseHint')" />
+        </div>
 
         <UFormField :label="t('admin.tlsFingerprintProfiles.form.alpnProtocols')">
           <UTextarea v-model="fieldInputs.alpn_protocols" :rows="2" class="w-full font-mono" :placeholder="'h2, http/1.1'" />
@@ -165,16 +160,16 @@
             variant="link"
             class="px-0"
             :label="t('admin.accounts.advancedOptions')"
-            :trailing-icon="showTlsArrays ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
+            :trailing-icon="showTlsArrays ? 'i-kubai-chevron-up' : 'i-kubai-chevron-down'"
           />
           <template #content>
             <div class="grid gap-4 pt-1 sm:grid-cols-2">
-              <UFormField :label="t('admin.tlsFingerprintProfiles.form.cipherSuites')" :help="t('admin.tlsFingerprintProfiles.form.cipherSuitesHint')">
+              <HintFormField :label="t('admin.tlsFingerprintProfiles.form.cipherSuites')" :hint="t('admin.tlsFingerprintProfiles.form.cipherSuitesHint')">
                 <UTextarea v-model="fieldInputs.cipher_suites" :rows="2" class="w-full font-mono" :placeholder="'0x1301, 0x1302, 0xc02c'" />
-              </UFormField>
-              <UFormField :label="t('admin.tlsFingerprintProfiles.form.curves')" :help="t('admin.tlsFingerprintProfiles.form.curvesHint')">
+              </HintFormField>
+              <HintFormField :label="t('admin.tlsFingerprintProfiles.form.curves')" :hint="t('admin.tlsFingerprintProfiles.form.curvesHint')">
                 <UTextarea v-model="fieldInputs.curves" :rows="2" class="w-full font-mono" :placeholder="'29, 23, 24'" />
-              </UFormField>
+              </HintFormField>
               <UFormField :label="t('admin.tlsFingerprintProfiles.form.signatureAlgorithms')">
                 <UTextarea v-model="fieldInputs.signature_algorithms" :rows="2" class="w-full font-mono" :placeholder="'0x0403, 0x0804, 0x0401'" />
               </UFormField>
@@ -202,7 +197,7 @@
         <div class="flex justify-end gap-2">
           <UButton color="neutral" variant="subtle" :label="t('common.cancel')" @click="closeFormModal" />
           <UButton :disabled="submitting" @click="handleSubmit">
-            <UIcon v-if="submitting" name="i-lucide-loader-circle" class="size-4 animate-spin" />
+            <UIcon v-if="submitting" name="i-kubai-loader-circle" class="size-4 animate-spin" />
             {{ showEditModal ? t('common.update') : t('common.create') }}
           </UButton>
         </div>
@@ -231,6 +226,8 @@ import { adminAPI } from '@/api/admin'
 import type { TLSFingerprintProfile } from '@/api/admin/tlsFingerprintProfile'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import type { TableColumn } from '@nuxt/ui'
 
 const props = defineProps<{
@@ -503,7 +500,8 @@ const handleSubmit = async () => {
   try {
     const data = {
       name: form.name.trim(),
-      description: form.description?.trim() || null,
+      // On edit, '' clears the description; null keeps the existing value.
+      description: form.description?.trim() || (showEditModal.value && editingProfile.value ? '' : null),
       enable_grease: form.enable_grease,
       cipher_suites: parseNumericArray(fieldInputs.cipher_suites),
       curves: parseNumericArray(fieldInputs.curves),

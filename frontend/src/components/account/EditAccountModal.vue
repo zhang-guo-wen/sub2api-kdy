@@ -215,6 +215,7 @@
                 <p class="mt-2 wrap-anywhere rounded-sm bg-inverted p-1.5 font-mono text-[11px] leading-relaxed">
                   {{ t('admin.accounts.cnProviders.zhipuTeam.help.example') }}
                 </p>
+                <p class="mt-2 text-muted">{{ t('admin.accounts.cnProviders.zhipuTeam.hint') }}</p>
               </HelpTooltip>
             </div>
             <div class="mt-2 grid gap-4 sm:grid-cols-2">
@@ -225,7 +226,6 @@
                 <UInput v-model="editZhipuProject" type="text" :placeholder="t('admin.accounts.cnProviders.zhipuTeam.projectPlaceholder')" class="w-full" />
               </UFormField>
             </div>
-            <p class="mt-1.5 text-xs text-muted mt-2">{{ t('admin.accounts.cnProviders.zhipuTeam.hint') }}</p>
           </div>
   
           <UFormField :label="t('admin.accounts.apiKey')">
@@ -266,12 +266,12 @@
               v-if="formCaps.showOriginChangeSecretWarning && editSyncBlockedReason"
               color="warning"
               variant="subtle"
-              icon="i-lucide-triangle-alert"
+              icon="i-kubai-triangle-alert"
               data-testid="edit-account-origin-change-warning"
               :description="t('admin.accounts.originChangeSecretWarning')"
               class="mt-2"
             />
-            <template #help><span class="block">{{ t('admin.accounts.leaveEmptyToKeep') }}</span><span v-if="formCaps.showOriginChangeSecretWarning" class="block text-warning">{{ t('admin.accounts.originChangeSecretWarning') }}</span><span v-if="account.type === 'cloudflare'" class="block">{{ t('admin.accounts.openai.cloudflareApiTokenHint') }}</span></template>
+            <template #help><span class="block">{{ t('admin.accounts.leaveEmptyToKeep') }}</span><span v-if="formCaps.showOriginChangeSecretWarning && !editSyncBlockedReason" class="block text-warning">{{ t('admin.accounts.originChangeSecretWarning') }}</span><span v-if="account.type === 'cloudflare'" class="block">{{ t('admin.accounts.openai.cloudflareApiTokenHint') }}</span></template>
           </UFormField>
         </div>
 
@@ -307,7 +307,7 @@
               v-if="formCaps.showOriginChangeSecretWarning && editSyncBlockedReason"
               color="warning"
               variant="subtle"
-              icon="i-lucide-triangle-alert"
+              icon="i-kubai-triangle-alert"
               data-testid="edit-account-origin-change-warning"
               :description="t('admin.accounts.originChangeSecretWarning')"
               class="mt-2"
@@ -412,9 +412,9 @@
           </HintFormField>
   
           <!-- Shared: Force Global -->
-          <div>
+          <div class="flex items-center gap-1">
             <UCheckbox v-model="editBedrockForceGlobal" :label="t('admin.accounts.bedrockForceGlobal')" />
-            <p class="mt-1.5 text-xs text-muted mt-1">{{ t('admin.accounts.bedrockForceGlobalHint') }}</p>
+            <HelpTooltip trigger="auto" :content="t('admin.accounts.bedrockForceGlobalHint')" :aria-label="t('admin.accounts.bedrockForceGlobal')" />
           </div>
         </div>
 
@@ -483,6 +483,7 @@
                 :has-custom-mapping="modelMappings.length > 0"
                 :persisted-enabled="persistedModelAutoSyncEnabled"
                 @synced="handleModelAutoSyncCompleted"
+                @global-settings="handleEditModelAutoSyncGlobalSettings"
               />
             </template>
           </AccountModelRestrictionSection>
@@ -561,7 +562,7 @@
           <div class="mb-1 flex items-center gap-2">
             <label class="block text-sm font-medium text-default">{{ t('admin.accounts.proxy') }}</label>
           </div>
-          <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
+          <ProxySelector v-model="form.proxy_id" :proxies="proxies" :test-proxy-fn="activeAdapter.testProxy" />
         </div>
 
         <UpstreamRequestIdHeaderField
@@ -655,9 +656,8 @@
                     · {{ t(`admin.accounts.grokMediaEligibility.reasons.${grokMediaEligibilityState.reason}`) }}
                   </span>
                 </div>
-                <UAlert v-if="grokMediaEligibilityMode === 'enabled'" color="warning" variant="subtle" icon="i-lucide-triangle-alert" :description="t('admin.accounts.grokMediaEligibility.forceEnableWarning')" />
-                <p v-else-if="grokMediaEligibilityMode === 'auto'" class="text-xs text-muted">
-                  {{ t('admin.accounts.grokMediaEligibility.autoHint') }}
+                <p v-if="grokMediaEligibilityMode === 'enabled'" class="text-xs text-warning">
+                  {{ t('admin.accounts.grokMediaEligibility.forceEnableWarning') }}
                 </p>
               </div>
             </div>
@@ -666,7 +666,7 @@
             <div v-if="headerOverrideCapable">
               <SettingRow
                 :label="t('admin.accounts.headerOverride.title')"
-                :hint="t('admin.accounts.headerOverride.hint')"
+                :hint="[t('admin.accounts.headerOverride.hint'), t('admin.accounts.headerOverride.info')]"
                 :on="headerOverrideEnabled"
               >
                 <template #control>
@@ -675,8 +675,6 @@
               </SettingRow>
 
               <div v-if="headerOverrideEnabled" class="space-y-3 pb-3 ps-4">
-                <UAlert color="neutral" variant="subtle" icon="i-lucide-info" :description="t('admin.accounts.headerOverride.info')" />
-
                 <HeaderOverrideEditor
                   :rows="headerOverrideRows"
                   :allow-variables="headerOverrideAllowVariables"
@@ -787,7 +785,7 @@
             <div v-if="account?.platform === 'openai' && account?.type === 'oauth' && !isSparkShadow" data-testid="auto-reset-credit-settings">
               <SettingRow
                 :label="t('admin.accounts.autoResetCredit.title')"
-                :hint="t('admin.accounts.autoResetCredit.hint')"
+                :hint="[t('admin.accounts.autoResetCredit.hint'), t('admin.accounts.autoResetCredit.thresholdHint')]"
                 :on="autoResetCreditEnabled"
                 :summary="autoResetCreditSummary"
               >
@@ -836,15 +834,17 @@
                         />
                       </div>
                     </div>
-                    <p class="text-xs text-muted">{{ t('admin.accounts.autoResetCredit.thresholdHint') }}</p>
 
                     <div class="space-y-2 border-t border-default pt-3">
-                      <UCheckbox
-                        v-model="autoResetCreditExpiryEnabled"
-                        :disabled="!autoResetCreditEnabled"
-                        :label="t('admin.accounts.autoResetCredit.enableExpiry')"
-                        data-testid="auto-reset-credit-expiry-enabled"
-                      />
+                      <div class="flex items-center gap-1">
+                        <UCheckbox
+                          v-model="autoResetCreditExpiryEnabled"
+                          :disabled="!autoResetCreditEnabled"
+                          :label="t('admin.accounts.autoResetCredit.enableExpiry')"
+                          data-testid="auto-reset-credit-expiry-enabled"
+                        />
+                        <HelpTooltip trigger="auto" :content="t('admin.accounts.autoResetCredit.expiryHint')" :aria-label="t('admin.accounts.autoResetCredit.enableExpiry')" />
+                      </div>
                       <div class="grid grid-cols-2 gap-3">
                         <UFormField :label="t('admin.accounts.autoResetCredit.expiryLeadTime')">
                           <UInput
@@ -870,7 +870,6 @@
                           />
                         </UFormField>
                       </div>
-                      <p class="text-xs text-muted">{{ t('admin.accounts.autoResetCredit.expiryHint') }}</p>
                       <div
                         v-if="autoResetCreditEnabled && autoResetCreditExpiryEnabled"
                         class="mt-2 space-y-1 rounded-lg bg-elevated/60 p-3 text-sm"
@@ -937,6 +936,16 @@
               </SettingRow>
             </div>
 
+            <SettingRow
+              :label="t('admin.accounts.circuitBreakerEnabled')"
+              :hint="t('admin.accounts.circuitBreakerEnabledDesc')"
+              :on="circuitBreakerEnabled"
+            >
+              <template #control>
+                <Toggle v-model="circuitBreakerEnabled" data-testid="edit-account-circuit-breaker-enabled" />
+              </template>
+            </SettingRow>
+
             <AccountTempUnschedSection
               v-model:enabled="tempUnschedEnabled"
               :rules="tempUnschedRules"
@@ -962,7 +971,9 @@
             :show-codex-c-l-i-only="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token')"
             :show-codex-request-compression="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token')"
             :show-codex-fingerprint-mode="account?.platform === 'openai' && account?.type === 'oauth'"
+            :show-codex-video-read-bridge="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'apikey')"
             :show-open-a-i-compact="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')"
+            :show-open-a-i-multimodal="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')"
             :has-extra-slots="(account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')) || (account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token') && codexTurnTickets.length > 0)"
             :open-a-i-endpoint-capabilities="openAIEndpointCapabilities"
             :open-a-i-endpoint-capability-options="openAIEndpointCapabilityOptions"
@@ -972,6 +983,13 @@
             :get-open-a-i-compact-model-mapping-key="getOpenAICompactModelMappingKey"
             :open-a-i-compact-status-key="openAICompactStatusKey"
             :open-a-i-compact-last-checked-text="account?.extra?.openai_compact_checked_at ? formatDateTime(new Date(String(account.extra.openai_compact_checked_at))) : undefined"
+            :open-a-i-multimodal-status-key="openAIMultimodalStatusKey"
+            :open-a-i-multimodal-supported-state="openAIMultimodalSupportedState"
+            :open-a-i-multimodal-last-checked-text="openAIMultimodalLastCheckedText"
+            :open-a-i-multimodal-next-probe-text="openAIMultimodalNextProbeText"
+            :open-a-i-multimodal-last-error="openAIMultimodalLastError"
+            :open-a-i-multimodal-probing="openAIMultimodalProbing"
+            :show-open-a-i-multimodal-probe-button="Boolean(activeAdapter.probeOpenAIMultimodal)"
             v-model:intercept-warmup-requests="interceptWarmupRequests"
             v-model:openai-passthrough-enabled="openaiPassthroughEnabled"
             v-model:openai-flatten-namespaces-enabled="openaiFlattenNamespacesEnabled"
@@ -981,15 +999,20 @@
             v-model:open-a-i-image-size-tiers="openAIImageSizeTiers"
             v-model:anthropic-passthrough-enabled="anthropicPassthroughEnabled"
             v-model:anthropic-a-p-i-key-auth-scheme="anthropicAPIKeyAuthScheme"
+            v-model:anthropic-count-tokens-fallback-mode="anthropicCountTokensFallbackMode"
             v-model:web-search-emulation-mode="webSearchEmulationMode"
             v-model:codex-c-l-i-only-enabled="codexCLIOnlyEnabled"
             v-model:codex-c-l-i-only-app-server-enabled="codexCLIOnlyAppServerEnabled"
             v-model:codex-request-compression-enabled="codexRequestCompressionEnabled"
             v-model:codex-fingerprint-mode="codexFingerprintMode"
+            v-model:codex-video-read-bridge-mode="codexVideoReadBridgeMode"
             v-model:open-a-i-compact-mode="openAICompactMode"
+            v-model:open-a-i-multimodal-mode="openAIMultimodalMode"
+            v-model:open-a-i-multimodal-auto-probe-enabled="openAIMultimodalAutoProbeEnabled"
             @toggle-openai-endpoint-capability="toggleOpenAIEndpointCapability"
             @add-openai-compact-mapping="addOpenAICompactModelMapping"
             @remove-openai-compact-mapping="removeOpenAICompactModelMapping"
+            @probe-openai-multimodal="handleProbeOpenAIMultimodal"
           >
             <template #codex-image-tool>
               <!-- OpenAI Codex hosted image_generation bridge policy -->
@@ -1064,6 +1087,44 @@
                     />
                   </template>
                 </SettingRow>
+                <div
+                  v-if="upstreamBillingAutoProbeEnabled"
+                  class="mb-3 ms-4 space-y-2 border-s border-default ps-4"
+                  data-testid="upstream-billing-probe-intervals"
+                >
+                  <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <HintFormField
+                      :label="t('admin.accounts.upstreamBilling.customRateInterval')"
+                      :hint="t('admin.accounts.upstreamBilling.customIntervalHint')"
+                    >
+                      <UInput
+                        v-model="upstreamBillingProbeIntervalInput"
+                        type="number"
+                        min="5"
+                        max="1440"
+                        step="1"
+                        :placeholder="editProbeRateIntervalPlaceholder"
+                        data-testid="upstream-billing-probe-interval-input"
+                        class="w-full"
+                      />
+                    </HintFormField>
+                    <HintFormField
+                      :label="t('admin.accounts.upstreamBilling.customBalanceInterval')"
+                      :hint="t('admin.accounts.upstreamBilling.customBalanceIntervalHint')"
+                    >
+                      <UInput
+                        v-model="upstreamBillingProbeBalanceIntervalInput"
+                        type="number"
+                        min="5"
+                        max="1440"
+                        step="1"
+                        :placeholder="editProbeBalanceIntervalPlaceholder"
+                        data-testid="upstream-billing-probe-balance-interval-input"
+                        class="w-full"
+                      />
+                    </HintFormField>
+                  </div>
+                </div>
               </div>
 
               <UpstreamRateGuardCard
@@ -1117,7 +1178,7 @@
                   </template>
                   <template v-if="showOpenAIIgnoreDefaultServiceTierDowngradeHint" #status>
                     <p
-                      class="rounded-lg bg-warning/10 px-3 py-2 text-xs text-warning"
+                      class="text-xs text-muted"
                       data-testid="openai-ignore-default-service-tier-downgrade-hint"
                     >
                       {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeCustomBaseUrlHint') }}
@@ -1245,13 +1306,18 @@ import type {
   AdminGroup,
   Group,
   OpenAICompactMode,
+  OpenAIMultimodalMode,
+  OpenAIVideoReadBridgeMode,
+  OpenAIMultimodalProbeResult,
   OpenAIResponsesMode,
   OpenAIEndpointCapability,
   OllamaCloudUsageState,
   GrokMediaEligibilityMode,
   GrokMediaEligibilityState,
   ModelWhitelistAutoSyncRunResult,
+  ModelWhitelistAutoSyncSettings,
   ModelWhitelistAutoSyncState,
+  UpstreamBillingProbeSettings,
   UpstreamRateGuardConfig,
   UpstreamRateGuardPause,
   UpstreamBalanceAlertConfig,
@@ -1285,6 +1351,7 @@ import {
   useOpenAIEndpointCapabilities,
   useTempUnschedForm,
   type AnthropicAPIKeyAuthScheme,
+  type AnthropicCountTokensFallbackMode,
   type CodexFingerprintMode
 } from '@/components/account/sections/useAccountFormPayload'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -1316,6 +1383,7 @@ import {
 import Toggle from '@/components/common/Toggle.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
+import { adminAPI } from '@/api/admin'
 import ModelWhitelistAutoSyncPanel from '@/components/account/ModelWhitelistAutoSyncPanel.vue'
 import UpstreamRateGuardCard from '@/components/account/UpstreamRateGuardCard.vue'
 import UpstreamBalanceAlertCard from '@/components/account/UpstreamBalanceAlertCard.vue'
@@ -1359,6 +1427,7 @@ import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
 import { ensureSubmittableAccountConcurrency } from '@/components/account/accountConcurrency'
+import { normalizeAccountLoadFactor } from '@/components/account/accountLoadFactor'
 import {
   OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY,
   isCustomOpenAIBaseUrl
@@ -1374,7 +1443,9 @@ import {
   getPresetMappingsByPlatform,
   buildModelMappingObject,
   splitModelMappingObject,
-  dropMappingsShadowedByWhitelist
+  isValidWildcardPattern,
+  reconcileCombinedModelRestrictions,
+  type ModelRestrictionConflictWinner
 } from '@/composables/useModelWhitelist'
 import { getActivePinia } from 'pinia'
 import { useOnboardingStore } from '@/stores/onboarding'
@@ -1742,6 +1813,44 @@ const modelAutoSyncIntervalHours = ref<number | null>(null)
 const initialModelAutoSyncEnabled = ref(true)
 const initialModelAutoSyncIntervalHours = ref<number | null>(null)
 const persistedModelAutoSyncEnabled = ref(true)
+const editAccountHasExplicitModelAutoSync = ref(false)
+const editGlobalModelAutoSyncSettings = ref<ModelWhitelistAutoSyncSettings | null>(null)
+const editGlobalProbeSettings = ref<UpstreamBillingProbeSettings | null>(null)
+
+const editProbeRateIntervalPlaceholder = computed(() => {
+  const mins = editGlobalProbeSettings.value?.interval_minutes
+  return typeof mins === 'number' && mins >= 5
+    ? t('admin.accounts.upstreamBilling.followGlobalDefaultWithMinutes', { minutes: mins })
+    : t('admin.accounts.upstreamBilling.followGlobalDefault')
+})
+const editProbeBalanceIntervalPlaceholder = computed(() => {
+  const mins = editGlobalProbeSettings.value?.balance_interval_minutes ?? editGlobalProbeSettings.value?.interval_minutes
+  return typeof mins === 'number' && mins >= 5
+    ? t('admin.accounts.upstreamBilling.followGlobalDefaultWithMinutes', { minutes: mins })
+    : t('admin.accounts.upstreamBilling.followGlobalDefault')
+})
+
+const handleEditModelAutoSyncGlobalSettings = (settings: ModelWhitelistAutoSyncSettings) => {
+  editGlobalModelAutoSyncSettings.value = settings
+  const defaultEnabled = settings.default_enabled !== false
+  if (
+    !editAccountHasExplicitModelAutoSync.value &&
+    modelAutoSyncEnabled.value === initialModelAutoSyncEnabled.value &&
+    modelAutoSyncIntervalHours.value === initialModelAutoSyncIntervalHours.value
+  ) {
+    modelAutoSyncEnabled.value = defaultEnabled
+    initialModelAutoSyncEnabled.value = defaultEnabled
+    persistedModelAutoSyncEnabled.value = defaultEnabled
+  }
+}
+
+const hydrateEditGlobalProbeSettings = () => {
+  if (!formCaps.value.allowModelWhitelistAutoSync) return
+  if (typeof adminAPI.accounts.getUpstreamBillingProbeSettings !== 'function') return
+  void Promise.resolve(adminAPI.accounts.getUpstreamBillingProbeSettings()).then((loaded) => {
+    if (loaded) editGlobalProbeSettings.value = loaded
+  }).catch(() => {})
+}
 const modelAutoSyncState = computed<ModelWhitelistAutoSyncState | null>(() => {
   const raw = (props.account?.extra as Record<string, unknown> | undefined)?.model_whitelist_auto_sync_state
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as ModelWhitelistAutoSyncState) : null
@@ -1977,6 +2086,20 @@ const autoResetCreditSummary = computed(() => {
 const upstreamBillingAutoProbeEnabled = ref(false)
 const upstreamBillingAutoProbeDirty = ref(false)
 const upstreamBillingRateSyncEnabled = ref(false)
+const upstreamBillingProbeIntervalInput = ref('')
+const upstreamBillingProbeBalanceIntervalInput = ref('')
+const initialUpstreamBillingProbeInterval = ref<number | null>(null)
+const initialUpstreamBillingProbeBalanceInterval = ref<number | null>(null)
+
+const parseOptionalProbeIntervalMinutes = (raw: string | number | null | undefined): { valid: boolean; value: number | null } => {
+  const s = String(raw ?? '').trim()
+  if (s === '') return { valid: true, value: null }
+  const n = Number(s)
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 5 || n > 1440) {
+    return { valid: false, value: null }
+  }
+  return { valid: true, value: n }
+}
 const mixedScheduling = ref(false) // For antigravity accounts: enable mixed scheduling
 // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
 const upstreamRequestIdHeader = ref('')
@@ -1984,6 +2107,9 @@ const readUpstreamRequestIdHeader = (extra: unknown): string => {
   const value = (extra as Record<string, unknown> | undefined)?.upstream_request_id_header
   return typeof value === 'string' ? value : ''
 }
+const circuitBreakerEnabled = ref(true)
+const readCircuitBreakerEnabled = (extra: unknown): boolean =>
+  (extra as Record<string, unknown> | undefined)?.circuit_breaker_enabled !== false
 const zeroOutputClientCancelPolicy = ref<ZeroOutputClientCancelPolicy>('')
 const relayKeepaliveEvents = ref<string[]>([])
 const upstreamVendorFingerprint = ref('')
@@ -2062,6 +2188,10 @@ const schedulingFieldsRef = ref<InstanceType<typeof AccountSchedulingFields> | n
 // 存于 credentials.plan_type;'' 表示清空/自动识别
 const editPlanType = ref<string>('')
 const openAICompactMode = ref<OpenAICompactMode>('auto')
+const openAIMultimodalMode = ref<OpenAIMultimodalMode>('auto')
+const openAIMultimodalAutoProbeEnabled = ref(true)
+const openAIMultimodalProbing = ref(false)
+const openAIMultimodalProbeOverride = ref<OpenAIMultimodalProbeResult | null>(null)
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 // Images 非流式响应缺 b64_json 时由网关下载 url 回填（仅 OpenAI API Key）。
 const openAIImagesUrlToB64JsonEnabled = ref(false)
@@ -2074,10 +2204,12 @@ const codexCLIOnlyEnabled = ref(false)
 const codexCLIOnlyAppServerEnabled = ref(false)
 const codexRequestCompressionEnabled = ref(false)
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
+const codexVideoReadBridgeMode = ref<OpenAIVideoReadBridgeMode>('auto')
 type CodexImageToolMode = 'inherit' | 'enabled' | 'disabled' | 'block'
 const codexImageToolMode = ref<CodexImageToolMode>('inherit')
 const anthropicPassthroughEnabled = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
+const anthropicCountTokensFallbackMode = ref<AnthropicCountTokensFallbackMode>('off')
 const webSearchEmulationMode = ref('default')
 const webSearchGlobalEnabled = ref(false)
 const {
@@ -2241,6 +2373,87 @@ const openAICompactStatusKey = computed(() => {
   }
   return 'admin.accounts.openai.compactAuto'
 })
+
+const openAIMultimodalSupportedState = computed<'supported' | 'unsupported' | 'unknown'>(() => {
+  if (!props.account || props.account.platform !== 'openai') return 'unknown'
+  if (openAIMultimodalMode.value === 'force_on') return 'supported'
+  if (openAIMultimodalMode.value === 'force_off') return 'unsupported'
+  const override = openAIMultimodalProbeOverride.value
+  if (override && typeof override.supported === 'boolean') {
+    return override.supported ? 'supported' : 'unsupported'
+  }
+  const extra = props.account.extra as Record<string, unknown> | undefined
+  if (extra?.openai_multimodal_supported === true) return 'supported'
+  if (extra?.openai_multimodal_supported === false) return 'unsupported'
+  return 'unknown'
+})
+
+const openAIMultimodalStatusKey = computed(() => {
+  if (!props.account || props.account.platform !== 'openai') return ''
+  if (openAIMultimodalMode.value === 'force_on') return 'admin.accounts.openai.multimodalStatusForceOn'
+  if (openAIMultimodalMode.value === 'force_off') return 'admin.accounts.openai.multimodalStatusForceOff'
+  if (openAIMultimodalSupportedState.value === 'supported') {
+    return 'admin.accounts.openai.multimodalStatusSupported'
+  }
+  if (openAIMultimodalSupportedState.value === 'unsupported') {
+    return 'admin.accounts.openai.multimodalStatusUnsupported'
+  }
+  return 'admin.accounts.openai.multimodalStatusUnknown'
+})
+
+const openAIMultimodalLastCheckedText = computed(() => {
+  const raw =
+    openAIMultimodalProbeOverride.value?.checked_at ??
+    (props.account?.extra as Record<string, unknown> | undefined)?.openai_multimodal_checked_at
+  if (typeof raw !== 'string' || !raw.trim()) return undefined
+  return formatDateTime(new Date(raw))
+})
+
+const openAIMultimodalNextProbeText = computed(() => {
+  if (openAIMultimodalMode.value !== 'auto' || !openAIMultimodalAutoProbeEnabled.value) {
+    return undefined
+  }
+  if (openAIMultimodalSupportedState.value !== 'unsupported') return undefined
+  const raw =
+    openAIMultimodalProbeOverride.value?.next_probe_at ??
+    (props.account?.extra as Record<string, unknown> | undefined)?.openai_multimodal_next_probe_at
+  if (typeof raw !== 'string' || !raw.trim()) return undefined
+  return formatDateTime(new Date(raw))
+})
+
+const openAIMultimodalLastError = computed(() => {
+  const override = openAIMultimodalProbeOverride.value
+  if (override) {
+    return override.last_error?.trim() || undefined
+  }
+  const raw = (props.account?.extra as Record<string, unknown> | undefined)?.openai_multimodal_last_error
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
+})
+
+const handleProbeOpenAIMultimodal = async () => {
+  if (!props.account || openAIMultimodalProbing.value || !activeAdapter.value.probeOpenAIMultimodal) {
+    return
+  }
+  openAIMultimodalProbing.value = true
+  try {
+    const res = await activeAdapter.value.probeOpenAIMultimodal(props.account.id)
+    openAIMultimodalProbeOverride.value = res
+    if (res.status === 'supported') {
+      appStore.showSuccess(t('admin.accounts.openai.multimodalProbeSuccessSupported'))
+    } else if (res.status === 'unsupported') {
+      appStore.showWarning(t('admin.accounts.openai.multimodalProbeSuccessUnsupported'))
+    } else {
+      appStore.showWarning(t('admin.accounts.openai.multimodalProbeInconclusive'))
+    }
+  } catch (err: unknown) {
+    const msg =
+      activeAdapter.value.extractError?.(err, t('admin.accounts.openai.multimodalProbeFailed')) ??
+      (err instanceof Error ? err.message : t('admin.accounts.openai.multimodalProbeFailed'))
+    appStore.showError(msg)
+  } finally {
+    openAIMultimodalProbing.value = false
+  }
+}
 
 // Computed: current preset mappings based on platform
 const presetMappings = computed(() => getPresetMappingsByPlatform(props.account?.platform || 'anthropic'))
@@ -2427,22 +2640,91 @@ const expiresAtInput = computed({
 })
 
 // Watchers
+// Track per-key last-edited side so combined-mode saves honor both workflows:
+//   - Adding/editing a mapping `S -> T` when `S` is already in whitelist lets the
+//     new mapping win instead of being silently discarded (Issue #1417).
+//   - Adding/syncing `S` into whitelist when a stale mapping `S -> T` exists lets
+//     the freshly whitelisted identity entry win (commit 5e163e2f5).
+// Kept non-destructive: typing/deleting a mapping never mutates allowedModels.
+const modelRestrictionKeyWinners = new Map<string, ModelRestrictionConflictWinner>()
+let prevAllowedModelKeys = new Set<string>()
+let prevModelMappingTargets = new Map<string, string>()
+let resettingModelRestriction = false
+
+const snapshotAllowedKeys = (models: string[]) =>
+  new Set(models.map((m) => m.trim()).filter((m) => m.length > 0 && !m.includes('*')))
+
+const snapshotMappingTargets = (mappings: Array<{ from: string; to: string }>) => {
+  const out = new Map<string, string>()
+  for (const entry of mappings) {
+    const from = entry.from.trim()
+    const to = entry.to.trim()
+    if (from && to && isValidWildcardPattern(from) && !to.includes('*')) {
+      out.set(from, to)
+    }
+  }
+  return out
+}
+
+watch(
+  allowedModels,
+  () => {
+    const curr = snapshotAllowedKeys(allowedModels.value)
+    if (!resettingModelRestriction) {
+      for (const key of curr) {
+        if (!prevAllowedModelKeys.has(key)) {
+          modelRestrictionKeyWinners.set(key, 'whitelist')
+        }
+      }
+    }
+    prevAllowedModelKeys = curr
+  },
+  { deep: true, flush: 'sync' }
+)
+
+watch(
+  modelMappings,
+  () => {
+    const curr = snapshotMappingTargets(modelMappings.value)
+    if (!resettingModelRestriction) {
+      for (const [from, to] of curr) {
+        if (from !== to && prevModelMappingTargets.get(from) !== to) {
+          modelRestrictionKeyWinners.set(from, 'mapping')
+        }
+      }
+    }
+    prevModelMappingTargets = curr
+  },
+  { deep: true, flush: 'sync' }
+)
+
 const loadModelRestrictionFromMapping = (rawMapping?: Record<string, unknown>) => {
   const parsed = splitModelMappingObject(rawMapping)
-  allowedModels.value = parsed.allowedModels
-  modelMappings.value = parsed.modelMappings
+  resettingModelRestriction = true
+  try {
+    modelRestrictionKeyWinners.clear()
+    allowedModels.value = parsed.allowedModels
+    modelMappings.value = parsed.modelMappings
+    prevAllowedModelKeys = snapshotAllowedKeys(parsed.allowedModels)
+    prevModelMappingTargets = snapshotMappingTargets(parsed.modelMappings)
+  } finally {
+    resettingModelRestriction = false
+  }
   modelRestrictionMode.value =
     parsed.modelMappings.length > 0 && parsed.allowedModels.length === 0
       ? 'mapping'
       : 'whitelist'
 }
 
-const buildModelRestrictionMapping = () =>
-  buildModelMappingObject(
-    'combined',
+const buildModelRestrictionMapping = () => {
+  const reconciled = reconcileCombinedModelRestrictions(
     allowedModels.value,
-    dropMappingsShadowedByWhitelist(allowedModels.value, modelMappings.value)
+    modelMappings.value,
+    modelRestrictionKeyWinners,
+    modelRestrictionMode.value
   )
+  return buildModelMappingObject('combined', reconciled.allowedModels, reconciled.mappings)
+}
 
 const applyOpenAIModelMappingCredentials = (credentials: Record<string, unknown>) => {
   const shouldApplyModelMapping = !openaiPassthroughEnabled.value
@@ -2481,7 +2763,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   form.notes = newAccount.notes || ''
   form.proxy_id = newAccount.proxy_id
   form.concurrency = newAccount.concurrency
-  form.load_factor = newAccount.load_factor ?? null
+  form.load_factor = normalizeAccountLoadFactor(newAccount.load_factor)
   form.priority = newAccount.priority
   form.rate_multiplier = newAccount.rate_multiplier ?? 1
   rateMultiplierInput.value = String(newAccount.rate_multiplier ?? 1)
@@ -2517,6 +2799,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	mixedScheduling.value = extra?.mixed_scheduling === true
 	allowOverages.value = extra?.allow_overages === true
 	upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
+	circuitBreakerEnabled.value = readCircuitBreakerEnabled(extra)
 	zeroOutputClientCancelPolicy.value = readZeroOutputClientCancelPolicy(extra)
 	relayKeepaliveEvents.value = readRelayKeepaliveEvents(extra)
 	upstreamVendorFingerprint.value = readUpstreamVendorFingerprint(extra)
@@ -2541,6 +2824,16 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	upstreamBillingAutoProbeDirty.value = false
   upstreamBillingRateSyncEnabled.value =
     upstreamBillingAutoProbeEnabled.value && extra?.upstream_billing_rate_sync_enabled === true
+  const rawProbeInt = extra?.upstream_billing_probe_interval_minutes
+  initialUpstreamBillingProbeInterval.value =
+    typeof rawProbeInt === 'number' && Number.isInteger(rawProbeInt) && rawProbeInt > 0 ? rawProbeInt : null
+  upstreamBillingProbeIntervalInput.value =
+    initialUpstreamBillingProbeInterval.value != null ? String(initialUpstreamBillingProbeInterval.value) : ''
+  const rawBalProbeInt = extra?.upstream_billing_probe_balance_interval_minutes
+  initialUpstreamBillingProbeBalanceInterval.value =
+    typeof rawBalProbeInt === 'number' && Number.isInteger(rawBalProbeInt) && rawBalProbeInt > 0 ? rawBalProbeInt : null
+  upstreamBillingProbeBalanceIntervalInput.value =
+    initialUpstreamBillingProbeBalanceInterval.value != null ? String(initialUpstreamBillingProbeBalanceInterval.value) : ''
   const rawRateGuard = extra?.upstream_rate_guard as Record<string, unknown> | undefined
   initialHadUpstreamRateGuard.value = Boolean(rawRateGuard && typeof rawRateGuard === 'object')
   if (rawRateGuard && typeof rawRateGuard === 'object') {
@@ -2593,6 +2886,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
   editPlanType.value = ''
   openAICompactMode.value = 'auto'
+  openAIMultimodalMode.value = 'auto'
+  openAIMultimodalAutoProbeEnabled.value = true
+  openAIMultimodalProbeOverride.value = null
   openAIResponsesMode.value = 'auto'
   openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
   openAICompactModelMappings.value = []
@@ -2602,9 +2898,11 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   codexCLIOnlyAppServerEnabled.value = false
   codexRequestCompressionEnabled.value = false
   codexFingerprintMode.value = 'off'
+  codexVideoReadBridgeMode.value = 'auto'
   codexImageToolMode.value = 'inherit'
   anthropicPassthroughEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
+  anthropicCountTokensFallbackMode.value = 'off'
   webSearchEmulationMode.value = 'default'
   if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey')) {
     openaiPassthroughEnabled.value = extra?.openai_passthrough === true || extra?.openai_oauth_passthrough === true
@@ -2617,6 +2915,38 @@ const syncFormFromAccount = (newAccount: Account | null) => {
       ? readPlanType(newAccount.credentials as Record<string, unknown> | undefined)
       : ''
     openAICompactMode.value = (extra?.openai_compact_mode as OpenAICompactMode) || 'auto'
+    openAIMultimodalMode.value =
+      extra?.openai_multimodal_mode === 'force_on' || extra?.openai_multimodal_mode === 'force_off'
+        ? extra.openai_multimodal_mode
+        : 'auto'
+    const rawVideoReadBridge =
+      extra?.codex_video_read_bridge !== undefined
+        ? extra.codex_video_read_bridge
+        : extra?.codex_video_read_bridge_enabled
+    const normalizedVideoReadBridge =
+      typeof rawVideoReadBridge === 'string' ? rawVideoReadBridge.trim().toLowerCase() : ''
+    if (
+      rawVideoReadBridge === true ||
+      normalizedVideoReadBridge === 'force_on' ||
+      normalizedVideoReadBridge === 'true' ||
+      normalizedVideoReadBridge === 'on' ||
+      normalizedVideoReadBridge === 'enabled' ||
+      normalizedVideoReadBridge === '1'
+    ) {
+      codexVideoReadBridgeMode.value = 'force_on'
+    } else if (
+      rawVideoReadBridge === false ||
+      normalizedVideoReadBridge === 'force_off' ||
+      normalizedVideoReadBridge === 'false' ||
+      normalizedVideoReadBridge === 'off' ||
+      normalizedVideoReadBridge === 'disabled' ||
+      normalizedVideoReadBridge === '0'
+    ) {
+      codexVideoReadBridgeMode.value = 'force_off'
+    } else {
+      codexVideoReadBridgeMode.value = 'auto'
+    }
+    openAIMultimodalAutoProbeEnabled.value = extra?.openai_multimodal_auto_probe !== false
     if (newAccount.type === 'apikey') {
       openAIResponsesMode.value = normalizeOpenAIResponsesMode(extra?.openai_responses_mode)
       openAIEndpointCapabilities.value = readOpenAIEndpointCapabilities(
@@ -2672,6 +3002,11 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     anthropicAPIKeyAuthScheme.value = extra?.anthropic_apikey_auth_scheme === 'authorization_bearer'
       ? 'authorization_bearer'
       : 'x_api_key'
+    const ctFallback = extra?.count_tokens_rate_limit_fallback
+    anthropicCountTokensFallbackMode.value =
+      ctFallback === 'local_estimate' || ctFallback === 'return_404' || ctFallback === 'local_only'
+        ? ctFallback
+        : 'off'
     // 三态：string "default"/"enabled"/"disabled"，向后兼容旧 bool
     const wsVal = extra?.web_search_emulation
     if (wsVal === 'enabled' || wsVal === 'disabled') {
@@ -2848,14 +3183,18 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     // Load model mappings and detect mode
     loadModelRestrictionFromMapping(credentials.model_mapping as Record<string, unknown> | undefined)
     const autoSyncConfig = (newAccount.extra as Record<string, unknown> | undefined)?.['model_whitelist_auto_sync'] as Record<string, unknown> | undefined
-    modelAutoSyncEnabled.value = autoSyncConfig ? autoSyncConfig.enabled !== false : true
+    editAccountHasExplicitModelAutoSync.value = Boolean(autoSyncConfig)
+    const fallbackGlobalDefaultEnabled = editGlobalModelAutoSyncSettings.value?.default_enabled !== false
+    modelAutoSyncEnabled.value = autoSyncConfig ? autoSyncConfig.enabled !== false : fallbackGlobalDefaultEnabled
     persistedModelAutoSyncEnabled.value = modelAutoSyncEnabled.value
-    const savedInterval = typeof autoSyncConfig?.interval_hours === 'number' && Number.isFinite(autoSyncConfig.interval_hours) && autoSyncConfig.interval_hours >= 1
+    const useGlobalDefaultInterval = autoSyncConfig?.use_global_default_interval === true
+    const savedInterval = !useGlobalDefaultInterval && typeof autoSyncConfig?.interval_hours === 'number' && Number.isFinite(autoSyncConfig.interval_hours) && autoSyncConfig.interval_hours >= 1
       ? Math.max(1, Math.min(720, Math.trunc(autoSyncConfig.interval_hours)))
       : null
     modelAutoSyncIntervalHours.value = savedInterval
     initialModelAutoSyncEnabled.value = modelAutoSyncEnabled.value
     initialModelAutoSyncIntervalHours.value = savedInterval
+    hydrateEditGlobalProbeSettings()
 
     // Load pool mode
     poolModeEnabled.value = credentials.pool_mode === true
@@ -3204,16 +3543,46 @@ const persistGrokMediaEligibility = async (accountID: number, updatedAccount: Ac
   return updatedAccount
 }
 
-const submitUpdateAccount = async (accountID: number, updatePayload: Record<string, unknown>) => {
+const submitUpdateAccount = async (
+  accountID: number,
+  updatePayload: Record<string, unknown>,
+  shouldProbeAfterUpdate = false
+) => {
   submitting.value = true
   try {
-    const payloadToSend = formCaps.value.allowProxy ? updatePayload : (() => {
-      const cloned = { ...updatePayload }
-      delete cloned.proxy_id
-      return cloned
-    })()
+    const willProbeFromClient = shouldProbeAfterUpdate && Boolean(activeAdapter.value.probeUpstreamBilling)
+    const payloadToSend: Record<string, unknown> = {
+      ...updatePayload,
+      ...(willProbeFromClient ? { skip_auto_probe: true } : {}),
+    }
+    if (!formCaps.value.allowProxy) {
+      delete payloadToSend.proxy_id
+    }
     let updatedAccount = await activeAdapter.value.updateAccount(accountID, withAntigravityConfirmFlag(payloadToSend))
     updatedAccount = await persistGrokMediaEligibility(accountID, updatedAccount)
+    if (willProbeFromClient && activeAdapter.value.probeUpstreamBilling) {
+      try {
+        const probeResult = await activeAdapter.value.probeUpstreamBilling(accountID)
+        const snapshot = probeResult && typeof probeResult === 'object' ? probeResult.snapshot : undefined
+        if (snapshot) {
+          const canApplySyncedRate =
+            upstreamBillingRateSyncEnabled.value &&
+            payloadToSend.upstream_billing_rate_sync_enabled !== false &&
+            typeof snapshot.synced_rate_multiplier === 'number' &&
+            Number.isFinite(snapshot.synced_rate_multiplier)
+          updatedAccount = {
+            ...updatedAccount,
+            ...(canApplySyncedRate ? { rate_multiplier: snapshot.synced_rate_multiplier } : {}),
+            extra: {
+              ...(updatedAccount.extra ?? {}),
+              upstream_billing_probe: snapshot,
+            },
+          }
+        }
+      } catch {
+        appStore.showWarning(t('admin.accounts.upstreamBilling.probeFailed'))
+      }
+    }
     appStore.showSuccess(t('admin.accounts.accountUpdated'))
     emit('updated', updatedAccount)
     handleClose()
@@ -3223,7 +3592,7 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
         message: error.message,
         onConfirm: async () => {
           antigravityMixedChannelConfirmed.value = true
-          await submitUpdateAccount(accountID, updatePayload)
+          await submitUpdateAccount(accountID, updatePayload, shouldProbeAfterUpdate)
         }
       })
       return
@@ -3286,6 +3655,22 @@ const handleSubmit = async () => {
         updatePayload.upstream_billing_probe_enabled = upstreamBillingAutoProbeEnabled.value
       }
       updatePayload.upstream_billing_rate_sync_enabled = upstreamBillingRateSyncEnabled.value
+      const parsedRateInterval = parseOptionalProbeIntervalMinutes(upstreamBillingProbeIntervalInput.value)
+      if (!parsedRateInterval.valid) {
+        appStore.showError(t('admin.accounts.upstreamBilling.customIntervalInvalid'))
+        return
+      }
+      const parsedBalInterval = parseOptionalProbeIntervalMinutes(upstreamBillingProbeBalanceIntervalInput.value)
+      if (!parsedBalInterval.valid) {
+        appStore.showError(t('admin.accounts.upstreamBilling.customIntervalInvalid'))
+        return
+      }
+      if (parsedRateInterval.value !== initialUpstreamBillingProbeInterval.value) {
+        updatePayload.upstream_billing_probe_interval_minutes = parsedRateInterval.value ?? 0
+      }
+      if (parsedBalInterval.value !== initialUpstreamBillingProbeBalanceInterval.value) {
+        updatePayload.upstream_billing_probe_balance_interval_minutes = parsedBalInterval.value ?? 0
+      }
       if (upstreamBillingRateSyncEnabled.value) {
         delete updatePayload.rate_multiplier
       }
@@ -3721,6 +4106,11 @@ const handleSubmit = async () => {
       } else {
         delete newExtra.anthropic_apikey_auth_scheme
       }
+      if (anthropicCountTokensFallbackMode.value === 'off') {
+        delete newExtra.count_tokens_rate_limit_fallback
+      } else {
+        newExtra.count_tokens_rate_limit_fallback = anthropicCountTokensFallbackMode.value
+      }
       if (webSearchEmulationMode.value === 'default') {
         delete newExtra.web_search_emulation
       } else {
@@ -3765,6 +4155,22 @@ const handleSubmit = async () => {
         delete newExtra.openai_compact_mode
       } else {
         newExtra.openai_compact_mode = openAICompactMode.value
+      }
+      if (openAIMultimodalMode.value === 'auto') {
+        delete newExtra.openai_multimodal_mode
+      } else {
+        newExtra.openai_multimodal_mode = openAIMultimodalMode.value
+      }
+      if (codexVideoReadBridgeMode.value === 'auto') {
+        delete newExtra.codex_video_read_bridge
+      } else {
+        newExtra.codex_video_read_bridge = codexVideoReadBridgeMode.value
+      }
+      delete newExtra.codex_video_read_bridge_enabled
+      if (openAIMultimodalMode.value === 'auto' && !openAIMultimodalAutoProbeEnabled.value) {
+        newExtra.openai_multimodal_auto_probe = false
+      } else {
+        delete newExtra.openai_multimodal_auto_probe
       }
       applyOpenAIImageSizeTiersToExtra(newExtra, openAIImageSizeTiers.value)
 		if (props.account.type === 'apikey') {
@@ -3879,6 +4285,9 @@ const handleSubmit = async () => {
       if (props.account.type === 'apikey') {
         delete newExtra.upstream_billing_probe_enabled
         delete newExtra.upstream_billing_rate_sync_enabled
+        delete newExtra.upstream_billing_rate_sync_rebaseline
+        delete newExtra.upstream_billing_probe_interval_minutes
+        delete newExtra.upstream_billing_probe_balance_interval_minutes
       }
       applyAccountQuotaLimitsExtra(newExtra, quotaLimits, 'edit')
       // Quota notify config
@@ -3904,7 +4313,8 @@ const handleSubmit = async () => {
     const zeroOutputPolicyDirty = nextZeroOutputPolicy !== readZeroOutputClientCancelPolicy(props.account.extra)
     const relayKeepaliveDirty = !stringArraysEqual(nextRelayKeepaliveEvents, readRelayKeepaliveEvents(props.account.extra))
     const vendorFingerprintDirty = nextVendorFingerprint !== readUpstreamVendorFingerprint(props.account.extra)
-    if (upstreamHeaderDirty || zeroOutputPolicyDirty || relayKeepaliveDirty || vendorFingerprintDirty) {
+    const circuitBreakerDirty = circuitBreakerEnabled.value !== readCircuitBreakerEnabled(props.account.extra)
+    if (upstreamHeaderDirty || zeroOutputPolicyDirty || relayKeepaliveDirty || vendorFingerprintDirty || circuitBreakerDirty) {
       const currentExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
       if (upstreamHeaderDirty) {
@@ -3923,6 +4333,10 @@ const handleSubmit = async () => {
         if (nextVendorFingerprint) newExtra.upstream_vendor_fingerprint = nextVendorFingerprint
         else delete newExtra.upstream_vendor_fingerprint
       }
+      if (circuitBreakerDirty) {
+        if (!circuitBreakerEnabled.value) newExtra.circuit_breaker_enabled = false
+        else delete newExtra.circuit_breaker_enabled
+      }
       updatePayload.extra = newExtra
     }
 
@@ -3932,20 +4346,28 @@ const handleSubmit = async () => {
         modelAutoSyncIntervalHours.value !== initialModelAutoSyncIntervalHours.value
       if (autoSyncDirty) {
         const currentExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
-        if (modelAutoSyncEnabled.value && modelAutoSyncIntervalHours.value === null) {
-          // Follow global default: clear any explicit per-account override so global default_interval_hours applies.
+        const globalDefaultEnabled = editGlobalModelAutoSyncSettings.value?.default_enabled !== false
+        if (modelAutoSyncEnabled.value === globalDefaultEnabled && modelAutoSyncIntervalHours.value === null) {
+          // Matches global defaults: clear any explicit per-account override so global defaults apply dynamically.
           updatePayload.extra = {
             ...currentExtra,
             model_whitelist_auto_sync: null,
+          }
+        } else if (modelAutoSyncIntervalHours.value === null) {
+          updatePayload.extra = {
+            ...currentExtra,
+            model_whitelist_auto_sync: {
+              enabled: modelAutoSyncEnabled.value,
+              use_global_default_interval: true,
+              mode: 'whitelist',
+            },
           }
         } else {
           updatePayload.extra = {
             ...currentExtra,
             model_whitelist_auto_sync: {
               enabled: modelAutoSyncEnabled.value,
-              ...(modelAutoSyncIntervalHours.value !== null
-                ? { interval_hours: Math.max(1, Math.min(720, Math.trunc(modelAutoSyncIntervalHours.value))) }
-                : {}),
+              interval_hours: Math.max(1, Math.min(720, Math.trunc(modelAutoSyncIntervalHours.value))),
               mode: 'whitelist',
             },
           }
@@ -3991,14 +4413,35 @@ const handleSubmit = async () => {
       }
     }
 
+    const shouldProbeAfterUpdate = (() => {
+      if (props.account?.type !== 'apikey') return false
+      if (!upstreamBillingAutoProbeEnabled.value && !upstreamBillingRateSyncEnabled.value) return false
+      if (hasPendingApiKeyEdit.value) return true
+      const prevProxyId = props.account.proxy_id ?? null
+      if ((form.proxy_id ?? null) !== prevProxyId) return true
+      const prevCreds = (props.account.credentials as Record<string, unknown>) || {}
+      const nextCreds = (updatePayload.credentials as Record<string, unknown> | undefined) ?? prevCreds
+      if (
+        JSON.stringify(prevCreds.base_url ?? '') !== JSON.stringify(nextCreds.base_url ?? '') ||
+        JSON.stringify(prevCreds.api_base_urls ?? null) !== JSON.stringify(nextCreds.api_base_urls ?? null) ||
+        Boolean(prevCreds.header_override_enabled) !== Boolean(nextCreds.header_override_enabled) ||
+        JSON.stringify(prevCreds.header_overrides ?? null) !== JSON.stringify(nextCreds.header_overrides ?? null)
+      ) {
+        return true
+      }
+      const prevProbe = props.account.extra?.upstream_billing_probe_enabled === true
+      const prevRateSync = props.account.extra?.upstream_billing_rate_sync_enabled === true
+      return (!prevProbe && upstreamBillingAutoProbeEnabled.value) || (!prevRateSync && upstreamBillingRateSyncEnabled.value)
+    })()
+
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
-      await submitUpdateAccount(accountID, updatePayload)
+      await submitUpdateAccount(accountID, updatePayload, shouldProbeAfterUpdate)
     })
     if (!canContinue) {
       return
     }
 
-    await submitUpdateAccount(accountID, updatePayload)
+    await submitUpdateAccount(accountID, updatePayload, shouldProbeAfterUpdate)
   } catch (error: any) {
     appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
   }

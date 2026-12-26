@@ -40,6 +40,17 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// This is shared validation, not protocol conversion; valid schemas and
 	// vendor-specific request fields remain unchanged on the native path.
 	if sanitized, changed, err := sanitizeOpenAIResponsesToolSchemasForPlatform(body, account.Platform); err != nil {
+		if isOpenAIResponsesToolSchemaInputError(err) {
+			MarkOpsRequestScopedError(c, "invalid_request_error")
+			if c != nil {
+				c.JSON(http.StatusBadRequest, gin.H{
+					"type": "error",
+					"error": gin.H{
+						"type": "invalid_request_error", "message": openAIResponsesToolSchemaClientErrorMessage(err),
+					},
+				})
+			}
+		}
 		return nil, err
 	} else if changed {
 		body = sanitized
@@ -94,6 +105,27 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 
 	startTime := time.Now()
+
+	// Cross-protocol mandatory-thinking compatibility: when an inbound
+	// /v1/messages request explicitly disables thinking and the group maps
+	// disabled/none -> active effort, rewrite before Anthropic->Responses
+	// conversion and strict model validation so the mapped effort flows through
+	// once without double-mapping.
+	preConversionPolicyApplied := false
+	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String()), "disabled") {
+		policyBody, changed, policyErr := ApplyAnthropicReasoningEffortPolicyFromContext(ctx, body)
+		if policyErr != nil {
+			if IsReasoningEffortPolicyDenied(policyErr) {
+				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+				writeAnthropicError(c, http.StatusForbidden, "forbidden_error", policyErr.Error())
+			}
+			return nil, policyErr
+		}
+		if changed {
+			body = policyBody
+			preConversionPolicyApplied = true
+		}
+	}
 
 	// 1. Parse Anthropic request
 	var anthropicReq apicompat.AnthropicRequest
@@ -308,7 +340,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if codexResult.PromptCacheKey != "" {
 			promptCacheKey = codexResult.PromptCacheKey
 		}
-		applyCodexAccountIdentityClientMetadataMap(reqBody, codexAccountIdentitySource(c, account), apiKeyID)
+		applyCodexAccountIdentityClientMetadataMap(reqBody, codexAccountIdentitySource(c, account), apiKeyID, resolveCodexOutboundOriginator("", ""))
 		delete(reqBody, "prompt_cache_key")
 		if shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
 			compatTurnState = s.getOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey)
@@ -343,7 +375,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			}
 		}
 	}
-	if account.Platform == PlatformOpenAI {
+	if !preConversionPolicyApplied && (account.Platform == PlatformOpenAI || account.IsCNProvider()) {
 		policyBody, changed, policyErr := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, responsesBody)
 		if policyErr != nil {
 			if IsReasoningEffortPolicyDenied(policyErr) {
@@ -735,7 +767,7 @@ func (s *OpenAIGatewayService) readValidatedOpenAICompatBufferedResponse(
 ) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, *OpenAIForwardResult, error, bool) {
 	requestID := resp.Header.Get("x-request-id")
 
-	finalResponse, usage, acc, bufferedOutputTokens, terminalEventType, terminalRawPayload, err := s.readOpenAICompatBufferedTerminal(resp, c, spec.logLabel, requestID)
+	finalResponse, usage, acc, bufferedOutputTokens, terminalEventType, terminalRawPayload, err := s.readOpenAICompatBufferedTerminalForAccount(resp, c, account, spec.logLabel, requestID)
 	if err != nil {
 		if isBalanceHoldTopUpError(err) {
 			s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, spec.holdOriginLabel, err)
@@ -1220,10 +1252,11 @@ func stashCompatUpstreamRequestBodyForProtocol(c *gin.Context, account *Account,
 		return
 	}
 	var estimatedInput int
+	reqCtx := openAIRequestContext(c)
 	if protocol == incompleteProtocolOpenAIResponses {
-		estimatedInput, _ = estimateIncompleteResponsesInput(body, models...)
+		estimatedInput, _ = estimateIncompleteResponsesInputForContext(reqCtx, body, models...)
 	} else {
-		estimatedInput = estimateRequestInputTokensForProtocol(body, protocol, models...)
+		estimatedInput = estimateRequestInputTokensForProtocolWithContext(reqCtx, body, protocol, models...)
 	}
 	upstreamModel := ""
 	for _, m := range models {
@@ -1443,6 +1476,16 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	logPrefix string,
 	requestID string,
 ) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, int, string, []byte, error) {
+	return s.readOpenAICompatBufferedTerminalForAccount(resp, c, nil, logPrefix, requestID)
+}
+
+func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	logPrefix string,
+	requestID string,
+) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, int, string, []byte, error) {
 	acc := apicompat.NewBufferedResponseAccumulator()
 	var outputMeter apicompat.ResponsesOutputMeter
 	var usage OpenAIUsage
@@ -1469,10 +1512,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 		}
 	}()
 
-	streamInterval := time.Duration(0)
-	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
-	}
+	streamInterval := resolveOpenAIRawChatStreamIntervalTimeout(s.cfg, account, resp.Body)
 	var timeoutCh <-chan time.Time
 	var timeoutTimer *time.Timer
 	resetTimeout := func() {
@@ -1506,6 +1546,8 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	resetTimeout()
 	defer stopTimeout()
 
+	// Leave resp.Body closing to the caller so upstream context cancellation
+	// runs before resp.Body.Close() on return (e.g. ForwardAsChatCompletions).
 	pump := streamengine.StartLinePump(streamengine.LinePumpConfig{
 		Source:     scanner,
 		CopyLines:  true,
@@ -1742,10 +1784,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		}
 	}
 
-	streamInterval := time.Duration(0)
-	if s.cfg != nil {
-		streamInterval = streamengine.ResolveDataIntervalTimeout(s.cfg.Gateway.StreamDataIntervalTimeout, false)
-	}
+	streamInterval := resolveOpenAIRawChatStreamIntervalTimeout(s.cfg, account, resp.Body)
 	watchdog := streamengine.NewIntervalTicker(streamInterval)
 	defer watchdog.Stop()
 	observer := upstreamResponseModelObserverFromContext(c)
@@ -2075,8 +2114,30 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		}
 		return result, cause
 	}
+	interruptionErrorWritten := false
+	writeInterruptionError := func(readErr error) {
+		if interruptionErrorWritten || !clientOutputStarted || isGinClientStreamDisconnect(c, clientDisconnected, watch.Gone()) {
+			return
+		}
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			return
+		}
+		if errors.Is(readErr, errOpenAIUpstreamWaitLimit) || len(pendingBareError) > 0 {
+			return
+		}
+		interruptionErrorWritten = true
+		if readErr != nil {
+			s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_read_error", "OpenAI messages stream read error")
+		}
+		writeStreamHeaders()
+		if _, err := fmt.Fprint(c.Writer, buildAnthropicStreamErrorSSE("api_error", "Upstream stream interrupted")); err == nil {
+			c.Writer.Flush()
+		}
+		MarkResponseCommitted(c)
+	}
 	// handleScanErr logs scanner errors if meaningful.
 	handleScanErr := func(err error) {
+		writeInterruptionError(err)
 		if err != nil && !watch.Gone() && !isGinClientContextErrorMatch(c, err) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("openai messages stream: read error",
 				zap.Error(err),
@@ -2102,6 +2163,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			)
 		}
 		s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_missing_terminal", message)
+		writeInterruptionError(nil)
 		return finishIncomplete(fmt.Errorf("stream usage incomplete: missing terminal event"))
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
@@ -2167,6 +2229,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	// ── With keepalive: goroutine + channel + select ──
 	pump := streamengine.StartLinePump(streamengine.LinePumpConfig{
 		Source:     scanner,
+		Closer:     resp.Body,
 		CopyLines:  true,
 		PanicError: errOpenAISSEPanic,
 		OnPanic: func(recovered any) {
@@ -2248,6 +2311,11 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				zap.String("model", originalModel),
 				zap.Duration("interval", streamInterval),
 			)
+			watch.closeBodyOnce()
+			if s.rateLimitService != nil && account != nil && !clientDisconnected && !watch.Gone() {
+				s.rateLimitService.HandleStreamTimeout(releaseCtx, account, originalModel)
+			}
+			writeInterruptionError(fmt.Errorf("stream data interval timeout"))
 			return finishIncomplete(fmt.Errorf("stream data interval timeout"))
 
 		case <-keepalive.C():

@@ -78,6 +78,16 @@ func ProvideSchedulerCache(rdb *redis.Client, cfg *config.Config) service.Schedu
 	return newSchedulerCacheWithChunkSizes(rdb, mgetChunkSize, writeChunkSize)
 }
 
+// ProvideTotpCache 创建 TOTP 缓存，并注入配置密钥以便开启 step-up HMAC 校验。
+func ProvideTotpCache(rdb *redis.Client, cfg *config.Config) service.TotpCache {
+	return NewTotpCacheWithConfig(rdb, cfg)
+}
+
+// ProvideGrokOAuthClient 创建 Grok OAuth 客户端，从配置读取主站私有代理放行策略。
+func ProvideGrokOAuthClient(cfg *config.Config) service.GrokOAuthClient {
+	return NewGrokOAuthClientWithConfig(cfg)
+}
+
 // ProviderSet is the Wire provider set for all repositories
 var ProviderSet = wire.NewSet(
 	NewUserRepository,
@@ -172,18 +182,20 @@ var ProviderSet = wire.NewSet(
 	NewSchedulerOutboxRepository,
 	NewAuthCacheInvalidationOutboxRepository,
 	NewProxyLatencyCache,
-	NewTotpCache,
+	ProvideTotpCache,
 	NewRefreshTokenCache,
 	NewErrorPassthroughCache,
 	NewTLSFingerprintProfileCache,
 	NewChannelCache,
 	NewContentModerationHashCache,
+	ProvideOpenAIVideoStageStore,
 
 	// Encryptors
 	NewAESEncryptor,
 
 	// Backup infrastructure
 	NewPgDumper,
+	NewUpdateBackupDumper,
 	NewS3BackupStoreFactory,
 
 	// Image storage (async image task result offload)
@@ -200,7 +212,7 @@ var ProviderSet = wire.NewSet(
 	NewClaudeOAuthClient,
 	NewHTTPUpstream,
 	NewOpenAIOAuthClient,
-	NewGrokOAuthClient,
+	ProvideGrokOAuthClient,
 	NewGeminiOAuthClient,
 	NewGeminiCliCodeAssistClient,
 	NewGeminiDriveClient,

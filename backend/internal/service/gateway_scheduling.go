@@ -172,6 +172,10 @@ func (s *GatewayService) selectAccountWithLoadAwarenessOnce(ctx context.Context,
 	}
 	ctx = s.withGroupContext(ctx, group)
 	ctx = s.withGatewayProfitControlGate(ctx, groupID)
+	schedGroup := group
+	if schedGroup == nil {
+		schedGroup = s.schedulingGroupForRequest(ctx, groupID)
+	}
 
 	// Claude Code 限制可能已将 groupID 解析为 fallback group，
 	// 渠道限制预检查必须使用解析后的分组。
@@ -530,8 +534,10 @@ func (s *GatewayService) selectAccountWithLoadAwarenessOnce(ctx context.Context,
 				// 排序：优先级 > 负载率 > 最后使用时间
 				sort.SliceStable(routingAvailable, func(i, j int) bool {
 					a, b := routingAvailable[i], routingAvailable[j]
-					if a.account.Priority != b.account.Priority {
-						return a.account.Priority < b.account.Priority
+					ap := schedulingPriorityKeyForGroup(a.account, schedGroup)
+					bp := schedulingPriorityKeyForGroup(b.account, schedGroup)
+					if ap != bp {
+						return ap.less(bp)
 					}
 					if a.loadInfo.LoadRate != b.loadInfo.LoadRate {
 						return a.loadInfo.LoadRate < b.loadInfo.LoadRate
@@ -547,7 +553,7 @@ func (s *GatewayService) selectAccountWithLoadAwarenessOnce(ctx context.Context,
 						return a.account.LastUsedAt.Before(*b.account.LastUsedAt)
 					}
 				})
-				shuffleWithinSortGroups(routingAvailable)
+				shuffleWithinSortGroupsForGroup(routingAvailable, schedGroup)
 
 				// 4. 尝试获取槽位
 				for _, item := range routingAvailable {
@@ -812,7 +818,7 @@ func (s *GatewayService) selectAccountWithLoadAwarenessOnce(ctx context.Context,
 
 	loadMap, err := s.concurrencyService.GetAccountsLoadBatch(ctx, accountLoads)
 	if err != nil {
-		if result, ok, legacyErr := s.tryAcquireByLegacyOrder(ctx, candidates, groupID, sessionHash, preferOAuth); legacyErr != nil {
+		if result, ok, legacyErr := s.tryAcquireByLegacyOrder(ctx, candidates, groupID, schedGroup, sessionHash, preferOAuth); legacyErr != nil {
 			return nil, legacyErr
 		} else if ok {
 			return result, nil
@@ -835,7 +841,7 @@ func (s *GatewayService) selectAccountWithLoadAwarenessOnce(ctx context.Context,
 		// 分层过滤选择：优先级 →（可选）最早重置 → 负载率 → LRU
 		for len(available) > 0 {
 			// 1. 取优先级最小的集合
-			candidates := filterByMinPriority(available)
+			candidates := filterByMinPriorityForGroup(available, schedGroup)
 			// 2. （可选）use-it-or-lose-it：优先选用会话窗口最早重置的账号
 			if cfg.PreferSoonestReset {
 				candidates = filterBySoonestReset(candidates)
@@ -874,7 +880,7 @@ func (s *GatewayService) selectAccountWithLoadAwarenessOnce(ctx context.Context,
 	}
 
 	// ============ Layer 3: 兜底排队 ============
-	s.sortCandidatesForFallback(candidates, preferOAuth, cfg.FallbackSelectionMode)
+	s.sortCandidatesForFallbackForGroup(candidates, schedGroup, preferOAuth, cfg.FallbackSelectionMode)
 	for _, acc := range candidates {
 		// 会话数量限制检查（等待计划也需要占用会话配额）
 		if !s.checkAndRegisterSession(ctx, acc, sessionHash) {
@@ -893,9 +899,9 @@ func (s *GatewayService) selectAccountWithLoadAwarenessOnce(ctx context.Context,
 		fmt.Sprintf("group=%v platform=%s candidates=%d wait_plan_exhausted=true", derefGroupID(groupID), platform, len(candidates)))
 }
 
-func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates []*Account, groupID *int64, sessionHash string, preferOAuth bool) (*AccountSelectionResult, bool, error) {
+func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates []*Account, groupID *int64, schedGroup *Group, sessionHash string, preferOAuth bool) (*AccountSelectionResult, bool, error) {
 	ordered := append([]*Account(nil), candidates...)
-	sortAccountsByPriorityAndLastUsed(ordered, preferOAuth)
+	sortAccountsByPriorityAndLastUsedForGroup(ordered, schedGroup, preferOAuth)
 
 	for _, acc := range ordered {
 		result, err := s.tryAcquireAccountSlot(ctx, acc.ID, acc.Concurrency)
@@ -2232,20 +2238,56 @@ func (s *GatewayService) newSelectionResult(ctx context.Context, account *Accoun
 	return attachSelectionProfitGate(ctx, res), nil
 }
 
+type schedulingPriorityKey struct {
+	primary   int
+	secondary int
+}
+
+func (k schedulingPriorityKey) less(other schedulingPriorityKey) bool {
+	if k.primary != other.primary {
+		return k.primary < other.primary
+	}
+	return k.secondary < other.secondary
+}
+
+// schedulingPriorityKeyForGroup resolves an account's effective scheduling
+// priority for group. Only groups with AutoPriorityByRateEnabled == true use
+// per-group account_groups.priority (breaking ties with global Account.Priority);
+// all non-auto-priority groups ignore legacy/slice-index account_groups.priority
+// rows and strictly use global Account.Priority.
+func schedulingPriorityKeyForGroup(account *Account, group *Group) schedulingPriorityKey {
+	if account == nil {
+		return schedulingPriorityKey{}
+	}
+	if group != nil && group.AutoPriorityByRateEnabled && group.ID > 0 {
+		for _, ag := range account.AccountGroups {
+			if ag.GroupID == group.ID && ag.Priority > 0 {
+				return schedulingPriorityKey{primary: ag.Priority, secondary: account.Priority}
+			}
+		}
+	}
+	return schedulingPriorityKey{primary: account.Priority, secondary: account.Priority}
+}
+
 // filterByMinPriority 过滤出优先级最小的账号集合
 func filterByMinPriority(accounts []accountWithLoad) []accountWithLoad {
+	return filterByMinPriorityForGroup(accounts, nil)
+}
+
+func filterByMinPriorityForGroup(accounts []accountWithLoad, group *Group) []accountWithLoad {
 	if len(accounts) == 0 {
 		return accounts
 	}
-	minPriority := accounts[0].account.Priority
+	minPriority := schedulingPriorityKeyForGroup(accounts[0].account, group)
 	for _, acc := range accounts[1:] {
-		if acc.account.Priority < minPriority {
-			minPriority = acc.account.Priority
+		prio := schedulingPriorityKeyForGroup(acc.account, group)
+		if prio.less(minPriority) {
+			minPriority = prio
 		}
 	}
 	result := make([]accountWithLoad, 0, len(accounts))
 	for _, acc := range accounts {
-		if acc.account.Priority == minPriority {
+		if schedulingPriorityKeyForGroup(acc.account, group) == minPriority {
 			result = append(result, acc)
 		}
 	}
@@ -2366,10 +2408,16 @@ func selectByLRU(accounts []accountWithLoad, preferOAuth bool) *accountWithLoad 
 }
 
 func sortAccountsByPriorityAndLastUsed(accounts []*Account, preferOAuth bool) {
+	sortAccountsByPriorityAndLastUsedForGroup(accounts, nil, preferOAuth)
+}
+
+func sortAccountsByPriorityAndLastUsedForGroup(accounts []*Account, group *Group, preferOAuth bool) {
 	sort.SliceStable(accounts, func(i, j int) bool {
 		a, b := accounts[i], accounts[j]
-		if a.Priority != b.Priority {
-			return a.Priority < b.Priority
+		ap := schedulingPriorityKeyForGroup(a, group)
+		bp := schedulingPriorityKeyForGroup(b, group)
+		if ap != bp {
+			return ap.less(bp)
 		}
 		switch {
 		case a.LastUsedAt == nil && b.LastUsedAt != nil:
@@ -2385,19 +2433,23 @@ func sortAccountsByPriorityAndLastUsed(accounts []*Account, preferOAuth bool) {
 			return a.LastUsedAt.Before(*b.LastUsedAt)
 		}
 	})
-	shuffleWithinPriorityAndLastUsed(accounts, preferOAuth)
+	shuffleWithinPriorityAndLastUsedForGroup(accounts, group, preferOAuth)
 }
 
 // shuffleWithinSortGroups 对排序后的 accountWithLoad 切片，按 (Priority, LoadRate, LastUsedAt) 分组后组内随机打乱。
 // 防止并发请求读取同一快照时，确定性排序导致所有请求命中相同账号。
 func shuffleWithinSortGroups(accounts []accountWithLoad) {
+	shuffleWithinSortGroupsForGroup(accounts, nil)
+}
+
+func shuffleWithinSortGroupsForGroup(accounts []accountWithLoad, group *Group) {
 	if len(accounts) <= 1 {
 		return
 	}
 	i := 0
 	for i < len(accounts) {
 		j := i + 1
-		for j < len(accounts) && sameAccountWithLoadGroup(accounts[i], accounts[j]) {
+		for j < len(accounts) && sameAccountWithLoadGroupForGroup(accounts[i], accounts[j], group) {
 			j++
 		}
 		if j-i > 1 {
@@ -2411,7 +2463,11 @@ func shuffleWithinSortGroups(accounts []accountWithLoad) {
 
 // sameAccountWithLoadGroup 判断两个 accountWithLoad 是否属于同一排序组
 func sameAccountWithLoadGroup(a, b accountWithLoad) bool {
-	if a.account.Priority != b.account.Priority {
+	return sameAccountWithLoadGroupForGroup(a, b, nil)
+}
+
+func sameAccountWithLoadGroupForGroup(a, b accountWithLoad, group *Group) bool {
+	if schedulingPriorityKeyForGroup(a.account, group) != schedulingPriorityKeyForGroup(b.account, group) {
 		return false
 	}
 	if a.loadInfo.LoadRate != b.loadInfo.LoadRate {
@@ -2427,13 +2483,17 @@ func sameAccountWithLoadGroup(a, b accountWithLoad) bool {
 // - 先把同组账号按 (OAuth / 非 OAuth) 拆成两段，保持 OAuth 段在前；
 // - 再分别在各段内随机打散，避免热点。
 func shuffleWithinPriorityAndLastUsed(accounts []*Account, preferOAuth bool) {
+	shuffleWithinPriorityAndLastUsedForGroup(accounts, nil, preferOAuth)
+}
+
+func shuffleWithinPriorityAndLastUsedForGroup(accounts []*Account, group *Group, preferOAuth bool) {
 	if len(accounts) <= 1 {
 		return
 	}
 	i := 0
 	for i < len(accounts) {
 		j := i + 1
-		for j < len(accounts) && sameAccountGroup(accounts[i], accounts[j]) {
+		for j < len(accounts) && sameAccountGroupForGroup(accounts[i], accounts[j], group) {
 			j++
 		}
 		if j-i > 1 {
@@ -2467,7 +2527,11 @@ func shuffleWithinPriorityAndLastUsed(accounts []*Account, preferOAuth bool) {
 
 // sameAccountGroup 判断两个 Account 是否属于同一排序组（Priority + LastUsedAt）
 func sameAccountGroup(a, b *Account) bool {
-	if a.Priority != b.Priority {
+	return sameAccountGroupForGroup(a, b, nil)
+}
+
+func sameAccountGroupForGroup(a, b *Account, group *Group) bool {
+	if schedulingPriorityKeyForGroup(a, group) != schedulingPriorityKeyForGroup(b, group) {
 		return false
 	}
 	return sameLastUsedAt(a.LastUsedAt, b.LastUsedAt)
@@ -2485,25 +2549,27 @@ func sameLastUsedAt(a, b *time.Time) bool {
 	}
 }
 
-// sortCandidatesForFallback 根据配置选择排序策略
+// sortCandidatesForFallbackForGroup 根据配置选择排序策略
 // mode: "last_used"(按最后使用时间) 或 "random"(随机)
-func (s *GatewayService) sortCandidatesForFallback(accounts []*Account, preferOAuth bool, mode string) {
+func (s *GatewayService) sortCandidatesForFallbackForGroup(accounts []*Account, group *Group, preferOAuth bool, mode string) {
 	if mode == "random" {
 		// 先按优先级排序，然后在同优先级内随机打乱
-		sortAccountsByPriorityOnly(accounts, preferOAuth)
-		shuffleWithinPriority(accounts)
+		sortAccountsByPriorityOnlyForGroup(accounts, group, preferOAuth)
+		shuffleWithinPriorityForGroup(accounts, group)
 	} else {
 		// 默认按最后使用时间排序
-		sortAccountsByPriorityAndLastUsed(accounts, preferOAuth)
+		sortAccountsByPriorityAndLastUsedForGroup(accounts, group, preferOAuth)
 	}
 }
 
-// sortAccountsByPriorityOnly 仅按优先级排序
-func sortAccountsByPriorityOnly(accounts []*Account, preferOAuth bool) {
+// sortAccountsByPriorityOnlyForGroup 仅按优先级排序
+func sortAccountsByPriorityOnlyForGroup(accounts []*Account, group *Group, preferOAuth bool) {
 	sort.SliceStable(accounts, func(i, j int) bool {
 		a, b := accounts[i], accounts[j]
-		if a.Priority != b.Priority {
-			return a.Priority < b.Priority
+		ap := schedulingPriorityKeyForGroup(a, group)
+		bp := schedulingPriorityKeyForGroup(b, group)
+		if ap != bp {
+			return ap.less(bp)
 		}
 		if preferOAuth && a.Type != b.Type {
 			return a.Type == AccountTypeOAuth
@@ -2512,17 +2578,17 @@ func sortAccountsByPriorityOnly(accounts []*Account, preferOAuth bool) {
 	})
 }
 
-// shuffleWithinPriority 在同优先级内随机打乱顺序
-func shuffleWithinPriority(accounts []*Account) {
+// shuffleWithinPriorityForGroup 在同优先级内随机打乱顺序
+func shuffleWithinPriorityForGroup(accounts []*Account, group *Group) {
 	if len(accounts) <= 1 {
 		return
 	}
 	r := mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
 	start := 0
 	for start < len(accounts) {
-		priority := accounts[start].Priority
+		priority := schedulingPriorityKeyForGroup(accounts[start], group)
 		end := start + 1
-		for end < len(accounts) && accounts[end].Priority == priority {
+		for end < len(accounts) && schedulingPriorityKeyForGroup(accounts[end], group) == priority {
 			end++
 		}
 		// 对 [start, end) 范围内的账户随机打乱
@@ -2574,6 +2640,198 @@ func gatewayStickyMixedPlatformOK(account *Account, nativePlatform string) bool 
 	return account.Platform == nativePlatform || (account.Platform == PlatformAntigravity && account.IsMixedSchedulingEnabled())
 }
 
+type legacyModelRoutingOptions struct {
+	groupID                 *int64
+	sessionHash             string
+	requestedModel          string
+	excludedIDs             map[int64]struct{}
+	platform                string
+	routingAccountIDs       []int64
+	schedGroup              *Group
+	preferOAuth             bool
+	mixedScheduling         bool
+	allowForcePlatform      bool
+	geminiOnlyOAuthTieBreak bool
+	debugPrefix             string
+}
+
+type legacyModelRoutingResult struct {
+	selected       *Account
+	accounts       []Account
+	accountsLoaded bool
+	ctx            context.Context
+}
+
+// selectLegacyModelRoutedAccount resolves the legacy (non-load-aware) Model Routing
+// step shared by single-platform and mixed-scheduling selection paths while
+// preserving caller-specific force-platform, Gemini-only OAuth tie-break,
+// loaded-accounts reuse, and sticky-hit snapshot isolation invariants.
+func (s *GatewayService) selectLegacyModelRoutedAccount(
+	ctx context.Context,
+	opts legacyModelRoutingOptions,
+) (legacyModelRoutingResult, error) {
+	if len(opts.routingAccountIDs) == 0 {
+		return legacyModelRoutingResult{ctx: ctx}, nil
+	}
+	if s.debugModelRoutingEnabled() {
+		logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] %s begin: group_id=%v model=%s platform=%s session=%s routed_ids=%v",
+			opts.debugPrefix, derefGroupID(opts.groupID), opts.requestedModel, opts.platform, shortSessionHash(opts.sessionHash), opts.routingAccountIDs)
+	}
+	// 1) Sticky session only applies if the bound account is within the routing set.
+	if opts.sessionHash != "" && s.cache != nil {
+		accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(opts.groupID), opts.sessionHash)
+		if err == nil && accountID > 0 && containsInt64(opts.routingAccountIDs, accountID) {
+			if _, excluded := opts.excludedIDs[accountID]; !excluded {
+				account, err := s.getSchedulableAccount(ctx, accountID)
+				// 检查账号分组归属和平台匹配（确保粘性会话不会跨分组或跨平台）
+				if err == nil {
+					clearSticky := shouldClearStickySession(account, opts.requestedModel)
+					if clearSticky {
+						s.deleteStickySession(ctx, opts.groupID, opts.sessionHash)
+					}
+					platformOK := account.Platform == opts.platform
+					if opts.mixedScheduling {
+						platformOK = gatewayStickyMixedPlatformOK(account, opts.platform)
+					}
+					if !clearSticky && s.gatewayStickyAccountEligible(ctx, account, opts.groupID, opts.requestedModel) && platformOK {
+						if s.debugModelRoutingEnabled() {
+							logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] %s sticky hit: group_id=%v model=%s session=%s account=%d",
+								opts.debugPrefix, derefGroupID(opts.groupID), opts.requestedModel, shortSessionHash(opts.sessionHash), accountID)
+						}
+						return legacyModelRoutingResult{
+							selected: s.isolateSelectedAccount(account),
+							ctx:      ctx,
+						}, nil
+					}
+				}
+			}
+		}
+	}
+
+	// 2) Select an account from the routed candidates.
+	hasForcePlatform := false
+	if opts.allowForcePlatform {
+		forcePlatform, ok := ctx.Value(ctxkey.ForcePlatform).(string)
+		hasForcePlatform = ok && forcePlatform != ""
+	}
+	accounts, _, err := s.listSchedulableAccounts(ctx, opts.groupID, opts.platform, hasForcePlatform)
+	if err != nil {
+		return legacyModelRoutingResult{ctx: ctx}, fmt.Errorf("query accounts failed: %w", err)
+	}
+	accounts = applySchedulerFreshnessForRequest(ctx, s.accountRepo, s.schedulerSnapshot, accounts)
+
+	// 提前预取窗口费用+RPM 计数，确保 routing 段内的调度检查调用能命中缓存
+	ctx = s.withWindowCostPrefetch(ctx, accounts)
+	ctx = s.withRPMPrefetch(ctx, accounts)
+
+	routingSet := make(map[int64]struct{}, len(opts.routingAccountIDs))
+	for _, id := range opts.routingAccountIDs {
+		if id > 0 {
+			routingSet[id] = struct{}{}
+		}
+	}
+
+	var selected *Account
+	for i := range accounts {
+		acc := &accounts[i]
+		if _, ok := routingSet[acc.ID]; !ok {
+			continue
+		}
+		if _, excluded := opts.excludedIDs[acc.ID]; excluded {
+			continue
+		}
+		// Scheduler snapshots can be temporarily stale; re-check schedulability here to
+		// avoid selecting accounts that were recently rate-limited/overloaded.
+		if !s.isAccountSchedulableForSelection(acc) {
+			continue
+		}
+		if !s.isGatewayAccountProfitEligible(ctx, acc) {
+			continue
+		}
+		// require_privacy_set: 跳过 privacy 未设置的账号并标记异常
+		if opts.schedGroup != nil && opts.schedGroup.RequirePrivacySet && !acc.IsPrivacySet() {
+			// Snapshot-only requests must not perform a synchronous account write
+			// while filtering candidates. The immutable snapshot already excludes
+			// this account for the current request; an operator can inspect/fix the
+			// privacy state through the admin path. Keep the legacy marker write for
+			// explicit durable-validation callers.
+			if !schedulerSnapshotOnlyFromContext(ctx) && s.accountRepo != nil {
+				_ = s.accountRepo.SetError(ctx, acc.ID,
+					fmt.Sprintf("Privacy not set, required by group [%s]", opts.schedGroup.Name))
+			}
+			continue
+		}
+		if opts.mixedScheduling && acc.Platform == PlatformAntigravity && !acc.IsMixedSchedulingEnabled() {
+			continue
+		}
+		if opts.requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, acc, opts.requestedModel) {
+			continue
+		}
+		if !s.isAccountSchedulableForModelSelection(ctx, acc, opts.requestedModel) {
+			continue
+		}
+		if !s.isAccountSchedulableForQuota(acc) {
+			continue
+		}
+		if !s.isAccountSchedulableForWindowCost(ctx, acc, false) {
+			continue
+		}
+		if !s.isAccountSchedulableForRPM(ctx, acc, false) {
+			continue
+		}
+		if selected == nil {
+			selected = acc
+			continue
+		}
+		accPrio := schedulingPriorityKeyForGroup(acc, opts.schedGroup)
+		selPrio := schedulingPriorityKeyForGroup(selected, opts.schedGroup)
+		if accPrio.less(selPrio) {
+			selected = acc
+		} else if accPrio == selPrio {
+			switch {
+			case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
+				selected = acc
+			case acc.LastUsedAt != nil && selected.LastUsedAt == nil:
+				// keep selected (never used is preferred)
+			case acc.LastUsedAt == nil && selected.LastUsedAt == nil:
+				if opts.preferOAuth && acc.Type != selected.Type && acc.Type == AccountTypeOAuth {
+					if !opts.geminiOnlyOAuthTieBreak || (acc.Platform == PlatformGemini && selected.Platform == PlatformGemini) {
+						selected = acc
+					}
+				}
+			default:
+				if acc.LastUsedAt.Before(*selected.LastUsedAt) {
+					selected = acc
+				}
+			}
+		}
+	}
+
+	if selected != nil {
+		if opts.sessionHash != "" && s.cache != nil {
+			if err := s.bindGatewayStickySessionDuringSelection(ctx, opts.groupID, opts.sessionHash, selected.ID); err != nil {
+				logger.LegacyPrintf("service.gateway", "set session account failed: session=%s account_id=%d err=%v", opts.sessionHash, selected.ID, err)
+			}
+		}
+		if s.debugModelRoutingEnabled() {
+			logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] %s select: group_id=%v model=%s session=%s account=%d",
+				opts.debugPrefix, derefGroupID(opts.groupID), opts.requestedModel, shortSessionHash(opts.sessionHash), selected.ID)
+		}
+		return legacyModelRoutingResult{
+			selected:       selected,
+			accounts:       accounts,
+			accountsLoaded: true,
+			ctx:            ctx,
+		}, nil
+	}
+	logger.LegacyPrintf("service.gateway", "[ModelRouting] No routed accounts available for model=%s, falling back to normal selection", opts.requestedModel)
+	return legacyModelRoutingResult{
+		accounts:       accounts,
+		accountsLoaded: true,
+		ctx:            ctx,
+	}, nil
+}
+
 // selectAccountForModelWithPlatform 选择单平台账户（完全隔离）
 func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, platform string) (*Account, error) {
 	preferOAuth := platform == PlatformGemini
@@ -2589,138 +2847,29 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 	// When load-awareness is disabled (e.g. concurrency service not configured), we still honor model routing
 	// so switching model can switch upstream account within the same sticky session.
 	if len(routingAccountIDs) > 0 {
-		if s.debugModelRoutingEnabled() {
-			logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy routed begin: group_id=%v model=%s platform=%s session=%s routed_ids=%v",
-				derefGroupID(groupID), requestedModel, platform, shortSessionHash(sessionHash), routingAccountIDs)
-		}
-		// 1) Sticky session only applies if the bound account is within the routing set.
-		if sessionHash != "" && s.cache != nil {
-			accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
-			if err == nil && accountID > 0 && containsInt64(routingAccountIDs, accountID) {
-				if _, excluded := excludedIDs[accountID]; !excluded {
-					account, err := s.getSchedulableAccount(ctx, accountID)
-					// 检查账号分组归属和平台匹配（确保粘性会话不会跨分组或跨平台）
-					if err == nil {
-						clearSticky := shouldClearStickySession(account, requestedModel)
-						if clearSticky {
-							s.deleteStickySession(ctx, groupID, sessionHash)
-						}
-						if !clearSticky && s.gatewayStickyAccountEligible(ctx, account, groupID, requestedModel) && account.Platform == platform {
-							if s.debugModelRoutingEnabled() {
-								logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), accountID)
-							}
-							return s.isolateSelectedAccount(account), nil
-						}
-					}
-				}
-			}
-		}
-
-		// 2) Select an account from the routed candidates.
-		forcePlatform, hasForcePlatform := ctx.Value(ctxkey.ForcePlatform).(string)
-		if hasForcePlatform && forcePlatform == "" {
-			hasForcePlatform = false
-		}
-		var err error
-		accounts, _, err = s.listSchedulableAccounts(ctx, groupID, platform, hasForcePlatform)
+		routed, err := s.selectLegacyModelRoutedAccount(ctx, legacyModelRoutingOptions{
+			groupID:                 groupID,
+			sessionHash:             sessionHash,
+			requestedModel:          requestedModel,
+			excludedIDs:             excludedIDs,
+			platform:                platform,
+			routingAccountIDs:       routingAccountIDs,
+			schedGroup:              schedGroup,
+			preferOAuth:             preferOAuth,
+			mixedScheduling:         false,
+			allowForcePlatform:      true,
+			geminiOnlyOAuthTieBreak: false,
+			debugPrefix:             "legacy routed",
+		})
 		if err != nil {
-			return nil, fmt.Errorf("query accounts failed: %w", err)
+			return nil, err
 		}
-		accountsLoaded = true
-		accounts = applySchedulerFreshnessForRequest(ctx, s.accountRepo, s.schedulerSnapshot, accounts)
-
-		// 提前预取窗口费用+RPM 计数，确保 routing 段内的调度检查调用能命中缓存
-		ctx = s.withWindowCostPrefetch(ctx, accounts)
-		ctx = s.withRPMPrefetch(ctx, accounts)
-
-		routingSet := make(map[int64]struct{}, len(routingAccountIDs))
-		for _, id := range routingAccountIDs {
-			if id > 0 {
-				routingSet[id] = struct{}{}
-			}
+		if routed.selected != nil {
+			return routed.selected, nil
 		}
-
-		var selected *Account
-		for i := range accounts {
-			acc := &accounts[i]
-			if _, ok := routingSet[acc.ID]; !ok {
-				continue
-			}
-			if _, excluded := excludedIDs[acc.ID]; excluded {
-				continue
-			}
-			// Scheduler snapshots can be temporarily stale; re-check schedulability here to
-			// avoid selecting accounts that were recently rate-limited/overloaded.
-			if !s.isAccountSchedulableForSelection(acc) {
-				continue
-			}
-			if !s.isGatewayAccountProfitEligible(ctx, acc) {
-				continue
-			}
-			// require_privacy_set: 跳过 privacy 未设置的账号并标记异常
-			if schedGroup != nil && schedGroup.RequirePrivacySet && !acc.IsPrivacySet() {
-				// Snapshot-only requests must not perform a synchronous account write
-				// while filtering candidates. The immutable snapshot already excludes
-				// this account for the current request; an operator can inspect/fix the
-				// privacy state through the admin path. Keep the legacy marker write for
-				// explicit durable-validation callers.
-				if !schedulerSnapshotOnlyFromContext(ctx) && s.accountRepo != nil {
-					_ = s.accountRepo.SetError(ctx, acc.ID,
-						fmt.Sprintf("Privacy not set, required by group [%s]", schedGroup.Name))
-				}
-				continue
-			}
-			if requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, acc, requestedModel) {
-				continue
-			}
-			if !s.isAccountSchedulableForModelSelection(ctx, acc, requestedModel) {
-				continue
-			}
-			if !s.isAccountSchedulableForQuota(acc) {
-				continue
-			}
-			if !s.isAccountSchedulableForWindowCost(ctx, acc, false) {
-				continue
-			}
-			if !s.isAccountSchedulableForRPM(ctx, acc, false) {
-				continue
-			}
-			if selected == nil {
-				selected = acc
-				continue
-			}
-			if acc.Priority < selected.Priority {
-				selected = acc
-			} else if acc.Priority == selected.Priority {
-				switch {
-				case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
-					selected = acc
-				case acc.LastUsedAt != nil && selected.LastUsedAt == nil:
-					// keep selected (never used is preferred)
-				case acc.LastUsedAt == nil && selected.LastUsedAt == nil:
-					if preferOAuth && acc.Type != selected.Type && acc.Type == AccountTypeOAuth {
-						selected = acc
-					}
-				default:
-					if acc.LastUsedAt.Before(*selected.LastUsedAt) {
-						selected = acc
-					}
-				}
-			}
-		}
-
-		if selected != nil {
-			if sessionHash != "" && s.cache != nil {
-				if err := s.bindGatewayStickySessionDuringSelection(ctx, groupID, sessionHash, selected.ID); err != nil {
-					logger.LegacyPrintf("service.gateway", "set session account failed: session=%s account_id=%d err=%v", sessionHash, selected.ID, err)
-				}
-			}
-			if s.debugModelRoutingEnabled() {
-				logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy routed select: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), selected.ID)
-			}
-			return selected, nil
-		}
-		logger.LegacyPrintf("service.gateway", "[ModelRouting] No routed accounts available for model=%s, falling back to normal selection", requestedModel)
+		accounts = routed.accounts
+		accountsLoaded = routed.accountsLoaded
+		ctx = routed.ctx
 	}
 
 	// 1. 查询粘性会话
@@ -2809,9 +2958,11 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 			selected = acc
 			continue
 		}
-		if acc.Priority < selected.Priority {
+		accPrio := schedulingPriorityKeyForGroup(acc, schedGroup)
+		selPrio := schedulingPriorityKeyForGroup(selected, schedGroup)
+		if accPrio.less(selPrio) {
 			selected = acc
-		} else if acc.Priority == selected.Priority {
+		} else if accPrio == selPrio {
 			switch {
 			case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
 				selected = acc
@@ -2861,133 +3012,29 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 
 	// ============ Model Routing (legacy path): apply before sticky session ============
 	if len(routingAccountIDs) > 0 {
-		if s.debugModelRoutingEnabled() {
-			logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy mixed routed begin: group_id=%v model=%s platform=%s session=%s routed_ids=%v",
-				derefGroupID(groupID), requestedModel, nativePlatform, shortSessionHash(sessionHash), routingAccountIDs)
-		}
-		// 1) Sticky session only applies if the bound account is within the routing set.
-		if sessionHash != "" && s.cache != nil {
-			accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
-			if err == nil && accountID > 0 && containsInt64(routingAccountIDs, accountID) {
-				if _, excluded := excludedIDs[accountID]; !excluded {
-					account, err := s.getSchedulableAccount(ctx, accountID)
-					// 检查账号分组归属和有效性：原生平台直接匹配，antigravity 需要启用混合调度
-					if err == nil {
-						clearSticky := shouldClearStickySession(account, requestedModel)
-						if clearSticky {
-							s.deleteStickySession(ctx, groupID, sessionHash)
-						}
-						if !clearSticky && s.gatewayStickyAccountEligible(ctx, account, groupID, requestedModel) && gatewayStickyMixedPlatformOK(account, nativePlatform) {
-							if s.debugModelRoutingEnabled() {
-								logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy mixed routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), accountID)
-							}
-							return s.isolateSelectedAccount(account), nil
-						}
-					}
-				}
-			}
-		}
-
-		// 2) Select an account from the routed candidates.
-		var err error
-		accounts, _, err = s.listSchedulableAccounts(ctx, groupID, nativePlatform, false)
+		routed, err := s.selectLegacyModelRoutedAccount(ctx, legacyModelRoutingOptions{
+			groupID:                 groupID,
+			sessionHash:             sessionHash,
+			requestedModel:          requestedModel,
+			excludedIDs:             excludedIDs,
+			platform:                nativePlatform,
+			routingAccountIDs:       routingAccountIDs,
+			schedGroup:              schedGroup,
+			preferOAuth:             preferOAuth,
+			mixedScheduling:         true,
+			allowForcePlatform:      false,
+			geminiOnlyOAuthTieBreak: true,
+			debugPrefix:             "legacy mixed routed",
+		})
 		if err != nil {
-			return nil, fmt.Errorf("query accounts failed: %w", err)
+			return nil, err
 		}
-		accountsLoaded = true
-		accounts = applySchedulerFreshnessForRequest(ctx, s.accountRepo, s.schedulerSnapshot, accounts)
-
-		// 提前预取窗口费用+RPM 计数，确保 routing 段内的调度检查调用能命中缓存
-		ctx = s.withWindowCostPrefetch(ctx, accounts)
-		ctx = s.withRPMPrefetch(ctx, accounts)
-
-		routingSet := make(map[int64]struct{}, len(routingAccountIDs))
-		for _, id := range routingAccountIDs {
-			if id > 0 {
-				routingSet[id] = struct{}{}
-			}
+		if routed.selected != nil {
+			return routed.selected, nil
 		}
-
-		var selected *Account
-		for i := range accounts {
-			acc := &accounts[i]
-			if _, ok := routingSet[acc.ID]; !ok {
-				continue
-			}
-			if _, excluded := excludedIDs[acc.ID]; excluded {
-				continue
-			}
-			// Scheduler snapshots can be temporarily stale; re-check schedulability here to
-			// avoid selecting accounts that were recently rate-limited/overloaded.
-			if !s.isAccountSchedulableForSelection(acc) {
-				continue
-			}
-			if !s.isGatewayAccountProfitEligible(ctx, acc) {
-				continue
-			}
-			// require_privacy_set: 跳过 privacy 未设置的账号并标记异常
-			if schedGroup != nil && schedGroup.RequirePrivacySet && !acc.IsPrivacySet() {
-				if !schedulerSnapshotOnlyFromContext(ctx) && s.accountRepo != nil {
-					_ = s.accountRepo.SetError(ctx, acc.ID,
-						fmt.Sprintf("Privacy not set, required by group [%s]", schedGroup.Name))
-				}
-				continue
-			}
-			// 过滤：原生平台直接通过，antigravity 需要启用混合调度
-			if acc.Platform == PlatformAntigravity && !acc.IsMixedSchedulingEnabled() {
-				continue
-			}
-			if requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, acc, requestedModel) {
-				continue
-			}
-			if !s.isAccountSchedulableForModelSelection(ctx, acc, requestedModel) {
-				continue
-			}
-			if !s.isAccountSchedulableForQuota(acc) {
-				continue
-			}
-			if !s.isAccountSchedulableForWindowCost(ctx, acc, false) {
-				continue
-			}
-			if !s.isAccountSchedulableForRPM(ctx, acc, false) {
-				continue
-			}
-			if selected == nil {
-				selected = acc
-				continue
-			}
-			if acc.Priority < selected.Priority {
-				selected = acc
-			} else if acc.Priority == selected.Priority {
-				switch {
-				case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
-					selected = acc
-				case acc.LastUsedAt != nil && selected.LastUsedAt == nil:
-					// keep selected (never used is preferred)
-				case acc.LastUsedAt == nil && selected.LastUsedAt == nil:
-					if preferOAuth && acc.Platform == PlatformGemini && selected.Platform == PlatformGemini && acc.Type != selected.Type && acc.Type == AccountTypeOAuth {
-						selected = acc
-					}
-				default:
-					if acc.LastUsedAt.Before(*selected.LastUsedAt) {
-						selected = acc
-					}
-				}
-			}
-		}
-
-		if selected != nil {
-			if sessionHash != "" && s.cache != nil {
-				if err := s.bindGatewayStickySessionDuringSelection(ctx, groupID, sessionHash, selected.ID); err != nil {
-					logger.LegacyPrintf("service.gateway", "set session account failed: session=%s account_id=%d err=%v", sessionHash, selected.ID, err)
-				}
-			}
-			if s.debugModelRoutingEnabled() {
-				logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy mixed routed select: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), selected.ID)
-			}
-			return selected, nil
-		}
-		logger.LegacyPrintf("service.gateway", "[ModelRouting] No routed accounts available for model=%s, falling back to normal selection", requestedModel)
+		accounts = routed.accounts
+		accountsLoaded = routed.accountsLoaded
+		ctx = routed.ctx
 	}
 
 	// 1. 查询粘性会话
@@ -3075,9 +3122,11 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 			selected = acc
 			continue
 		}
-		if acc.Priority < selected.Priority {
+		accPrio := schedulingPriorityKeyForGroup(acc, schedGroup)
+		selPrio := schedulingPriorityKeyForGroup(selected, schedGroup)
+		if accPrio.less(selPrio) {
 			selected = acc
-		} else if acc.Priority == selected.Priority {
+		} else if accPrio == selPrio {
 			switch {
 			case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
 				selected = acc
@@ -3464,8 +3513,8 @@ func (s *GatewayService) isModelSupportedByAccountWithChecker(
 		_, ok := ResolveBedrockModelID(account, requestedModel)
 		return ok
 	}
-	// OpenAI 透传模式：仅替换认证，允许所有模型
-	if account.Platform == PlatformOpenAI && account.IsOpenAIPassthroughEnabled() {
+	// OpenAI 透传模式：仅替换认证，允许所有模型（除非显式启用白名单过滤）
+	if account.Platform == PlatformOpenAI && account.IsOpenAIPassthroughEnabled() && !account.IsOpenAIPassthroughModelFilterEnabled() {
 		return true
 	}
 	// OAuth/SetupToken 账号使用 Anthropic 标准映射（短ID → 长ID）

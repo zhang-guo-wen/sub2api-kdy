@@ -2,14 +2,11 @@
   <BaseDialog
     :show="show"
     :title="t('keys.ccsImport.title')"
+    :help="t('keys.ccsImport.description')"
     width="narrow"
     @close="closeModal"
   >
     <div class="space-y-4" data-test="ccs-import-modal">
-      <p class="text-sm text-gray-600 dark:text-gray-400">
-        {{ t('keys.ccsImport.description') }}
-      </p>
-
       <div>
         <label class="input-label" for="ccs-import-platform">{{ t('keys.ccsImport.platform') }}</label>
         <Select
@@ -23,7 +20,16 @@
 
       <div>
         <div class="mb-1.5 flex items-center justify-between gap-2">
-          <label class="input-label mb-0" for="ccs-import-model">{{ t('keys.ccsImport.model') }}</label>
+          <div class="flex items-center gap-1">
+            <label class="input-label mb-0" for="ccs-import-model">{{ t('keys.ccsImport.model') }}</label>
+            <HelpTooltip
+              v-if="!ccsModelsError && !(requiresModelForConfirm && !ccsImportModel.trim())"
+              trigger="auto"
+              side="bottom"
+              :content="ccsModelHintText"
+              :aria-label="t('keys.ccsImport.model')"
+            />
+          </div>
           <button
             v-if="apiKey && !ccsModelsLoading"
             type="button"
@@ -31,7 +37,7 @@
             class="inline-flex min-h-11 items-center gap-1 rounded px-1 text-xs font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary [@media(hover:hover)_and_(pointer:fine)]:hover:underline [@media(pointer:fine)]:min-h-0"
             @click="loadCcsModels"
           >
-            <UIcon name="i-lucide-refresh-cw" class="size-3" aria-hidden="true" />
+            <UIcon name="i-kubai-rotate-cw" class="size-3" aria-hidden="true" />
             <span>{{ ccsModelsError || ccsAvailableModels.length === 0 ? t('keys.ccsImport.modelRetry') : t('keys.ccsImport.modelRefresh') }}</span>
           </button>
         </div>
@@ -50,6 +56,7 @@
           @update:model-value="onCcsModelChange"
         />
         <p
+          v-if="ccsModelsError || (requiresModelForConfirm && !ccsImportModel.trim()) || (ccsModelsLoaded && ccsAvailableModels.length === 0)"
           class="input-hint mt-1"
           :class="ccsModelsError ? 'text-error' : ''"
           data-test="ccs-import-model-hint"
@@ -62,7 +69,7 @@
         v-if="ccsImportDeeplinkUnsupported"
         color="warning"
         variant="subtle"
-        icon="i-lucide-triangle-alert"
+        icon="i-kubai-triangle-alert"
         :description="t('keys.ccsImport.deeplinkUnsupported')"
         :ui="{ description: 'text-xs leading-5' }"
       />
@@ -80,7 +87,7 @@
             class="inline-flex items-center gap-1 rounded-md border border-sky-300 bg-white px-2.5 py-1 text-xs font-medium text-sky-900 transition hover:bg-sky-50 dark:border-sky-500/40 dark:bg-dark-900 dark:text-sky-100 dark:hover:bg-dark-800"
             @click="handleRetryLinkClick"
           >
-            <UIcon name="i-lucide-rotate-cw" class="size-3" aria-hidden="true" />
+            <UIcon name="i-kubai-rotate-cw" class="size-3" aria-hidden="true" />
             <span>{{ t('keys.ccsImport.retryOpen') }}</span>
           </a>
           <UButton
@@ -88,7 +95,7 @@
             color="neutral"
             variant="soft"
             size="xs"
-            :icon="copiedDeeplink ? 'i-lucide-check' : 'i-lucide-copy'"
+            :icon="copiedDeeplink ? 'i-kubai-check' : 'i-kubai-copy'"
             :label="copiedDeeplink ? t('keys.ccsImport.deeplinkCopied') : t('keys.ccsImport.copyDeeplink')"
             data-test="ccs-import-copy-deeplink"
             @click="copyLastDeeplink"
@@ -101,7 +108,7 @@
             class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-dark-700 dark:bg-dark-900 dark:text-slate-200 dark:hover:bg-dark-800"
           >
             <span>{{ t('keys.ccsImport.downloadApp') }}</span>
-            <UIcon name="i-lucide-external-link" class="size-3" aria-hidden="true" />
+            <UIcon name="i-kubai-external-link" class="size-3" aria-hidden="true" />
           </a>
         </div>
       </div>
@@ -138,6 +145,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Select from '@/components/common/Select.vue'
 import { useClipboard } from '@/composables/useClipboard'
 import { getActivePinia } from 'pinia'
@@ -150,6 +158,7 @@ import {
 } from '@/utils/siteBrand'
 import {
   buildCcSwitchImportDeeplink,
+  buildCcSwitchModelSuggestions,
   CC_SWITCH_APP_LABEL_KEYS,
   CC_SWITCH_APPS,
   ccSwitchProviderDeeplinkSupported,
@@ -158,6 +167,7 @@ import {
   isCcSwitchApp,
   pickCcSwitchModel,
   resolveCcSwitchImportConfig,
+  sanitizeCcSwitchPreferredModel,
   type CcSwitchApp,
 } from '@/utils/ccswitchImport'
 import type { GroupPlatform, User } from '@/types'
@@ -171,6 +181,7 @@ const props = withDefaults(
     siteName?: string
     defaultApp?: CcSwitchApp
     allowedApps?: CcSwitchApp[]
+    preferredModel?: string
   }>(),
   {
     platform: 'anthropic',
@@ -178,6 +189,7 @@ const props = withDefaults(
     siteName: '',
     defaultApp: undefined,
     allowedApps: undefined,
+    preferredModel: '',
   },
 )
 
@@ -306,8 +318,15 @@ const currentDeeplink = computed(() => {
   })
 })
 
+const normalizedPreferredModel = computed(() =>
+  sanitizeCcSwitchPreferredModel(props.preferredModel),
+)
+
 const ccsModelOptions = computed(() => {
-  const values = [...ccsAvailableModels.value]
+  const values = buildCcSwitchModelSuggestions(
+    ccsAvailableModels.value,
+    normalizedPreferredModel.value,
+  )
   const current = ccsImportModel.value.trim()
   if (
     (ccsModelsError.value || (ccsModelsLoaded.value && ccsAvailableModels.value.length === 0)) &&
@@ -338,6 +357,11 @@ const ccsModelHintText = computed(() => {
 })
 
 const applyCcsModelDefault = () => {
+  const preset = normalizedPreferredModel.value
+  if (preset) {
+    ccsImportModel.value = preset
+    return
+  }
   if (ccsAvailableModels.value.length > 0) {
     ccsImportModel.value = pickCcSwitchModel(
       defaultCcSwitchModel(ccsImportApp.value),
@@ -396,7 +420,7 @@ const loadCcsModels = async () => {
     if (abort.signal.aborted) return
     ccsModelsError.value = true
     ccsModelsLoaded.value = true
-    ccsImportModel.value = ''
+    ccsImportModel.value = normalizedPreferredModel.value
   } finally {
     if (ccsModelsAbort === abort) {
       ccsModelsLoading.value = false
@@ -463,7 +487,7 @@ watch(
       copiedDeeplink.value = false
       pendingImportedPayload.value = null
       ccsImportApp.value = resolveInitialApp()
-      ccsImportModel.value = ''
+      ccsImportModel.value = normalizedPreferredModel.value
       void loadCcsModels()
     } else {
       clearTimers()

@@ -25,6 +25,13 @@ func extractContentModerationKeywordText(protocol string, body []byte) string {
 
 type moderationTextCollector struct {
 	filterReminders bool
+	depthExceeded   *bool
+}
+
+func (collector moderationTextCollector) markDepthExceeded() {
+	if collector.depthExceeded != nil {
+		*collector.depthExceeded = true
+	}
 }
 
 type moderationTopFields struct {
@@ -198,8 +205,9 @@ func responsesSpanMayBeDisplayUser(body []byte, start, end int) bool {
 }
 
 func extractContentModerationInput(protocol string, body []byte, filterReminders bool) ContentModerationInput {
-	collector := moderationTextCollector{filterReminders: filterReminders}
-	if len(body) == 0 || (!validJSON(body) && !gjson.ValidBytes(body)) {
+	var depthExceeded bool
+	collector := moderationTextCollector{filterReminders: filterReminders, depthExceeded: &depthExceeded}
+	if len(body) == 0 || !validJSON(body) {
 		return ContentModerationInput{}
 	}
 	var parts []string
@@ -207,7 +215,7 @@ func extractContentModerationInput(protocol string, body []byte, filterReminders
 	if protocol == ContentModerationProtocolTypeSafeSystemOne {
 		// System One carries no client-harness reminder blocks, so a literal
 		// <system-reminder> is ordinary user text and must never be skipped.
-		moderationTextCollector{}.collectSystemOneInput(body, &parts)
+		moderationTextCollector{depthExceeded: &depthExceeded}.collectSystemOneInput(body, &parts)
 	} else if fields, ok := scanModerationTopFields(body, protocol, true); ok {
 		switch protocol {
 		case ContentModerationProtocolAnthropicMessages:
@@ -269,8 +277,9 @@ func extractContentModerationInput(protocol string, body []byte, filterReminders
 		text = strings.Clone(text)
 	}
 	out := ContentModerationInput{
-		Text:   text,
-		Images: normalizeModerationImages(images),
+		Text:          text,
+		Images:        normalizeModerationImages(images),
+		DepthExceeded: depthExceeded,
 	}
 	if filterReminders {
 		out.Normalize()
@@ -319,21 +328,32 @@ func (collector moderationTextCollector) collectSystemOneInput(body []byte, part
 	collector.collectSystemOneText(root.Get("state"), parts)
 }
 
+const maxContentModerationJSONWalkDepth = 64
+
 func (collector moderationTextCollector) collectSystemOneText(value gjson.Result, parts *[]string) {
-	switch {
-	case !value.Exists():
+	collector.collectSystemOneTextDepth(value, parts, 0)
+}
+
+func (collector moderationTextCollector) collectSystemOneTextDepth(value gjson.Result, parts *[]string, depth int) {
+	if !value.Exists() {
 		return
+	}
+	if depth >= maxContentModerationJSONWalkDepth {
+		collector.markDepthExceeded()
+		return
+	}
+	switch {
 	case value.Type == gjson.String:
 		collector.addModerationText(parts, value.String())
 	case value.IsArray():
 		value.ForEach(func(_, child gjson.Result) bool {
-			collector.collectSystemOneText(child, parts)
+			collector.collectSystemOneTextDepth(child, parts, depth+1)
 			return true
 		})
 	case value.IsObject():
 		value.ForEach(func(key, child gjson.Result) bool {
 			collector.addModerationText(parts, key.String())
-			collector.collectSystemOneText(child, parts)
+			collector.collectSystemOneTextDepth(child, parts, depth+1)
 			return true
 		})
 	}
@@ -439,16 +459,25 @@ func (collector moderationTextCollector) collectLastAnthropicUserMessage(message
 }
 
 func (collector moderationTextCollector) collectAnthropicUserContentValue(value gjson.Result, parts *[]string, images *[]string) {
-	switch {
-	case !value.Exists():
+	collector.collectAnthropicUserContentValueDepth(value, parts, images, 0)
+}
+
+func (collector moderationTextCollector) collectAnthropicUserContentValueDepth(value gjson.Result, parts *[]string, images *[]string, depth int) {
+	if !value.Exists() {
 		return
+	}
+	if depth >= maxContentModerationJSONWalkDepth {
+		collector.markDepthExceeded()
+		return
+	}
+	switch {
 	case value.Type == gjson.String:
 		if !collector.filterReminders || !isAnthropicSystemReminderText(value.String()) {
 			collector.addModerationText(parts, value.String())
 		}
 	case value.IsArray():
 		value.ForEach(func(_, item gjson.Result) bool {
-			collector.collectAnthropicUserContentValue(item, parts, images)
+			collector.collectAnthropicUserContentValueDepth(item, parts, images, depth+1)
 			return true
 		})
 	case value.IsObject():
@@ -459,10 +488,10 @@ func (collector moderationTextCollector) collectAnthropicUserContentValue(value 
 				collector.addModerationText(parts, value.Get("text").String())
 			}
 			if value.Get("content").Exists() {
-				collector.collectAnthropicUserContentValue(value.Get("content"), parts, images)
+				collector.collectAnthropicUserContentValueDepth(value.Get("content"), parts, images, depth+1)
 			}
 		case "image_url", "input_image", "image":
-			collector.collectContentValue(value, parts, images)
+			collector.collectContentValueDepth(value, parts, images, depth)
 		}
 	}
 }
@@ -486,17 +515,24 @@ func (collector moderationTextCollector) collectLastResponsesInputSpan(body []by
 	case '"':
 		collector.addModerationText(parts, gjson.Parse(jsonView(body[span.start:span.end])).String())
 	case '[':
-		lastSpan, found, ok := findLastArrayElementSpan(body, span)
+		var spanBack [128]jsonSpan
+		spans, ok := collectArrayElementSpans(body, span, spanBack[:0])
 		if !ok {
 			collector.collectLastResponsesInput(gjson.Parse(jsonView(body[span.start:span.end])), parts, images)
 			return
 		}
-		if !found {
+		if len(spans) == 0 {
 			return
 		}
-		last := gjson.Parse(jsonView(body[lastSpan.start:lastSpan.end]))
-		if collector.isResponsesUserTextItem(last) {
-			collector.collectResponsesItem(last, parts, images)
+		for i := len(spans) - 1; i >= 0; i-- {
+			item := gjson.Parse(jsonView(body[spans[i].start:spans[i].end]))
+			if isResponsesNonTurnItem(item) {
+				continue
+			}
+			if collector.isResponsesUserTextItem(item) {
+				collector.collectResponsesItem(item, parts, images)
+			}
+			return
 		}
 	case '{':
 		item := gjson.Parse(jsonView(body[span.start:span.end]))
@@ -544,11 +580,17 @@ func (collector moderationTextCollector) collectLastResponsesDisplayOrStrictSpan
 				return
 			}
 		}
-		// 回溯不到 user 条目时，保留旧行为：只认严格末条，避免误取历史文本。
-		lastSpan := spans[len(spans)-1]
-		last := gjson.Parse(jsonView(body[lastSpan.start:lastSpan.end]))
-		if collector.isResponsesUserTextItem(last) {
-			collector.collectResponsesItem(last, parts, images)
+		// 回溯不到 user 条目时，与 collectLastResponsesInputSpan 保持一致：
+		// 倒序跳过尾随非对话条目（configuration_update/system/developer）后仅检查末条对话项。
+		for i := len(spans) - 1; i >= 0; i-- {
+			last := gjson.Parse(jsonView(body[spans[i].start:spans[i].end]))
+			if isResponsesNonTurnItem(last) {
+				continue
+			}
+			if collector.isResponsesUserTextItem(last) {
+				collector.collectResponsesItem(last, parts, images)
+			}
+			return
 		}
 	case '{':
 		item := gjson.Parse(jsonView(body[span.start:span.end]))
@@ -571,26 +613,49 @@ func (collector moderationTextCollector) collectLastResponsesInput(input gjson.R
 	case input.Type == gjson.String:
 		collector.addModerationText(parts, input.String())
 	case input.IsArray():
-		array := input.Array()
-		if len(array) == 0 {
+		last, ok := lastResponsesTurnItem(input)
+		if !ok {
 			return
 		}
-		last := array[len(array)-1]
 		if !collector.isResponsesUserTextItem(last) {
 			return
 		}
-		collector.collectContentValue(last.Get("content"), parts, images)
-		if last.Get("type").String() == "input_text" || last.Get("text").Exists() {
-			collector.collectContentValue(last, parts, images)
-		}
+		collector.collectResponsesItem(last, parts, images)
 	case input.IsObject():
 		if collector.isResponsesUserTextItem(input) {
-			collector.collectContentValue(input.Get("content"), parts, images)
-			if input.Get("type").String() == "input_text" || input.Get("text").Exists() {
-				collector.collectContentValue(input, parts, images)
-			}
+			collector.collectResponsesItem(input, parts, images)
 		}
 	}
+}
+
+// lastResponsesTurnItem returns the last input item that belongs to the
+// conversation turn. Codex appends a configuration_update item after the user
+// message, and clients may append system/developer messages; neither starts a
+// new model/tool turn, so they must not hide the latest user input. Requests
+// that end with assistant output or tool items are still returned as-is.
+func lastResponsesTurnItem(input gjson.Result) (gjson.Result, bool) {
+	var last gjson.Result
+	var found bool
+	input.ForEach(func(_, item gjson.Result) bool {
+		if isResponsesNonTurnItem(item) {
+			return true
+		}
+		last = item
+		found = true
+		return true
+	})
+	return last, found
+}
+
+func isResponsesNonTurnItem(item gjson.Result) bool {
+	if strings.ToLower(strings.TrimSpace(item.Get("type").String())) == responsesConfigurationUpdate {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(item.Get("role").String())) {
+	case "system", "developer":
+		return true
+	}
+	return false
 }
 
 func (collector moderationTextCollector) isResponsesUserTextItem(item gjson.Result) bool {
@@ -712,14 +777,23 @@ func (collector moderationTextCollector) collectLastGeminiContentItem(last gjson
 }
 
 func (collector moderationTextCollector) collectContentValue(value gjson.Result, parts *[]string, images *[]string) {
-	switch {
-	case !value.Exists():
+	collector.collectContentValueDepth(value, parts, images, 0)
+}
+
+func (collector moderationTextCollector) collectContentValueDepth(value gjson.Result, parts *[]string, images *[]string, depth int) {
+	if !value.Exists() {
 		return
+	}
+	if depth >= maxContentModerationJSONWalkDepth {
+		collector.markDepthExceeded()
+		return
+	}
+	switch {
 	case value.Type == gjson.String:
 		collector.addModerationText(parts, value.String())
 	case value.IsArray():
 		value.ForEach(func(_, item gjson.Result) bool {
-			collector.collectContentValue(item, parts, images)
+			collector.collectContentValueDepth(item, parts, images, depth+1)
 			return true
 		})
 	case value.IsObject():
@@ -872,7 +946,7 @@ func (collector moderationTextCollector) collectContentValue(value gjson.Result,
 				collector.addModerationText(parts, textVal.String())
 			}
 			if hasContent {
-				collector.collectContentValue(contentVal, parts, images)
+				collector.collectContentValueDepth(contentVal, parts, images, depth+1)
 			}
 		case "image_url", "input_image", "image":
 		}
@@ -968,7 +1042,7 @@ func normalizeContentModerationText(text string) string {
 // instead of concatenating every historical user message: an operator reading a
 // block wants the text that actually triggered it, not a wall of earlier turns.
 func ExtractContentModerationLastUserTurn(protocol string, body []byte) string {
-	if len(body) == 0 || (!validJSON(body) && !gjson.ValidBytes(body)) {
+	if len(body) == 0 || !validJSON(body) {
 		return ""
 	}
 	collector := moderationTextCollector{filterReminders: true}

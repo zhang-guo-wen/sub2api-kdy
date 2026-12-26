@@ -22,6 +22,7 @@ export default {
   },
   todaySpent: 'Used today',
   frozenAmount: 'Frozen',
+  frozenAmountHint: 'Includes balance frozen for pending refund requests or in-flight async tasks; automatically released if rejected or cancelled.',
   bonusAmount: 'Bonus',
   balanceExhausted: 'Your balance has run out.',
   balanceHealthy: 'Balance is active and ready for API calls.',
@@ -51,6 +52,9 @@ export default {
     verifyPending: 'Order is still awaiting payment',
     cancelSuccess: 'Order cancelled',
     refundSuccess: 'Refund request submitted',
+    refundAutoSuccess: 'Original-route refund initiated automatically',
+    refundManualReviewLimit: 'Refund amount exceeds the auto-refund limit and has been routed to manual review',
+    refundPendingReconciliation: 'Refund status is awaiting confirmation; frozen balance remains held for reconciliation.',
   },
   invoices: {
     title: 'Invoices',

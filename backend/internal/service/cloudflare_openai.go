@@ -63,19 +63,8 @@ func validateCloudflareAccount(account *Account) error {
 	return nil
 }
 
-func isStaticCredentialAccountType(accountType string) bool {
-	return accountType == AccountTypeAPIKey || accountType == AccountTypeCloudflare
-}
-
 func cloudflareChatOnlyUpstreamError() error {
 	return fmt.Errorf("cloudflare workers ai only supports chat completions")
-}
-
-func oauthOnlyGroupError(groupName, accountType string) error {
-	if accountType == AccountTypeAPIKey {
-		return fmt.Errorf("分组 [%s] 仅允许 OAuth 账号，apikey 类型账号无法加入", groupName)
-	}
-	return fmt.Errorf("分组 [%s] 仅允许 OAuth 账号，%s 类型账号无法加入", groupName, accountType)
 }
 
 type cloudflareModelSearchPage struct {
@@ -124,7 +113,21 @@ func parseCloudflareModelSearch(body []byte) ([]string, int, error) {
 	return names, total, nil
 }
 
+func (s *AccountTestService) fetchCloudflareModelNames(ctx context.Context, account *Account) ([]string, error) {
+	return fetchCloudflareModelNamesWithOptions(ctx, s.httpUpstream, account, s.proxyRepository(), s.guardModelSyncRequestForAccount)
+}
+
 func fetchCloudflareModelNames(ctx context.Context, upstream HTTPUpstream, account *Account) ([]string, error) {
+	return fetchCloudflareModelNamesWithOptions(ctx, upstream, account, nil, nil)
+}
+
+func fetchCloudflareModelNamesWithOptions(
+	ctx context.Context,
+	upstream HTTPUpstream,
+	account *Account,
+	proxyRepo ProxyRepository,
+	guardReq func(*http.Request, *Account) *http.Request,
+) ([]string, error) {
 	if upstream == nil {
 		return nil, newUpstreamModelSyncConfigError("Upstream HTTP client is not configured", nil)
 	}
@@ -134,6 +137,10 @@ func fetchCloudflareModelNames(ctx context.Context, upstream HTTPUpstream, accou
 	accountID, err := account.CloudflareAccountID()
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError(err.Error(), err)
+	}
+	proxyURL, err := ResolveAccountProxyURL(ctx, account, proxyRepo)
+	if err != nil {
+		return nil, newUpstreamModelSyncUpstreamError("Failed to resolve account proxy", err)
 	}
 	apiKey := strings.TrimSpace(account.GetCredential("api_key"))
 	seen := make(map[string]struct{})
@@ -147,8 +154,14 @@ func fetchCloudflareModelNames(ctx context.Context, upstream HTTPUpstream, accou
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 		account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
+		if guardReq != nil {
+			req = guardReq(req, account)
+		} else {
+			req = applySelfOperatedAccountOutboundGuard(req, account)
+		}
+		req = req.WithContext(WithHTTPUpstreamRedirectsDisabled(req.Context()))
 
-		resp, err := upstream.Do(req, upstreamModelsProxyURL(account), account.ID, account.Concurrency)
+		resp, err := upstream.Do(req, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
 			return nil, newUpstreamModelSyncUpstreamError("Failed to request Cloudflare model list", err)
 		}

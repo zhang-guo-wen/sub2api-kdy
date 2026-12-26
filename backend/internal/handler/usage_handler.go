@@ -123,7 +123,7 @@ func (h *UsageHandler) SetChannelService(channelService *service.ChannelService)
 // userUsageLogs 将使用记录转换为普通用户 DTO。对于所属渠道开启了
 // "向用户显示实际响应模型"的记录，额外填充 response_model。
 // 渠道开关一次性从渠道内存缓存中批量读取，不产生额外数据库查询。
-func (h *UsageHandler) userUsageLogs(c *gin.Context, records []service.UsageLog) []dto.UsageLog {
+func (h *UsageHandler) userUsageLogs(c *gin.Context, viewerUserID int64, records []service.UsageLog) []dto.UsageLog {
 	var exposed map[int64]bool
 	if h.channelService != nil && len(records) > 0 {
 		seen := make(map[int64]struct{}, 2)
@@ -147,6 +147,14 @@ func (h *UsageHandler) userUsageLogs(c *gin.Context, records []service.UsageLog)
 		item := dto.UsageLogFromService(&records[i])
 		if records[i].ChannelID != nil && exposed[*records[i].ChannelID] {
 			item.ApplyResponseModel(&records[i])
+		}
+		// Team usage view can return rows belonging to other teammates; never expose
+		// another user's personal balance or recharge totals.
+		if viewerUserID > 0 && item.User != nil && item.UserID != viewerUserID {
+			item.User.Balance = 0
+			item.User.FrozenBalance = 0
+			item.User.TotalRecharged = 0
+			item.User.RefundedAmount = 0
 		}
 		out = append(out, *item)
 	}
@@ -485,7 +493,7 @@ func (h *UsageHandler) List(c *gin.Context) {
 		return
 	}
 
-	out := h.userUsageLogs(c, records)
+	out := h.userUsageLogs(c, parsed.ViewerUserID, records)
 	if !cursorMode && page == 1 && (service.QueryIncludesUsageInflight(c.Query("include_inflight")) || parsed.Filters.RequestID != "") {
 		finished := make(map[string]struct{}, len(out))
 		for i := range out {
@@ -628,7 +636,7 @@ func (h *UsageHandler) ListErrors(c *gin.Context) {
 }
 
 // GetErrorDetail handles fetching one of the current user's failed-request details (redacted).
-// GET /api/v1/usage/errors/:id
+// GET /api/v1/usage/errors/:id?attempt=K
 func (h *UsageHandler) GetErrorDetail(c *gin.Context) {
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
@@ -648,7 +656,26 @@ func (h *UsageHandler) GetErrorDetail(c *gin.Context) {
 		response.BadRequest(c, "Invalid id")
 		return
 	}
-	detail, err := h.opsService.GetUserErrorRequestDetailWithScope(c.Request.Context(), subject.UserID, id, isPersonalAPIKeyAuth(c))
+	attempt := 0
+	if rawAttempt := strings.TrimSpace(c.Query("attempt")); rawAttempt != "" {
+		n, parseErr := strconv.Atoi(rawAttempt)
+		if parseErr != nil || n <= 0 {
+			response.BadRequest(c, "Invalid attempt")
+			return
+		}
+		if n > 100 {
+			response.ErrorFrom(c, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found"))
+			return
+		}
+		attempt = n
+	}
+	detail, err := h.opsService.GetUserErrorRequestDetailForAttempt(
+		c.Request.Context(),
+		subject.UserID,
+		id,
+		attempt,
+		isPersonalAPIKeyAuth(c),
+	)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -693,7 +720,7 @@ func (h *UsageHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	items := h.userUsageLogs(c, []service.UsageLog{*record})
+	items := h.userUsageLogs(c, subject.UserID, []service.UsageLog{*record})
 	out := &items[0]
 	h.overlaySubsiteUsageLog(c.Request.Context(), subject.UserID, out)
 	response.Success(c, out)
@@ -915,7 +942,7 @@ func (h *UsageHandler) DashboardSnapshotV2(c *gin.Context) {
 		if raw, hit := cache.Get(cacheKey, time.Now()); hit {
 			return raw, nil
 		}
-		loadCtx, cancel := context.WithTimeout(c.Request.Context(), userSnapshotV2LoadTimeout)
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), userSnapshotV2LoadTimeout)
 		defer cancel()
 
 		resp := gin.H{

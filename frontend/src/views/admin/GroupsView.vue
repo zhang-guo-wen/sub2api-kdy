@@ -9,7 +9,7 @@
         >
           <template #actions>
             <UButton
-              icon="i-lucide-plus"
+              icon="i-kubai-plus"
               data-tour="groups-create-btn"
               class="min-h-11 lg:min-h-8"
               @click="openCreateModal"
@@ -19,25 +19,16 @@
           </template>
         </AdminPageHeader>
         <PageToolbar>
-          <UInput
+          <SearchInput
             v-model="searchQuery"
-            type="search"
-            name="admin-groups-search"
-            autocomplete="off"
-            autocorrect="off"
-            autocapitalize="off"
-            spellcheck="false"
-            data-lpignore="true"
-            data-1p-ignore="true"
-            data-form-type="other"
-            icon="i-lucide-search"
             :placeholder="t('admin.groups.searchGroups')"
-            class="w-full sm:w-52 xl:w-60"
-            @input="handleSearch"
+            class="w-full sm:w-52 xl:w-60 max-sm:[&_input]:min-h-11"
+            @search="handleSearch"
+            @submit="handleSearch"
           />
           <UButton
-            class="md:hidden"
-            icon="i-lucide-list-filter"
+            class="max-sm:min-h-11 md:hidden"
+            icon="i-kubai-filter"
             color="neutral"
             variant="outline"
             :aria-expanded="groupFiltersExpanded"
@@ -50,7 +41,7 @@
           <div
             :class="[
               groupFiltersExpanded ? 'grid' : 'hidden',
-              'w-[48rem] max-w-full grid-cols-2 gap-2 max-[359px]:grid-cols-1 md:flex md:w-auto md:items-center',
+              'w-full grid-cols-2 gap-2 max-[359px]:grid-cols-1 md:flex md:w-auto md:items-center',
             ]"
           >
             <Select
@@ -58,14 +49,14 @@
               :options="platformFilterOptions"
               :placeholder="t('admin.groups.allPlatforms')"
               class="md:w-32 lg:w-36"
-              @change="loadGroups"
+              @change="handleFilterChange"
             />
             <Select
               v-model="filters.status"
               :options="statusOptions"
               :placeholder="t('admin.groups.allStatus')"
               class="md:w-28 lg:w-32"
-              @change="loadGroups"
+              @change="handleFilterChange"
             />
             <Select
               v-if="!authStore.isSimpleMode"
@@ -73,7 +64,7 @@
               :options="exclusiveOptions"
               :placeholder="t('admin.groups.allGroups')"
               class="md:w-28 lg:w-32"
-              @change="loadGroups"
+              @change="handleFilterChange"
             />
             <Select
               v-if="!authStore.isSimpleMode"
@@ -85,12 +76,25 @@
               @change="handleFilterChange"
             />
           </div>
+          <UButton
+            v-if="totalActiveGroupFilters > 0"
+            color="neutral"
+            variant="ghost"
+            icon="i-kubai-rotate-ccw"
+            class="max-sm:min-h-11"
+            data-testid="groups-reset-filters"
+            @click="resetGroupFilters"
+          >
+            {{ t("common.reset") }}
+            <UBadge color="primary" variant="soft" size="sm">{{ totalActiveGroupFilters }}</UBadge>
+          </UButton>
           <template #right>
             <UButton
-              icon="i-lucide-refresh-cw"
+              icon="i-kubai-rotate-cw"
               color="neutral"
               variant="outline"
               square
+              class="max-sm:min-h-11 max-sm:min-w-11"
               :disabled="loading"
               :loading="loading"
               :title="t('common.refresh')"
@@ -101,16 +105,21 @@
               <UButton
                 color="neutral"
                 variant="outline"
-                trailing-icon="i-lucide-settings-2"
+                trailing-icon="i-kubai-settings"
+                class="max-sm:min-h-11 max-sm:min-w-11"
+                :title="t('admin.groups.displayColumns')"
+                :aria-label="t('admin.groups.displayColumns')"
                 data-testid="groups-display-columns"
-                :label="t('admin.groups.displayColumns')"
-              />
+              >
+                <span class="max-sm:hidden">{{ t("admin.groups.displayColumns") }}</span>
+              </UButton>
             </UDropdownMenu>
             <UButton
               v-if="!authStore.isSimpleMode"
-              icon="i-lucide-arrow-up-down"
+              icon="i-kubai-arrow-up-down"
               color="neutral"
               variant="outline"
+              class="max-sm:min-h-11 max-sm:min-w-11"
               :title="t('admin.groups.sortOrder')"
               :aria-label="t('admin.groups.sortOrder')"
               @click="openSortModal"
@@ -134,7 +143,8 @@
             size="xs"
             color="error"
             variant="soft"
-            icon="i-lucide-trash-2"
+            icon="i-kubai-trash"
+            class="max-sm:min-h-11 max-sm:px-3"
             data-testid="groups-bulk-delete"
             :loading="bulkDeleting"
             :disabled="bulkDeleting"
@@ -145,6 +155,7 @@
             size="xs"
             color="neutral"
             variant="ghost"
+            class="max-sm:min-h-11 max-sm:px-3"
             data-testid="groups-clear-selection"
             :label="t('common.cancel')"
             @click="clearGroupSelection"
@@ -312,7 +323,7 @@
                 :data-testid="`group-view-cache-rate-${row.id}`"
                 @click.stop="handleViewGroupCacheRate(row)"
               >
-                <UIcon name="i-lucide-gauge" class="size-3 shrink-0" aria-hidden="true" />
+                <UIcon name="i-kubai-gauge" class="size-3 shrink-0" aria-hidden="true" />
                 <span>{{ t("admin.groups.viewUpstreamCacheRate") }}</span>
               </button>
             </div>
@@ -401,7 +412,7 @@
               />
               <UDropdownMenu :items="rowMenuItems(row)" :content="{ align: 'end' }">
                 <UButton
-                  icon="i-lucide-ellipsis-vertical"
+                  icon="i-kubai-more-vertical"
                   color="neutral"
                   variant="ghost"
                   size="sm"
@@ -445,6 +456,7 @@
       :show="showCreateModal"
       :submitting="submitting"
       :is-simple-mode="authStore.isSimpleMode"
+      :subsite-enabled="appStore.subsiteEnabled"
       :form="createForm"
       :platform-options="platformOptions"
       :subscription-type-options="subscriptionTypeOptions"
@@ -481,6 +493,7 @@
       :show="showEditModal"
       :submitting="submitting"
       :is-simple-mode="authStore.isSimpleMode"
+      :subsite-enabled="appStore.subsiteEnabled"
       :form="editForm"
       :editing-group="editingGroup"
       :platform-options="platformOptions"
@@ -542,13 +555,11 @@
     <BaseDialog
       :show="showSortModal"
       :title="t('admin.groups.sortOrder')"
+      :help="t('admin.groups.sortOrderHint')"
       width="normal"
       @close="closeSortModal"
     >
       <div class="space-y-3">
-        <p class="text-sm text-muted">
-          {{ t("admin.groups.sortOrderHint") }}
-        </p>
         <VueDraggable
           v-model="sortableGroups"
           :animation="200"
@@ -559,7 +570,7 @@
             :key="group.id"
             class="flex cursor-grab items-center gap-3 bg-default px-3 py-2.5 hover:bg-elevated/50 active:cursor-grabbing"
           >
-            <UIcon name="i-lucide-grip-vertical" class="size-4 shrink-0 text-dimmed" />
+            <UIcon name="i-kubai-grip-vertical" class="size-4 shrink-0 text-dimmed" />
             <span class="min-w-0 flex-1 truncate text-sm font-medium text-highlighted">{{ group.name }}</span>
             <UBadge color="neutral" variant="subtle" size="sm" class="gap-1">
               <PlatformIcon :platform="group.platform" size="xs" />
@@ -600,7 +611,7 @@
               {{ t("admin.groups.compositeRoutes.routes") }}
             </h3>
             <UButton
-              icon="i-lucide-refresh-cw"
+              icon="i-kubai-rotate-cw"
               color="neutral"
               variant="ghost"
               size="sm"
@@ -660,7 +671,7 @@
                   :title="t('common.edit')"
                   :aria-label="t('common.edit')"
                   @click="editCompositeRoute(row.original)"
-                  icon="i-lucide-pencil"
+                  icon="i-kubai-pencil"
                   color="neutral"
                   variant="ghost"
                   size="sm"
@@ -670,7 +681,7 @@
                   :title="t('common.delete')"
                   :aria-label="t('common.delete')"
                   @click="deleteCompositeRoute(row.original)"
-                  icon="i-lucide-trash-2"
+                  icon="i-kubai-trash"
                   color="error"
                   variant="ghost"
                   size="sm"
@@ -743,9 +754,9 @@
               </UFormField>
             </div>
 
-            <UFormField
+            <HintFormField
               :label="t('admin.groups.compositeRoutes.upstreamModel')"
-              :help="t('admin.groups.compositeRoutes.upstreamModelHint')"
+              :hint="t('admin.groups.compositeRoutes.upstreamModelHint')"
             >
               <UInput
                 v-model.trim="compositeRouteForm.upstream_model"
@@ -753,7 +764,7 @@
                 placeholder="gpt-5"
                 class="w-full"
               />
-            </UFormField>
+            </HintFormField>
 
             <UFormField :label="t('admin.groups.compositeRoutes.notes')">
               <UTextarea v-model.trim="compositeRouteForm.notes" :rows="2" class="w-full" />
@@ -766,7 +777,7 @@
               />
               <UButton
                 type="submit"
-                icon="i-lucide-check"
+                icon="i-kubai-check"
                 :disabled="compositeRouteSaving"
                 :loading="compositeRouteSaving"
               >
@@ -796,7 +807,7 @@
                 <UButton
                   :disabled="compositePreviewLoading || !compositePreviewModel"
                   @click="previewCompositeRoute"
-                  icon="i-lucide-play"
+                  icon="i-kubai-play"
                   color="neutral"
                   variant="outline"
                   square
@@ -884,8 +895,10 @@
       :show="Boolean(autoPriorityGroup)"
       :group-id="autoPriorityGroup?.id ?? null"
       :group-name="autoPriorityGroup?.name"
+      :auto-sync-enabled="Boolean(autoPriorityGroup?.auto_priority_by_rate_enabled)"
       :preview-fn="adminAPI.groups.previewAutoPriority"
       :apply-fn="adminAPI.groups.autoConfigurePriority"
+      :update-auto-sync-fn="handleToggleGroupAutoPrioritySync"
       @close="autoPriorityGroup = null"
       @applied="() => loadGroups()"
     />
@@ -925,9 +938,11 @@ import PageToolbar from "@/components/layout/PageToolbar.vue";
 import DataTable from "@/components/common/DataTable.vue";
 import Pagination from "@/components/common/Pagination.vue";
 import BaseDialog from "@/components/common/BaseDialog.vue";
+import HintFormField from "@/components/common/HintFormField.vue";
 import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import GroupAutoPriorityModal from "@/components/common/GroupAutoPriorityModal.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
+import SearchInput from "@/components/common/SearchInput.vue";
 import Select from "@/components/common/Select.vue";
 import PlatformIcon from "@/components/common/PlatformIcon.vue";
 import AdminPageHeader from "@/components/admin/page/AdminPageHeader.vue";
@@ -1209,33 +1224,33 @@ const rowMenuItems = (row: AdminGroup): DropdownMenuItem[][] => {
         ...(row.platform === "composite"
           ? [{
               label: t("admin.groups.compositeRoutes.action"),
-              icon: "i-lucide-shuffle",
+              icon: "i-kubai-shuffle",
               class: "groups-row-composite-routes",
               onSelect: () => handleCompositeRoutes(row),
             }]
           : []),
         {
           label: t("admin.groups.rateMultipliers"),
-          icon: "i-lucide-circle-dollar-sign",
+          icon: "i-kubai-currency-dollar",
           class: "groups-row-rate-multipliers",
           onSelect: () => handleRateMultipliers(row),
         },
         {
           label: t("admin.groups.rpmOverrides"),
-          icon: "i-lucide-zap",
+          icon: "i-kubai-zap",
           class: "groups-row-rpm-overrides",
           onSelect: () => handleRPMOverrides(row),
         },
         ...(row.platform !== "composite"
           ? [{
               label: t("admin.groups.viewUpstreamCacheRate"),
-              icon: "i-lucide-gauge",
+              icon: "i-kubai-gauge",
               class: "groups-row-cache-rate",
               onSelect: () => handleViewGroupCacheRate(row),
             },
             {
               label: t("admin.accounts.groupAutoPriority.action"),
-              icon: "i-lucide-list-ordered",
+              icon: "i-kubai-list-ordered",
               class: "groups-row-auto-priority",
               onSelect: () => handleAutoPriority(row),
             }]
@@ -1243,7 +1258,7 @@ const rowMenuItems = (row: AdminGroup): DropdownMenuItem[][] => {
       ];
   const remove: DropdownMenuItem[] = [{
     label: t("common.delete"),
-    icon: "i-lucide-trash-2",
+    icon: "i-kubai-trash",
     color: "error",
     class: "groups-row-delete",
     onSelect: () => handleDelete(row),
@@ -1370,21 +1385,21 @@ if (typeof window !== "undefined") {
 
 // Filter options
 const statusOptions = computed(() => [
-  { value: "", label: t("admin.groups.allStatus"), icon: "i-lucide-layers" },
-  { value: "active", label: t("admin.accounts.status.active"), icon: "i-lucide-circle-check", iconClass: "text-emerald-500" },
-  { value: "inactive", label: t("admin.accounts.status.inactive"), icon: "i-lucide-circle-slash" },
+  { value: "", label: t("admin.groups.allStatus"), icon: "i-kubai-layers" },
+  { value: "active", label: t("admin.accounts.status.active"), icon: "i-kubai-circle-check", iconClass: "text-emerald-500" },
+  { value: "inactive", label: t("admin.accounts.status.inactive"), icon: "i-kubai-circle-slash" },
 ]);
 
 const exclusiveOptions = computed(() => [
-  { value: "", label: t("admin.groups.allGroups"), icon: "i-lucide-layers" },
-  { value: "true", label: t("admin.groups.exclusive"), icon: "i-lucide-lock", iconClass: "text-amber-500" },
-  { value: "false", label: t("admin.groups.nonExclusive"), icon: "i-lucide-globe", iconClass: "text-emerald-500" },
+  { value: "", label: t("admin.groups.allGroups"), icon: "i-kubai-layers" },
+  { value: "true", label: t("admin.groups.exclusive"), icon: "i-kubai-lock", iconClass: "text-amber-500" },
+  { value: "false", label: t("admin.groups.nonExclusive"), icon: "i-kubai-globe", iconClass: "text-emerald-500" },
 ]);
 
 const redactUpstreamErrorsFilterOptions = computed(() => [
-  { value: "", label: t("admin.groups.redactUpstreamErrors.filterAll"), icon: "i-lucide-layers" },
-  { value: "true", label: t("admin.groups.redactUpstreamErrors.filterEnabled"), icon: "i-lucide-eye-off", iconClass: "text-primary" },
-  { value: "false", label: t("admin.groups.redactUpstreamErrors.filterDisabled"), icon: "i-lucide-eye" },
+  { value: "", label: t("admin.groups.redactUpstreamErrors.filterAll"), icon: "i-kubai-layers" },
+  { value: "true", label: t("admin.groups.redactUpstreamErrors.filterEnabled"), icon: "i-kubai-eye-off", iconClass: "text-primary" },
+  { value: "false", label: t("admin.groups.redactUpstreamErrors.filterDisabled"), icon: "i-kubai-eye" },
 ]);
 
 const platformOptions = computed(() =>
@@ -1394,7 +1409,7 @@ const platformOptions = computed(() =>
 );
 
 const platformFilterOptions = computed(() => [
-  { value: "", label: t("admin.groups.allPlatforms"), icon: "i-lucide-layers" },
+  { value: "", label: t("admin.groups.allPlatforms"), icon: "i-kubai-layers" },
   ...GROUP_PLATFORM_OPTIONS,
 ]);
 
@@ -1434,18 +1449,18 @@ const compositeRouteMatchOptions = computed(() => [
 ]);
 
 const editStatusOptions = computed(() => [
-  { value: "active", label: t("admin.accounts.status.active"), icon: "i-lucide-circle-check", iconClass: "text-emerald-500" },
-  { value: "inactive", label: t("admin.accounts.status.inactive"), icon: "i-lucide-circle-slash" },
+  { value: "active", label: t("admin.accounts.status.active"), icon: "i-kubai-circle-check", iconClass: "text-emerald-500" },
+  { value: "inactive", label: t("admin.accounts.status.inactive"), icon: "i-kubai-circle-slash" },
 ]);
 
 const subscriptionTypeOptions = computed(() => [
-  { value: "standard", label: t("admin.groups.subscription.standard"), icon: "i-lucide-wallet" },
-  { value: "subscription", label: t("admin.groups.subscription.subscription"), icon: "i-lucide-credit-card", iconClass: "text-primary" },
+  { value: "standard", label: t("admin.groups.subscription.standard"), icon: "i-kubai-wallet" },
+  { value: "subscription", label: t("admin.groups.subscription.subscription"), icon: "i-kubai-credit-card", iconClass: "text-primary" },
 ]);
 
 const dailyResetModeOptions = computed(() => [
-  { value: "calendar", label: t("admin.groups.subscription.dailyResetCalendar"), icon: "i-lucide-calendar-days" },
-  { value: "anchored_24h", label: t("admin.groups.subscription.dailyResetAnchored24h"), icon: "i-lucide-clock" },
+  { value: "calendar", label: t("admin.groups.subscription.dailyResetCalendar"), icon: "i-kubai-calendar-days" },
+  { value: "anchored_24h", label: t("admin.groups.subscription.dailyResetAnchored24h"), icon: "i-kubai-clock" },
 ]);
 
 // 降级分组选项（创建时）- 仅包含 anthropic 平台且未启用 claude_code_only 的分组
@@ -1619,6 +1634,18 @@ const groupFiltersExpanded = ref(false);
 const activeGroupFilterCount = computed(() =>
   [filters.platform, filters.status, filters.is_exclusive, filters.redact_upstream_errors].filter(Boolean).length,
 );
+const totalActiveGroupFilters = computed(
+  () => activeGroupFilterCount.value + (searchQuery.value.trim() ? 1 : 0),
+);
+const resetGroupFilters = () => {
+  searchQuery.value = "";
+  filters.platform = "";
+  filters.status = "";
+  filters.is_exclusive = "";
+  filters.redact_upstream_errors = "";
+  pagination.page = 1;
+  loadGroups();
+};
 const pagination = reactive({
   page: 1,
   page_size: getPersistedPageSize(),
@@ -2653,6 +2680,9 @@ const buildGroupSubmitPayload = (
     save_response_msg_id:
       form.platform === "anthropic" && Boolean(form.save_response_msg_id),
     redact_upstream_errors: Boolean(form.redact_upstream_errors),
+    auto_priority_by_rate_enabled:
+      form.platform !== "composite" && Boolean(form.auto_priority_by_rate_enabled),
+    strict_messages_validation: Boolean(form.strict_messages_validation),
     messages_dispatch_model_config:
       form.platform === "openai"
         ? messagesDispatchFormStateToConfig({
@@ -2889,8 +2919,11 @@ const handleEdit = async (group: AdminGroup) => {
   editForm.cross_protocol_conversion_enabled =
     group.cross_protocol_conversion_enabled ?? false;
   editForm.return_requested_model = group.return_requested_model ?? false;
+  editForm.strict_messages_validation = Boolean(group.strict_messages_validation);
   editForm.redact_upstream_errors =
     group.redact_upstream_errors ?? group.platform === "openai";
+  editForm.auto_priority_by_rate_enabled =
+    group.platform !== "composite" && Boolean(group.auto_priority_by_rate_enabled);
   editForm.opus_mapped_model = messagesDispatchFormState.opus_mapped_model;
   editForm.sonnet_mapped_model = messagesDispatchFormState.sonnet_mapped_model;
   editForm.haiku_mapped_model = messagesDispatchFormState.haiku_mapped_model;
@@ -2952,6 +2985,7 @@ const handleEdit = async (group: AdminGroup) => {
   // Open "advanced options" when the group already uses one of them, so nothing set stays hidden.
   editAdvancedOpen.value =
     editForm.return_requested_model ||
+    editForm.strict_messages_validation ||
     editForm.redact_upstream_errors !== (editForm.platform === "openai") ||
     editForm.allow_live ||
     editForm.require_oauth_only ||
@@ -3094,6 +3128,29 @@ const handleRPMOverrides = (group: AdminGroup) => {
 
 const handleAutoPriority = (group: AdminGroup) => {
   autoPriorityGroup.value = group;
+};
+
+const handleToggleGroupAutoPrioritySync = async (
+  groupId: number,
+  enabled: boolean,
+): Promise<boolean> => {
+  const updated = await adminAPI.groups.update(groupId, {
+    auto_priority_by_rate_enabled: enabled,
+  });
+  const nextValue = Boolean(updated?.auto_priority_by_rate_enabled ?? enabled);
+  invalidateViewCache("admin:groups");
+  groups.value = groups.value.map((item) =>
+    item.id === groupId
+      ? { ...item, auto_priority_by_rate_enabled: nextValue }
+      : item,
+  );
+  if (autoPriorityGroup.value?.id === groupId) {
+    autoPriorityGroup.value = {
+      ...autoPriorityGroup.value,
+      auto_priority_by_rate_enabled: nextValue,
+    };
+  }
+  return nextValue;
 };
 
 const handleDuplicate = async (group: AdminGroup) => {

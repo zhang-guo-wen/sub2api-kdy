@@ -59,16 +59,16 @@ func (h *OpenAIGatewayHandler) deepSeekTools(c *gin.Context, toolPath string, mo
 
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
 	if !ok || apiKey.Group == nil {
-		h.errorResponse(c, http.StatusUnauthorized, "authentication_error", "Invalid API key")
+		h.deepSeekToolErrorResponse(c, http.StatusUnauthorized, "authentication_error", "Invalid API key")
 		return
 	}
 	if apiKey.Group.Platform != service.PlatformDeepseek {
-		h.errorResponse(c, http.StatusNotFound, "not_found_error", "DeepSeek tools are only available for DeepSeek groups")
+		h.deepSeekToolErrorResponse(c, http.StatusNotFound, "not_found_error", "DeepSeek tools are only available for DeepSeek groups")
 		return
 	}
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
-		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
+		h.deepSeekToolErrorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
 		return
 	}
 	reqLog := requestLogger(
@@ -91,47 +91,66 @@ func (h *OpenAIGatewayHandler) deepSeekTools(c *gin.Context, toolPath string, mo
 		// errors go through the shared read-failure classification.
 		var invalid *deepSeekToolBodyError
 		if errors.As(err, &invalid) {
-			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", invalid.message)
+			h.deepSeekToolErrorResponse(c, http.StatusBadRequest, "invalid_request_error", invalid.message)
 			return
 		}
 		if handleRequestBodyReadError(c, reqLog, err) {
 			return
 		}
 		status, message := requestBodyReadFailure(reqLog, c.Request, err)
-		h.errorResponse(c, status, "invalid_request_error", message)
+		h.deepSeekToolErrorResponse(c, status, "invalid_request_error", message)
 		return
 	}
 	if len(body) == 0 {
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
+		h.deepSeekToolErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return
 	}
-	if !mediaTool && !gjson.ValidBytes(body) {
+	if !mediaTool && !service.ValidJSONBytes(body) {
 		logRequestBodyParseFailure(reqLog, body, nil)
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+		h.deepSeekToolErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
 	}
-	// 上游对两个端点各自有必填字段（search: query；fetch: url）。这里只做最小
-	// 校验，把结构演进留给上游，避免绑定变化的 schema。
-	requiredField := "query"
-	if toolPath == service.DeepSeekToolsPathFetch {
-		requiredField = "url"
-	}
-	if !mediaTool && strings.TrimSpace(gjson.GetBytes(body, requiredField).String()) == "" {
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", requiredField+" is required")
-		return
+	// 上游对两个端点各自有必填字段（search: query，image_to_image 时为 image；fetch: url）。
+	// 这里只做最小校验，把结构演进留给上游，避免绑定变化的 schema。
+	if !mediaTool {
+		if toolPath == service.DeepSeekToolsPathFetch {
+			if strings.TrimSpace(gjson.GetBytes(body, "url").String()) == "" {
+				h.deepSeekToolErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "url is required")
+				return
+			}
+		} else if toolPath == service.DeepSeekToolsPathSearch &&
+			strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "type").String()), "image_to_image") {
+			if !gjson.GetBytes(body, "image").IsObject() {
+				h.deepSeekToolErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "image is required for image_to_image search")
+				return
+			}
+		} else if strings.TrimSpace(gjson.GetBytes(body, "query").String()) == "" {
+			h.deepSeekToolErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "query is required")
+			return
+		}
 	}
 
 	setOpsRequestContext(c, modelLabel, false)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeSync))
 	auditBody := body
-	if toolPath == service.DeepSeekToolsPathTTS {
+	shouldRunAudit := !mediaTool || toolPath == service.DeepSeekToolsPathTTS
+	switch toolPath {
+	case service.DeepSeekToolsPathTTS:
 		auditBody, err = json.Marshal(map[string]any{"messages": []map[string]string{{"role": "user", "content": gjson.GetBytes(body, "text").String()}}})
 		if err != nil {
-			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to prepare text moderation")
+			h.deepSeekToolErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to prepare text moderation")
 			return
 		}
+	case service.DeepSeekToolsPathSearch:
+		var hasSearchText bool
+		auditBody, hasSearchText, err = buildDeepSeekSearchAuditBody(body)
+		if err != nil {
+			h.deepSeekToolErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to prepare text moderation")
+			return
+		}
+		shouldRunAudit = hasSearchText
 	}
-	if !mediaTool || toolPath == service.DeepSeekToolsPathTTS {
+	if shouldRunAudit {
 		if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIChat, modelLabel, auditBody); decision != nil && !decision.AllowNextStage {
 			h.openAISecurityAuditError(c, decision)
 			return
@@ -163,7 +182,7 @@ func (h *OpenAIGatewayHandler) deepSeekTools(c *gin.Context, toolPath string, mo
 		if retryAfter > 0 {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
 		}
-		h.errorResponse(c, status, code, message)
+		h.deepSeekToolErrorResponse(c, status, code, message)
 		return
 	}
 
@@ -188,7 +207,7 @@ func (h *OpenAIGatewayHandler) deepSeekTools(c *gin.Context, toolPath string, mo
 		if retryAfter > 0 {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
 		}
-		h.errorResponse(c, status, code, message)
+		h.deepSeekToolErrorResponse(c, status, code, message)
 		return
 	}
 	defer inflightDone()
@@ -232,7 +251,8 @@ func (h *OpenAIGatewayHandler) deepSeekTools(c *gin.Context, toolPath string, mo
 	// groups and their current catalog rather than a stale hard-coded alias.
 	toolsKey, routingModels, routingErr := h.gatewayService.PrepareDeepSeekToolsRouting(c.Request.Context(), apiKey, routingModel)
 	if routingErr != nil {
-		h.errorResponse(c, http.StatusBadGateway, "upstream_error", "No available DeepSeek tool accounts")
+		logDeepSeekToolsRoutingFailure(reqLog, c.Request.Context(), apiKey, routingModel != "", routingErr)
+		h.deepSeekToolErrorResponse(c, http.StatusBadGateway, "upstream_error", "No available DeepSeek tool accounts")
 		return
 	}
 	modelIndex := 0
@@ -287,13 +307,13 @@ func (h *OpenAIGatewayHandler) deepSeekTools(c *gin.Context, toolPath string, mo
 			} else if accountSlotBusySeen {
 				h.handleOpenAIAccountSlotBusyExhausted(c, false, reqLog)
 			} else {
-				h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Upstream request failed")
+				h.deepSeekToolErrorResponse(c, http.StatusBadGateway, "upstream_error", "Upstream request failed")
 			}
 			return
 		}
 
 		account := selection.Account
-		setOpsSelectedAccount(c, account.ID, account.Platform, account.Name)
+		setOpsSelectedAccountModel(c, account)
 		accountRelease, slotResult := h.acquireResponsesAccountSlotWithFailover(c, apiKey.GroupID, sessionHash, selection, false, &streamStarted, reqLog, lastFailoverErr, nil)
 		switch h.openAISlotLoopActionWithFailover(c, slotResult, account.ID, apiKey.GroupID, sessionHash, failedAccountIDs, &profitVetoCount, streamStarted, reqLog, &accountSlotBusySeen, lastFailoverErr, nil) {
 		case openAISlotLoopStop:
@@ -338,7 +358,7 @@ func (h *OpenAIGatewayHandler) deepSeekTools(c *gin.Context, toolPath string, mo
 				return
 			}
 			if !c.Writer.Written() && !failoverClientGone(c) {
-				h.errorResponse(c, http.StatusBadGateway, "upstream_error", "DeepSeek tool provider request failed")
+				h.deepSeekToolErrorResponse(c, http.StatusBadGateway, "upstream_error", "DeepSeek tool provider request failed")
 			}
 			return
 		}
@@ -361,17 +381,15 @@ func (h *OpenAIGatewayHandler) deepSeekTools(c *gin.Context, toolPath string, mo
 			h.handleFailoverExhausted(c, lastFailoverErr, false)
 			return
 		}
-		if mediaTool {
-			if count, delay, retry := poolModeSameAccountRetry(account, failoverErr, sameAccountRetries[account.ID]); retry && !h.gatewayService.AccountCircuitOpen(account.ID) {
-				recordLastFailoverErrForContext(c, &lastFailoverErr, failoverErr)
-				sameAccountRetries[account.ID] = count
-				select {
-				case <-c.Request.Context().Done():
-					return
-				case <-time.After(delay):
-				}
-				continue
+		if count, delay, retry := poolModeSameAccountRetry(account, failoverErr, sameAccountRetries[account.ID]); retry && !h.gatewayService.AccountCircuitOpen(account.ID) {
+			recordLastFailoverErrForContext(c, &lastFailoverErr, failoverErr)
+			sameAccountRetries[account.ID] = count
+			select {
+			case <-c.Request.Context().Done():
+				return
+			case <-time.After(delay):
 			}
+			continue
 		}
 		h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, modelLabel, false, result), false, nil, err)
 		h.gatewayService.RecordOpenAIAccountSwitch()
@@ -390,15 +408,71 @@ func (h *OpenAIGatewayHandler) deepSeekTools(c *gin.Context, toolPath string, mo
 	}
 }
 
+// deepSeekToolErrorResponse formats local validation/gateway errors with the
+// official DeepSeek standalone tool envelope (message, type, param: null, code)
+// without modifying the shared (*OpenAIGatewayHandler).errorResponse helper.
+func (h *OpenAIGatewayHandler) deepSeekToolErrorResponse(c *gin.Context, status int, errType, message string) {
+	setGatewayRetryAfter(c, status, errType, errType, message)
+	c.JSON(status, gin.H{
+		"error": gin.H{
+			"message": service.ClientUpstreamErrorMessageForContext(c, message),
+			"type":    errType,
+			"param":   nil,
+			"code":    errType,
+		},
+	})
+}
+
+// buildDeepSeekSearchAuditBody scans top-level keys via zero-copy
+// gjson.ParseBytes(...).ForEach (without touching image payloads, avoiding a
+// 48 MiB JSON unmarshal in RAM) and collects every case-insensitive query /
+// ori_question occurrence so duplicate or case-variant keys cannot bypass
+// text moderation.
+func buildDeepSeekSearchAuditBody(body []byte) ([]byte, bool, error) {
+	messages := make([]map[string]string, 0, 2)
+	seen := make(map[string]struct{}, 2)
+	gjson.ParseBytes(body).ForEach(func(key, value gjson.Result) bool {
+		k := key.String()
+		if !strings.EqualFold(k, "query") && !strings.EqualFold(k, "ori_question") {
+			return true
+		}
+		if value.Type != gjson.String {
+			return true
+		}
+		text := strings.TrimSpace(value.String())
+		if text == "" {
+			return true
+		}
+		if _, exists := seen[text]; exists {
+			return true
+		}
+		seen[text] = struct{}{}
+		messages = append(messages, map[string]string{"role": "user", "content": text})
+		return true
+	})
+	if len(messages) == 0 {
+		return nil, false, nil
+	}
+	payload, err := json.Marshal(map[string]any{"messages": messages})
+	if err != nil {
+		return nil, false, err
+	}
+	return payload, true, nil
+}
+
 // deepSeekToolBodyError is a request validation failure whose message is
 // returned to the client verbatim.
 type deepSeekToolBodyError struct{ message string }
 
 func (e *deepSeekToolBodyError) Error() string { return e.message }
 
+const deepSeekSearchMaxBodyBytes int64 = 48 << 20
+
 func readDeepSeekToolBody(c *gin.Context, path string) ([]byte, error) {
 	limit := int64(0)
 	switch path {
+	case service.DeepSeekToolsPathSearch:
+		limit = deepSeekSearchMaxBodyBytes // official 48 MiB Search request body cap (supports base64 image_to_image)
 	case service.DeepSeekToolsPathASR, service.DeepSeekToolsPathOCR:
 		mediaType, params, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
 		if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
@@ -429,7 +503,7 @@ func readDeepSeekToolBody(c *gin.Context, path string) ([]byte, error) {
 		return nil, &deepSeekToolBodyError{"Request body is empty"}
 	}
 	if path == service.DeepSeekToolsPathTTS {
-		if !gjson.ValidBytes(body) {
+		if !service.ValidJSONBytes(body) {
 			return nil, &deepSeekToolBodyError{"Invalid JSON request body"}
 		}
 		textFields := 0
@@ -504,4 +578,38 @@ func (h *OpenAIGatewayHandler) recordDeepSeekToolsUsage(
 			)
 		}
 	})
+}
+
+func logDeepSeekToolsRoutingFailure(reqLog *zap.Logger, ctx context.Context, apiKey *service.APIKey, hasExplicitModel bool, routingErr error) {
+	if reqLog == nil || routingErr == nil {
+		return
+	}
+	reason := "routing_failed"
+	ctxCanceled := errors.Is(routingErr, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled))
+	ctxDeadline := errors.Is(routingErr, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded))
+	switch {
+	case ctxCanceled:
+		reason = "context_canceled"
+	case ctxDeadline:
+		reason = "context_deadline_exceeded"
+	case errors.Is(routingErr, service.ErrNoAvailableAccounts):
+		reason = "no_available_accounts"
+	}
+	fields := []zap.Field{
+		zap.String("platform", service.PlatformDeepseek),
+		zap.String("reason", reason),
+		zap.Bool("has_explicit_model", hasExplicitModel),
+		zap.Error(routingErr),
+	}
+	if apiKey != nil {
+		fields = append(fields,
+			zap.Int64p("group_id", apiKey.GroupID),
+			zap.Int64s("candidate_group_ids", apiKey.CandidateGroupIDs()),
+		)
+	}
+	if ctxCanceled {
+		reqLog.Info("deepseek_tools.routing_prepare_failed", fields...)
+		return
+	}
+	reqLog.Warn("deepseek_tools.routing_prepare_failed", fields...)
 }

@@ -1,26 +1,24 @@
 <template>
   <UCard>
     <template #header>
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <div class="min-w-0">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex min-w-0 items-center gap-1.5">
           <h2 class="text-base font-semibold text-highlighted">{{ copy.title }}</h2>
-          <p class="mt-1 text-xs leading-5 text-muted">{{ copy.subtitle }}</p>
+          <HelpTooltip width-class="w-72">
+            <p>{{ copy.subtitle }}</p>
+            <p class="mt-1.5">{{ copy.authTitle }}: {{ copy.authBody }}</p>
+          </HelpTooltip>
         </div>
         <UBadge color="neutral" variant="subtle" :label="copy.version" />
       </div>
     </template>
 
     <div class="space-y-4">
-      <UAlert
-        color="info"
-        variant="subtle"
-        icon="i-lucide-shield-check"
-        :title="copy.authTitle"
-        :description="copy.authBody"
-      />
-
       <div class="space-y-2">
-        <label class="block text-sm font-medium text-default" for="upstream-ops-snapshot">{{ copy.inputLabel }}</label>
+        <div class="flex items-center gap-1.5">
+          <label class="block text-sm font-medium text-default" for="upstream-ops-snapshot">{{ copy.inputLabel }}</label>
+          <HelpTooltip :content="copy.inputHint" width-class="w-72" />
+        </div>
         <UTextarea
           id="upstream-ops-snapshot"
           v-model="rawText"
@@ -29,15 +27,14 @@
           class="w-full font-mono text-xs"
           spellcheck="false"
         />
-        <p class="text-xs leading-5 text-muted">{{ copy.inputHint }}</p>
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
-        <UButton icon="i-lucide-scan-search" :label="copy.previewButton" :disabled="rawText.trim() === ''" @click="handlePreview" />
+        <UButton icon="i-kubai-scan-search" :label="copy.previewButton" :disabled="rawText.trim() === ''" @click="handlePreview" />
         <UButton
           color="neutral"
           variant="outline"
-          icon="i-lucide-users"
+          icon="i-kubai-users"
           :loading="loadingExisting"
           :label="loadingExisting ? copy.cancelLoad : copy.loadExistingButton"
           @click="toggleExistingLoad"
@@ -45,7 +42,7 @@
         <UButton
           color="neutral"
           variant="ghost"
-          icon="i-lucide-eraser"
+          icon="i-kubai-eraser"
           :label="copy.clearButton"
           :disabled="rawText === '' && !snapshot"
           @click="handleClear"
@@ -53,7 +50,7 @@
         <span v-if="existingLoadedCount > 0" class="text-xs text-muted">{{ copy.existingCap(existingLoadedCount, EXISTING_CAP) }}</span>
       </div>
 
-      <UAlert v-if="issues.length > 0" color="warning" variant="subtle" icon="i-lucide-triangle-alert" :title="copy.issuesTitle">
+      <UAlert v-if="issues.length > 0" color="warning" variant="subtle" icon="i-kubai-triangle-alert" :title="copy.issuesTitle">
         <template #description>
           <ul class="list-inside list-disc space-y-1 text-xs">
             <li v-for="issue in issues" :key="issue">{{ issue }}</li>
@@ -65,7 +62,7 @@
         v-if="importResult"
         :color="importFailedCount > 0 ? 'warning' : 'success'"
         variant="subtle"
-        icon="i-lucide-list-checks"
+        icon="i-kubai-list-checks"
         :title="copy.resultTitle"
         :description="importSummaryText"
       >
@@ -139,17 +136,14 @@
           </template>
         </UTable>
 
-        <div class="flex flex-wrap items-center justify-between gap-3 border-t border-default pt-3">
-          <p class="text-xs leading-5 text-muted">{{ copy.footerHint }}</p>
-          <div class="flex items-center gap-2">
-            <span v-if="importableCount === 0" class="text-xs text-muted">{{ copy.noImportable }}</span>
-            <UButton
-              icon="i-lucide-upload"
-              :disabled="importableCount === 0 || importing"
-              :label="copy.importButton(importableCount)"
-              @click="confirmOpen = true"
-            />
-          </div>
+        <div class="flex flex-wrap items-center justify-end gap-2 border-t border-default pt-3">
+          <span v-if="importableCount === 0" class="text-xs text-muted">{{ copy.noImportable }}</span>
+          <UButton
+            icon="i-kubai-upload"
+            :disabled="importableCount === 0 || importing"
+            :label="copy.importButton(importableCount)"
+            @click="confirmOpen = true"
+          />
         </div>
       </template>
     </div>
@@ -174,6 +168,7 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { TableColumn } from '@nuxt/ui'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import type { AccountPlatform, AdminDataImportResult } from '@/types'

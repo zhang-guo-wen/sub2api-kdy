@@ -705,8 +705,8 @@ func TestAPIKeyRouteCandidateRemembersTheListEntryItCameFrom(t *testing.T) {
 		func(context.Context, *int64) groupModelsCatalog {
 			return groupModelsCatalog{byPlatform: map[string][]string{PlatformOpenAI: {"gpt-5"}}, platforms: map[string]struct{}{PlatformOpenAI: {}}}
 		},
-		func(context.Context, *int64, string) (ChannelMappingResult, bool) {
-			return ChannelMappingResult{}, false
+		func(context.Context, int64, string) ChannelMappingResult {
+			return ChannelMappingResult{}
 		}, nil)
 	candidate, ok := routes.next()
 	require.True(t, ok)
@@ -858,7 +858,7 @@ func TestSelectAlongKeyRoutes_FailureInvalidatesRouteGroupBindingAndFailsOver(t 
 	require.Equal(t, int64(1), f.cache.bound(f.key.ID, "gpt-5.5", "sess-failover"))
 
 	// Simulate upstream failure on account in group 1.
-	f.svc.InvalidateUpstreamAffinity(ctx, routed.GroupID, "sess-failover", &Account{ID: 101}, &UpstreamFailoverError{StatusCode: 502})
+	f.svc.InvalidateUpstreamAffinity(ctx, nil, routed.GroupID, "sess-failover", &Account{ID: 101}, &UpstreamFailoverError{StatusCode: 502})
 	require.Zero(t, f.cache.bound(f.key.ID, "gpt-5.5", "sess-failover"), "route group binding must be cleared on upstream failure")
 
 	// Retry within the same request immediately fails over to group 2 (even though group 1 still has other accounts).

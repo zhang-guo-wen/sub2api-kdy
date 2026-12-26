@@ -238,7 +238,7 @@ func TestIssue945_ConsoleUpdatePreservationAndAvailableModels(t *testing.T) {
 	accRepo := &issue945AccountRepoStub{r1r2AccountRepo: newR1R2AccountRepo()}
 	accRepo.accounts[1] = &Account{
 		ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, GroupIDs: []int64{1},
-		Credentials: map[string]any{"model_mapping": map[string]any{"custom-gpt-alias": "gpt-5.4", "wild-*": "gpt-5.4"}},
+		Credentials: map[string]any{"model_mapping": map[string]any{"custom-gpt-alias": "gpt-5.4", "gpt-5.4": "gpt-5.4", "wild-*": "gpt-5.4"}},
 	}
 	grpRepo := &issue945GroupRepoStub{r1r2GroupRepo: newR1R2GroupRepo()}
 	grpRepo.groups[1] = &Group{
@@ -294,6 +294,195 @@ func TestIssue945_ConsoleUpdatePreservationAndAvailableModels(t *testing.T) {
 	// 6. Unauthorized exclusive group returns ErrSubsiteGroupNotDistributable (zero oracle)
 	_, err = consoleSvc.GetOwnerGroupAvailableModels(ctx, sub, 2)
 	require.ErrorIs(t, err, ErrSubsiteGroupNotDistributable)
+}
+
+func TestSubsiteOwnerGroupAvailableModels_ClosedAccountsExcludeUnrelatedDefaultsAndSharedChannel(t *testing.T) {
+	ctx := context.Background()
+	repo := newIssue945SubsiteRepo()
+	sub := &Subsite{ID: 37, OwnerUserID: 288, Status: SubsiteStatusActive}
+	repo.subsites[37] = sub
+	repo.distGroups = []SubsiteDistributableGroup{
+		{ID: 115, Name: "Qwen Key", Platform: PlatformOpenAI, RateMultiplier: 0.3, SubsiteDistributable: true},
+		{ID: 109, Name: "GPT Core", Platform: PlatformOpenAI, RateMultiplier: 0.07, SubsiteDistributable: true},
+		{ID: 201, Name: "OpenAI Wildcard", Platform: PlatformOpenAI, RateMultiplier: 0.1, SubsiteDistributable: true},
+		{ID: 202, Name: "OpenAI Open", Platform: PlatformOpenAI, RateMultiplier: 0.1, SubsiteDistributable: true},
+		{ID: 203, Name: "OpenAI Empty", Platform: PlatformOpenAI, RateMultiplier: 0.1, SubsiteDistributable: true},
+	}
+
+	subSvc := NewSubsiteService(repo, nil, nil, nil, nil, nil)
+	accRepo := &issue945AccountRepoStub{r1r2AccountRepo: newR1R2AccountRepo()}
+	// Group 115: OpenAI-protocol group serving only Qwen models.
+	accRepo.accounts[34779] = &Account{
+		ID: 34779, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, GroupIDs: []int64{115},
+		Credentials: map[string]any{"model_mapping": map[string]any{"qwen3-coder": "qwen3-coder", "qwen3-max": "qwen3-max"}},
+	}
+	// Group 109: closed OpenAI group bound to a shared OpenAI channel with extra unrelated models.
+	accRepo.accounts[34763] = &Account{
+		ID: 34763, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, GroupIDs: []int64{109},
+		Credentials: map[string]any{"model_mapping": map[string]any{"gpt-6.3-astra": "gpt-6.3-astra", "gpt-6.2-sol": "gpt-6.2-sol"}},
+	}
+	// Group 201: wildcard mapping surfaces matching platform defaults while excluding non-matching ones.
+	accRepo.accounts[34801] = &Account{
+		ID: 34801, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, GroupIDs: []int64{201},
+		Credentials: map[string]any{"model_mapping": map[string]any{"gpt-6*": "gpt-6-sol", "custom-model": "gpt-6-sol"}},
+	}
+	// Group 202: unrestricted (empty model_mapping) account falls back to full platform defaults.
+	accRepo.accounts[34802] = &Account{
+		ID: 34802, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, GroupIDs: []int64{202},
+		Credentials: map[string]any{},
+	}
+
+	grpRepo := &issue945GroupRepoStub{r1r2GroupRepo: newR1R2GroupRepo()}
+	for _, g := range repo.distGroups {
+		grpRepo.groups[g.ID] = &Group{ID: g.ID, Name: g.Name, Platform: g.Platform, Status: StatusActive}
+	}
+
+	sharedCh := Channel{
+		ID:       2,
+		Name:     "shared-openai",
+		Status:   StatusActive,
+		GroupIDs: []int64{109, 203},
+		ModelPricing: []ChannelModelPricing{
+			{Platform: PlatformOpenAI, Models: []string{"gpt-6.3-astra", "gpt-image-2.6-flare", "gpt-4o"}},
+		},
+		ModelMapping: map[string]map[string]string{
+			PlatformOpenAI: {
+				"shared-alias-to-astra": "gpt-6.3-astra",
+				"shared-alias-to-4o":    "gpt-4o",
+			},
+		},
+	}
+	chSvc := newAvailableChannelService([]Channel{sharedCh}, grpRepo)
+
+	consoleSvc := NewSubsiteConsoleService(subSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	consoleSvc.SetSelfOperatedDeps(accRepo, grpRepo, nil)
+
+	// 1. Qwen group on OpenAI platform must NOT include OpenAI default GPT models.
+	qwenModels, err := consoleSvc.GetOwnerGroupAvailableModelsWithChannel(ctx, sub, 115, chSvc)
+	require.NoError(t, err)
+	require.Equal(t, []string{"qwen3-coder", "qwen3-max"}, qwenModels)
+
+	// 2. Closed GPT group must exclude unrelated shared-channel models & unrelated defaults,
+	//    while keeping channel aliases whose target is served by this group.
+	gptModels, err := consoleSvc.GetOwnerGroupAvailableModelsWithChannel(ctx, sub, 109, chSvc)
+	require.NoError(t, err)
+	require.Equal(t, []string{"gpt-6.2-sol", "gpt-6.3-astra", "shared-alias-to-astra"}, gptModels)
+
+	// 3. Wildcard account surfaces matching defaults (gpt-6*) + concrete mappings, excluding gpt-5*.
+	wildModels, err := consoleSvc.GetOwnerGroupAvailableModelsWithChannel(ctx, sub, 201, chSvc)
+	require.NoError(t, err)
+	require.Contains(t, wildModels, "custom-model")
+	require.Contains(t, wildModels, "gpt-6.3-astra")
+	require.NotContains(t, wildModels, "gpt-5.4")
+
+	// 4. Open (unmapped) account and empty (0-account) group still expose platform defaults.
+	openModels, err := consoleSvc.GetOwnerGroupAvailableModelsWithChannel(ctx, sub, 202, chSvc)
+	require.NoError(t, err)
+	require.Contains(t, openModels, "gpt-5.4")
+
+	emptyModels, err := consoleSvc.GetOwnerGroupAvailableModelsWithChannel(ctx, sub, 203, chSvc)
+	require.NoError(t, err)
+	require.Contains(t, emptyModels, "gpt-4o")
+	require.Contains(t, emptyModels, "gpt-image-2.6-flare")
+}
+
+func TestSubsiteOwnerGroupAvailableModels_SelfOperatedScopeAndCrossSubsiteIsolation(t *testing.T) {
+	ctx := context.Background()
+	subID := int64(37)
+	otherSubID := int64(99)
+
+	repo := newIssue945SubsiteRepo()
+	sub := &Subsite{ID: subID, OwnerUserID: 288, Status: SubsiteStatusActive}
+	repo.subsites[subID] = sub
+	repo.subsites[otherSubID] = &Subsite{ID: otherSubID, OwnerUserID: 999, Status: SubsiteStatusActive}
+
+	subSvc := NewSubsiteService(repo, nil, nil, nil, nil, nil)
+	accRepo := &issue945AccountRepoStub{r1r2AccountRepo: newR1R2AccountRepo()}
+	// Own active self-operated group 301 with closed OpenAI account serving Qwen models.
+	accRepo.accounts[40001] = &Account{
+		ID: 40001, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, GroupIDs: []int64{301},
+		Credentials: map[string]any{"model_mapping": map[string]any{"qwen3-max": "qwen3-max"}},
+	}
+
+	grpRepo := &issue945GroupRepoStub{r1r2GroupRepo: newR1R2GroupRepo()}
+	grpRepo.groups[301] = &Group{
+		ID: 301, Name: "SelfOp Own Active", Platform: PlatformOpenAI, Status: StatusActive, SubsiteID: &subID,
+	}
+	grpRepo.groups[302] = &Group{
+		ID: 302, Name: "SelfOp Own Disabled", Platform: PlatformOpenAI, Status: StatusDisabled, SubsiteID: &subID,
+	}
+	grpRepo.groups[303] = &Group{
+		ID: 303, Name: "SelfOp Other Subsite", Platform: PlatformOpenAI, Status: StatusActive, SubsiteID: &otherSubID,
+	}
+	grpRepo.groups[304] = &Group{
+		ID: 304, Name: "SelfOp Own Empty MainCh", Platform: PlatformOpenAI, Status: StatusActive, SubsiteID: &subID,
+	}
+	grpRepo.groups[305] = &Group{
+		ID: 305, Name: "SelfOp Own Empty OtherCh", Platform: PlatformOpenAI, Status: StatusActive, SubsiteID: &subID,
+	}
+
+	ownCh := Channel{
+		ID:        31,
+		Name:      "subsite-37-ch",
+		Status:    StatusActive,
+		SubsiteID: &subID,
+		GroupIDs:  []int64{301},
+		ModelPricing: []ChannelModelPricing{
+			{Platform: PlatformOpenAI, Models: []string{"qwen3-max", "unrelated-gpt-4o"}},
+		},
+		ModelMapping: map[string]map[string]string{
+			PlatformOpenAI: {
+				"qwen-alias-fast":   "qwen3-max",
+				"unrelated-alias-1": "unrelated-gpt-4o",
+			},
+		},
+	}
+	mainSiteCh := Channel{
+		ID:        32,
+		Name:      "main-site-ch",
+		Status:    StatusActive,
+		SubsiteID: nil,
+		GroupIDs:  []int64{304},
+		ModelPricing: []ChannelModelPricing{
+			{Platform: PlatformOpenAI, Models: []string{"main-only-model"}},
+		},
+	}
+	otherSubCh := Channel{
+		ID:        33,
+		Name:      "other-subsite-ch",
+		Status:    StatusActive,
+		SubsiteID: &otherSubID,
+		GroupIDs:  []int64{305},
+		ModelPricing: []ChannelModelPricing{
+			{Platform: PlatformOpenAI, Models: []string{"other-sub-only-model"}},
+		},
+	}
+	chSvc := newAvailableChannelService([]Channel{ownCh, mainSiteCh, otherSubCh}, grpRepo)
+
+	consoleSvc := NewSubsiteConsoleService(subSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	consoleSvc.SetSelfOperatedDeps(accRepo, grpRepo, nil)
+
+	// 1. Own active self-operated group succeeds and matches own self-operated channel aliases.
+	ownModels, err := consoleSvc.GetOwnerGroupAvailableModelsWithChannel(ctx, sub, 301, chSvc)
+	require.NoError(t, err)
+	require.Equal(t, []string{"qwen-alias-fast", "qwen3-max"}, ownModels)
+
+	// 2. Own disabled self-operated group is rejected.
+	_, err = consoleSvc.GetOwnerGroupAvailableModelsWithChannel(ctx, sub, 302, chSvc)
+	require.ErrorIs(t, err, ErrSubsiteGroupNotDistributable)
+
+	// 3. Cross-subsite active self-operated group is rejected (zero oracle).
+	_, err = consoleSvc.GetOwnerGroupAvailableModelsWithChannel(ctx, sub, 303, chSvc)
+	require.ErrorIs(t, err, ErrSubsiteGroupNotDistributable)
+
+	// 4. Self-operated group must ignore main-site channels and other-subsite channels.
+	mainChModels, err := consoleSvc.GetOwnerGroupAvailableModelsWithChannel(ctx, sub, 304, chSvc)
+	require.NoError(t, err)
+	require.NotContains(t, mainChModels, "main-only-model")
+
+	otherChModels, err := consoleSvc.GetOwnerGroupAvailableModelsWithChannel(ctx, sub, 305, chSvc)
+	require.NoError(t, err)
+	require.NotContains(t, otherChModels, "other-sub-only-model")
 }
 
 func TestIssue945_RuntimeConstraintsIsolationFailClosedAndSmartRouting(t *testing.T) {
@@ -397,11 +586,11 @@ func TestIssue945_RuntimeConstraintsIsolationFailClosedAndSmartRouting(t *testin
 	catalog := func(_ context.Context, _ *int64) groupModelsCatalog {
 		return groupModelsCatalog{passthrough: true}
 	}
-	mapping := func(_ context.Context, _ *int64, model string) (ChannelMappingResult, bool) {
+	mapping := func(_ context.Context, _ int64, model string) ChannelMappingResult {
 		if model == "alias-to-gpt4o" {
-			return ChannelMappingResult{Mapped: true, MappedModel: "gpt-4o"}, false
+			return ChannelMappingResult{Mapped: true, MappedModel: "gpt-4o"}
 		}
-		return ChannelMappingResult{MappedModel: model}, false
+		return ChannelMappingResult{MappedModel: model}
 	}
 
 	// Route iterator skips group 100 (blacklisted gpt-4o) and yields group 200

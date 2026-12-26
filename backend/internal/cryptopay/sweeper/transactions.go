@@ -37,6 +37,20 @@ var (
 	errGasPayerUnderfunded = errors.New("gas wallet native balance cannot cover another top-up; fund the gas wallet and the sweep will resume")
 	// errGasQuoteExceedsBudget is a temporary market condition, not a failure.
 	errGasQuoteExceedsBudget = errors.New("RPC gas quote exceeds the configured native funding budget")
+	// errForwarderGasUnprofitable defers a Mode 3 forwarder sweep when the
+	// estimated operator gas fee exceeds MaxForwarderGasCostRatio of the swept
+	// USD value (or when the live native USD price feed is unavailable).
+	errForwarderGasUnprofitable = errors.New("forwarder sweep deferred: estimated gas cost exceeds profitability ratio")
+	// errForwarderEstimateFailed defers a Mode 3 forwarder sweep when
+	// eth_estimateGas fails or reverts so the operator never broadcasts a
+	// guaranteed-reverting transaction that burns gas.
+	errForwarderEstimateFailed = errors.New("forwarder sweep deferred: preflight gas estimation failed")
+	// errForwarderCooldownActive defers a Mode 3 forwarder sweep for an address
+	// experiencing repeated estimate/broadcast failures.
+	errForwarderCooldownActive = errors.New("forwarder sweep deferred: address in anti-gas-burn failure cooldown")
+	// errForwarderDailyCapReached defers Mode 3 sweeps on a chain once the
+	// rolling 24-hour operator broadcast cap is reached.
+	errForwarderDailyCapReached = errors.New("forwarder sweep deferred: per-chain 24h operator tx cap reached")
 )
 
 func (e *Executor) prepareGas(ctx context.Context, pool *rpc.Pool, j *sweepJob, amount, price *big.Int) error {
@@ -132,9 +146,123 @@ func erc20TransferCalldata(to string, amount *big.Int) []byte {
 	return data
 }
 
+func isInsufficientFundsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var failure *rpc.Failure
+	if errors.As(err, &failure) && failure.Reason == "insufficient funds for gas" {
+		return true
+	}
+	// Failure.Error() is a fixed phrase and never carries node text: match the
+	// classified reason first, then the sanitized Detail() for wordings the
+	// classification table does not know yet.
+	for _, text := range []string{err.Error(), rpc.DetailOf(err)} {
+		msg := strings.ToLower(text)
+		if strings.Contains(msg, "insufficient funds") ||
+			strings.Contains(msg, "doesn't have enough funds") ||
+			strings.Contains(msg, "does not have enough funds") ||
+			strings.Contains(msg, "upfront cost exceeds") ||
+			strings.Contains(msg, "exceeds the balance") {
+			return true
+		}
+	}
+	return false
+}
+
+// nativeSweepGasEstimator is the RPC surface the native gas estimator and the
+// planner need. *rpc.Pool implements it; planner tests with lighter fakes can
+// fall back to the intrinsic reserve.
+type nativeSweepGasEstimator interface {
+	EstimateGas(ctx context.Context, from, to string, data []byte, value *big.Int) (uint64, error)
+	Call(ctx context.Context, method string, params any) (json.RawMessage, error)
+}
+
+func hasContractCode(ctx context.Context, pool nativeSweepGasEstimator, address string) (bool, error) {
+	result, err := pool.Call(ctx, "eth_getCode", []any{address, "latest"})
+	if err != nil {
+		return false, err
+	}
+	var code string
+	if err := json.Unmarshal(result, &code); err != nil {
+		return false, fmt.Errorf("invalid eth_getCode response: %w", err)
+	}
+	trimmed := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(code)), "0x")
+	return trimmed != "", nil
+}
+
+// estimateNativeSweepGasLimit estimates the gas limit for a plain native value
+// transfer. EIP-7702 delegated destinations (0xef0100...) consume more than
+// 21,000 gas (e.g. 21,232), so we call eth_estimateGas with 25% headroom,
+// floored at 21,000 and bounded by maxNativeSweepGasLimitForChain. When
+// eth_estimateGas fails or the target carries bytecode/delegation, it fails
+// closed rather than blindly sending 21,000 to a guaranteed OOG revert.
+func (e *Executor) estimateNativeSweepGasLimit(ctx context.Context, pool *rpc.Pool, j *sweepJob) (uint64, error) {
+	if pool == nil {
+		return 0, fmt.Errorf("sweep refused: no RPC pool for chain")
+	}
+	return estimateNativeSweepGasLimitFor(ctx, pool, j.Chain, j.Address, j.Destination, j.RawAmount)
+}
+
+func estimateNativeSweepGasLimitFor(ctx context.Context, pool nativeSweepGasEstimator, chain, from, destination string, rawAmount *big.Int) (uint64, error) {
+	maxLimit := maxNativeSweepGasLimitForChain(chain)
+	fallback := nativeTopUpGasLimitForChain(chain)
+	value := big.NewInt(1)
+	if rawAmount != nil && rawAmount.Sign() > 0 {
+		value = rawAmount
+	}
+	est, err := pool.EstimateGas(ctx, from, destination, nil, value)
+	if err != nil && value.Cmp(big.NewInt(1)) > 0 && isInsufficientFundsError(err) {
+		// Pre-cap native jobs often hold RawAmount == liveBalance, so nodes
+		// checking balance >= value + gas * baseFee reject the full amount.
+		est, err = pool.EstimateGas(ctx, from, destination, nil, big.NewInt(1))
+	}
+	if err != nil || est == 0 {
+		hasCode, codeErr := hasContractCode(ctx, pool, destination)
+		if codeErr != nil {
+			if rpc.IsTransient(codeErr) {
+				return 0, fmt.Errorf("sweep refused: native target code check failed: %w", codeErr)
+			}
+			return 0, fmt.Errorf("sweep refused: native target code check failed")
+		}
+		if hasCode {
+			if err != nil && rpc.IsTransient(err) {
+				return 0, fmt.Errorf("sweep refused: native target has bytecode and gas estimation failed: %w", err)
+			}
+			return 0, fmt.Errorf("sweep refused: native target has bytecode and gas estimation failed")
+		}
+		if err != nil && strings.Contains(strings.ToLower(err.Error()), "execution reverted") {
+			return 0, fmt.Errorf("sweep refused: native gas estimation reverted")
+		}
+		return fallback, nil
+	}
+	if est > maxLimit {
+		return 0, fmt.Errorf("sweep refused: native sweep estimated gas %d exceeds cap %d", est, maxLimit)
+	}
+	buffered := est + est/4
+	if buffered < nativeSweepGasLimit {
+		buffered = nativeSweepGasLimit
+	}
+	if buffered > maxLimit {
+		buffered = maxLimit
+	}
+	return buffered, nil
+}
+
+func (e *Executor) resolveSweepGasLimit(ctx context.Context, pool *rpc.Pool, j *sweepJob) (uint64, error) {
+	if e.isNativeSweep(j.Chain, j.Token) {
+		return e.estimateNativeSweepGasLimit(ctx, pool, j)
+	}
+	return e.estimateSweepGasLimit(ctx, pool, j), nil
+}
+
 func (e *Executor) estimateSweepGasLimit(ctx context.Context, pool *rpc.Pool, j *sweepJob) uint64 {
 	if e.isNativeSweep(j.Chain, j.Token) {
-		return nativeSweepGasLimit
+		limit, err := e.estimateNativeSweepGasLimit(ctx, pool, j)
+		if err != nil {
+			return 0
+		}
+		return limit
 	}
 	fallback := defaultTransferGasLimitForChain(j.Chain)
 	if pool == nil || j.RawAmount == nil || j.RawAmount.Sign() <= 0 {
@@ -164,7 +292,10 @@ func (e *Executor) prepareSweepWithGasLimit(ctx context.Context, pool *rpc.Pool,
 		return atStep(StepNonce, err)
 	}
 	if gasLimit == 0 {
-		gasLimit = e.estimateSweepGasLimit(ctx, pool, j)
+		gasLimit, err = e.resolveSweepGasLimit(ctx, pool, j)
+		if err != nil {
+			return atStep(StepGasPrice, err)
+		}
 	}
 	feeCap := gasFeeCapWithHeadroom(price)
 	raw, err := e.wallet.SignEVM(ctx, EVMSignRequest{Index: j.DerivationIndex, Kind: "sweep",
@@ -294,6 +425,31 @@ func observationAttempts(pool *rpc.Pool) int {
 	return n
 }
 
+// rotateFallbackPeers returns the fallback peers of ordered (excluding first)
+// starting at a rotating offset shared across observations. A fixed-size window
+// of a stable latency order would otherwise keep asking the same failing peers
+// and never reach a healthy peer later in the list. The first observation keeps
+// the latency order; later ones advance the start by one peer.
+func rotateFallbackPeers(ordered []string, first string, pool *rpc.Pool) []string {
+	peers := make([]string, 0, len(ordered))
+	for _, ep := range ordered {
+		if ep != first {
+			peers = append(peers, ep)
+		}
+	}
+	if len(peers) <= 1 {
+		return peers
+	}
+	offset := pool.NextFallbackRotation(len(peers))
+	if offset <= 0 {
+		return peers
+	}
+	out := make([]string, 0, len(peers))
+	out = append(out, peers[offset:]...)
+	out = append(out, peers[:offset]...)
+	return out
+}
+
 // Durable phrases for an observation that is not (yet) a confirmation. Both are
 // recognised by rpc.SafeRecordedError, so a payment record keeps the reason
 // instead of collapsing it into the generic operation sentence.
@@ -309,22 +465,19 @@ type receiptFields struct {
 	BlockHash   string
 }
 
-// readReceipt asks the pool for the receipt until an endpoint returns a usable
-// one. absent is true only when at least one endpoint answered JSON null and no
-// attempt failed: a null from a node that lags behind a peer is not proof the
-// transaction is missing. A failed attempt stops the search because Pool.Call
-// has already rotated over every endpoint before it reports a failure.
+// readReceipt asks the full pool first via CallEndpoint (1 RPC call when mined,
+// preserving 3s stall-escape hedging and full failover). Only when that answer
+// is JSON null or an incomplete receipt does it query up to
+// maxObservationAttempts-1 distinct remaining peers via single-attempt
+// CallEndpointOnce (preserving enforcedChainID + independent verification
+// without 3x15s per-node retry stalls) so a single lagging/blind node cannot
+// veto a receipt a peer already has.
+// absent is true only when at least one endpoint answered JSON null and no
+// attempted endpoint errored.
 func readReceipt(ctx context.Context, pool *rpc.Pool, chain, hash string) (receiptFields, bool, bool, error) {
-	attempts := observationAttempts(pool)
-	var absent bool
-	for i := 0; i < attempts; i++ {
-		result, err := pool.Call(ctx, "eth_getTransactionReceipt", []any{hash})
-		if err != nil {
-			return receiptFields{}, false, false, err
-		}
+	parseReceipt := func(result []byte) (receiptFields, bool, bool) {
 		if len(result) == 0 || string(result) == "null" {
-			absent = true
-			continue
+			return receiptFields{}, false, true
 		}
 		var r struct {
 			Hash        string `json:"transactionHash"`
@@ -334,52 +487,140 @@ func readReceipt(ctx context.Context, pool *rpc.Pool, chain, hash string) (recei
 		}
 		if err := json.Unmarshal(result, &r); err != nil {
 			observeTransaction(chain, hash, reasonReceiptIncomplete, "cause", "undecodable receipt")
-			continue
+			return receiptFields{}, false, false
 		}
 		if !strings.EqualFold(r.Hash, hash) || len(r.BlockHash) != 66 ||
 			(r.Status != "0x1" && r.Status != "0x0") {
 			observeTransaction(chain, hash, reasonReceiptIncomplete, "cause", "hash or status mismatch")
+			return receiptFields{}, false, false
+		}
+		return receiptFields{Status: r.Status, BlockNumber: r.BlockNumber, BlockHash: r.BlockHash}, true, false
+	}
+
+	result, firstEP, err := pool.CallEndpoint(ctx, "eth_getTransactionReceipt", []any{hash})
+	if err != nil {
+		return receiptFields{}, false, false, err
+	}
+	fields, ok, isNull := parseReceipt(result)
+	if ok {
+		return fields, true, false, nil
+	}
+	absent := isNull
+	attempts := observationAttempts(pool)
+	if attempts <= 1 {
+		return receiptFields{}, false, absent, nil
+	}
+	ordered, ordErr := pool.OrderedEndpoints()
+	if ordErr != nil {
+		return receiptFields{}, false, false, ordErr
+	}
+	// tried bounds the DISTINCT endpoints asked, counting the initial
+	// CallEndpoint and every peer that errored: otherwise an all-failing pool is
+	// scanned end to end on every poll instead of stopping at maxObservationAttempts.
+	// The window rotates across observations so a healthy peer behind
+	// persistently failing ones is still reached on a later poll.
+	tried := 1
+	var lastErr error
+	for _, ep := range rotateFallbackPeers(ordered, firstEP, pool) {
+		if tried >= attempts {
+			break
+		}
+		tried++
+		res, callErr := pool.CallEndpointOnce(ctx, ep, "eth_getTransactionReceipt", []any{hash})
+		if callErr != nil {
+			lastErr = callErr
+			if ctx.Err() != nil {
+				return receiptFields{}, false, false, callErr
+			}
 			continue
 		}
-		return receiptFields{Status: r.Status, BlockNumber: r.BlockNumber, BlockHash: r.BlockHash}, true, false, nil
+		peerFields, peerOK, nullResp := parseReceipt(res)
+		if peerOK {
+			return peerFields, true, false, nil
+		}
+		if nullResp {
+			absent = true
+		}
+	}
+	if lastErr != nil {
+		return receiptFields{}, false, false, lastErr
 	}
 	return receiptFields{}, false, absent, nil
 }
 
-// canonicalBlock asks the pool until an endpoint answers the receipt's block
-// number with the receipt's block hash. A null or a different hash from one
-// node means that node has not seen this block (yet); only every attempt
-// disagreeing is a real canonical mismatch. A failed attempt stops the search,
-// because Pool.Call already rotated over every endpoint.
+// canonicalBlock asks the full pool first via CallEndpoint (1 RPC call on
+// match, preserving 3s stall-escape hedging and full failover). Only when that
+// answer is null or a mismatched hash does it check up to
+// maxObservationAttempts-1 distinct remaining peers via single-attempt
+// CallEndpointOnce so one lagging/blind node cannot falsely mark a mined block
+// non-canonical or stall for 45s on a blackhole peer.
 func canonicalBlock(ctx context.Context, pool *rpc.Pool, chain, hash string, receipt receiptFields, block uint64) (bool, error) {
-	attempts := observationAttempts(pool)
-	mismatch := false
-	for i := 0; i < attempts; i++ {
-		canonical, err := pool.Call(ctx, "eth_getBlockByNumber", []any{receipt.BlockNumber, false})
-		if err != nil {
-			return false, err
-		}
+	checkHeader := func(raw []byte, logMismatch bool) bool {
 		var header struct {
 			Hash string `json:"hash"`
 		}
-		if err := json.Unmarshal(canonical, &header); err != nil {
+		if err := json.Unmarshal(raw, &header); err != nil {
 			observeTransaction(chain, hash, reasonCanonicalUnread, "block", block)
-			mismatch = true
-			continue
+			return false
 		}
 		if strings.EqualFold(header.Hash, receipt.BlockHash) {
-			return true, nil
+			return true
 		}
-		mismatch = true
-		if i+1 == attempts {
+		if logMismatch {
 			observeTransaction(chain, hash, reasonCanonicalMismatch, "block", block,
 				"receipt_block_hash", receipt.BlockHash, "canonical_block_hash", header.Hash)
 		}
+		return false
 	}
-	if mismatch {
+
+	attempts := observationAttempts(pool)
+	canonical, firstEP, err := pool.CallEndpoint(ctx, "eth_getBlockByNumber", []any{receipt.BlockNumber, false})
+	if err != nil {
+		return false, err
+	}
+	if checkHeader(canonical, attempts <= 1) {
+		return true, nil
+	}
+	if attempts <= 1 {
 		return false, errNotCanonical
 	}
-	return false, nil
+	ordered, ordErr := pool.OrderedEndpoints()
+	if ordErr != nil {
+		return false, ordErr
+	}
+	// tried bounds the DISTINCT endpoints asked, counting the initial
+	// CallEndpoint and every peer that errored, so an all-failing pool stops at
+	// maxObservationAttempts instead of being scanned end to end. The window
+	// rotates across observations so a healthy peer behind persistently failing
+	// ones is still reached on a later poll.
+	tried := 1
+	var lastErr error
+	var mismatchRaw []byte
+	for _, ep := range rotateFallbackPeers(ordered, firstEP, pool) {
+		if tried >= attempts {
+			break
+		}
+		tried++
+		raw, callErr := pool.CallEndpointOnce(ctx, ep, "eth_getBlockByNumber", []any{receipt.BlockNumber, false})
+		if callErr != nil {
+			lastErr = callErr
+			if ctx.Err() != nil {
+				return false, callErr
+			}
+			continue
+		}
+		if checkHeader(raw, false) {
+			return true, nil
+		}
+		mismatchRaw = raw
+	}
+	if lastErr != nil {
+		return false, lastErr
+	}
+	if len(mismatchRaw) > 0 {
+		checkHeader(mismatchRaw, true)
+	}
+	return false, errNotCanonical
 }
 
 type runBlockCache struct {
@@ -645,13 +886,10 @@ func (e *Executor) broadcastSigned(ctx context.Context, pool *rpc.Pool, raw stri
 // successful receipt query says absent. RPC failures never authorize a new tx.
 func (e *Executor) settle(ctx context.Context, pool *rpc.Pool, j *sweepJob, gas bool, required uint64) (bool, error) {
 	raw, hash, nonceStr := j.SweepRaw, j.SweepHash, j.SweepNonce
-	// A zero limit means "accept either the legacy or the current sweep gas
-	// limit"; signed bytes from before the raise must stay verifiable. A native
-	// sweep is new, so its intrinsic limit is checked exactly.
+	// A zero limit validates against the asset's safe range: legacy 21,000 and
+	// dynamic EIP-7702 native sweeps (up to maxNativeSweepGasLimitForChain) stay
+	// verifiable, while non-Arbitrum gas top-ups remain pinned to exact 21,000.
 	from, to, token, amount, limit := j.Address, j.Destination, j.Token, j.RawAmount, uint64(0)
-	if e.isNativeSweep(j.Chain, j.Token) {
-		limit = nativeSweepGasLimit
-	}
 	if gas {
 		raw, hash, nonceStr = j.GasRaw, j.GasHash, j.GasNonce
 		from, to, token, limit = j.GasPayer, j.Address, "native", nativeSweepGasLimit
@@ -755,7 +993,7 @@ func gasLimitMatches(actual, expected uint64) bool {
 func gasLimitMatchesForAsset(chain, token string, actual, expected uint64) bool {
 	if expected == 0 {
 		if token == "native" {
-			return actual >= nativeSweepGasLimit && actual <= maxSweepGasLimitForChain(chain)
+			return actual >= nativeSweepGasLimit && actual <= maxNativeSweepGasLimitForChain(chain)
 		}
 		return actual >= legacyTransferGasLimit && actual <= maxSweepGasLimitForChain(chain)
 	}

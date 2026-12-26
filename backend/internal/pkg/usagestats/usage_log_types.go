@@ -307,12 +307,15 @@ type PlatformDashboardStats struct {
 type UsageLogFilters struct {
 	UserID        int64
 	UserSubsiteID int64
-	TeamID        *int64
-	PersonalOnly  bool
-	APIKeyID      int64
-	AccountID     int64
-	GroupID       int64
-	RequestID     string
+	// SelfOperatedSubsiteID > 0 restricts usage queries to rows served by this
+	// subsite's own self-operated accounts (usage_logs.subsite_id = SelfOperatedSubsiteID).
+	SelfOperatedSubsiteID int64
+	TeamID                *int64
+	PersonalOnly          bool
+	APIKeyID              int64
+	AccountID             int64
+	GroupID               int64
+	RequestID             string
 	// ExcludeUpstreamRequestIDSearch restricts RequestID filtering to user-visible
 	// identifiers (request_id, response_request_id, client_request_id, response_msg_id)
 	// and skips admin-only upstream_request_id.
@@ -398,10 +401,13 @@ type PlatformUsage struct {
 
 // BatchUserUsageStats represents usage stats for a single user
 type BatchUserUsageStats struct {
-	UserID          int64           `json:"user_id"`
-	TodayActualCost float64         `json:"today_actual_cost"`
-	TotalActualCost float64         `json:"total_actual_cost"`
-	ByPlatform      []PlatformUsage `json:"by_platform,omitempty"`
+	UserID          int64   `json:"user_id"`
+	TodayActualCost float64 `json:"today_actual_cost"`
+	TotalActualCost float64 `json:"total_actual_cost"`
+	// CumulativeActualCost sums the retained user hourly rollups (same source as
+	// subsite total_spent); it is only populated when include_cumulative_spend is set.
+	CumulativeActualCost float64         `json:"cumulative_actual_cost,omitempty"`
+	ByPlatform           []PlatformUsage `json:"by_platform,omitempty"`
 }
 
 // BatchAPIKeyUsageStats represents usage stats for a single API key

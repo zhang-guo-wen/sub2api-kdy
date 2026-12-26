@@ -141,6 +141,7 @@ type ResponsesEventToChatState struct {
 	NextToolCallIndex         int         // next sequential tool_call index to assign
 	OutputIndexToToolIndex    map[int]int // Responses output_index → Chat tool_calls index
 	OutputIndexToArguments    map[int]string
+	argumentBuffers           map[int]*strings.Builder
 	ToolCallIDToOutputIndex   map[string]int
 	IncludeUsage              bool
 	Usage                     *ChatUsage
@@ -352,7 +353,7 @@ func resToChatHandleFuncArgsDelta(evt *ResponsesStreamEvent, state *ResponsesEve
 	if !ok {
 		return nil
 	}
-	state.OutputIndexToArguments[evt.OutputIndex] += evt.Delta
+	state.OutputIndexToArguments[evt.OutputIndex] = appendIndexedStreamString(&state.argumentBuffers, evt.OutputIndex, state.OutputIndexToArguments[evt.OutputIndex], evt.Delta)
 
 	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
 		ToolCalls: []ChatToolCall{{
@@ -381,6 +382,7 @@ func resToChatHandleFuncArgsDone(evt *ResponsesStreamEvent, state *ResponsesEven
 
 	remainder := completed[len(current):]
 	state.OutputIndexToArguments[evt.OutputIndex] = completed
+	delete(state.argumentBuffers, evt.OutputIndex)
 	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
 		ToolCalls: []ChatToolCall{{
 			Index: &idx,
@@ -706,7 +708,8 @@ type bufferedFuncCall struct {
 type BufferedResponseAccumulator struct {
 	text                 strings.Builder
 	refusal              strings.Builder
-	reasoning            strings.Builder
+	reasoningContent     strings.Builder
+	reasoningSummary     strings.Builder
 	funcCalls            []*bufferedFuncCall // pointers keep strings.Builder from being copied on growth
 	outputIndexToFuncIdx map[int]int
 }
@@ -772,16 +775,41 @@ func (a *BufferedResponseAccumulator) ProcessEvent(event *ResponsesStreamEvent) 
 				_, _ = a.funcCalls[idx].Args.WriteString(completed)
 			}
 		}
-	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+	case "response.reasoning_text.delta":
 		if event.Delta != "" {
-			_, _ = a.reasoning.WriteString(event.Delta)
+			_, _ = a.reasoningContent.WriteString(event.Delta)
+		}
+	case "response.reasoning_summary_text.delta":
+		if event.Delta != "" {
+			_, _ = a.reasoningSummary.WriteString(event.Delta)
 		}
 	}
 }
 
 // HasContent reports whether any content has been accumulated.
 func (a *BufferedResponseAccumulator) HasContent() bool {
-	return a.text.Len() > 0 || a.refusal.Len() > 0 || len(a.funcCalls) > 0 || a.reasoning.Len() > 0
+	return a.text.Len() > 0 || a.refusal.Len() > 0 || len(a.funcCalls) > 0 ||
+		a.reasoningContent.Len() > 0 || a.reasoningSummary.Len() > 0
+}
+
+// BuildMessageOutput builds an assistant message output item from accumulated
+// output_text / refusal deltas when any were observed.
+func (a *BufferedResponseAccumulator) BuildMessageOutput() (ResponsesOutput, bool) {
+	if a == nil || (a.text.Len() == 0 && a.refusal.Len() == 0) {
+		return ResponsesOutput{}, false
+	}
+	var content []ResponsesContentPart
+	if a.text.Len() > 0 {
+		content = append(content, ResponsesContentPart{Type: "output_text", Text: a.text.String()})
+	}
+	if a.refusal.Len() > 0 {
+		content = append(content, ResponsesContentPart{Type: "refusal", Refusal: a.refusal.String()})
+	}
+	return ResponsesOutput{
+		Type:    "message",
+		Role:    "assistant",
+		Content: content,
+	}, true
 }
 
 // BuildOutput constructs a []ResponsesOutput from the accumulated delta
@@ -790,29 +818,25 @@ func (a *BufferedResponseAccumulator) HasContent() bool {
 func (a *BufferedResponseAccumulator) BuildOutput() []ResponsesOutput {
 	var out []ResponsesOutput
 
-	if a.reasoning.Len() > 0 {
-		out = append(out, ResponsesOutput{
-			Type: "reasoning",
-			Summary: []ResponsesSummary{{
+	if a.reasoningContent.Len() > 0 || a.reasoningSummary.Len() > 0 {
+		item := ResponsesOutput{Type: "reasoning"}
+		if a.reasoningContent.Len() > 0 {
+			item.Content = []ResponsesContentPart{{
+				Type: "reasoning_text",
+				Text: a.reasoningContent.String(),
+			}}
+		}
+		if a.reasoningSummary.Len() > 0 {
+			item.Summary = []ResponsesSummary{{
 				Type: "summary_text",
-				Text: a.reasoning.String(),
-			}},
-		})
+				Text: a.reasoningSummary.String(),
+			}}
+		}
+		out = append(out, item)
 	}
 
-	if a.text.Len() > 0 || a.refusal.Len() > 0 {
-		var content []ResponsesContentPart
-		if a.text.Len() > 0 {
-			content = append(content, ResponsesContentPart{Type: "output_text", Text: a.text.String()})
-		}
-		if a.refusal.Len() > 0 {
-			content = append(content, ResponsesContentPart{Type: "refusal", Refusal: a.refusal.String()})
-		}
-		out = append(out, ResponsesOutput{
-			Type:    "message",
-			Role:    "assistant",
-			Content: content,
-		})
+	if msg, ok := a.BuildMessageOutput(); ok {
+		out = append(out, msg)
 	}
 
 	for i := range a.funcCalls {

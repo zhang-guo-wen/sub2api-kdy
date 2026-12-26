@@ -75,17 +75,17 @@ describe('DataTable', () => {
     // Sortable headers are ghost buttons with one arrow icon showing the active direction.
     const nameSort = nameHeader.get('button.data-table-sort')
     expect(nameSort.attributes('data-sort')).toBe('ascending')
-    expect(nameHeader.findComponent({ name: 'Button' }).props('icon')).toBe('i-lucide-arrow-up-narrow-wide')
+    expect(nameHeader.findComponent({ name: 'Button' }).props('icon')).toBe('i-kubai-arrow-up')
     expect(createdHeader.attributes('aria-sort')).toBe('none')
-    expect(createdHeader.findComponent({ name: 'Button' }).props('icon')).toBe('i-lucide-arrow-up-down')
+    expect(createdHeader.findComponent({ name: 'Button' }).props('icon')).toBe('i-kubai-arrow-up-down')
 
     await nameSort.trigger('click')
     await wrapper.vm.$nextTick()
 
     expect(nameHeader.attributes('aria-sort')).toBe('descending')
     expect(nameSort.attributes('data-sort')).toBe('descending')
-    expect(nameHeader.findComponent({ name: 'Button' }).props('icon')).toBe('i-lucide-arrow-down-wide-narrow')
-    expect(createdHeader.findComponent({ name: 'Button' }).props('icon')).toBe('i-lucide-arrow-up-down')
+    expect(nameHeader.findComponent({ name: 'Button' }).props('icon')).toBe('i-kubai-arrow-down')
+    expect(createdHeader.findComponent({ name: 'Button' }).props('icon')).toBe('i-kubai-arrow-up-down')
   })
 
   it('renders every row with no virtual padding spacer for small datasets (virtualization off)', async () => {
@@ -644,5 +644,125 @@ describe('DataTable', () => {
     await cards[1].get('[data-test="toggle-custom"]').trigger('click')
     expect(wrapper.emitted('update:selectedKeys')?.at(-1)?.[0]).toEqual([11, 12])
     wrapper.unmount()
+  })
+
+  it('stamps data-mobile-card/data-selected, keeps 44px mobile sort button, and collapses >5 default columns', async () => {
+    stubMobileMatchMedia()
+    const wrapper = mount(DataTable, {
+      props: {
+        columns: [
+          { key: 'c1', label: 'Col 1', sortable: true },
+          { key: 'c2', label: 'Col 2' },
+          { key: 'c3', label: 'Col 3' },
+          { key: 'c4', label: 'Col 4' },
+          { key: 'c5', label: 'Col 5' },
+          { key: 'c6', label: 'Col 6' },
+          { key: 'c7', label: 'Col 7' }
+        ],
+        data: [{ id: 1, c1: 'v1', c2: 'v2', c3: 'v3', c4: 'v4', c5: 'v5', c6: 'v6', c7: 'v7' }],
+        rowKey: 'id',
+        selectable: true,
+        selectedKeys: [1]
+      }
+    })
+    await wrapper.vm.$nextTick()
+
+    const sortDir = wrapper.get('[data-test="mobile-sort-direction"]')
+    expect(sortDir.classes()).toContain('max-md:h-11')
+    expect(sortDir.classes()).toContain('max-md:w-11')
+
+    const card = wrapper.get('[data-mobile-card]')
+    expect(card.attributes('data-selected')).toBe('true')
+    expect(card.findAll('[data-field]')).toHaveLength(5)
+    expect(card.find('[data-field="c6"]').exists()).toBe(false)
+
+    await card.get('[data-test="mobile-card-toggle-more"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(card.findAll('[data-field]')).toHaveLength(7)
+    expect(card.find('[data-field="c7"]').exists()).toBe(true)
+
+    // Replacing data with a new page drops stale expanded keys.
+    await wrapper.setProps({
+      data: [{ id: 2, c1: 'n1', c2: 'n2', c3: 'n3', c4: 'n4', c5: 'n5', c6: 'n6', c7: 'n7' }]
+    })
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-mobile-card]').findAll('[data-field]')).toHaveLength(5)
+    wrapper.unmount()
+  })
+
+  it('skips scroll edge work on vertical-only scrolling and coalesces horizontal scroll updates via rAF', async () => {
+    const rafQueue: FrameRequestCallback[] = []
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    })
+    const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {})
+    const flushRaf = async () => {
+      const pending = rafQueue.splice(0, rafQueue.length)
+      for (const cb of pending) cb(16)
+      await wrapper.vm.$nextTick()
+    }
+    const wrapper = mount(DataTable, {
+      props: {
+        columns: [
+          { key: 'name', label: 'Name' },
+          { key: 'notes', label: 'Notes' },
+          { key: 'actions', label: 'Actions' }
+        ],
+        data: [{ id: 1, name: 'One', notes: 'n' }],
+        rowKey: 'id'
+      }
+    })
+    try {
+      // Wait for post-flush desktop tracking watch to attach scroll listener.
+      await wrapper.vm.$nextTick()
+      await wrapper.vm.$nextTick()
+      await flushRaf()
+
+      const el = wrapper.get('[data-data-table]').element as HTMLElement
+      let scrollLeft = 0
+      let scrollWidthReads = 0
+      Object.defineProperties(el, {
+        scrollLeft: { configurable: true, get: () => scrollLeft, set: (v: number) => { scrollLeft = v } },
+        clientWidth: { configurable: true, get: () => 200 },
+        scrollWidth: {
+          configurable: true,
+          get: () => {
+            scrollWidthReads += 1
+            return 500
+          }
+        }
+      })
+
+      // Horizontal scroll updates edges in rAF.
+      scrollLeft = 10
+      el.dispatchEvent(new Event('scroll'))
+      expect(rafQueue).toHaveLength(1)
+      await flushRaf()
+      const baselineReads = scrollWidthReads
+      expect(wrapper.get('[data-data-table]').attributes('data-hidden-start')).toBe('true')
+      expect(wrapper.get('[data-data-table]').attributes('data-hidden-end')).toBe('true')
+
+      // Vertical-only scroll leaves scrollLeft unchanged -> early return without scheduling rAF or reading scrollWidth.
+      el.dispatchEvent(new Event('scroll'))
+      el.dispatchEvent(new Event('scroll'))
+      expect(rafQueue).toHaveLength(0)
+      expect(scrollWidthReads).toBe(baselineReads)
+
+      // Burst horizontal scroll coalesces to a single rAF edge read.
+      scrollLeft = 120
+      el.dispatchEvent(new Event('scroll'))
+      scrollLeft = 300
+      el.dispatchEvent(new Event('scroll'))
+      expect(rafQueue).toHaveLength(1)
+      await flushRaf()
+      expect(wrapper.get('[data-data-table]').attributes('data-hidden-start')).toBe('true')
+      expect(wrapper.get('[data-data-table]').attributes('data-hidden-end')).toBeUndefined()
+      expect(scrollWidthReads - baselineReads).toBe(1)
+    } finally {
+      wrapper.unmount()
+      rafSpy.mockRestore()
+      cancelSpy.mockRestore()
+    }
   })
 })

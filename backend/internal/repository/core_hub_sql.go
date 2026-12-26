@@ -320,7 +320,7 @@ const groupSQLColumns = `
 	claude_code_only, fallback_group_id, fallback_group_id_on_invalid_request,
 	model_routing, model_routing_enabled, mcp_xml_inject, supported_model_scopes,
 	sort_order, allow_messages_dispatch, cross_protocol_conversion_enabled,
-	return_requested_model, save_response_msg_id, redact_upstream_errors,
+	return_requested_model, save_response_msg_id, redact_upstream_errors, auto_priority_by_rate_enabled, strict_messages_validation, ccs_preferred_model,
 	allow_live, force_openai_fast, free_openai_fast,
 	openai_fast_multiplier, openai_ultrafast_multiplier,
 	require_oauth_only, require_privacy_set, default_mapped_model,
@@ -381,7 +381,7 @@ const groupAuthLeftJoinColumns = `
 	COALESCE(g.claude_code_only, false), g.fallback_group_id, g.fallback_group_id_on_invalid_request,
 	g.model_routing, COALESCE(g.model_routing_enabled, false), COALESCE(g.mcp_xml_inject, false), g.supported_model_scopes,
 	COALESCE(g.sort_order, 0), COALESCE(g.allow_messages_dispatch, false), COALESCE(g.cross_protocol_conversion_enabled, false),
-	COALESCE(g.return_requested_model, false), COALESCE(g.save_response_msg_id, false), COALESCE(g.redact_upstream_errors, false),
+	COALESCE(g.return_requested_model, false), COALESCE(g.save_response_msg_id, false), COALESCE(g.redact_upstream_errors, false), COALESCE(g.auto_priority_by_rate_enabled, false), COALESCE(g.strict_messages_validation, false), COALESCE(g.ccs_preferred_model, ''),
 	COALESCE(g.allow_live, false), COALESCE(g.force_openai_fast, false), COALESCE(g.free_openai_fast, false),
 	g.openai_fast_multiplier, g.openai_ultrafast_multiplier,
 	COALESCE(g.require_oauth_only, false), COALESCE(g.require_privacy_set, false), COALESCE(g.default_mapped_model, ''),
@@ -455,7 +455,7 @@ func (s *groupRowScanner) dests() []any {
 		&s.g.ClaudeCodeOnly, &s.fallbackGroupID, &s.fallbackGroupIDOnInvalidReq,
 		&s.modelRoutingRaw, &s.g.ModelRoutingEnabled, &s.g.MCPXMLInject, &s.supportedModelScopesRaw,
 		&s.g.SortOrder, &s.g.AllowMessagesDispatch, &s.g.CrossProtocolConversionEnabled,
-		&s.g.ReturnRequestedModel, &s.g.SaveResponseMsgID, &s.g.RedactUpstreamErrors,
+		&s.g.ReturnRequestedModel, &s.g.SaveResponseMsgID, &s.g.RedactUpstreamErrors, &s.g.AutoPriorityByRateEnabled, &s.g.StrictMessagesValidation, &s.g.CCSPreferredModel,
 		&s.g.AllowLive, &s.g.ForceOpenAIFast, &s.g.FreeOpenAIFast,
 		&s.openaiFastMultiplier, &s.openaiUltrafastMultiplier,
 		&s.g.RequireOAuthOnly, &s.g.RequirePrivacySet, &s.g.DefaultMappedModel,
@@ -1176,13 +1176,27 @@ func queryAccountsByIDs(ctx context.Context, q sqlQueryer, ids []int64) (map[int
 	return out, nil
 }
 
-func queryAccountsByIDsCompact(ctx context.Context, q sqlQueryer, ids []int64) (out map[int64]*service.Account, err error) {
+func queryAccountsByIDsCompact(ctx context.Context, q sqlQueryer, ids []int64, isPostgres bool) (out map[int64]*service.Account, err error) {
 	out = make(map[int64]*service.Account)
 	uniqueIDs := uniquePositiveInt64s(ids)
 	if len(uniqueIDs) == 0 {
 		return out, nil
 	}
 	sd := softDeleteClause(ctx, "")
+	rawURLExpr := `COALESCE(
+		NULLIF(TRIM(CAST(json_extract(credentials, '$.base_url') AS TEXT)), ''),
+		NULLIF(TRIM(CAST(json_extract(credentials, '$.api_base_urls.chat_completions') AS TEXT)), ''),
+		NULLIF(TRIM(CAST(json_extract(credentials, '$.api_base_urls.responses') AS TEXT)), ''),
+		NULLIF(TRIM(CAST(json_extract(extra, '$.upstream_billing_site') AS TEXT)), '')
+	)`
+	if isPostgres {
+		rawURLExpr = `COALESCE(
+			NULLIF(BTRIM(credentials ->> 'base_url'), ''),
+			NULLIF(BTRIM(credentials -> 'api_base_urls' ->> 'chat_completions'), ''),
+			NULLIF(BTRIM(credentials -> 'api_base_urls' ->> 'responses'), ''),
+			NULLIF(BTRIM(extra ->> 'upstream_billing_site'), '')
+		)`
+	}
 	for start := 0; start < len(uniqueIDs); start += postgresParameterBatchSize {
 		end := start + postgresParameterBatchSize
 		if end > len(uniqueIDs) {
@@ -1192,24 +1206,34 @@ func queryAccountsByIDsCompact(ctx context.Context, q sqlQueryer, ids []int64) (
 		wb := &sqlCondBuilder{}
 		wb.inInt64("id", chunk)
 		wb.add(sd)
-		rows, qErr := q.QueryContext(ctx, `SELECT id, name FROM accounts`+wb.whereSQL(), wb.args...)
+		rows, qErr := q.QueryContext(ctx, `SELECT id, name, subsite_id, `+rawURLExpr+` FROM accounts`+wb.whereSQL(), wb.args...)
 		if qErr != nil {
 			return nil, qErr
 		}
 		for rows.Next() {
-			var id int64
-			var name string
-			if scanErr := rows.Scan(&id, &name); scanErr != nil {
+			var (
+				id        int64
+				name      string
+				subsiteID sql.NullInt64
+				rawURL    sql.NullString
+			)
+			if scanErr := rows.Scan(&id, &name, &subsiteID, &rawURL); scanErr != nil {
 				_ = rows.Close()
 				return nil, scanErr
 			}
 			zero := 0.0
-			out[id] = &service.Account{
+			acc := &service.Account{
 				ID:             id,
 				Name:           name,
+				UpstreamHost:   service.NormalizeAccountUpstreamHostDisplay(rawURL.String),
 				Credentials:    map[string]any{},
 				RateMultiplier: &zero,
 			}
+			if subsiteID.Valid {
+				sid := subsiteID.Int64
+				acc.SubsiteID = &sid
+			}
+			out[id] = acc
 		}
 		if rowsErr := rows.Err(); rowsErr != nil {
 			_ = rows.Close()

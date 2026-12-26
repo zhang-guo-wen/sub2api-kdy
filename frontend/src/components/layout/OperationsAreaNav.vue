@@ -1,14 +1,15 @@
 <template>
-  <nav v-if="area && area.id !== 'overview'" class="operations-area-nav min-w-0" :aria-label="t(area.labelKey)">
+  <nav v-if="area && area.id !== 'overview'" class="operations-area-nav w-full px-4 pt-4 sm:px-6" :aria-label="t(area.labelKey)">
+    <div class="mx-auto w-full max-w-[1440px] min-w-0">
     <div class="mb-2 flex min-w-0 items-center gap-1.5 text-xs text-muted">
       <RouterLink
         to="/admin/ops-center"
         class="inline-flex shrink-0 items-center gap-1 rounded-md px-1 py-0.5 transition-colors hover:text-highlighted"
       >
-        <UIcon name="i-lucide-gauge" class="size-3.5 shrink-0 text-dimmed" aria-hidden="true" />
+        <UIcon name="i-kubai-gauge" class="size-3.5 shrink-0 text-dimmed" aria-hidden="true" />
         <span>{{ t('opsCenter.title') }}</span>
       </RouterLink>
-      <UIcon name="i-lucide-chevron-right" class="size-3 shrink-0 text-dimmed" aria-hidden="true" />
+      <UIcon name="i-kubai-chevron-right" class="size-3 shrink-0 text-dimmed" aria-hidden="true" />
       <span class="truncate font-medium text-default">{{ t(area.labelKey) }}</span>
     </div>
     <div
@@ -27,6 +28,7 @@
       >
         {{ t(item.labelKey) }}
       </RouterLink>
+    </div>
     </div>
   </nav>
 </template>

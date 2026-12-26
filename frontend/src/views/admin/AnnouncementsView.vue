@@ -9,15 +9,15 @@
         >
           <template #actions>
             <UButton
-              icon="i-lucide-plus"
+              icon="i-kubai-plus"
               :label="activeScope === 'subsite' ? t('admin.announcements.createMainAnnouncement') : t('admin.announcements.createAnnouncement')"
               @click="openCreateDialog"
             />
           </template>
         </AdminPageHeader>
 
-        <!-- Main-site vs Subsite scope tabs (strictly separated) -->
-        <div class="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <!-- Main-site vs Subsite scope tabs (strictly separated; hidden when subsite feature is disabled) -->
+        <div v-if="subsiteEnabled" class="mb-3 flex items-center gap-2">
           <div
             role="tablist"
             :aria-label="t('admin.announcements.title')"
@@ -34,7 +34,7 @@
                 : 'text-muted hover:text-highlighted'"
               @click="handleScopeChange('main')"
             >
-              <UIcon name="i-lucide-home" class="size-4" :class="activeScope === 'main' ? 'text-primary' : 'text-muted'" />
+              <UIcon name="i-kubai-home" class="size-4" :class="activeScope === 'main' ? 'text-primary' : 'text-muted'" />
               <span>{{ t('admin.announcements.scopeTabs.main') }}</span>
             </button>
             <button
@@ -48,18 +48,16 @@
                 : 'text-muted hover:text-highlighted'"
               @click="handleScopeChange('subsite')"
             >
-              <UIcon name="i-lucide-network" class="size-4" :class="activeScope === 'subsite' ? 'text-primary' : 'text-muted'" />
+              <UIcon name="i-kubai-network" class="size-4" :class="activeScope === 'subsite' ? 'text-primary' : 'text-muted'" />
               <span>{{ t('admin.announcements.scopeTabs.subsite') }}</span>
             </button>
           </div>
-          <div class="inline-flex items-center gap-1.5 text-xs text-muted">
-            <UIcon
-              :name="activeScope === 'main' ? 'i-lucide-shield-check' : 'i-lucide-layers'"
-              class="size-3.5 shrink-0"
-              :class="activeScope === 'main' ? 'text-emerald-500' : 'text-primary'"
-            />
-            <span>{{ activeScope === 'main' ? t('admin.announcements.scopeHintMain') : t('admin.announcements.scopeHintSubsite') }}</span>
-          </div>
+          <HelpTooltip
+            trigger="auto"
+            side="bottom"
+            :content="activeScope === 'main' ? t('admin.announcements.scopeHintMain') : t('admin.announcements.scopeHintSubsite')"
+            :aria-label="t('admin.announcements.title')"
+          />
         </div>
 
         <!-- Toolbar row (template customers page) -->
@@ -67,7 +65,7 @@
           <template #left>
             <UInput
               v-model="searchQuery"
-              icon="i-lucide-search"
+              icon="i-kubai-search"
               :placeholder="t('admin.announcements.searchAnnouncements')"
               class="w-56 sm:w-64"
               @update:model-value="handleSearch"
@@ -88,7 +86,7 @@
             <UButton
               color="neutral"
               variant="outline"
-              icon="i-lucide-refresh-cw"
+              icon="i-kubai-rotate-cw"
               square
               :disabled="loading"
               :ui="{ leadingIcon: loading ? 'animate-spin' : '' }"
@@ -97,7 +95,7 @@
               @click="() => loadAnnouncements()"
             />
             <UDropdownMenu :items="columnMenuItems" :content="{ align: 'end' }">
-              <UButton color="neutral" variant="outline" trailing-icon="i-lucide-settings-2" :aria-label="t('admin.announcements.displayColumns')">
+              <UButton color="neutral" variant="outline" trailing-icon="i-kubai-settings" :aria-label="t('admin.announcements.displayColumns')">
                 <span class="hidden sm:inline">{{ t('admin.announcements.displayColumns') }}</span>
               </UButton>
             </UDropdownMenu>
@@ -199,7 +197,7 @@
             />
             <EmptyState
               v-else
-              icon="i-lucide-network"
+              icon="i-kubai-network"
               :title="t('empty.noData')"
               :description="t('admin.announcements.subsiteEmptyDescription')"
             />
@@ -223,45 +221,39 @@
     <BaseDialog
       :show="showEditDialog"
       :title="isEditing ? t('admin.announcements.editAnnouncement') : t('admin.announcements.createAnnouncement')"
+      :help="!isEditing && !editingSubsiteLabel ? t('admin.announcements.creatingMainNotice') : undefined"
       width="wide"
       @close="closeEdit"
     >
-      <UForm id="announcement-form" :state="form" class="space-y-4" @submit="handleSave">
+      <UForm id="announcement-form" :state="form" class="space-y-3.5" @submit="handleSave">
         <UAlert
           v-if="editingSubsiteLabel"
           color="warning"
           variant="subtle"
-          icon="i-lucide-network"
+          icon="i-kubai-network"
           :description="t('admin.announcements.editingSubsiteBanner', { name: editingSubsiteLabel })"
-        />
-        <UAlert
-          v-else-if="!isEditing"
-          color="neutral"
-          variant="subtle"
-          icon="i-lucide-shield-check"
-          :description="t('admin.announcements.creatingMainNotice')"
         />
         <UFormField :label="t('admin.announcements.form.title')" required>
           <UInput v-model="form.title" required class="w-full" />
         </UFormField>
         <UFormField :label="t('admin.announcements.form.content')" required>
-          <UTextarea v-model="form.content" :rows="6" required class="w-full" />
+          <UTextarea v-model="form.content" :rows="5" required class="w-full" />
         </UFormField>
         <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
           <UFormField :label="t('admin.announcements.form.status')">
             <Select v-model="form.status" :options="statusOptions" />
           </UFormField>
-          <UFormField :label="t('admin.announcements.form.notifyMode')" :help="t('admin.announcements.form.notifyModeHint')">
+          <HintFormField :label="t('admin.announcements.form.notifyMode')" :hint="t('admin.announcements.form.notifyModeHint')">
             <Select v-model="form.notify_mode" :options="notifyModeOptions" />
-          </UFormField>
+          </HintFormField>
         </div>
         <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-          <UFormField :label="t('admin.announcements.form.startsAt')" :help="t('admin.announcements.form.startsAtHint')">
+          <HintFormField :label="t('admin.announcements.form.startsAt')" :hint="t('admin.announcements.form.startsAtHint')">
             <UInput v-model="form.starts_at_str" type="datetime-local" max="9999-12-31T23:59" class="w-full" />
-          </UFormField>
-          <UFormField :label="t('admin.announcements.form.endsAt')" :help="t('admin.announcements.form.endsAtHint')">
+          </HintFormField>
+          <HintFormField :label="t('admin.announcements.form.endsAt')" :hint="t('admin.announcements.form.endsAtHint')">
             <UInput v-model="form.ends_at_str" type="datetime-local" max="9999-12-31T23:59" class="w-full" />
-          </UFormField>
+          </HintFormField>
         </div>
         <AnnouncementTargetingEditor v-if="!editingSubsiteLabel" v-model="form.targeting" :groups="subscriptionGroups" />
       </UForm>
@@ -321,6 +313,8 @@ import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Select from '@/components/common/Select.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
@@ -339,6 +333,7 @@ const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const appStore = useAppStore()
+const subsiteEnabled = computed(() => appStore.subsiteEnabled === true)
 const stepUp = useStepUp()
 
 // 公告发布（status=active）会立即对所有目标用户可见，后端要求 step-up 2FA；
@@ -392,25 +387,25 @@ const sortState = reactive({
 })
 
 const statusFilterOptions = computed(() => [
-  { value: '', label: t('admin.announcements.allStatus'), icon: 'i-lucide-layers' },
-  { value: 'draft', label: t('admin.announcements.statusLabels.draft'), icon: 'i-lucide-file-edit' },
-  { value: 'active', label: t('admin.announcements.statusLabels.active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'archived', label: t('admin.announcements.statusLabels.archived'), icon: 'i-lucide-archive' }
+  { value: '', label: t('admin.announcements.allStatus'), icon: 'i-kubai-layers' },
+  { value: 'draft', label: t('admin.announcements.statusLabels.draft'), icon: 'i-kubai-notebook-pen' },
+  { value: 'active', label: t('admin.announcements.statusLabels.active'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'archived', label: t('admin.announcements.statusLabels.archived'), icon: 'i-kubai-archive' }
 ])
 
 const statusOptions = computed(() => [
-  { value: 'draft', label: t('admin.announcements.statusLabels.draft'), icon: 'i-lucide-file-edit' },
-  { value: 'active', label: t('admin.announcements.statusLabels.active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'archived', label: t('admin.announcements.statusLabels.archived'), icon: 'i-lucide-archive' }
+  { value: 'draft', label: t('admin.announcements.statusLabels.draft'), icon: 'i-kubai-notebook-pen' },
+  { value: 'active', label: t('admin.announcements.statusLabels.active'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'archived', label: t('admin.announcements.statusLabels.archived'), icon: 'i-kubai-archive' }
 ])
 
 const notifyModeOptions = computed(() => [
-  { value: 'silent', label: t('admin.announcements.notifyModeLabels.silent'), icon: 'i-lucide-bell-off' },
-  { value: 'popup', label: t('admin.announcements.notifyModeLabels.popup'), icon: 'i-lucide-bell-ring', iconClass: 'text-primary' }
+  { value: 'silent', label: t('admin.announcements.notifyModeLabels.silent'), icon: 'i-kubai-bell-off' },
+  { value: 'popup', label: t('admin.announcements.notifyModeLabels.popup'), icon: 'i-kubai-bell-ring', iconClass: 'text-primary' }
 ])
 
 const subsiteFilterOptions = computed(() => [
-  { value: '', label: t('admin.announcements.allSubsites'), icon: 'i-lucide-network' },
+  { value: '', label: t('admin.announcements.allSubsites'), icon: 'i-kubai-network' },
   ...subsites.value.map((sub) => {
     const primaryDomain = sub.domains?.find((d) => d.status === 'active' && d.is_primary)?.domain
       || sub.domains?.find((d) => d.status === 'active')?.domain
@@ -458,7 +453,7 @@ function formatSubsiteLabel(row: Announcement): string {
 }
 
 async function ensureSubsitesLoaded() {
-  if (subsitesLoaded.value) return
+  if (!subsiteEnabled.value || subsitesLoaded.value) return
   try {
     const collected: AdminSubsiteItem[] = []
     const pageSize = 100
@@ -485,8 +480,8 @@ const { visibleColumns, menuItems: columnMenuItems } = useListColumnMenu({
 
 // Row "…" menu: read status, delete
 const rowMenuItems = (row: Announcement): DropdownMenuItem[][] => [
-  [{ label: t('admin.announcements.readStatus'), icon: 'i-lucide-chart-column', onSelect: () => openReadStatus(row) }],
-  [{ label: t('common.delete'), icon: 'i-lucide-trash', color: 'error', onSelect: () => handleDelete(row) }]
+  [{ label: t('admin.announcements.readStatus'), icon: 'i-kubai-chart-column-increasing', onSelect: () => openReadStatus(row) }],
+  [{ label: t('common.delete'), icon: 'i-kubai-trash', color: 'error', onSelect: () => handleDelete(row) }]
 ]
 
 const statusLabel = (status: string) => {
@@ -573,6 +568,7 @@ function syncScopeQuery() {
 }
 
 function handleScopeChange(scope: 'main' | 'subsite') {
+  if (scope === 'subsite' && !subsiteEnabled.value) return
   if (activeScope.value === scope) return
   activeScope.value = scope
   announcements.value = []
@@ -598,7 +594,7 @@ function handleSubsiteFilterChange() {
 }
 
 function filterBySubsiteId(subsiteId: number) {
-  if (subsiteId <= 0) return
+  if (!subsiteEnabled.value || subsiteId <= 0) return
   activeScope.value = 'subsite'
   filters.subsite_id = String(subsiteId)
   announcements.value = []
@@ -848,6 +844,12 @@ function openReadStatus(row: Announcement) {
 }
 
 function applyScopeFromRouteQuery(): boolean {
+  if (!subsiteEnabled.value) {
+    const changed = activeScope.value !== 'main' || filters.subsite_id !== ''
+    activeScope.value = 'main'
+    filters.subsite_id = ''
+    return changed
+  }
   const rawScope = typeof route.query.scope === 'string' ? route.query.scope.trim().toLowerCase() : ''
   const rawSubsiteId = typeof route.query.subsite_id === 'string' ? route.query.subsite_id.trim() : ''
   const validSubsite = /^\d+$/.test(rawSubsiteId) && Number(rawSubsiteId) > 0 ? rawSubsiteId : ''
@@ -863,7 +865,7 @@ function applyScopeFromRouteQuery(): boolean {
 }
 
 watch(
-  [() => route.query.scope, () => route.query.subsite_id],
+  [() => route.query.scope, () => route.query.subsite_id, subsiteEnabled],
   () => {
     if (applyScopeFromRouteQuery()) {
       announcements.value = []

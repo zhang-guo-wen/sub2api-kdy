@@ -171,6 +171,7 @@ type openaiStreamingResult struct {
 	imageOutputSizes         []string
 	searchCount              int
 	nonBillableUpstreamError bool
+	evictStickySession       bool
 	clientDisconnect         bool
 	// incompleteStream is true when the stream ended without any terminal frame, so
 	// no real usage was reported (unless an early frame carried some).
@@ -191,7 +192,9 @@ type openaiNonStreamingResult struct {
 	imageCount               int
 	imageOutputSizes         []string
 	searchCount              int
+	fixedToolBilling         bool
 	nonBillableUpstreamError bool
+	evictStickySession       bool
 	incompleteOutputTokens   int
 	hasFinalOutput           bool
 	balanceAborted           bool
@@ -275,8 +278,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		} else if requestID := strings.TrimSpace(resp.Header.Get("x-request-id")); requestID != "" {
 			attemptResponseHeaders = http.Header{"X-Request-Id": []string{requestID}}
 		}
+		s.reconcileOpenAIOutboundResponseHeaders(attemptResponseHeaders, c, originalModel, mappedModel)
 	} else if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		s.reconcileOpenAIOutboundResponseHeaders(c.Writer.Header(), c, originalModel, mappedModel)
 	}
 	// x-codex-turn-state 不在通用响应头白名单内，按 Codex 协议显式回传：
 	// 客户端会在同回合的后续请求中回带（openai_codex_turn_state.go）。
@@ -403,6 +408,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	if account != nil && account.Platform == PlatformGrok {
 		streamInterval = resolveGrokStreamIdleTimeout(cfgIntervalSec)
 	}
+	streamInterval = applyDeepSeekStreamIntervalOverride(account, resp.Body, streamInterval)
 	// 仅监控上游数据间隔超时，不被下游写入阻塞影响
 	watchdog := streamengine.NewIntervalTimer(streamInterval)
 	defer watchdog.Stop()
@@ -461,6 +467,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	var streamEarlyErr error
 	terminalFailurePending := false
 	nonBillableUpstreamError := false
+	evictStickySession := false
 	failureDelivered := false
 	suppressCurrentEvent := false
 	var bareErrorPayload []byte
@@ -755,6 +762,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			imageOutputSizes:         imageCounter.Sizes(),
 			searchCount:              searchCounter,
 			nonBillableUpstreamError: nonBillable,
+			evictStickySession:       evictStickySession,
 			clientDisconnect:         clientDisconnected,
 			incompleteStream:         incompleteStream,
 			incompleteOutputTokens:   incompleteOutputTokens,
@@ -856,7 +864,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				s.markOpenAIStreamFinalFailure(c, account, false, upstreamRequestID, false)
 				s.recordOpenAIProxyStreamDisconnect(account, errors.New("stream ended before terminal event"), upstreamRequestID)
 			}
-			return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
+			missingTerminalErr := fmt.Errorf("stream usage incomplete: missing terminal event")
+			if clientDisconnected {
+				return resultWithUsage(), markClientStreamDisconnectedError(missingTerminalErr)
+			}
+			return resultWithUsage(), missingTerminalErr
 		}
 		if sawFailedEvent {
 			if failedRequestScoped {
@@ -879,7 +891,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				result, err := finalizeStream()
 				return result, err, true
 			}
-			return resultWithUsage(), fmt.Errorf("stream usage incomplete after disconnect: %w", scanErr), true
+			disconnectErr := fmt.Errorf("stream usage incomplete after disconnect: %w", scanErr)
+			if isClientCloseInducedReadError(scanErr) {
+				return resultWithUsage(), markClientStreamDisconnectedError(disconnectErr), true
+			}
+			return resultWithUsage(), disconnectErr, true
 		}
 		if errors.Is(scanErr, errOpenAIFirstOutputScannerLimit) && !firstOutputProgressObserved {
 			logger.LegacyPrintf("service.openai_gateway", "SSE token exceeded guarded first-output limit: account=%d limit=%d error=%v", streamAccountID, openAIFirstOutputStageMaxBytes+openAIFirstOutputScannerFramingAllowance, scanErr)
@@ -1023,7 +1039,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				if eventType == "response.incomplete" && isResponsesContentFilterIncompleteJSON(frame.root.Get("response")) && usage != nil {
 					usage.Refusal = true
 				}
-				if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
+				if eventType == "response.incomplete" && isResponsesAgentTaskUnavailableIncompleteJSON(frame.root.Get("response")) &&
+					(usage == nil || (usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.ImageOutputTokens == 0)) {
+					nonBillableUpstreamError = true
+					evictStickySession = true
+					s.RecordOpenAISIWCAgentTaskUnavailable(ctx, account)
+				}
+				if !nonBillableUpstreamError && (eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete") {
 					if snapOut := estimateOpenAIResponsesNonStreamOutputTokens(dataBytes); snapOut > terminalSnapshotOutputTokens {
 						terminalSnapshotOutputTokens = snapOut
 					}
@@ -1291,6 +1313,14 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				line = prependSSEDataPrefix(restoredData)
 				frame = parseTrustedOpenAISSEDataFrame(dataBytes, eventType)
 				eventType = frame.eventType
+			}
+			if !nonBillableUpstreamError {
+				s.observeOpenAICompactionSSEFrame(ctx, account, originalModel, mappedModel, eventType, dataBytes)
+			}
+			if sanitizedData, sanitized := sanitizeOpenAICompactionSSEDataForClient(dataBytes, eventType); sanitized {
+				dataBytes = sanitizedData
+				line = prependSSEDataPrefix(sanitizedData)
+				frame = parseTrustedOpenAISSEDataFrame(dataBytes, eventType)
 			}
 			if eventType == "response.failed" || eventType == "error" {
 				if sanitizedData, sanitized := sanitizeOpenAIResponseFailedEventForClientWithRedaction(
@@ -1614,7 +1644,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if invalidDelta {
 			if bytes.Equal(bytes.TrimSpace(data), openAISSEDoneBytes) {
 				sawTerminalEvent = true
-			} else if valid && (validJSON(data) || gjson.ValidBytes(data)) {
+			} else if valid && validJSON(data) {
 				kind := effectiveOpenAISSEEventType(data, jsonView(event.nameBytes()))
 				if openAIStreamEventTypeIsTerminal(kind) {
 					s.parseSSEUsageBytesWithType(data, kind, usage)
@@ -1710,7 +1740,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if sawTerminalEvent || invalidDelta {
 				return finalizeStream()
 			}
-			return resultWithUsage(), fmt.Errorf("stream usage incomplete after disconnect timeout")
+			return resultWithUsage(), markClientStreamDisconnectedError(fmt.Errorf("stream usage incomplete after disconnect timeout"))
 
 		case ev, ok := <-pump.Events():
 			// An upstream event and cancellation can become ready together.
@@ -2317,7 +2347,7 @@ func extractOpenAIUsageFromJSONBytesWithPreference(body []byte, preferChatFields
 	if !bytes.Contains(body, []byte(`"usage"`)) && !bytes.Contains(body, []byte(`\u`)) {
 		return OpenAIUsage{}, false
 	}
-	if !validJSON(body) && !gjson.ValidBytes(body) {
+	if !validJSON(body) {
 		return OpenAIUsage{}, false
 	}
 	root := parseRawJSONView(body)
@@ -2963,6 +2993,20 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 			}
 		}
 		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && account != nil && !IsResponseCommitted(c) {
+			if isResponsesAgentTaskUnavailableIncompleteJSON(gjson.ParseBytes(body)) {
+				s.RecordOpenAISIWCAgentTaskUnavailable(ctx, account)
+				message := s.recordOpenAIStreamUpstreamError(c, account, false,
+					resp.Header.Get("x-request-id"), "failover", nil, "upstream response incomplete: agent_task_unavailable")
+				errorBody, _ := json.Marshal(gin.H{"error": gin.H{"type": "upstream_error", "message": message}})
+				return nil, &UpstreamFailoverError{
+					StatusCode:             http.StatusBadGateway,
+					ResponseBody:           errorBody,
+					ResponseHeaders:        resp.Header.Clone(),
+					RetryableOnSameAccount: false,
+					RequestScopedTransient: true,
+					Scope:                  GatewayFailureScopeRequest,
+				}
+			}
 			// Invalid JSON or missing usage is not evidence of credential failure.
 			// Record a fixed error without classifying or retaining arbitrary body text.
 			message := s.recordOpenAIStreamUpstreamError(c, account, false,
@@ -2980,11 +3024,19 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		return nil, fmt.Errorf("parse response: invalid json response")
 	}
 	usage := &usageValue
+	evictStickySession := false
 	if !nonBillableUpstreamError {
-		if isResponsesContentFilterIncompleteJSON(gjson.ParseBytes(body)) {
+		parsedResp := gjson.ParseBytes(body)
+		if isResponsesContentFilterIncompleteJSON(parsedResp) {
 			usage.Refusal = true
 		}
-		if usage.OutputTokens == 0 && usage.ImageOutputTokens == 0 {
+		if isResponsesAgentTaskUnavailableIncompleteJSON(parsedResp) &&
+			usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.ImageOutputTokens == 0 {
+			nonBillableUpstreamError = true
+			evictStickySession = true
+			s.RecordOpenAISIWCAgentTaskUnavailable(ctx, account)
+		}
+		if !nonBillableUpstreamError && usage.OutputTokens == 0 && usage.ImageOutputTokens == 0 {
 			if deliveredOut := estimateOpenAIResponsesNonStreamOutputTokens(body); deliveredOut > 0 {
 				modelMax := resolveModelMaxOutputTokens(s.billingService, account, mappedModel, originalModel)
 				clamped, _ := clampIncompleteOutputTokens(deliveredOut, resolveIncompleteOutputTokenCap(0, modelMax))
@@ -3017,7 +3069,14 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	}
 	body = restoreCodexToolNamesFromContext(c, body)
 	body = InjectResponsesCacheCreation(body, resp.Header)
+	if !nonBillableUpstreamError {
+		s.observeOpenAICompactionResponseJSON(ctx, account, originalModel, mappedModel, body)
+	}
+	if sanitized, changed := sanitizeOpenAICompactionResponseJSONForClient(body); changed {
+		body = sanitized
+	}
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	s.reconcileOpenAIOutboundResponseHeaders(c.Writer.Header(), c, originalModel, mappedModel)
 	if account != nil && account.Platform == PlatformKimi {
 		if five, one, ok := parseCacheCreationBucketsFromJSONBytes(body); ok {
 			writeSyntheticMSHCacheWriteHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter, five, one)
@@ -3039,14 +3098,19 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
 	}
 
+	searchCount := 0
+	if openAINativeSearchBillingApplies(account) {
+		searchCount = countNativeSearchCallsFromJSONBytes(body, openAINativeSearchSkipFunctionTools(c))
+	}
 	return &openaiNonStreamingResult{
 		OpenAIUsage:              usage,
 		usage:                    usage,
 		responseID:               extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:               countOpenAIResponseImageOutputsFromJSONBytes(body),
 		imageOutputSizes:         collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
-		searchCount:              countNativeSearchCallsFromJSONBytes(body, openAINativeSearchSkipFunctionTools(c)),
+		searchCount:              searchCount,
 		nonBillableUpstreamError: nonBillableUpstreamError,
+		evictStickySession:       evictStickySession,
 	}, nil
 }
 
@@ -3167,11 +3231,21 @@ func (s *OpenAIGatewayService) handleOpenAISSEToJSONCommon(resp *http.Response, 
 		body = []byte(bodyText)
 	}
 	applyMSHCacheWriteBucketsToOpenAIUsage(usage, resp.Header)
+	evictStickySession := false
 	if !nonBillableUpstreamError && usage != nil {
-		if ok && terminalType == "response.incomplete" && isResponsesContentFilterIncompleteJSON(gjson.ParseBytes(body)) {
-			usage.Refusal = true
+		if ok && terminalType == "response.incomplete" {
+			parsedBody := gjson.ParseBytes(body)
+			if isResponsesContentFilterIncompleteJSON(parsedBody) {
+				usage.Refusal = true
+			}
+			if isResponsesAgentTaskUnavailableIncompleteJSON(parsedBody) &&
+				usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.ImageOutputTokens == 0 {
+				nonBillableUpstreamError = true
+				evictStickySession = true
+				s.RecordOpenAISIWCAgentTaskUnavailable(c.Request.Context(), account)
+			}
 		}
-		if ok && usage.OutputTokens == 0 && usage.ImageOutputTokens == 0 {
+		if !nonBillableUpstreamError && ok && usage.OutputTokens == 0 && usage.ImageOutputTokens == 0 {
 			if deliveredOut := estimateOpenAIResponsesNonStreamOutputTokens(body); deliveredOut > 0 {
 				modelMax := resolveModelMaxOutputTokens(s.billingService, account, mappedModel, originalModel)
 				clamped, _ := clampIncompleteOutputTokens(deliveredOut, resolveIncompleteOutputTokenCap(0, modelMax))
@@ -3187,21 +3261,25 @@ func (s *OpenAIGatewayService) handleOpenAISSEToJSONCommon(resp *http.Response, 
 	} else {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
+	s.reconcileOpenAIOutboundResponseHeaders(c.Writer.Header(), c, originalModel, mappedModel)
 	if account != nil && account.Platform == PlatformKimi && ok {
 		if five, one, parsed := parseCacheCreationBucketsFromJSONBytes(body); parsed {
 			writeSyntheticMSHCacheWriteHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter, five, one)
 		}
 	}
 	logOpenAISuccessMissingUsage(c.Request.Context(), c, account, resp, usage, terminalType, false)
+	executedSearchCalls := 0
 	if passthrough {
 		if account != nil && account.Platform == PlatformDeepseek && s.deepSeekResponseCompatEnabled() {
 			body = rewriteDeepSeekResponseBody(c, body)
 			// 模型的 web_search tool_call 由网关执行一次，把结果直接交给客户端。
 			// 不回填上游，所以这一轮不会再有第二次上游请求。
 			if group, enabled := deepSeekSearchGroupEnabled(c, account); enabled {
-				if executed, ok := s.applyDeepSeekSearchResults(c, account, group, body); ok {
+				executed, calls, ok := s.applyDeepSeekSearchResults(c, account, group, body)
+				if ok {
 					body = executed
 				}
+				executedSearchCalls += calls
 			}
 		}
 		if normalized, changed := normalizeFractionalCreatedAtForClient(body); changed {
@@ -3209,6 +3287,24 @@ func (s *OpenAIGatewayService) handleOpenAISSEToJSONCommon(resp *http.Response, 
 		}
 	} else {
 		s.relayOpenAICodexTurnState(c, account, resp.Header)
+	}
+	if !nonBillableUpstreamError {
+		// Always observe the original upstream SSE body (in addition to the
+		// extracted JSON when ok==true) so synthetic compaction emitted in
+		// output_item.done is recorded even if response.completed omits it.
+		s.observeOpenAICompactionSSEBody(c.Request.Context(), account, originalModel, mappedModel, []byte(bodyText))
+	}
+	if ok {
+		if !nonBillableUpstreamError {
+			s.observeOpenAICompactionResponseJSON(c.Request.Context(), account, originalModel, mappedModel, body)
+		}
+		if sanitized, changed := sanitizeOpenAICompactionResponseJSONForClient(body); changed {
+			body = sanitized
+		}
+	} else {
+		if sanitized, changed := sanitizeOpenAICompactionSSEBodyForClient(body); changed {
+			body = sanitized
+		}
 	}
 
 	contentType := "application/json; charset=utf-8"
@@ -3225,14 +3321,21 @@ func (s *OpenAIGatewayService) handleOpenAISSEToJSONCommon(resp *http.Response, 
 		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
 	}
 
+	searchCount := executedSearchCalls
+	fixedToolBilling := executedSearchCalls > 0
+	if !fixedToolBilling && openAINativeSearchBillingApplies(account) {
+		searchCount = countNativeSearchCallsFromSSEBody(bodyText, openAINativeSearchSkipFunctionTools(c))
+	}
 	return &openaiNonStreamingResult{
 		OpenAIUsage:              usage,
 		usage:                    usage,
 		nonBillableUpstreamError: nonBillableUpstreamError,
+		evictStickySession:       evictStickySession,
 		responseID:               extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:               countOpenAIImageOutputsFromSSEBody(bodyText),
 		imageOutputSizes:         collectOpenAIImageOutputSizesFromSSEBody(bodyText),
-		searchCount:              countNativeSearchCallsFromSSEBody(bodyText, openAINativeSearchSkipFunctionTools(c)),
+		searchCount:              searchCount,
+		fixedToolBilling:         fixedToolBilling,
 	}, nil
 }
 
@@ -3370,6 +3473,12 @@ func buildOpenAIResponseFailedSSEWithRedaction(responseID, model string, source 
 	if responseID == "" {
 		responseID = "resp_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
+	// 合成的 failed 帧同样写给客户端：容量降载码（server_is_overloaded / slow_down）
+	// 会被 Codex 判为致命，须与透传路径一样改写为可重试码。调用方保留原始
+	// bareErrorPayload 用于监控与账号状态判定，这里只影响下发内容。
+	if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(source); changed {
+		source = rewritten
+	}
 	errorType := strings.TrimSpace(gjson.GetBytes(source, "error.type").String())
 	if errorType == "" {
 		errorType = strings.TrimSpace(gjson.GetBytes(source, "response.error.type").String())
@@ -3380,6 +3489,12 @@ func buildOpenAIResponseFailedSSEWithRedaction(responseID, model string, source 
 	}
 	if code == "" {
 		code = strings.TrimSpace(gjson.GetBytes(source, "code").String())
+	}
+	// 扁平顶层错误（如 {"type":"error","code":"server_is_overloaded","message":"..."}）
+	// 未被嵌套 path 改写时，在此统一把容量降载码归一化为客户端可重试码。
+	switch strings.ToLower(code) {
+	case "server_is_overloaded", "slow_down", "policy_capacity_unavailable":
+		code = openAICapacityShedRetryableClientCode
 	}
 	if code == "" {
 		code = "upstream_error"
@@ -3609,6 +3724,7 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
 		}
 		if resp != nil {
 			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+			s.reconcileOpenAIOutboundResponseHeaders(c.Writer.Header(), c, "", "")
 		}
 		c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 		errorBody := gin.H{
@@ -3638,6 +3754,7 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
 	}
 	if resp != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		s.reconcileOpenAIOutboundResponseHeaders(c.Writer.Header(), c, "", "")
 	}
 	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	c.JSON(http.StatusBadGateway, gin.H{
@@ -3647,6 +3764,52 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
 		},
 	})
 	return fmt.Errorf("non-streaming openai protocol error: %s", message)
+}
+
+func groupHasLocalCodexModelsFilter(group *Group) bool {
+	if group == nil {
+		return false
+	}
+	return group.ModelAllowlistEnabled() ||
+		group.HasSubsiteModelRestrictions() ||
+		group.CodexModelsManifestConfig.Enabled
+}
+
+// reconcileOpenAIOutboundResponseHeaders keeps client-facing Codex/OpenAI
+// response headers consistent with gateway policies:
+//  1. X-Models-Etag: overrides raw upstream ETag with the locally cached
+//     filtered group catalog ETag (when available and not force-removed). On a
+//     cache miss, strips raw upstream X-Models-Etag whenever local catalog
+//     filtering is active (allowlist / subsite blacklist / pinned manifest) to
+//     prevent subsite leakage and Codex infinite model-refresh loops.
+//  2. Openai-Model: restores originalModel whenever model mapping rewrote the
+//     requested model, preventing upstream mapped model names from leaking.
+func (s *OpenAIGatewayService) reconcileOpenAIOutboundResponseHeaders(
+	dst http.Header,
+	c *gin.Context,
+	originalModel, mappedModel string,
+) {
+	if dst == nil {
+		return
+	}
+	var group *Group
+	if apiKey := getAPIKeyFromContext(c); apiKey != nil {
+		group = apiKey.Group
+	}
+	if s != nil && group != nil && !s.IsResponseHeaderForceRemoved("X-Models-Etag") {
+		if etag := strings.TrimSpace(s.CachedGroupCodexModelsETag(group)); etag != "" {
+			if dst.Get("X-Models-Etag") != "" {
+				dst.Set("X-Models-Etag", etag)
+			}
+		} else if groupHasLocalCodexModelsFilter(group) {
+			dst.Del("X-Models-Etag")
+		}
+	}
+	if orig := strings.TrimSpace(originalModel); orig != "" && orig != strings.TrimSpace(mappedModel) {
+		if dst.Get("Openai-Model") != "" {
+			dst.Set("Openai-Model", orig)
+		}
+	}
 }
 
 func extractCodexFinalResponse(body string) ([]byte, bool) {
@@ -3868,7 +4031,19 @@ func (r *responsesStreamOutputItems) BuildOutput() ([]byte, bool) {
 	return r.buildOutputWithImages(nil)
 }
 
-func (r *responsesStreamOutputItems) buildOutputWithImages(imageOutputs []json.RawMessage) ([]byte, bool) {
+func (r *responsesStreamOutputItems) hasMessageItem() bool {
+	if r == nil {
+		return false
+	}
+	for _, raw := range r.items {
+		if gjson.GetBytes(raw, "type").String() == "message" {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *responsesStreamOutputItems) buildOutputItemsWithImages(imageOutputs []json.RawMessage) ([]json.RawMessage, bool) {
 	if r == nil || r.cappedNonImage {
 		return nil, false
 	}
@@ -3914,6 +4089,14 @@ func (r *responsesStreamOutputItems) buildOutputWithImages(imageOutputs []json.R
 	if len(ordered) == 0 {
 		return nil, false
 	}
+	return ordered, true
+}
+
+func (r *responsesStreamOutputItems) buildOutputWithImages(imageOutputs []json.RawMessage) ([]byte, bool) {
+	ordered, ok := r.buildOutputItemsWithImages(imageOutputs)
+	if !ok {
+		return nil, false
+	}
 	encoded, err := json.Marshal(ordered)
 	if err != nil {
 		return nil, false
@@ -3924,6 +4107,28 @@ func (r *responsesStreamOutputItems) buildOutputWithImages(imageOutputs []json.R
 func isResponsesContentFilterIncompleteJSON(resp gjson.Result) bool {
 	return resp.Get("status").String() == "incomplete" &&
 		resp.Get("incomplete_details.reason").String() == "content_filter"
+}
+
+// isResponsesAgentTaskUnavailableIncompleteJSON reports whether a Responses
+// object is a Codex/SIWC pre-execution unsupported-input rejection disguised as
+// HTTP 200 response.incomplete with reason "agent_task_unavailable" and zero
+// reported upstream token usage.
+func isResponsesAgentTaskUnavailableIncompleteJSON(resp gjson.Result) bool {
+	if !resp.Exists() {
+		return false
+	}
+	if resp.Get("status").String() != "incomplete" {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(resp.Get("incomplete_details.reason").String()), "agent_task_unavailable") {
+		return false
+	}
+	if u := resp.Get("usage"); u.Exists() && u.Type == gjson.JSON {
+		if u.Get("input_tokens").Int() > 0 || u.Get("output_tokens").Int() > 0 || u.Get("total_tokens").Int() > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeResponsesStreamingTerminalOutput(data []byte, acc *apicompat.BufferedResponseAccumulator, doneItems *responsesStreamOutputItems, imageOutputs []json.RawMessage) ([]byte, bool) {
@@ -3948,16 +4153,32 @@ func normalizeResponsesStreamingTerminalFrameOutput(frame openAISSEDataFrame, ac
 		return data, false
 	}
 
+	pendingMsg, hasPendingMsg := apicompat.ResponsesOutput{}, false
+	if acc != nil && !doneItems.hasMessageItem() {
+		pendingMsg, hasPendingMsg = acc.BuildMessageOutput()
+		if hasPendingMsg && frame.eventType == "response.incomplete" {
+			pendingMsg.Status = "incomplete"
+		}
+	}
+
 	output := frame.root.Get("response.output")
 	hasAccumulatedOutput := (acc != nil && acc.HasContent()) || len(imageOutputs) > 0 || doneItems.HasItems()
 	terminalCount := 0
+	terminalHasMessage := false
 	if output.Exists() && output.IsArray() {
-		terminalCount = len(output.Array())
+		arr := output.Array()
+		terminalCount = len(arr)
+		for _, item := range arr {
+			if item.Get("type").String() == "message" {
+				terminalHasMessage = true
+				break
+			}
+		}
+		missingTruncatedMessage := frame.eventType == "response.incomplete" && hasPendingMsg && !terminalHasMessage
 		// A terminal output carrying at least as many items as the stream
-		// reported is left untouched. Carrying fewer means the terminal
-		// dropped items the stream already reported as done, and those
-		// reported items are the authoritative record of the turn.
-		if terminalCount > 0 && terminalCount >= doneItems.Count() {
+		// reported is left untouched, unless response.incomplete omitted an
+		// in-progress message whose text/refusal deltas were already streamed.
+		if terminalCount > 0 && terminalCount >= doneItems.Count() && !missingTruncatedMessage {
 			return data, false
 		}
 		if terminalCount == 0 && !hasAccumulatedOutput {
@@ -3970,22 +4191,46 @@ func normalizeResponsesStreamingTerminalFrameOutput(frame openAISSEDataFrame, ac
 	// actually reported win over anything rebuilt from deltas, merging any
 	// skipped >256KiB base64 image items back at their recorded output_index
 	// without duplicating small images already retained in doneItems.items.
+	// When an earlier item (e.g. reasoning) completed via output_item.done and
+	// a subsequent message was truncated before its own output_item.done,
+	// append the delta-accumulated message alongside the completed items rather
+	// than silently dropping all streamed text deltas.
 	// If doneItems dropped a non-image item due to the 2 MiB retention cap,
 	// decline partial reconstruction and fall back to acc + imageOutputs.
-	if reconstructed, ok := doneItems.buildOutputWithImages(imageOutputs); ok {
-		outputJSON = reconstructed
-	} else if reconstructed, ok := buildResponsesOutputJSON(acc, imageOutputs); ok {
-		if terminalCount > 0 && doneItems != nil && doneItems.cappedNonImage {
-			if len(gjson.ParseBytes(reconstructed).Array()) <= terminalCount {
-				return data, false
+	if ordered, ok := doneItems.buildOutputItemsWithImages(imageOutputs); ok {
+		if hasPendingMsg {
+			if msgRaw, err := json.Marshal(pendingMsg); err == nil {
+				ordered = append(ordered, json.RawMessage(msgRaw))
 			}
 		}
-		outputJSON = reconstructed
-	} else {
-		if terminalCount > 0 {
-			return data, false
+		if encoded, err := json.Marshal(ordered); err == nil {
+			outputJSON = encoded
 		}
-		outputJSON = []byte("[]")
+	} else if frame.eventType == "response.incomplete" && terminalCount > 0 && hasPendingMsg && !terminalHasMessage {
+		var existing []json.RawMessage
+		if err := json.Unmarshal([]byte(output.Raw), &existing); err == nil {
+			if msgRaw, err := json.Marshal(pendingMsg); err == nil {
+				existing = append(existing, json.RawMessage(msgRaw))
+				if encoded, err := json.Marshal(existing); err == nil {
+					outputJSON = encoded
+				}
+			}
+		}
+	}
+	if len(outputJSON) == 0 {
+		if reconstructed, ok := buildResponsesOutputJSON(acc, imageOutputs); ok {
+			if terminalCount > 0 && doneItems != nil && doneItems.cappedNonImage {
+				if len(gjson.ParseBytes(reconstructed).Array()) <= terminalCount {
+					return data, false
+				}
+			}
+			outputJSON = reconstructed
+		} else {
+			if terminalCount > 0 {
+				return data, false
+			}
+			outputJSON = []byte("[]")
+		}
 	}
 	updated, err := sjson.SetRawBytes(data, "response.output", outputJSON)
 	if err != nil {
@@ -4208,6 +4453,37 @@ func findRawCompactionItemFromSSE(bodyText string) (json.RawMessage, bool) {
 // Returns (nil, false) if nothing could be reconstructed.
 func reconstructResponseOutputFromSSE(bodyText string) ([]byte, bool) {
 	if outputJSON, ok := collectRawResponsesOutputItemsFromSSE(bodyText); ok {
+		hasMessage := false
+		for _, item := range gjson.ParseBytes(outputJSON).Array() {
+			if item.Get("type").String() == "message" {
+				hasMessage = true
+				break
+			}
+		}
+		if !hasMessage {
+			acc := apicompat.NewBufferedResponseAccumulator()
+			forEachOpenAISSEFrame(bodyText, func(eventType string, data []byte) {
+				if eventType != "response.output_text.delta" && eventType != "response.refusal.delta" {
+					return
+				}
+				data = []byte(openAICompatPayloadWithEventType(string(data), eventType))
+				var event apicompat.ResponsesStreamEvent
+				if err := json.Unmarshal(data, &event); err == nil {
+					acc.ProcessEvent(&event)
+				}
+			})
+			if msg, ok := acc.BuildMessageOutput(); ok {
+				var items []json.RawMessage
+				if err := json.Unmarshal(outputJSON, &items); err == nil {
+					if msgRaw, err := json.Marshal(msg); err == nil {
+						items = append(items, json.RawMessage(msgRaw))
+						if merged, err := json.Marshal(items); err == nil {
+							return merged, true
+						}
+					}
+				}
+			}
+		}
 		return outputJSON, true
 	}
 	acc := apicompat.NewBufferedResponseAccumulator()

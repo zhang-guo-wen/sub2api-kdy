@@ -70,14 +70,17 @@ const handleUpdateProfile = async () => {
     return
   }
 
+  const userId = authStore.user?.id
+  const epoch = authStore.accountDataEpoch
   loading.value = true
   try {
     const updatedUser = await userAPI.updateProfile({
       username: username.value
     })
-    authStore.user = updatedUser
+    if (userId == null || !authStore.mergeProfileUser(updatedUser, userId, epoch)) return
     appStore.showSuccess(t('profile.updateSuccess'))
   } catch (error: unknown) {
+    if (authStore.accountDataEpoch !== epoch) return
     appStore.showError(extractApiErrorMessage(error, t('profile.updateFailed')))
   } finally {
     loading.value = false

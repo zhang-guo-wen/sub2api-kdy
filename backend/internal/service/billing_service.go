@@ -8,7 +8,9 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
@@ -445,10 +447,13 @@ type BillingService struct {
 	pricingService *PricingService
 	fallbackPrices map[string]*ModelPricing // 硬编码回退价格
 
-	// fallbackWarnSeen 记录已打过 fallback 警告日志的(已小写化)模型名,
+	// fallbackWarnSeen 记录已打过 fallback 警告日志的(已小写化并截断至 <=128B 的)模型名,
 	// 让 "[Billing] Using fallback pricing" 每个模型每进程最多打一条,
 	// 避免热路径上每请求刷屏(issue #3394)。零值即可用,无需在构造函数初始化。
-	fallbackWarnSeen sync.Map
+	// 受 maxFallbackWarnSeen 原子条数上限保护，防止恶意超长/海量未知模型名导致进程 OOM。
+	fallbackWarnSeen      sync.Map
+	fallbackWarnSeenCount atomic.Int64
+	fallbackWarnCapLogged atomic.Bool
 
 	// now 是计费侧的可注入时间源；nil 时回退到 timezone.Now。时间敏感的定价
 	// 规则（如 GPT-6.2 Ultra Fast 促销/常规倍率切换）通过它取当前时刻，单测可
@@ -1196,6 +1201,9 @@ func (s *BillingService) initFallbackPricing() {
 		InputPricePerToken:  0.042 / 1_000_000,
 		OutputPricePerToken: 0,
 	}
+	// OpenRouter decision models (https://openrouter.ai/models?output_modalities=decisions)
+	// seeded as offline fallback without overriding bare "jev-latest".
+	initOpenRouterDecisionFallbackPrices(s.fallbackPrices)
 
 	// xAI Grok 4.5: $2 input / $0.30 cached input / $6 output below 200k;
 	// long-context rates are $4 / $0.60 / $12 (>=200k prompt tokens).
@@ -1310,6 +1318,9 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	modelLower := strings.ToLower(model)
 	if modelLower == "jev-latest" {
 		return s.fallbackPrices["jev-latest"]
+	}
+	if decisionPricing := lookupOpenRouterDecisionFallbackPrice(s.fallbackPrices, modelLower); decisionPricing != nil {
+		return decisionPricing
 	}
 
 	// 按模型系列匹配
@@ -1823,13 +1834,46 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 	if fallback != nil {
 		// 按模型名去重:每个模型每进程最多打一条 warn,避免热路径每请求刷屏（issue #3394）。
 		// model 在函数入口已 ToLower,故 GLM-5.2 / glm-5.2 视为同一条目。
-		if _, seen := s.fallbackWarnSeen.LoadOrStore(model, struct{}{}); !seen {
-			log.Printf("[Billing] Using fallback pricing for model: %s", model)
-		}
+		s.logFallbackPricingOnce(model)
 		return s.applyModelSpecificPricingPolicy(model, fallback), nil
 	}
 
 	return nil, fmt.Errorf("%w for model: %s", ErrModelPricingUnavailable, model)
+}
+
+const (
+	maxFallbackWarnSeen      = 2048
+	maxFallbackWarnKeyLength = 128
+)
+
+func truncateFallbackWarnKey(model string) string {
+	if len(model) <= maxFallbackWarnKeyLength {
+		return strings.Clone(model)
+	}
+	cut := maxFallbackWarnKeyLength
+	for cut > 0 && !utf8.RuneStart(model[cut]) {
+		cut--
+	}
+	return strings.Clone(model[:cut])
+}
+
+func (s *BillingService) logFallbackPricingOnce(model string) {
+	key := truncateFallbackWarnKey(model)
+	if _, exists := s.fallbackWarnSeen.Load(key); exists {
+		return
+	}
+	if s.fallbackWarnSeenCount.Add(1) > maxFallbackWarnSeen {
+		s.fallbackWarnSeenCount.Add(-1)
+		if s.fallbackWarnCapLogged.CompareAndSwap(false, true) {
+			log.Printf("[Billing] Fallback pricing warn cache reached cap (%d); suppressing further distinct model warnings (latest: %q)", maxFallbackWarnSeen, key)
+		}
+		return
+	}
+	if _, loaded := s.fallbackWarnSeen.LoadOrStore(key, struct{}{}); loaded {
+		s.fallbackWarnSeenCount.Add(-1)
+		return
+	}
+	log.Printf("[Billing] Using fallback pricing for model: %q", key)
 }
 
 // GetModelPricingWithChannel 获取模型定价，渠道配置的价格覆盖默认值
@@ -1846,8 +1890,14 @@ func (s *BillingService) GetModelPricingWithChannel(model string, channelPricing
 	cloned := *pricing
 	pricing = &cloned
 	applyChannelTokenPriceOverrides(pricing, channelPricing)
-	pricing.FastMultiplier = channelPricing.FastMultiplier
-	pricing.FlexMultiplier = channelPricing.FlexMultiplier
+	if channelPricing.FastMultiplier != nil {
+		fast := *channelPricing.FastMultiplier
+		pricing.FastMultiplier = &fast
+	}
+	if channelPricing.FlexMultiplier != nil {
+		flex := *channelPricing.FlexMultiplier
+		pricing.FlexMultiplier = &flex
+	}
 	// Ultrafast is normally model-owned, but an operator may override it per
 	// channel: providers price the tier differently and a fixed 6x is wrong for
 	// some upstreams. A nil or non-positive override keeps the model default.
@@ -2154,7 +2204,7 @@ func (s *BillingService) computeTokenBreakdownWithCacheTTL(
 	longContextPricingEligible := applyLongCtx && s.shouldApplySessionLongContextPricing(tokens, pricing)
 	var baselineCost *CostBreakdown
 	if longContextPricingEligible {
-		baselineCost = s.computeTokenBreakdown(pricing, tokens, rateMultiplier, serviceTier, false)
+		baselineCost = s.computeTokenBreakdownWithCacheTTL(pricing, tokens, rateMultiplier, serviceTier, false, cacheTTLHint)
 		// 倍率 ≤0 表示该项未配置（目录/覆写条目可能只写了 input 或 output 一侧），
 		// 按 1 计而不是乘 0：乘 0 会把超阈值请求的对应分项算成免费。
 		longCtxInputMultiplier := longContextMultiplierOrOne(pricing.LongContextInputMultiplier)
@@ -2974,4 +3024,53 @@ func getDefaultGrokImagineVideoPrice(model string, resolution string) (float64, 
 	default:
 		return 0, false
 	}
+}
+
+// IsCatalogDegraded reports whether the underlying dynamic pricing catalog is
+// empty or failed its latest refresh. Callers such as the missing-price guard
+// fail-open when this returns true.
+func (s *BillingService) IsCatalogDegraded() bool {
+	if s == nil {
+		return true
+	}
+	if s.pricingService == nil {
+		return false
+	}
+	return s.pricingService.IsCatalogDegraded()
+}
+
+// HasDefaultImagePricing reports whether the model has a known built-in or
+// catalog image price (OutputCostPerImage or Grok imagine defaults).
+func (s *BillingService) HasDefaultImagePricing(model string) bool {
+	if s == nil {
+		return false
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
+	if _, ok := getDefaultGrokImagineImagePrice(model, ImageBillingSize2K); ok {
+		return true
+	}
+	if s.pricingService != nil {
+		if p := s.pricingService.GetModelPricing(strings.ToLower(model)); p != nil && (p.OutputCostPerImage > 0 || p.OutputCostPerImageToken > 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasDefaultVideoPricing reports whether the model has a known built-in video price.
+func (s *BillingService) HasDefaultVideoPricing(model string) bool {
+	if s == nil {
+		return false
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
+	if _, ok := getDefaultGrokImagineVideoPrice(model, VideoBillingResolution480P); ok {
+		return true
+	}
+	return false
 }

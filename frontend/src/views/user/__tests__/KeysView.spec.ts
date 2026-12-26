@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
-import { nextTick } from 'vue'
+import { nextTick, ref } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { useEphemeralKeyStore } from '@/stores/ephemeralKeys'
@@ -80,6 +80,7 @@ const messages: Record<string, string> = {
   'common.actions': 'Actions',
   'common.name': 'Name',
   'common.refresh': 'Refresh',
+  'common.copied': 'Copied',
   'common.status': 'Status',
   'keys.apiKey': 'API Key',
   'keys.title': 'API Keys',
@@ -273,8 +274,12 @@ vi.mock('@/stores/onboarding', () => ({
   }),
 }))
 
+const accountEpoch = ref(0)
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => ({
+    get accountDataEpoch() {
+      return accountEpoch.value
+    },
     get user() {
       return authUser.value
     },
@@ -466,6 +471,7 @@ beforeEach(() => {
   // New batch/overview calls are secondary: default them to empty so every
   // existing test keeps its original assertion surface.
   authUser.value = null
+  accountEpoch.value = 0
   batchRotateKeys.mockReset()
   batchRotateKeys.mockResolvedValue({ results: [], requested_count: 0, succeeded_count: 0, failed_count: 0 })
   getOverview.mockReset()
@@ -1146,6 +1152,57 @@ describe('user KeysView column settings', () => {
     expect(localStorage.getItem('api-key-column-settings-version')).toBe('3')
   })
 
+  it('restores the default column set and dismisses the controls with Escape', async () => {
+    const wrapper = await mountView()
+    const defaults = visibleColumnKeys(wrapper)
+    const trigger = wrapper.get('button[title="Column Settings"]')
+    await trigger.trigger('click')
+    const rate = () => getButtonByText(wrapper, 'Rate Limit')
+    expect(rate().attributes('aria-pressed')).toBe('false')
+    await rate().trigger('click')
+    await nextTick()
+    expect(rate().attributes('aria-pressed')).toBe('true')
+    await wrapper.get('[data-test="keys-reset-columns"]').trigger('click')
+    expect(visibleColumnKeys(wrapper)).toEqual(defaults)
+    expect(JSON.parse(localStorage.getItem('api-key-hidden-columns')!)).toEqual(['id', 'rate_limit', 'last_used_at', 'last_used_ip'])
+    await rate().trigger('keydown', { key: 'Escape' })
+    expect(wrapper.get('button[title="Column Settings"]').attributes('aria-expanded')).toBe('false')
+    wrapper.unmount()
+  })
+
+  it('clears an empty filtered list including group zero in one request and ignores the stale search timer', async () => {
+    listKeys.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 0 })
+    const wrapper = await mountView()
+    const search = wrapper.getComponent({ name: 'SearchInput' })
+    expect(wrapper.find('[data-test="keys-no-matches"]').exists()).toBe(false)
+    wrapper.getComponent({ name: 'Select' }).vm.$emit('update:modelValue', 0)
+    await flushPromises()
+    expect(wrapper.get('[data-test="keys-no-matches"]').exists()).toBe(true)
+    search.vm.$emit('update:modelValue', 'target')
+    await nextTick()
+    listKeys.mockClear()
+    await wrapper.get('[data-test="keys-clear-filters"]').trigger('click')
+    search.vm.$emit('search', 'target')
+    await flushPromises()
+    expect(listKeys).toHaveBeenCalledTimes(1)
+    expect(listKeys.mock.calls[0][0]).toBe(1)
+    expect(listKeys.mock.calls[0][2]).toEqual({ sort_by: 'created_at', sort_order: 'desc' })
+    expect(search.props('modelValue')).toBe('')
+    expect(wrapper.find('[data-test="keys-clear-filters"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('offers refresh instead of first-key onboarding on a failed empty list', async () => {
+    listKeys.mockRejectedValueOnce(new Error('offline'))
+    const wrapper = await mountView()
+    wrapper.getComponent('[data-test="keys-load-error"]').vm.$emit('action')
+    await flushPromises()
+    expect(listKeys).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-test="keys-load-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="key-value"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('shows the API key ID column when toggled', async () => {
     const wrapper = await mountView()
 
@@ -1588,6 +1645,30 @@ describe('user KeysView mutations', () => {
     wrapper.unmount()
   })
 
+  it('discards a creation receipt from a previous account epoch', async () => {
+    getAvailableGroups.mockResolvedValue([{ id: 3, name: 'Demo', platform: 'openai' }])
+    let finish!: (key: ApiKey) => void
+    createKey.mockImplementationOnce(() => new Promise<ApiKey>(resolve => { finish = resolve }))
+    const wrapper = await mountView()
+    try {
+      await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
+      await wrapper.get('[data-tour="key-form-name"]').setValue('example')
+      wrapper.getComponent('[data-tour="key-form-group"]').vm.$emit('update:modelValue', 3)
+      await nextTick()
+      await wrapper.get('#key-form').trigger('submit')
+      expect(createKey).toHaveBeenCalledOnce()
+      accountEpoch.value++
+      finish({ ...createApiKey(), id: 77, key: 'previous' })
+      await flushPromises()
+      expect(useEphemeralKeyStore().has(77)).toBe(false)
+      expect(wrapper.find('[data-test="api-key-secret-dialog"]').exists()).toBe(false)
+      expect(wrapper.find('[data-test="ephemeral-key-bar"]').exists()).toBe(false)
+      expect(showSuccess).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('shows the first creation secret and inserts the key without refetching', async () => {
     getAvailableGroups.mockResolvedValue([{ id: 3, name: 'DeepSeek', platform: 'deepseek' }])
     const secret = 'fixture-only-creation-secret'
@@ -1608,7 +1689,7 @@ describe('user KeysView mutations', () => {
     expect(wrapper.get('[data-test="key-bound-group"]').attributes('data-group-id')).toBe('3')
     expect(wrapper.text()).toContain('DeepSeek')
     expect(wrapper.find('#key-form').exists()).toBe(false)
-    expect(wrapper.get('[data-test="api-key-secret-value"]').text()).toBe(secret)
+    await vi.waitFor(() => expect(wrapper.get('[data-test="api-key-secret-value"]').text()).toBe(secret))
     // 列表行只保留掩码；明文只在回执弹窗与内存 store 里（可复制），绝不进表格。
     const createdRowCells = wrapper.findAll('[data-test="key-cell"]')
     expect(createdRowCells.length).toBe(2)
@@ -1618,6 +1699,10 @@ describe('user KeysView mutations', () => {
     expect(showSuccess).toHaveBeenCalledWith('keys.keyCreatedSuccess')
     await getButtonByText(wrapper, 'keys.secretDialog.copy').trigger('click')
     expect(copyToClipboard).toHaveBeenCalledWith(secret, 'keys.secretDialog.copied')
+    accountEpoch.value++
+    await nextTick()
+    expect(wrapper.find('[data-test="api-key-secret-value"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="ephemeral-key-bar"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -2179,6 +2264,27 @@ describe('user KeysView key-rotation remediation', () => {
     wrapper.unmount()
   })
 
+  it('ignores a late rotation receipt after the account epoch changes', async () => {
+    listKeys.mockResolvedValue(pageOf([neededKey()]))
+    let finish!: (value: ApiKey) => void
+    rotateKey.mockImplementationOnce(() => new Promise<ApiKey>(resolve => { finish = resolve }))
+    const wrapper = await mountView()
+    try {
+      await wrapper.get('[data-test="key-needs-rotation-rotate"]').trigger('click')
+      await flushPromises()
+      expect(rotateKey).toHaveBeenCalledOnce()
+      accountEpoch.value++
+      useEphemeralKeyStore().remember(1, 'current')
+      finish({ ...neededKey(), key: 'previous' })
+      await flushPromises()
+      expect(useEphemeralKeyStore().recall(1)).toBe('current')
+      expect(wrapper.find('[data-test="api-key-secret-dialog"]').exists()).toBe(false)
+      expect(showSuccess).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('removes the badge immediately after rotating the key', async () => {
     // 轮换会下发新明文：账号有可用因子时必须先过身份校验，这里给出无因子账号
     // 直接轮换；「有因子必须先校验」由下面的专项用例覆盖。
@@ -2466,7 +2572,8 @@ describe('user KeysView ephemeral and sealed keys', () => {
     await wrapper.get('[data-test="key-copy"]').trigger('click')
     await flushPromises()
     expect(copyToClipboard).toHaveBeenCalledWith('sk-fixture-full')
-    expect(wrapper.get('[data-test="key-copy"]').html()).toContain('i-lucide-check')
+    expect(wrapper.get('[data-test="key-copy"]').html()).toContain('i-kubai-check')
+    expect(wrapper.get('[data-test="key-copy"]').attributes('aria-label')).toBe('Copied')
     wrapper.unmount()
   })
 
@@ -2633,6 +2740,57 @@ describe('user KeysView batch rotation, overview and ephemeral bar', () => {
     expect(cell.get('[data-test="key-overview-ip"]').text()).toContain('IP allowlist · 2')
     expect(cell.get('[data-test="key-overview-expiry"]').text()).toContain('Expires')
     wrapper.unmount()
+  })
+
+  it('stops the bulk flow if the account epoch changes while loading factors', async () => {
+    let finish!: () => void
+    getVerificationFactors.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ create_verification_required: false, available_methods: [] })
+    }))
+    const wrapper = await mountView()
+    try {
+      await wrapper.get('[data-test="select-all"]').trigger('click')
+      await wrapper.get('[data-test="keys-bulk-rotate"]').trigger('click')
+      await wrapper.get('[data-test="confirm-ok"]').trigger('click')
+      await flushPromises()
+      expect(getVerificationFactors).toHaveBeenCalledOnce()
+      accountEpoch.value++
+      finish()
+      await flushPromises()
+      expect(batchRotateKeys).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-test="batch-rotate-result"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('drops a late bulk receipt after the account epoch changes', async () => {
+    let finish!: () => void
+    batchRotateKeys.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({
+        results: [{ id: 1, status: 'ok', key: 'previous' }],
+        requested_count: 1, succeeded_count: 1, failed_count: 0,
+      })
+    }))
+    const wrapper = await mountView()
+    try {
+      await wrapper.get('[data-test="select-all"]').trigger('click')
+      await wrapper.get('[data-test="keys-bulk-rotate"]').trigger('click')
+      await wrapper.get('[data-test="confirm-ok"]').trigger('click')
+      await flushPromises()
+      expect(batchRotateKeys).toHaveBeenCalledOnce()
+      const ephemeral = useEphemeralKeyStore()
+      // Match the auth store's synchronous cleanup before advancing its epoch.
+      ephemeral.clear()
+      accountEpoch.value++
+      finish()
+      await flushPromises()
+      expect(ephemeral.has(1)).toBe(false)
+      expect(wrapper.find('[data-test="batch-rotate-result"]').exists()).toBe(false)
+      expect(showSuccess).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('rotates selected keys in bulk, stores each plaintext in memory and copies all', async () => {
@@ -3173,7 +3331,7 @@ describe('user KeysView 创建弹窗（Quiet 流程）与页面过期守卫', ()
     const wrapper = await openCreate()
 
     expect(wrapper.get('[data-test="key-create-steps"]').text()).toContain('Step 1 of 2')
-    expect(dialogDescription(wrapper)).toBe('Name the key and pick a route to create it.')
+    expect(dialogDescription(wrapper)).toBeNull()
 
     expect(advancedHidden(wrapper)).toBe(true)
     const toggle = wrapper.get('[data-test="key-advanced-toggle"]')
@@ -3459,7 +3617,7 @@ describe('user KeysView 创建弹窗（Quiet 流程）与页面过期守卫', ()
     expect(wrapper.find('[data-test="key-create-steps"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="key-create-next"]').exists()).toBe(false)
     expect(wrapper.find('[data-tour="key-form-submit"]').exists()).toBe(true)
-    expect(dialogDescription(wrapper)).toBe('Name the key and pick a route to create it.')
+    expect(dialogDescription(wrapper)).toBeNull()
     wrapper.unmount()
   })
 
@@ -3508,7 +3666,7 @@ describe('user KeysView 创建弹窗（Quiet 流程）与页面过期守卫', ()
       expect(wrapper.find('[data-test="key-create-steps"]').exists()).toBe(false)
       expect(wrapper.find('[data-test="key-create-next"]').exists()).toBe(false)
       expect(wrapper.find('[data-test="key-factor-password-input"]').exists()).toBe(false)
-      expect(dialogDescription(wrapper)).toBe('Name the key and pick a route to create it.')
+      expect(dialogDescription(wrapper)).toBeNull()
 
       await fillAndSubmit(wrapper)
 

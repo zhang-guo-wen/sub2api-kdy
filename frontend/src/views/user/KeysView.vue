@@ -11,7 +11,7 @@
             data-test="keys-rotation-filter"
           >
             <span class="flex items-center gap-2">
-              <UIcon name="i-lucide-shield-alert" class="size-4 shrink-0" aria-hidden="true" />
+              <UIcon name="i-kubai-shield-alert" class="size-4 shrink-0" aria-hidden="true" />
               {{ t('keys.rotationFilterHint', { count: rotationOnlyRows.length }) }}
             </span>
             <UButton
@@ -27,7 +27,7 @@
           <div class="grid grid-cols-12 items-center gap-2 sm:flex sm:flex-wrap sm:items-center">
             <div
               v-if="teamsEnabled && teamsStore && teamsStore.myTeams.length > 0"
-              class="col-span-4 min-w-0 sm:w-44"
+              class="col-span-4 min-w-0 sm:w-40"
               data-test="keys-team-scope-strip"
             >
               <Select
@@ -43,22 +43,38 @@
               control-size="lg"
               :placeholder="t('keys.searchPlaceholder')"
               :class="[
-                'min-w-0 sm:w-56',
+                'min-w-0 sm:w-56 sm:max-w-sm sm:flex-[1_0_13rem]',
                 teamsEnabled && teamsStore && teamsStore.myTeams.length > 0 ? 'col-span-8' : 'col-span-12'
               ]"
-              @search="onFilterChange"
+              @search="onSearchChange"
             />
             <Select
               :model-value="filterGroupId"
-              class="col-span-6 w-full sm:w-36"
+              class="min-w-0 sm:w-36"
+              :class="canClearFilters ? 'col-span-5' : 'col-span-6'"
+              :aria-label="t('keys.groupLabel')"
               :options="groupFilterOptions"
               @update:model-value="onGroupFilterChange"
             />
             <Select
               :model-value="filterStatus"
-              class="col-span-6 w-full sm:w-36"
+              class="min-w-0 sm:w-36"
+              :class="canClearFilters ? 'col-span-5' : 'col-span-6'"
+              :aria-label="t('keys.statusLabel')"
               :options="statusFilterOptions"
               @update:model-value="onStatusFilterChange"
+            />
+            <UButton
+              v-if="canClearFilters"
+              color="neutral"
+              variant="soft"
+              icon="i-kubai-list-x"
+              class="col-span-2 h-10 justify-center rounded-xl sm:w-10"
+              square
+              data-test="keys-clear-filters"
+              :title="t('keys.clearFilters')"
+              :aria-label="t('keys.clearFilters')"
+              @click="clearFilters"
             />
             <div
               v-if="teamsEnabled && teamsStore && teamsStore.myTeams.length > 0 && keyScopeTeamId !== null"
@@ -68,7 +84,7 @@
                 class="inline-flex h-10 min-w-0 max-w-full items-center gap-1.5 rounded-xl bg-elevated/70 px-2.5 text-xs text-muted ring-1 ring-inset ring-default sm:max-w-48 2xl:max-w-xs"
                 :title="t('teams.adapters.teamKeysReadOnlyHint')"
               >
-                <UIcon name="i-lucide-eye" class="size-3.5 shrink-0 text-dimmed" aria-hidden="true" />
+                <UIcon name="i-kubai-eye" class="size-3.5 shrink-0 text-dimmed" aria-hidden="true" />
                 <span class="truncate">{{ t('teams.adapters.teamKeysReadOnlyHint') }}</span>
               </span>
               <UButton
@@ -76,20 +92,21 @@
                 size="sm"
                 color="primary"
                 variant="soft"
-                trailing-icon="i-lucide-arrow-up-right"
+                trailing-icon="i-kubai-arrow-up-right"
                 class="h-10 shrink-0 rounded-xl px-3"
                 data-test="keys-open-team-workspace"
               >
                 {{ t('teams.adapters.openTeamKeys') }}
               </UButton>
             </div>
+            <EndpointPopover
+              v-if="effectiveApiBaseUrl || visibleCustomEndpoints.length > 0"
+              class="signal-key-endpoints col-span-12"
+              :class="{ 'sm:ml-auto': !isTeamScope && !visibleCustomEndpoints.length }"
+              :api-base-url="effectiveApiBaseUrl"
+              :custom-endpoints="visibleCustomEndpoints"
+            />
           </div>
-          <EndpointPopover
-            class="signal-key-endpoints"
-            v-if="effectiveApiBaseUrl || visibleCustomEndpoints.length > 0"
-            :api-base-url="effectiveApiBaseUrl"
-            :custom-endpoints="visibleCustomEndpoints"
-          />
           <div
             v-if="!isTeamScope && selectedKeyCount > 0"
             class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-default bg-default px-3.5 py-2 shadow-xs dark:shadow-none"
@@ -103,7 +120,7 @@
                 color="primary"
                 variant="outline"
                 size="sm"
-                icon="i-lucide-pencil"
+                icon="i-kubai-pencil"
                 data-test="keys-bulk-edit"
                 @click="showBulkEditDialog = true"
               >
@@ -114,7 +131,7 @@
                 color="warning"
                 variant="outline"
                 size="sm"
-                icon="i-lucide-refresh-cw"
+                icon="i-kubai-rotate-cw"
                 :loading="batchRotateRunning"
                 data-test="keys-bulk-rotate"
                 @click="openBatchRotate"
@@ -126,7 +143,7 @@
                 color="error"
                 variant="outline"
                 size="sm"
-                icon="i-lucide-trash-2"
+                icon="i-kubai-trash"
                 data-test="keys-bulk-delete"
                 @click="openBulkDelete"
               >
@@ -147,7 +164,7 @@
               v-if="!isTeamScope && pendingRotationCount > 0"
               color="warning"
               variant="subtle"
-              icon="i-lucide-shield-alert"
+              icon="i-kubai-shield-alert"
               class="tabular-nums"
               data-test="keys-rotation-count"
               :title="t('keys.rotationPendingHint')"
@@ -160,8 +177,8 @@
               v-if="!isTeamScope && pendingRotationCount > 0"
               color="warning"
               variant="outline"
-              icon="i-lucide-list-checks"
-              class="max-sm:h-9 max-sm:min-h-9"
+              icon="i-kubai-list-checks"
+              class="max-sm:min-h-11"
               data-test="keys-rotation-process"
               @click="startRotationRemediation"
             >
@@ -171,55 +188,90 @@
               color="neutral"
               variant="outline"
               square
-              class="max-sm:h-9 max-sm:w-9 max-sm:justify-center"
-              icon="i-lucide-refresh-cw"
+              class="max-sm:min-h-11 max-sm:min-w-11 max-sm:justify-center"
+              icon="i-kubai-rotate-cw"
               :ui="{ leadingIcon: loading ? 'animate-spin motion-reduce:animate-none' : '' }"
               :disabled="loading"
               :title="t('common.refresh')"
               :aria-label="t('common.refresh')"
               @click="() => loadApiKeys()"
             />
-            <div class="relative" ref="columnDropdownRef">
+            <div class="relative hidden sm:block" ref="columnDropdownRef">
               <UButton
                 color="neutral"
                 variant="outline"
                 square
-                class="max-sm:h-9 max-sm:w-9 max-sm:justify-center"
-                icon="i-lucide-columns-3"
+                class="max-sm:min-h-11 max-sm:min-w-11 max-sm:justify-center"
+                icon="i-kubai-columns"
                 :title="t('keys.columnSettings')"
                 :aria-label="t('keys.columnSettings')"
                 :aria-expanded="showColumnDropdown"
+                :aria-controls="showColumnDropdown ? 'keys-column-controls' : undefined"
                 @click="toggleColumnDropdown"
               />
               <Teleport to="body">
                 <div
                   v-if="showColumnDropdown"
+                  id="keys-column-controls"
+                  role="group"
+                  :aria-label="t('keys.columnSettings')"
                   ref="columnDropdownMenuRef"
                   :style="columnDropdownStyle"
                   data-test="keys-column-dropdown"
+                  @keydown.esc.stop.prevent="closeColumnDropdown"
+                  @focusout="onColumnFocusOut"
                   :class="[
-                    'fixed z-50 max-h-[min(20rem,calc(100dvh-16px))] w-52 overflow-y-auto rounded-lg bg-default p-1 shadow-(--app-shadow-popover) ring ring-default',
+                    'fixed z-50 max-h-[min(20rem,calc(100dvh-16px))] w-52 max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-xl bg-default p-1.5 shadow-(--app-shadow-popover) ring ring-default',
                     columnDropdownPlacement === 'top' ? 'origin-bottom' : 'origin-top'
                   ]"
                 >
+                  <div class="mb-1 flex items-center justify-between border-b border-default pb-1 pl-2 text-xs font-medium text-muted">
+                    {{ t('keys.columnSettings') }}
+                    <UButton
+                      data-test="keys-reset-columns"
+                      icon="i-kubai-rotate-ccw"
+                      size="xs"
+                      color="neutral"
+                      variant="ghost"
+                      class="max-sm:min-h-11"
+                      @click="resetColumns"
+                    >{{ t('common.reset') }}</UButton>
+                  </div>
                   <button
                     v-for="col in toggleableColumns"
                     :key="col.key"
                     type="button"
+                    :aria-pressed="isColumnVisible(col.key)"
                     @click="toggleColumn(col.key)"
-                    class="flex min-h-11 w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-sm text-default transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary sm:min-h-0 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-elevated"
+                    class="flex min-h-11 w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-sm text-muted transition-colors aria-pressed:text-highlighted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary sm:min-h-0 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-elevated"
                   >
                     <span>{{ col.label }}</span>
-                    <UIcon v-if="isColumnVisible(col.key)" name="i-lucide-check" class="size-4 text-highlighted" />
+                    <UIcon v-if="isColumnVisible(col.key)" name="i-kubai-check" class="size-4 text-primary" />
                   </button>
                 </div>
               </Teleport>
             </div>
+            <UDropdownMenu
+              :items="mobileSecondaryActionItems"
+              :content="{ align: 'end' }"
+              class="sm:hidden"
+            >
+              <UButton
+                color="neutral"
+                variant="outline"
+                square
+                icon="i-kubai-more-horizontal"
+                class="min-h-11 min-w-11 justify-center"
+                :title="t('common.more')"
+                :aria-label="t('common.more')"
+                data-test="keys-mobile-more-menu"
+              />
+            </UDropdownMenu>
             <UButton
               type="button"
               color="neutral"
               variant="outline"
-              icon="i-lucide-book-open"
+              icon="i-kubai-book-open"
               class="hidden sm:inline-flex"
               data-test="keys-agent-guide"
               @click="openAgentGuide"
@@ -239,7 +291,7 @@
               class="shrink-0 max-sm:order-last max-sm:w-full"
               data-test="keys-agent-setup-pill"
             />
-            <UButton v-if="!isTeamScope" icon="i-lucide-plus" data-tour="keys-create-btn" data-ignore-tap-target class="max-sm:ml-auto max-sm:h-9 max-sm:min-h-9 lg:min-h-8" @click="openCreateModal">
+            <UButton v-if="!isTeamScope" icon="i-kubai-plus" data-tour="keys-create-btn" class="max-sm:ml-auto max-sm:min-h-11 lg:min-h-8" @click="openCreateModal">
               {{ t('keys.createKey') }}
             </UButton>
           </template>
@@ -252,7 +304,7 @@
           :data="tableRows"
           :loading="showTableLoading"
           :server-side-sort="true"
-          :sticky-actions-column="false"
+          :sticky-actions-column="pinKeyActions"
           :selectable="!isTeamScope"
           :row-key="keyRowId"
           v-model:selected-keys="selectedKeyIds"
@@ -303,7 +355,7 @@
                   class="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800 dark:text-amber-200"
                   data-test="key-needs-rotation-badge"
                 >
-                  <UIcon name="i-lucide-shield-alert" class="size-3.5 shrink-0" aria-hidden="true" />
+                  <UIcon name="i-kubai-shield-alert" class="size-3.5 shrink-0" aria-hidden="true" />
                   {{ t('keys.rotationBadge') }}
                 </span>
                 <span v-if="rotationReasonText(row)" class="text-[11px] text-amber-700 dark:text-amber-300" data-test="key-needs-rotation-reason">
@@ -317,7 +369,7 @@
                   data-test="key-needs-rotation-rotate"
                   @click="rotateKeyValue(row)"
                 >
-                  <UIcon name="i-lucide-refresh-cw" :class="['size-3.5', rotatingKeyId === row.id ? 'animate-spin motion-reduce:animate-none' : '']" />
+                  <UIcon name="i-kubai-rotate-cw" :class="['size-3.5', rotatingKeyId === row.id ? 'animate-spin motion-reduce:animate-none' : '']" />
                   <span>{{ t('keys.rotationFixByRotate') }}</span>
                 </button>
                 <button
@@ -327,13 +379,13 @@
                   data-test="key-needs-rotation-whitelist"
                   @click="editKey(row)"
                 >
-                  <UIcon name="i-lucide-network" class="size-3.5" />
+                  <UIcon name="i-kubai-network" class="size-3.5" />
                   <span>{{ t('keys.rotationFixByWhitelist') }}</span>
                 </button>
               </div>
               <div v-if="row.risk_disabled" class="flex flex-wrap items-center gap-1.5">
                 <span class="inline-flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400">
-                  <UIcon name="i-lucide-shield-alert" class="size-3.5 shrink-0" />
+                  <UIcon name="i-kubai-shield-alert" class="size-3.5 shrink-0" />
                   {{ t('keys.riskWarning') }}
                 </span>
                 <button
@@ -343,7 +395,7 @@
                   :disabled="rotatingKeyId === row.id || row.status === 'disabled'"
                   @click="rotateKeyValue(row)"
                 >
-                  <UIcon name="i-lucide-refresh-cw" :class="['size-3.5', rotatingKeyId === row.id ? 'animate-spin motion-reduce:animate-none' : '']" />
+                  <UIcon name="i-kubai-rotate-cw" :class="['size-3.5', rotatingKeyId === row.id ? 'animate-spin motion-reduce:animate-none' : '']" />
                   <span>{{ t('keys.riskRotateAction') }}</span>
                 </button>
               </div>
@@ -361,14 +413,14 @@
                 >{{ keyDisplayValue(row) }}</code>
                 <UButton
                   v-if="!isTeamScope || ephemeralKeys.has(row.id)"
-                  color="neutral"
-                  variant="ghost"
+                  :color="copiedKeyId === row.id ? 'success' : 'neutral'"
+                  :variant="copiedKeyId === row.id ? 'soft' : 'ghost'"
                   size="xs"
                   square
-                  :icon="copiedKeyId === row.id ? 'i-lucide-check' : 'i-lucide-copy'"
-                  :aria-label="t('keys.copyKey')"
-                  :title="t('keys.copyKey')"
-                  class="h-7 w-7 shrink-0 justify-center"
+                  :icon="copiedKeyId === row.id ? 'i-kubai-check' : 'i-kubai-copy'"
+                  :aria-label="copiedKeyId === row.id ? t('common.copied') : t('keys.copyKey')"
+                  :title="copiedKeyId === row.id ? t('common.copied') : t('keys.copyKey')"
+                  class="-my-1 -mr-1 size-10 shrink-0 justify-center rounded-lg"
                   data-test="key-copy"
                   @click.stop="copyRowKey(row)"
                 />
@@ -378,23 +430,23 @@
               <div v-if="isColumnVisible('group')" class="flex flex-wrap items-center gap-1.5">
                 <div v-if="isTeamScope" data-group-cell class="flex min-w-0 flex-wrap items-center gap-1.5">
                   <GroupBadge
-                    v-if="groupForKey(row, primaryGroupId(row))"
-                    :name="groupForKey(row, primaryGroupId(row))!.name"
-                    :platform="groupForKey(row, primaryGroupId(row))!.platform"
-                    :subscription-type="groupForKey(row, primaryGroupId(row))!.subscription_type"
-                    :rate-multiplier="groupForKey(row, primaryGroupId(row))!.rate_multiplier"
-                    :user-rate-multiplier="userGroupRates[primaryGroupId(row)!]"
-                    :peak-rate-enabled="groupForKey(row, primaryGroupId(row))!.peak_rate_enabled"
-                    :peak-start="groupForKey(row, primaryGroupId(row))!.peak_start"
-                    :peak-end="groupForKey(row, primaryGroupId(row))!.peak_end"
-                    :peak-rate-multiplier="groupForKey(row, primaryGroupId(row))!.peak_rate_multiplier"
+                    v-if="getKeyRowMeta(row).primaryGroup"
+                    :name="getKeyRowMeta(row).primaryGroup!.name"
+                    :platform="getKeyRowMeta(row).primaryGroup!.platform"
+                    :subscription-type="getKeyRowMeta(row).primaryGroup!.subscription_type"
+                    :rate-multiplier="getKeyRowMeta(row).primaryGroup!.rate_multiplier"
+                    :user-rate-multiplier="getKeyRowMeta(row).userRateMultiplier"
+                    :peak-rate-enabled="getKeyRowMeta(row).primaryGroup!.peak_rate_enabled"
+                    :peak-start="getKeyRowMeta(row).primaryGroup!.peak_start"
+                    :peak-end="getKeyRowMeta(row).primaryGroup!.peak_end"
+                    :peak-rate-multiplier="getKeyRowMeta(row).primaryGroup!.peak_rate_multiplier"
                     data-test="key-bound-group"
-                    :data-group-id="primaryGroupId(row)"
+                    :data-group-id="getKeyRowMeta(row).primaryGroupId"
                   />
-                  <UBadge v-else-if="primaryGroupId(row) != null" color="neutral" variant="subtle" size="sm" data-test="key-bound-group" :data-group-id="primaryGroupId(row)">#{{ primaryGroupId(row) }}</UBadge>
+                  <UBadge v-else-if="getKeyRowMeta(row).primaryGroupId != null" color="neutral" variant="subtle" size="sm" data-test="key-bound-group" :data-group-id="getKeyRowMeta(row).primaryGroupId">#{{ getKeyRowMeta(row).primaryGroupId }}</UBadge>
                   <span v-else class="text-xs text-dimmed">{{ t('keys.noGroup') }}</span>
                   <UBadge
-                    v-if="(groupForKey(row, primaryGroupId(row))?.wallet_mode ?? groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode) === 'bonus_only'"
+                    v-if="getKeyRowMeta(row).isBonusOnly"
                     color="success"
                     variant="subtle"
                     size="xs"
@@ -402,9 +454,9 @@
                   >
                     {{ t('keys.fundingModeBonusOnly') }}
                   </UBadge>
-                  <UBadge v-if="isSmartRoutingKey(row)" color="primary" variant="subtle" size="sm" data-test="key-smart-routing-count">
+                  <UBadge v-if="getKeyRowMeta(row).isSmartRouting" color="primary" variant="subtle" size="sm" data-test="key-smart-routing-count">
                     {{ t('keys.smartRouting') }}
-                    {{ t('keys.smartRoutingMore', { count: keyGroupIds(row).length - 1 }) }}
+                    {{ t('keys.smartRoutingMore', { count: getKeyRowMeta(row).smartRoutingExtraCount }) }}
                   </UBadge>
                 </div>
                 <div
@@ -417,31 +469,31 @@
                   <button
                     type="button"
                     class="flex items-center gap-1.5 text-left"
-                    :title="isSmartRoutingKey(row) ? t('keys.smartRoutingChangeInEditor') : t('keys.clickToChangeGroup')"
+                    :title="getKeyRowMeta(row).isSmartRouting ? t('keys.smartRoutingChangeInEditor') : t('keys.clickToChangeGroup')"
                   >
                     <GroupBadge
-                      v-if="groupForKey(row, primaryGroupId(row))"
-                      :name="groupForKey(row, primaryGroupId(row))!.name"
-                      :platform="groupForKey(row, primaryGroupId(row))!.platform"
-                      :subscription-type="groupForKey(row, primaryGroupId(row))!.subscription_type"
-                      :rate-multiplier="groupForKey(row, primaryGroupId(row))!.rate_multiplier"
-                      :user-rate-multiplier="userGroupRates[primaryGroupId(row)!]"
-                      :peak-rate-enabled="groupForKey(row, primaryGroupId(row))!.peak_rate_enabled"
-                      :peak-start="groupForKey(row, primaryGroupId(row))!.peak_start"
-                      :peak-end="groupForKey(row, primaryGroupId(row))!.peak_end"
-                      :peak-rate-multiplier="groupForKey(row, primaryGroupId(row))!.peak_rate_multiplier"
+                      v-if="getKeyRowMeta(row).primaryGroup"
+                      :name="getKeyRowMeta(row).primaryGroup!.name"
+                      :platform="getKeyRowMeta(row).primaryGroup!.platform"
+                      :subscription-type="getKeyRowMeta(row).primaryGroup!.subscription_type"
+                      :rate-multiplier="getKeyRowMeta(row).primaryGroup!.rate_multiplier"
+                      :user-rate-multiplier="getKeyRowMeta(row).userRateMultiplier"
+                      :peak-rate-enabled="getKeyRowMeta(row).primaryGroup!.peak_rate_enabled"
+                      :peak-start="getKeyRowMeta(row).primaryGroup!.peak_start"
+                      :peak-end="getKeyRowMeta(row).primaryGroup!.peak_end"
+                      :peak-rate-multiplier="getKeyRowMeta(row).primaryGroup!.peak_rate_multiplier"
                       data-test="key-bound-group"
-                      :data-group-id="primaryGroupId(row)"
+                      :data-group-id="getKeyRowMeta(row).primaryGroupId"
                     />
-                    <UBadge v-else-if="primaryGroupId(row) != null" color="neutral" variant="subtle" size="sm" data-test="key-bound-group" :data-group-id="primaryGroupId(row)">#{{ primaryGroupId(row) }}</UBadge>
+                    <UBadge v-else-if="getKeyRowMeta(row).primaryGroupId != null" color="neutral" variant="subtle" size="sm" data-test="key-bound-group" :data-group-id="getKeyRowMeta(row).primaryGroupId">#{{ getKeyRowMeta(row).primaryGroupId }}</UBadge>
                     <span v-else class="text-xs text-dimmed">{{ t('keys.noGroup') }}</span>
                   </button>
                   <GroupRateSignals
-                    :signals="availableGroupsById.get(primaryGroupId(row) ?? -1)"
-                    :show-rate-change="showRateChangeFor(groupForKey(row, primaryGroupId(row)))"
+                    :signals="getKeyRowMeta(row).primaryGroupSignals"
+                    :show-rate-change="getKeyRowMeta(row).showRateChange"
                   />
                   <UBadge
-                    v-if="(groupForKey(row, primaryGroupId(row))?.wallet_mode ?? groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode) === 'bonus_only'"
+                    v-if="getKeyRowMeta(row).isBonusOnly"
                     color="success"
                     variant="subtle"
                     size="xs"
@@ -449,9 +501,9 @@
                   >
                     {{ t('keys.fundingModeBonusOnly') }}
                   </UBadge>
-                  <UBadge v-if="isSmartRoutingKey(row)" color="primary" variant="subtle" size="sm" data-test="key-smart-routing-count">
+                  <UBadge v-if="getKeyRowMeta(row).isSmartRouting" color="primary" variant="subtle" size="sm" data-test="key-smart-routing-count">
                     {{ t('keys.smartRouting') }}
-                    {{ t('keys.smartRoutingMore', { count: keyGroupIds(row).length - 1 }) }}
+                    {{ t('keys.smartRoutingMore', { count: getKeyRowMeta(row).smartRoutingExtraCount }) }}
                   </UBadge>
                   <svg
                     class="h-3.5 w-3.5 shrink-0 text-dimmed opacity-70"
@@ -476,7 +528,7 @@
                   isColumnVisible('last_used_at') ||
                   isColumnVisible('last_used_ip') ||
                   isColumnVisible('created_at') ||
-                  (isColumnVisible('rate_limit') && rateLimitWindows(row).length > 0)
+                  (isColumnVisible('rate_limit') && getKeyRowMeta(row).rateLimitWindows.length > 0)
                 "
                 class="grid grid-cols-2 gap-x-3 gap-y-2 rounded-lg bg-elevated/45 px-2.5 py-2 text-xs ring-1 ring-inset ring-default/60"
               >
@@ -534,15 +586,15 @@
                   <span class="text-muted">
                     {{ t('keys.overview.calls24h') }}:
                     <strong class="font-mono font-medium tabular-nums text-highlighted" data-test="key-overview-calls">
-                      {{ isTeamScope && keyOverview[row.id] === undefined ? '—' : overviewFor(row).requests_24h.toLocaleString() }}
+                      {{ isTeamScope && keyOverview[row.id] === undefined ? '—' : getKeyRowMeta(row).overview.requests_24h.toLocaleString() }}
                     </strong>
                     <span class="mx-1 text-dimmed">/</span>
                     <strong class="font-mono font-medium tabular-nums text-highlighted" data-test="key-overview-cost">
-                      {{ isTeamScope && keyOverview[row.id] === undefined ? '—' : `$${overviewFor(row).cost_24h.toFixed(4)}` }}
+                      {{ isTeamScope && keyOverview[row.id] === undefined ? '—' : `$${getKeyRowMeta(row).overview.cost_24h.toFixed(4)}` }}
                     </strong>
                   </span>
-                  <span class="text-[11px]" :class="overviewIPStatus(row).tone" data-test="key-overview-ip">
-                    {{ overviewIPStatus(row).text }}
+                  <span class="text-[11px]" :class="getKeyRowMeta(row).overviewIP.tone" data-test="key-overview-ip">
+                    {{ getKeyRowMeta(row).overviewIP.text }}
                   </span>
                 </div>
 
@@ -560,15 +612,15 @@
                   <div class="text-[11px] text-dimmed">{{ t('keys.expiresAt') }}</div>
                   <div
                     class="mt-0.5 truncate tabular-nums"
-                    :class="row.expires_at && new Date(row.expires_at) < new Date() ? 'text-error' : 'text-muted'"
+                    :class="getKeyRowMeta(row).isExpired ? 'text-error' : 'text-muted'"
                   >
-                    {{ row.expires_at ? formatDateTime(row.expires_at) : t('keys.noExpiration') }}
+                    {{ getKeyRowMeta(row).expiresAtFormatted || t('keys.noExpiration') }}
                   </div>
                 </div>
 
                 <div v-if="isColumnVisible('last_used_at')" class="min-w-0">
                   <div class="text-[11px] text-dimmed">{{ t('keys.lastUsedAt') }}</div>
-                  <div class="mt-0.5 truncate tabular-nums text-muted">{{ row.last_used_at ? formatDateTime(row.last_used_at) : '-' }}</div>
+                  <div class="mt-0.5 truncate tabular-nums text-muted">{{ getKeyRowMeta(row).lastUsedAtFormatted || '-' }}</div>
                 </div>
 
                 <div v-if="isColumnVisible('last_used_ip')" class="min-w-0">
@@ -578,11 +630,11 @@
 
                 <div v-if="isColumnVisible('created_at')" class="min-w-0">
                   <div class="text-[11px] text-dimmed">{{ t('keys.created') }}</div>
-                  <div class="mt-0.5 truncate tabular-nums text-muted">{{ formatDateTime(row.created_at) }}</div>
+                  <div class="mt-0.5 truncate tabular-nums text-muted">{{ getKeyRowMeta(row).createdAtFormatted }}</div>
                 </div>
 
-                <div v-if="isColumnVisible('rate_limit') && rateLimitWindows(row).length" class="col-span-2 space-y-1.5 border-t border-default/50 pt-1.5">
-                  <div v-for="w in rateLimitWindows(row)" :key="w.label">
+                <div v-if="isColumnVisible('rate_limit') && getKeyRowMeta(row).rateLimitWindows.length" class="col-span-2 space-y-1.5 border-t border-default/50 pt-1.5">
+                  <div v-for="w in getKeyRowMeta(row).rateLimitWindows" :key="w.label">
                     <div class="flex items-center justify-between text-[11px]">
                       <span class="text-muted">{{ w.label }}</span>
                       <span :class="['font-mono font-medium tabular-nums', RATE_LIMIT_TEXT_CLASS[w.tone]]">
@@ -595,22 +647,22 @@
                         :style="{ transform: `scaleX(${Math.min(Math.max(w.percent / 100, 0), 1)})` }"
                       />
                     </div>
-                    <div v-if="w.resetAt && formatResetTime(w.resetAt)" class="mt-0.5 text-[10px] tabular-nums text-dimmed">
-                      ⟳ {{ formatResetTime(w.resetAt) }}
+                    <div v-if="w.resetLabel" class="mt-0.5 text-[10px] tabular-nums text-dimmed">
+                      ⟳ {{ w.resetLabel }}
                     </div>
                   </div>
                 </div>
               </div>
 
               <!-- Footer actions: clean horizontal row -->
-              <div class="flex items-center justify-end gap-1 border-t border-default/70 pt-2">
+              <div class="flex items-center justify-end gap-1 border-t border-default/70 pt-2 [&>button]:min-h-10 [&>button]:justify-center [&>button]:rounded-lg [&>button]:px-3">
                 <UButton
                   v-if="isTeamScope"
                   :to="`/teams/${keyScopeTeamId}?tab=keys`"
                   color="neutral"
                   variant="ghost"
                   size="xs"
-                  trailing-icon="i-lucide-arrow-up-right"
+                  trailing-icon="i-kubai-arrow-up-right"
                   data-test="team-key-open-workspace"
                 >
                   {{ t('teams.actions.openWorkspace') }}
@@ -620,7 +672,7 @@
                     color="neutral"
                     variant="ghost"
                     size="xs"
-                    :icon="row.status === 'active' ? 'i-lucide-ban' : 'i-lucide-circle-check'"
+                    :icon="row.status === 'active' ? 'i-kubai-ban' : 'i-kubai-circle-check'"
                     :disabled="row.status === 'disabled'"
                     @click.stop="toggleKeyStatus(row)"
                   >
@@ -630,7 +682,7 @@
                     color="neutral"
                     variant="ghost"
                     size="xs"
-                    icon="i-lucide-pencil"
+                    icon="i-kubai-pencil"
                     @click.stop="editKey(row)"
                   >
                     {{ t('common.edit') }}
@@ -639,7 +691,7 @@
                     color="error"
                     variant="ghost"
                     size="xs"
-                    icon="i-lucide-trash-2"
+                    icon="i-kubai-trash"
                     @click.stop="confirmDelete(row)"
                   >
                     {{ t('common.delete') }}
@@ -666,13 +718,14 @@
               >{{ keyDisplayValue(row) }}</code>
               <UButton
                 v-if="!isTeamScope || ephemeralKeys.has(row.id)"
-                color="neutral"
-                variant="ghost"
+                :color="copiedKeyId === row.id ? 'success' : 'neutral'"
+                :variant="copiedKeyId === row.id ? 'soft' : 'ghost'"
                 size="xs"
-                :icon="copiedKeyId === row.id ? 'i-lucide-check' : 'i-lucide-copy'"
-                :aria-label="t('keys.copyKey')"
-                :title="t('keys.copyKey')"
-                class="shrink-0 max-md:min-h-9 max-md:min-w-9 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+                square
+                :icon="copiedKeyId === row.id ? 'i-kubai-check' : 'i-kubai-copy'"
+                :aria-label="copiedKeyId === row.id ? t('common.copied') : t('keys.copyKey')"
+                :title="copiedKeyId === row.id ? t('common.copied') : t('keys.copyKey')"
+                class="size-8 shrink-0 justify-center pointer-coarse:min-h-11 pointer-coarse:min-w-11"
                 data-test="key-copy"
                 @click.stop="copyRowKey(row)"
               />
@@ -680,7 +733,7 @@
           </template>
 
           <template #cell-name="{ value, row }">
-            <div class="flex min-w-0 max-w-[220px] flex-col gap-1">
+            <div class="flex min-w-0 max-w-[clamp(8.5rem,10vw,13.75rem)] flex-col gap-1">
               <div class="flex min-w-0 items-center gap-1.5">
                 <span class="truncate font-medium text-highlighted" :title="value">{{ value }}</span>
                 <Icon
@@ -697,7 +750,7 @@
                   class="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800 ring ring-inset ring-amber-300 dark:bg-amber-400/15 dark:text-amber-200 dark:ring-amber-400/40"
                   data-test="key-needs-rotation-badge"
                 >
-                  <UIcon name="i-lucide-shield-alert" class="size-3.5 shrink-0" aria-hidden="true" />
+                  <UIcon name="i-kubai-shield-alert" class="size-3.5 shrink-0" aria-hidden="true" />
                   {{ t('keys.rotationBadge') }}
                 </span>
                 <span v-if="rotationReasonText(row)" class="text-[11px] text-amber-700 dark:text-amber-300" data-test="key-needs-rotation-reason">
@@ -713,7 +766,7 @@
                   @click="rotateKeyValue(row)"
                 >
                   <UIcon
-                    name="i-lucide-refresh-cw"
+                    name="i-kubai-rotate-cw"
                     :class="['size-3.5', rotatingKeyId === row.id ? 'animate-spin motion-reduce:animate-none' : '']"
                   />
                   <span>{{ t('keys.rotationFixByRotate') }}</span>
@@ -726,7 +779,7 @@
                   data-test="key-needs-rotation-whitelist"
                   @click="editKey(row)"
                 >
-                  <UIcon name="i-lucide-network" class="size-3.5" />
+                  <UIcon name="i-kubai-network" class="size-3.5" />
                   <span>{{ t('keys.rotationFixByWhitelist') }}</span>
                 </button>
               </div>
@@ -734,7 +787,7 @@
                    one-click rotation that restores it. -->
               <div v-if="row.risk_disabled" class="flex flex-wrap items-center gap-1.5">
                 <span class="inline-flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400">
-                  <UIcon name="i-lucide-shield-alert" class="size-3.5 shrink-0" />
+                  <UIcon name="i-kubai-shield-alert" class="size-3.5 shrink-0" />
                   {{ t('keys.riskWarning') }}
                 </span>
                 <button
@@ -746,7 +799,7 @@
                   @click="rotateKeyValue(row)"
                 >
                   <UIcon
-                    name="i-lucide-refresh-cw"
+                    name="i-kubai-rotate-cw"
                     :class="['size-3.5', rotatingKeyId === row.id ? 'animate-spin motion-reduce:animate-none' : '']"
                   />
                   <span>{{ t('keys.riskRotateAction') }}</span>
@@ -760,23 +813,23 @@
                  beside the rate and are separate controls, so they cannot live inside that button. -->
             <div v-if="isTeamScope" data-group-cell class="flex w-fit max-w-full items-center gap-2">
               <GroupBadge
-                v-if="groupForKey(row, primaryGroupId(row))"
-                :name="groupForKey(row, primaryGroupId(row))!.name"
-                :platform="groupForKey(row, primaryGroupId(row))!.platform"
-                :subscription-type="groupForKey(row, primaryGroupId(row))!.subscription_type"
-                :rate-multiplier="groupForKey(row, primaryGroupId(row))!.rate_multiplier"
-                :user-rate-multiplier="userGroupRates[primaryGroupId(row)!]"
-                :peak-rate-enabled="groupForKey(row, primaryGroupId(row))!.peak_rate_enabled"
-                :peak-start="groupForKey(row, primaryGroupId(row))!.peak_start"
-                :peak-end="groupForKey(row, primaryGroupId(row))!.peak_end"
-                :peak-rate-multiplier="groupForKey(row, primaryGroupId(row))!.peak_rate_multiplier"
+                v-if="getKeyRowMeta(row).primaryGroup"
+                :name="getKeyRowMeta(row).primaryGroup!.name"
+                :platform="getKeyRowMeta(row).primaryGroup!.platform"
+                :subscription-type="getKeyRowMeta(row).primaryGroup!.subscription_type"
+                :rate-multiplier="getKeyRowMeta(row).primaryGroup!.rate_multiplier"
+                :user-rate-multiplier="getKeyRowMeta(row).userRateMultiplier"
+                :peak-rate-enabled="getKeyRowMeta(row).primaryGroup!.peak_rate_enabled"
+                :peak-start="getKeyRowMeta(row).primaryGroup!.peak_start"
+                :peak-end="getKeyRowMeta(row).primaryGroup!.peak_end"
+                :peak-rate-multiplier="getKeyRowMeta(row).primaryGroup!.peak_rate_multiplier"
                 data-test="key-bound-group"
-                :data-group-id="primaryGroupId(row)"
+                :data-group-id="getKeyRowMeta(row).primaryGroupId"
               />
-              <UBadge v-else-if="primaryGroupId(row) != null" color="neutral" variant="subtle" size="sm" data-test="key-bound-group" :data-group-id="primaryGroupId(row)">#{{ primaryGroupId(row) }}</UBadge>
+              <UBadge v-else-if="getKeyRowMeta(row).primaryGroupId != null" color="neutral" variant="subtle" size="sm" data-test="key-bound-group" :data-group-id="getKeyRowMeta(row).primaryGroupId">#{{ getKeyRowMeta(row).primaryGroupId }}</UBadge>
               <span v-else class="text-sm text-dimmed">{{ t('keys.noGroup') }}</span>
               <UBadge
-                v-if="(groupForKey(row, primaryGroupId(row))?.wallet_mode ?? groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode) === 'bonus_only'"
+                v-if="getKeyRowMeta(row).isBonusOnly"
                 color="success"
                 variant="subtle"
                 size="xs"
@@ -784,9 +837,9 @@
               >
                 {{ t('keys.fundingModeBonusOnly') }}
               </UBadge>
-              <UBadge v-if="isSmartRoutingKey(row)" color="primary" variant="subtle" size="sm" data-test="key-smart-routing-count">
+              <UBadge v-if="getKeyRowMeta(row).isSmartRouting" color="primary" variant="subtle" size="sm" data-test="key-smart-routing-count">
                 {{ t('keys.smartRouting') }}
-                {{ t('keys.smartRoutingMore', { count: keyGroupIds(row).length - 1 }) }}
+                {{ t('keys.smartRoutingMore', { count: getKeyRowMeta(row).smartRoutingExtraCount }) }}
               </UBadge>
             </div>
             <div
@@ -799,31 +852,31 @@
               <button
                 type="button"
                 class="flex items-center gap-2 text-left"
-                :title="isSmartRoutingKey(row) ? t('keys.smartRoutingChangeInEditor') : t('keys.clickToChangeGroup')"
+                :title="getKeyRowMeta(row).isSmartRouting ? t('keys.smartRoutingChangeInEditor') : t('keys.clickToChangeGroup')"
               >
                 <GroupBadge
-                  v-if="groupForKey(row, primaryGroupId(row))"
-                  :name="groupForKey(row, primaryGroupId(row))!.name"
-                  :platform="groupForKey(row, primaryGroupId(row))!.platform"
-                  :subscription-type="groupForKey(row, primaryGroupId(row))!.subscription_type"
-                  :rate-multiplier="groupForKey(row, primaryGroupId(row))!.rate_multiplier"
-                  :user-rate-multiplier="userGroupRates[primaryGroupId(row)!]"
-                  :peak-rate-enabled="groupForKey(row, primaryGroupId(row))!.peak_rate_enabled"
-                  :peak-start="groupForKey(row, primaryGroupId(row))!.peak_start"
-                  :peak-end="groupForKey(row, primaryGroupId(row))!.peak_end"
-                  :peak-rate-multiplier="groupForKey(row, primaryGroupId(row))!.peak_rate_multiplier"
+                  v-if="getKeyRowMeta(row).primaryGroup"
+                  :name="getKeyRowMeta(row).primaryGroup!.name"
+                  :platform="getKeyRowMeta(row).primaryGroup!.platform"
+                  :subscription-type="getKeyRowMeta(row).primaryGroup!.subscription_type"
+                  :rate-multiplier="getKeyRowMeta(row).primaryGroup!.rate_multiplier"
+                  :user-rate-multiplier="getKeyRowMeta(row).userRateMultiplier"
+                  :peak-rate-enabled="getKeyRowMeta(row).primaryGroup!.peak_rate_enabled"
+                  :peak-start="getKeyRowMeta(row).primaryGroup!.peak_start"
+                  :peak-end="getKeyRowMeta(row).primaryGroup!.peak_end"
+                  :peak-rate-multiplier="getKeyRowMeta(row).primaryGroup!.peak_rate_multiplier"
                   data-test="key-bound-group"
-                  :data-group-id="primaryGroupId(row)"
+                  :data-group-id="getKeyRowMeta(row).primaryGroupId"
                 />
-                <UBadge v-else-if="primaryGroupId(row) != null" color="neutral" variant="subtle" size="sm" data-test="key-bound-group" :data-group-id="primaryGroupId(row)">#{{ primaryGroupId(row) }}</UBadge>
+                <UBadge v-else-if="getKeyRowMeta(row).primaryGroupId != null" color="neutral" variant="subtle" size="sm" data-test="key-bound-group" :data-group-id="getKeyRowMeta(row).primaryGroupId">#{{ getKeyRowMeta(row).primaryGroupId }}</UBadge>
                 <span v-else class="text-sm text-dimmed">{{ t('keys.noGroup') }}</span>
               </button>
               <GroupRateSignals
-                :signals="availableGroupsById.get(primaryGroupId(row) ?? -1)"
-                :show-rate-change="showRateChangeFor(groupForKey(row, primaryGroupId(row)))"
+                :signals="getKeyRowMeta(row).primaryGroupSignals"
+                :show-rate-change="getKeyRowMeta(row).showRateChange"
               />
               <UBadge
-                v-if="(groupForKey(row, primaryGroupId(row))?.wallet_mode ?? groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode) === 'bonus_only'"
+                v-if="getKeyRowMeta(row).isBonusOnly"
                 color="success"
                 variant="subtle"
                 size="xs"
@@ -831,9 +884,9 @@
               >
                 {{ t('keys.fundingModeBonusOnly') }}
               </UBadge>
-              <UBadge v-if="isSmartRoutingKey(row)" color="primary" variant="subtle" size="sm" data-test="key-smart-routing-count">
+              <UBadge v-if="getKeyRowMeta(row).isSmartRouting" color="primary" variant="subtle" size="sm" data-test="key-smart-routing-count">
                 {{ t('keys.smartRouting') }}
-                {{ t('keys.smartRoutingMore', { count: keyGroupIds(row).length - 1 }) }}
+                {{ t('keys.smartRoutingMore', { count: getKeyRowMeta(row).smartRoutingExtraCount }) }}
               </UBadge>
               <svg
                 class="h-3.5 w-3.5 text-dimmed opacity-60 transition-opacity [@media(hover:hover)_and_(pointer:fine)]:group-hover/dropdown:opacity-100"
@@ -860,8 +913,8 @@
                   ? 'bg-success/10 text-success ring-1 ring-success/30'
                   : 'bg-elevated text-muted'
               ]"
-              :title="concurrencyHint(row)"
-              :aria-label="concurrencyHint(row)"
+              :title="getKeyRowMeta(row).concurrencyHint"
+              :aria-label="getKeyRowMeta(row).concurrencyHint"
               tabindex="0"
             >
               {{ value ?? 0 }}<span v-if="row.concurrency_limit" class="ml-1 opacity-70">/ {{ row.concurrency_limit }}</span>
@@ -923,7 +976,7 @@
                 data-test="key-usage-details"
                 @click="openUsageDialog(row)"
               >
-                <UIcon name="i-lucide-chart-no-axes-column" class="size-3.5" />
+                <UIcon name="i-kubai-chart-bar" class="size-3.5" />
                 {{ t('keys.usageDialog.open') }}
               </button>
             </div>
@@ -938,7 +991,7 @@
                   {{
                     isTeamScope && keyOverview[row.id] === undefined
                       ? '—'
-                      : overviewFor(row).requests_24h.toLocaleString()
+                      : getKeyRowMeta(row).overview.requests_24h.toLocaleString()
                   }}
                 </span>
                 <span class="text-dimmed">/</span>
@@ -946,28 +999,28 @@
                   {{
                     isTeamScope && keyOverview[row.id] === undefined
                       ? '—'
-                      : `$${overviewFor(row).cost_24h.toFixed(4)}`
+                      : `$${getKeyRowMeta(row).overview.cost_24h.toFixed(4)}`
                   }}
                 </span>
               </div>
-              <div class="text-xs" :class="overviewIPStatus(row).tone" data-test="key-overview-ip">
-                {{ overviewIPStatus(row).text }}
+              <div class="text-xs" :class="getKeyRowMeta(row).overviewIP.tone" data-test="key-overview-ip">
+                {{ getKeyRowMeta(row).overviewIP.text }}
               </div>
               <div
                 class="text-xs tabular-nums"
-                :class="row.expires_at && new Date(row.expires_at) < new Date() ? 'text-error' : 'text-dimmed'"
+                :class="getKeyRowMeta(row).isExpired ? 'text-error' : 'text-dimmed'"
                 data-test="key-overview-expiry"
               >
-                {{ row.expires_at
-                  ? t('keys.overview.expiresAt', { date: formatDateTime(row.expires_at) })
+                {{ getKeyRowMeta(row).expiresAtFormatted
+                  ? t('keys.overview.expiresAt', { date: getKeyRowMeta(row).expiresAtFormatted })
                   : t('keys.overview.neverExpires') }}
               </div>
             </div>
           </template>
 
           <template #cell-rate_limit="{ row }">
-            <div v-if="rateLimitWindows(row).length" class="space-y-1.5 min-w-[140px]">
-              <div v-for="w in rateLimitWindows(row)" :key="w.label">
+            <div v-if="getKeyRowMeta(row).rateLimitWindows.length" class="space-y-1.5 min-w-[140px]">
+              <div v-for="w in getKeyRowMeta(row).rateLimitWindows" :key="w.label">
                 <div class="flex items-center justify-between text-xs">
                   <span class="text-muted">{{ w.label }}</span>
                   <span :class="['font-medium tabular-nums', RATE_LIMIT_TEXT_CLASS[w.tone]]">
@@ -980,8 +1033,8 @@
                     :style="{ transform: `scaleX(${Math.min(Math.max(w.percent / 100, 0), 1)})` }"
                   />
                 </div>
-                <div v-if="w.resetAt && formatResetTime(w.resetAt)" class="text-[10px] tabular-nums text-dimmed">
-                  ⟳ {{ formatResetTime(w.resetAt) }}
+                <div v-if="w.resetLabel" class="text-[10px] tabular-nums text-dimmed">
+                  ⟳ {{ w.resetLabel }}
                 </div>
               </div>
               <!-- Reset button -->
@@ -998,12 +1051,12 @@
             <span v-else class="text-sm text-dimmed">-</span>
           </template>
 
-          <template #cell-expires_at="{ value }">
+          <template #cell-expires_at="{ row, value }">
             <span v-if="value" :class="[
               'whitespace-nowrap text-sm tabular-nums',
-              new Date(value) < new Date() ? 'text-error' : 'text-muted'
+              (row ? getKeyRowMeta(row).isExpired : Date.parse(value) < now.getTime()) ? 'text-error' : 'text-muted'
             ]">
-              {{ formatDateTime(value) }}
+              {{ row ? getKeyRowMeta(row).expiresAtFormatted : formatDateTime(value) }}
             </span>
             <span v-else class="whitespace-nowrap text-sm text-dimmed">{{ t('keys.noExpiration') }}</span>
           </template>
@@ -1020,9 +1073,9 @@
             </span>
           </template>
 
-          <template #cell-last_used_at="{ value }">
+          <template #cell-last_used_at="{ row, value }">
             <span v-if="value" class="whitespace-nowrap text-sm tabular-nums text-muted">
-              {{ formatDateTime(value) }}
+              {{ row ? getKeyRowMeta(row).lastUsedAtFormatted : formatDateTime(value) }}
             </span>
             <span v-else class="text-sm text-dimmed">-</span>
           </template>
@@ -1034,8 +1087,8 @@
             <span v-else class="text-sm text-dimmed">-</span>
           </template>
 
-          <template #cell-created_at="{ value }">
-            <span class="whitespace-nowrap text-sm tabular-nums text-muted">{{ formatDateTime(value) }}</span>
+          <template #cell-created_at="{ row, value }">
+            <span class="whitespace-nowrap text-sm tabular-nums text-muted">{{ row ? getKeyRowMeta(row).createdAtFormatted : formatDateTime(value) }}</span>
           </template>
 
           <template #cell-actions="{ row }">
@@ -1045,7 +1098,7 @@
               color="neutral"
               variant="ghost"
               size="xs"
-              trailing-icon="i-lucide-arrow-up-right"
+              trailing-icon="i-kubai-arrow-up-right"
               data-test="team-key-open-workspace"
             >
               {{ t('teams.actions.openWorkspace') }}
@@ -1061,28 +1114,49 @@
                 :title="row.status === 'disabled' ? t('keys.disabledByAdminHint') : undefined"
                 @click="toggleKeyStatus(row)"
               >
-                <UIcon v-if="row.status === 'active'" name="i-lucide-ban" class="size-4" />
-                <UIcon v-else name="i-lucide-circle-check" class="size-4" />
+                <UIcon v-if="row.status === 'active'" name="i-kubai-ban" class="size-4" />
+                <UIcon v-else name="i-kubai-circle-check" class="size-4" />
                 <span>{{ row.status === 'active' ? t('keys.disable') : t('keys.enable') }}</span>
               </button>
               <!-- Edit Button -->
               <button type="button" class="key-row-action rounded-md" @click="editKey(row)">
-                <UIcon name="i-lucide-pencil" class="size-4" />
+                <UIcon name="i-kubai-pencil" class="size-4" />
                 <span>{{ t('common.edit') }}</span>
               </button>
               <!-- Delete Button -->
               <button type="button" class="key-row-action key-row-action--danger rounded-md" @click="confirmDelete(row)">
-                <UIcon name="i-lucide-trash-2" class="size-4" />
+                <UIcon name="i-kubai-trash" class="size-4" />
                 <span>{{ t('common.delete') }}</span>
               </button>
             </div>
           </template>
 
           <template #empty>
+            <div v-if="loading || rotationOnlyLoading" class="min-h-20" role="status">
+              <span class="sr-only">{{ t('common.loading') }}</span>
+            </div>
             <EmptyState
-              v-if="showRotationOnly && !isTeamScope"
+              v-else-if="showRotationOnly && !isTeamScope"
               :title="t('keys.rotationNoneTitle')"
               :description="t('keys.rotationNoneDescription')"
+            />
+            <EmptyState
+              v-else-if="keysLoadFailed"
+              icon="i-kubai-cloud-off"
+              :title="t('keys.failedToLoad')"
+              :action-text="t('common.refresh')"
+              :action-icon="false"
+              data-test="keys-load-error"
+              @action="() => loadApiKeys()"
+            />
+            <EmptyState
+              v-else-if="hasListFilters"
+              icon="i-kubai-search-x"
+              :title="t('keys.noMatchingKeys')"
+              :action-text="t('keys.clearFilters')"
+              :action-icon="false"
+              data-test="keys-no-matches"
+              @action="clearFilters"
             />
             <EmptyState
               v-else
@@ -1334,6 +1408,7 @@
       :show="showCcsImportModal"
       :api-key="pendingCcsRow?.key || ''"
       :platform="pendingCcsRow?.group?.platform || 'anthropic'"
+      :preferred-model="pendingCcsRow?.group?.ccs_preferred_model || ''"
       :base-url="effectiveApiBaseUrl"
       :site-name="effectiveSiteName"
       @close="closeCcsImportModal"
@@ -1363,10 +1438,11 @@
 
 <script setup lang="ts">
 import '@/styles/console-workspace.css'
-	import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted, inject, type ComponentPublicInstance } from 'vue'
+	import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted, inject, toRaw, type ComponentPublicInstance } from 'vue'
 	import { routeLocationKey, routerKey } from 'vue-router'
 	import { useI18n } from 'vue-i18n'
 import { getActivePinia } from 'pinia'
+import { useMediaQuery } from '@vueuse/core'
 import { useAppStore } from '@/stores/app'
 import { useOnboardingStore } from '@/stores/onboarding'
 import { useAuthStore } from '@/stores/auth'
@@ -1483,11 +1559,11 @@ const keyScopeTeamId = ref<number | null>(null)
 let keyScopeGeneration = 0
 const isTeamScope = computed(() => keyScopeTeamId.value !== null)
 const keyScopeOptions = computed(() => [
-  { value: null, label: t('teams.adapters.scopePersonal'), icon: 'i-lucide-user' },
+  { value: null, label: t('teams.adapters.scopePersonal'), icon: 'i-kubai-user' },
   ...(teamsStore?.myTeams ?? []).map((team) => ({
     value: team.id,
     label: t('teams.adapters.scopeTeamOption', { name: team.name }),
-    icon: 'i-lucide-users-round',
+    icon: 'i-kubai-users-round',
     iconClass: 'text-primary',
   })),
 ])
@@ -1536,6 +1612,8 @@ const allColumns = computed<Column[]>(() => [
 ])
 
 const ALWAYS_VISIBLE_COLUMNS = new Set(['name', 'actions'])
+// Keep common actions in reach on wide screens without covering tablet columns.
+const pinKeyActions = useMediaQuery('(min-width: 1280px)')
 const DEFAULT_HIDDEN_COLUMNS = ['id', 'rate_limit', 'last_used_at', 'last_used_ip']
 const HIDDEN_COLUMNS_KEY = 'api-key-hidden-columns'
 const COLUMN_SETTINGS_VERSION_KEY = 'api-key-column-settings-version'
@@ -1608,6 +1686,12 @@ const toggleColumn = (key: string) => {
 }
 
 const isColumnVisible = (key: string) => !hiddenColumns.has(key)
+
+const resetColumns = () => {
+  hiddenColumns.clear()
+  DEFAULT_HIDDEN_COLUMNS.forEach(key => hiddenColumns.add(key))
+  saveColumnsToStorage()
+}
 
 const columns = computed<Column[]>(() =>
   allColumns.value.filter((col) => ALWAYS_VISIBLE_COLUMNS.has(col.key) || !hiddenColumns.has(col.key))
@@ -1691,6 +1775,7 @@ const hasAvailableGroups = computed(() => groups.value.length > 0)
 const availableGroupsById = computed(() => new Map(groups.value.map((group) => [group.id, group])))
 const loading = ref(false)
 const hasLoadedKeysOnce = ref(Boolean(keysListMatched))
+const keysLoadFailed = ref(false)
 const submitting = ref(false)
 const now = ref(new Date())
 let resetTimer: ReturnType<typeof setInterval> | null = null
@@ -1726,6 +1811,8 @@ const sortState = ref({
 const filterSearch = ref('')
 const filterStatus = ref('')
 const filterGroupId = ref<string | number>('')
+const hasMenuFilters = computed(() => filterGroupId.value !== '' || filterStatus.value !== '')
+const hasListFilters = computed(() => hasMenuFilters.value || filterSearch.value !== '')
 
 // ---- 待整改（与充值/兑换门禁同源）----
 // 汇总优先用门禁状态接口（覆盖所有分页）；接口不可用时退化为当前页行数。
@@ -1740,6 +1827,7 @@ const pendingRotationCount = computed(() => {
 
 // 一键处理：一次拉回当前筛选下的密钥（后端单页上限 1000），只显示待整改的行。
 const showRotationOnly = ref(false)
+const canClearFilters = computed(() => hasMenuFilters.value && !showRotationOnly.value)
 const rotationOnlyRows = ref<ApiKey[]>([])
 const rotationOnlyLoading = ref(false)
 const showTableLoading = useDelayedLoading(
@@ -1874,7 +1962,7 @@ const createDialogDescription = computed(() => {
   if (!showCreateFlow.value) return undefined
   return isCreateVerificationStep.value
     ? t('keys.createStep.verifyHint')
-    : t('keys.createStep.detailsHint')
+    : undefined
 })
 const appUpdate = useAppUpdate()
 const isCreateVerificationStep = computed(() => showCreateFlow.value && createStep.value === 2)
@@ -1908,11 +1996,15 @@ const openCreateModal = () => {
   })
 }
 
-const loadVerificationFactors = async (): Promise<ApiKeyVerificationFactors> => {
+const loadVerificationFactors = async (): Promise<ApiKeyVerificationFactors | null> => {
+  const epoch = authStore.accountDataEpoch
   verificationFactorsLoading.value = true
   try {
-    verificationFactors.value = await keysAPI.getVerificationFactors()
+    const factors = await keysAPI.getVerificationFactors()
+    if (epoch !== authStore.accountDataEpoch) return null
+    verificationFactors.value = factors
   } catch {
+    if (epoch !== authStore.accountDataEpoch) return null
     // 接口临时不可用时：服务端仍然是校验的唯一依据，这里只决定前端展示，不能因为一次抖动
     // 把创建流程整个堵死，更不能再把所有人拦在输密码这一步。开了 TOTP / Passkey 的账号如果
     // 恰好撞上这次抖动，服务端会拒绝并给出带刷新指引的提示，重新打开弹窗即可。
@@ -1926,9 +2018,9 @@ const loadVerificationFactors = async (): Promise<ApiKeyVerificationFactors> => 
       create_verification_required: false,
     }
   } finally {
-    verificationFactorsLoading.value = false
+    if (epoch === authStore.accountDataEpoch) verificationFactorsLoading.value = false
   }
-  return verificationFactors.value as ApiKeyVerificationFactors
+  return verificationFactors.value
 }
 
 /** 第一步 → 第二步：先做与提交相同的必填校验，通过后进入身份校验。 */
@@ -2079,6 +2171,19 @@ const toggleColumnDropdown = () => {
   showColumnDropdown.value = !showColumnDropdown.value
   if (showColumnDropdown.value) {
     updateColumnDropdownPosition()
+    void nextTick(() => columnDropdownMenuRef.value?.querySelector<HTMLButtonElement>('button[aria-pressed]')?.focus({ preventScroll: true }))
+  }
+}
+
+const closeColumnDropdown = () => {
+  showColumnDropdown.value = false
+  columnDropdownRef.value?.querySelector('button')?.focus({ preventScroll: true })
+}
+
+const onColumnFocusOut = (event: FocusEvent) => {
+  const next = event.relatedTarget as Node | null
+  if (next && !columnDropdownMenuRef.value?.contains(next) && !columnDropdownRef.value?.contains(next)) {
+    showColumnDropdown.value = false
   }
 }
 const groupButtonRefs = ref<Map<number, HTMLElement>>(new Map())
@@ -2161,23 +2266,35 @@ const shouldSubmitEditStatus = (key: ApiKey, status: 'active' | 'inactive') => {
 
 // Filter dropdown options
 const groupFilterOptions = computed(() => [
-  { value: '', label: t('keys.allGroups'), icon: 'i-lucide-layers' },
-  { value: 0, label: t('keys.noGroup'), icon: 'i-lucide-folder-x' },
+  { value: '', label: t('keys.allGroups'), icon: 'i-kubai-layers' },
+  { value: 0, label: t('keys.noGroup'), icon: 'i-kubai-folder-x' },
   ...groups.value.map((g) => ({ value: g.id, label: g.name, platformIcon: g.platform }))
 ])
 
 const statusFilterOptions = computed(() => [
-  { value: '', label: t('keys.allStatus'), icon: 'i-lucide-layers' },
-  { value: 'active', label: t('keys.status.active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'inactive', label: t('keys.status.inactive'), icon: 'i-lucide-circle-slash' },
-  { value: 'disabled', label: t('keys.status.disabled'), icon: 'i-lucide-ban', iconClass: 'text-error' },
-  { value: 'quota_exhausted', label: t('keys.status.quota_exhausted'), icon: 'i-lucide-gauge', iconClass: 'text-amber-500' },
-  { value: 'expired', label: t('keys.status.expired'), icon: 'i-lucide-calendar-off' }
+  { value: '', label: t('keys.allStatus'), icon: 'i-kubai-layers' },
+  { value: 'active', label: t('keys.status.active'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'inactive', label: t('keys.status.inactive'), icon: 'i-kubai-circle-slash' },
+  { value: 'disabled', label: t('keys.status.disabled'), icon: 'i-kubai-ban', iconClass: 'text-error' },
+  { value: 'quota_exhausted', label: t('keys.status.quota_exhausted'), icon: 'i-kubai-gauge', iconClass: 'text-amber-500' },
+  { value: 'expired', label: t('keys.status.expired'), icon: 'i-kubai-calendar-off' }
 ])
 
 const onFilterChange = () => {
   pagination.value.page = 1
   loadApiKeys()
+}
+
+const onSearchChange = (query = filterSearch.value) => {
+  // Ignore a debounced search that was queued before a full filter reset.
+  if (query === filterSearch.value) onFilterChange()
+}
+
+const clearFilters = () => {
+  filterSearch.value = ''
+  filterStatus.value = ''
+  filterGroupId.value = ''
+  onFilterChange()
 }
 
 const onGroupFilterChange = (value: string | number | boolean | null) => {
@@ -2428,6 +2545,7 @@ const loadApiKeys = async (silent = false) => {
     sortState.value.sort_by === 'created_at' &&
     sortState.value.sort_order === 'desc'
   if (!isSilent) {
+    keysLoadFailed.value = false
     loading.value = true
   }
   try {
@@ -2439,6 +2557,7 @@ const loadApiKeys = async (silent = false) => {
       })
       if (signal.aborted || !isViewCacheGenerationCurrent(cacheGen) || startMutationVersion !== keysMutationVersion) return
       apiKeys.value = response.items
+      keysLoadFailed.value = false
       hasLoadedKeysOnce.value = true
       pruneSelection()
       pagination.value.total = response.total
@@ -2454,6 +2573,7 @@ const loadApiKeys = async (silent = false) => {
     })
     if (signal.aborted || !isViewCacheGenerationCurrent(cacheGen) || startMutationVersion !== keysMutationVersion) return
     apiKeys.value = response.items
+    keysLoadFailed.value = false
     hasLoadedKeysOnce.value = true
     pruneSelection()
     void loadQueueSnapshot(response.items.filter(key => (key.concurrency_limit ?? 0) > 0).map(key => key.id), signal)
@@ -2508,6 +2628,7 @@ const loadApiKeys = async (silent = false) => {
       return
     }
     if (!isSilent || !hasLoadedKeysOnce.value) {
+      keysLoadFailed.value = true
       appStore.showError(t('keys.failedToLoad'))
     }
   } finally {
@@ -2815,15 +2936,17 @@ const rotateKeyValue = async (key: ApiKey) => {
     return
   }
   if (rotatingKeyId.value !== null) return
+  const epoch = authStore.accountDataEpoch
   rotatingKeyId.value = key.id
   try {
     const verification = await requestKeyRotateVerification()
-    if (verification === null) {
+    if (epoch !== authStore.accountDataEpoch || verification === null) {
       // 用户在校验弹窗点了取消：不轮换（旧 Key 保持原样）。
       return
     }
     const payload = verification === ROTATE_VERIFY_NO_FACTOR ? undefined : verification
     const updated = await keysAPI.rotateKey(key.id, payload)
+    if (epoch !== authStore.accountDataEpoch) return
     markKeysMutated()
     const { key: rotatedSecret, ...rotatedMasked } = updated
     const merged = mergeKeyLocally(rotatedMasked as ApiKey)
@@ -2839,6 +2962,7 @@ const rotateKeyValue = async (key: ApiKey) => {
     // 轮换即整改：角标就地消失，门禁汇总数量同步减少。
     await syncRotationRemediation()
   } catch (error: any) {
+    if (epoch !== authStore.accountDataEpoch) return
     const code = extractApiErrorCode(error)
     const detail = code === 'API_KEY_DISABLED_BY_ADMIN'
       ? t('keys.errors.API_KEY_DISABLED_BY_ADMIN')
@@ -2847,7 +2971,7 @@ const rotateKeyValue = async (key: ApiKey) => {
         : t('keys.riskRotateFailed')
     appStore.showError(detail)
   } finally {
-    rotatingKeyId.value = null
+    if (epoch === authStore.accountDataEpoch) rotatingKeyId.value = null
   }
 }
 
@@ -2861,7 +2985,7 @@ const requestKeyRotateVerification = async (): Promise<ApiKeyVerificationPayload
   rotateVerifyLoading.value = true
   showRotateVerifyDialog.value = true
   const factors = await loadVerificationFactors()
-  if (seq !== rotateVerifySeq) {
+  if (!factors || seq !== rotateVerifySeq) {
     return null
   }
   rotateVerifyLoading.value = false
@@ -3332,6 +3456,7 @@ const handleSubmit = async () => {
   } : { rate_limit_5h: 0, rate_limit_1d: 0, rate_limit_7d: 0 }
 
   const scopeGen = keyScopeGeneration
+  const epoch = authStore.accountDataEpoch
   submitting.value = true
   try {
     if (showEditModal.value && selectedKey.value) {
@@ -3357,6 +3482,7 @@ const handleSubmit = async () => {
         updates.status = formData.value.status
       }
       const updated = await keysAPI.update(selectedKey.value.id, updates)
+      if (epoch !== authStore.accountDataEpoch) return
       markKeysMutated()
       if (scopeGen === keyScopeGeneration && keyScopeTeamId.value === null) {
         mergeKeyLocally(updated)
@@ -3384,6 +3510,7 @@ const handleSubmit = async () => {
           ...(verification ? { verification } : {}),
         }
       )
+      if (epoch !== authStore.accountDataEpoch) return
       // 明文只在当次响应里：列表行只放脱敏视图，明文交给回执弹窗。
       markKeysMutated(true)
       const { key: createdSecret, ...createdMasked } = created
@@ -3417,8 +3544,9 @@ const handleSubmit = async () => {
         onboardingStore.nextStep(500)
       }
     }
-    closeModals()
+    if (epoch === authStore.accountDataEpoch) closeModals()
   } catch (error: any) {
+    if (epoch !== authStore.accountDataEpoch) return
     // 身份校验失败要显示具体原因（密码不正确 / 验证码错误 / Passkey 失败），
     // 不能笼统提示「保存失败」让用户猜。
     const reason = error?.reason || extractApiErrorCode(error)
@@ -3438,7 +3566,7 @@ const handleSubmit = async () => {
     appStore.showError(errorMsg)
     // Don't advance tour on error
   } finally {
-    submitting.value = false
+    if (epoch === authStore.accountDataEpoch) submitting.value = false
   }
 }
 
@@ -3545,6 +3673,7 @@ const createVerificationErrorText = (reason?: string): string =>
 const handleBatchRotate = async () => {
   const ids = selectedKeyIds.value.map((id) => Number(id)).filter((id) => Number.isFinite(id))
   if (ids.length === 0 || batchRotateRunning.value) return
+  const epoch = authStore.accountDataEpoch
   batchRotateRunning.value = true
   try {
     // 批量轮换会一次性下发每把 Key 的新明文，和创建 Key 同级：当前步骤里
@@ -3552,6 +3681,7 @@ const handleBatchRotate = async () => {
     // batchRotateFactors 为空，服务端会显式放行并记 skipped_no_factor。
     const verification = batchRotateVerificationPayload.value ?? verificationPayload.value
     const result = await keysAPI.batchRotateKeys(ids, verification ?? undefined)
+    if (epoch !== authStore.accountDataEpoch) return
     markKeysMutated()
     batchRotateResult.value = result
     // 成功条目的新明文只进内存 store（与单条轮换一致），刷新/登出即失效。
@@ -3569,8 +3699,9 @@ const handleBatchRotate = async () => {
     }
     selectedKeyIds.value = []
     await loadApiKeys()
-    void syncRotationRemediation()
+    if (epoch === authStore.accountDataEpoch) void syncRotationRemediation()
   } catch (error: any) {
+    if (epoch !== authStore.accountDataEpoch) return
     const code = extractApiErrorCode(error)
     const detail = code === 'API_KEY_DISABLED_BY_ADMIN'
       ? t('keys.errors.API_KEY_DISABLED_BY_ADMIN')
@@ -3579,7 +3710,7 @@ const handleBatchRotate = async () => {
         : error?.response?.data?.detail || t('keys.batchRotate.failed')
     appStore.showError(detail)
   } finally {
-    batchRotateRunning.value = false
+    if (epoch === authStore.accountDataEpoch) batchRotateRunning.value = false
   }
 }
 
@@ -3588,7 +3719,9 @@ const openBatchRotateVerification = async () => {
   showBatchRotateDialog.value = false
   batchRotateVerificationPayload.value = null
   batchRotateFactorsLoading.value = true
+  const epoch = authStore.accountDataEpoch
   const factors = await loadVerificationFactors()
+  if (epoch !== authStore.accountDataEpoch || !factors) return
   batchRotateFactors.value = factors
   batchRotateFactorsLoading.value = false
   // 不需要校验（没开 TOTP / Passkey，绝大多数账号）：根本不弹校验对话框，直接轮换，服务端显式放行
@@ -3643,18 +3776,22 @@ const resealRotatedKeys = async () => {
     batchRotateSealError.value = t('keys.seal.passwordRequired')
     return
   }
+  const epoch = authStore.accountDataEpoch
   batchRotateSealing.value = true
   batchRotateSealError.value = ''
   const status: Record<number, 'sealed' | 'failed' | 'skipped'> = {}
   for (const item of targets) {
     try {
       const payload = await sealApiKey(item.key!, batchRotateSealPassword.value)
+      if (epoch !== authStore.accountDataEpoch) return
       await keysAPI.putSecretSeal(item.id, payload, {
         password: batchRotateSealPassword.value,
         authFactor: 'password',
       })
+      if (epoch !== authStore.accountDataEpoch) return
       status[item.id] = 'sealed'
     } catch (error) {
+      if (epoch !== authStore.accountDataEpoch) return
       status[item.id] = 'failed'
       // 登录密码不对 / 密码失败预算用尽：剩下的每一条都会同样失败，别再往下打——服务端按用户限制
       // 密码输错的次数，把剩下的全打一遍只会把这个账号锁一分钟。
@@ -3867,28 +4004,142 @@ function formatResetTime(resetAt: string | null): string {
   return `${mins}m`
 }
 
-/** 支持从文档等入口携带 ?action=create 直达创建弹窗，并在消费后清理查询参数避免刷新重复弹出。 */
+type KeyRowRateLimitWindow = ReturnType<typeof rateLimitWindows>[number] & {
+  resetLabel: string
+}
+
+interface KeyRowDisplayMeta {
+  groupIds: number[]
+  primaryGroupId: number | null
+  primaryGroup: Group | undefined
+  primaryGroupSignals: Group | undefined
+  userRateMultiplier: number | undefined
+  showRateChange: boolean
+  isBonusOnly: boolean
+  isSmartRouting: boolean
+  smartRoutingExtraCount: number
+  rateLimitWindows: KeyRowRateLimitWindow[]
+  overview: ApiKeyOverview24h
+  overviewIP: { text: string; tone: string }
+  isExpired: boolean
+  expiresAtFormatted: string
+  lastUsedAtFormatted: string
+  createdAtFormatted: string
+  concurrencyHint: string
+}
+
+const buildKeyRowDisplayMeta = (row: ApiKey, nowMs: number): KeyRowDisplayMeta => {
+  const groupIds = keyGroupIds(row)
+  const primaryId = groupIds[0] ?? null
+  const primaryGroup = groupForKey(row, primaryId)
+  const primaryGroupSignals = primaryId != null ? availableGroupsById.value.get(primaryId) : undefined
+  const isSmartRouting = (row.group_ids?.length ?? 0) > 1
+  const windows = rateLimitWindows(row).map((w) => ({
+    ...w,
+    resetLabel: w.resetAt ? formatResetTime(w.resetAt) : ''
+  }))
+  const expiresAtMs = row.expires_at ? Date.parse(row.expires_at) : Number.NaN
+  return {
+    groupIds,
+    primaryGroupId: primaryId,
+    primaryGroup,
+    primaryGroupSignals,
+    userRateMultiplier: primaryId != null ? userGroupRates.value[primaryId] : undefined,
+    showRateChange: showRateChangeFor(primaryGroup),
+    isBonusOnly:
+      (primaryGroup?.wallet_mode ?? primaryGroup?.self_operated_funding_mode) === 'bonus_only',
+    isSmartRouting,
+    smartRoutingExtraCount: Math.max(0, groupIds.length - 1),
+    rateLimitWindows: windows,
+    overview: overviewFor(row),
+    overviewIP: overviewIPStatus(row),
+    isExpired: Number.isFinite(expiresAtMs) && expiresAtMs < nowMs,
+    expiresAtFormatted: row.expires_at ? formatDateTime(row.expires_at) : '',
+    lastUsedAtFormatted: row.last_used_at ? formatDateTime(row.last_used_at) : '',
+    createdAtFormatted: formatDateTime(row.created_at),
+    concurrencyHint: concurrencyHint(row)
+  }
+}
+
+const keyRowMetaMap = computed(() => {
+  const nowMs = now.value.getTime()
+  const map = new WeakMap<ApiKey, KeyRowDisplayMeta>()
+  for (const row of tableRows.value) {
+    map.set(toRaw(row), buildKeyRowDisplayMeta(row, nowMs))
+  }
+  return map
+})
+
+const getKeyRowMeta = (row: ApiKey): KeyRowDisplayMeta =>
+  keyRowMetaMap.value.get(toRaw(row)) ?? buildKeyRowDisplayMeta(row, now.value.getTime())
+
+const mobileSecondaryActionItems = computed(() => [
+  [
+    {
+      label: t('keys.agentGuide'),
+      icon: 'i-kubai-book-open',
+      onSelect: () => openAgentGuide(),
+    },
+    {
+      label: t('keys.columnSettings'),
+      icon: 'i-kubai-columns',
+      onSelect: () => toggleColumnDropdown(),
+    },
+  ],
+])
+
+/** 支持从 Dashboard/文档等入口携带 ?create=1 或 ?action=create 直达创建弹窗，并在消费后清理查询参数避免刷新重复弹出。 */
 const consumeQuickCreateQuery = () => {
   if (!route) return
   const rawAction = route.query.action
   const action = Array.isArray(rawAction) ? rawAction[0] : rawAction
-  if (action !== 'create') return
-  if (!showCreateModal.value && !showEditModal.value) {
+  const rawCreate = route.query.create
+  const createFlag = Array.isArray(rawCreate) ? rawCreate[0] : rawCreate
+  const shouldCreate = action === 'create' || createFlag === '1' || createFlag === 'true'
+  if (!shouldCreate) return
+  if (!isTeamScope.value && !showCreateModal.value && !showEditModal.value) {
     openCreateModal()
   }
   if (router) {
     const nextQuery = { ...route.query }
     delete nextQuery.action
+    delete nextQuery.create
     void router.replace({ path: route.path, query: nextQuery, hash: route.hash }).catch(() => {})
   }
 }
 
 watch(
-  () => route?.query.action,
+  [() => route?.query.action, () => route?.query.create],
   () => {
     consumeQuickCreateQuery()
   },
 )
+
+// An identity change is not a personal/team table switch. Drop open
+// receipts immediately; late completions must not reopen them or clear a
+// newer operation's loading state.
+watch(() => authStore.accountDataEpoch, () => {
+  closeSecretDialog()
+  closeUseKeyModal()
+  closeRevealDialog()
+  closeNoSealDialog()
+  closeCcsImportModal()
+  closeModals()
+  ephemeralBarKeyId.value = null
+  submitting.value = false
+  verificationFactors.value = null
+  verificationFactorsLoading.value = false
+  cancelRotateVerification()
+  rotateVerifyPayload.value = null
+  rotatingKeyId.value = null
+  showBatchRotateDialog.value = false
+  batchRotateRunning.value = false
+  batchRotateFactorsLoading.value = false
+  batchRotateSealing.value = false
+  cancelBatchRotateVerification()
+  closeBatchRotateResult()
+  selectedKeyIds.value = []
+}, { flush: 'sync' })
 
 const handleFloatingDropdownReposition = () => {
   if (showColumnDropdown.value) {
@@ -3919,6 +4170,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  abortController?.abort()
   idleKeysModalsPrewarm.cancel()
   document.removeEventListener('click', closeGroupSelector)
   window.removeEventListener('resize', handleFloatingDropdownReposition)

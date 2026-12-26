@@ -9,7 +9,7 @@
         >
           <template #actions>
             <UButton
-              icon="i-lucide-plus"
+              icon="i-kubai-plus"
               :label="t('admin.subscriptions.assignSubscription')"
               @click="showAssignModal = true"
             />
@@ -20,7 +20,7 @@
           <div ref="filterUserContainerRef" class="relative w-96 max-w-full sm:w-72" data-filter-user-search>
             <UInput
               v-model="filterUserKeyword"
-              icon="i-lucide-search"
+              icon="i-kubai-search"
               class="w-full"
               :placeholder="t('admin.users.searchUsers')"
               @update:model-value="debounceSearchFilterUsers"
@@ -28,7 +28,7 @@
             >
               <template v-if="selectedFilterUser" #trailing>
                 <UButton
-                  icon="i-lucide-x"
+                  icon="i-kubai-x"
                   color="neutral"
                   variant="link"
                   size="sm"
@@ -77,7 +77,7 @@
 
           <template #right>
             <UButton
-              icon="i-lucide-refresh-cw"
+              icon="i-kubai-rotate-cw"
               color="neutral"
               variant="outline"
               :loading="loading"
@@ -88,7 +88,7 @@
             <UDropdownMenu :items="columnMenuItems" :content="{ align: 'end' }">
               <UButton
                 :label="t('admin.subscriptions.displayColumns')"
-                trailing-icon="i-lucide-settings-2"
+                trailing-icon="i-kubai-settings"
                 color="neutral"
                 variant="outline"
                 :title="t('admin.subscriptions.displayColumns')"
@@ -97,7 +97,7 @@
               />
             </UDropdownMenu>
             <UButton
-              icon="i-lucide-circle-help"
+              icon="i-kubai-circle-help"
               color="neutral"
               variant="outline"
               :title="t('admin.subscriptions.guide.showGuide')"
@@ -170,7 +170,7 @@
                   </span>
                 </div>
                 <div v-if="row.daily_window_start" class="flex items-center gap-1 pl-12 text-[11px] text-muted">
-                  <UIcon name="i-lucide-clock" class="size-3" />
+                  <UIcon name="i-kubai-clock" class="size-3" />
                   <span>{{ formatDailyUsageWindow(row) }}</span>
                 </div>
               </div>
@@ -192,7 +192,7 @@
                   </span>
                 </div>
                 <div v-if="row.weekly_window_start" class="flex items-center gap-1 pl-12 text-[11px] text-muted">
-                  <UIcon name="i-lucide-clock" class="size-3" />
+                  <UIcon name="i-kubai-clock" class="size-3" />
                   <span>{{ formatResetTime(row.weekly_window_start, 'weekly') }}</span>
                 </div>
               </div>
@@ -214,7 +214,7 @@
                   </span>
                 </div>
                 <div v-if="row.monthly_window_start" class="flex items-center gap-1 pl-12 text-[11px] text-muted">
-                  <UIcon name="i-lucide-clock" class="size-3" />
+                  <UIcon name="i-kubai-clock" class="size-3" />
                   <span>{{ formatResetTime(row.monthly_window_start, 'monthly') }}</span>
                 </div>
               </div>
@@ -228,7 +228,7 @@
                 "
                 color="success"
                 variant="subtle"
-                icon="i-lucide-infinity"
+                icon="i-kubai-infinity"
                 :label="t('admin.subscriptions.unlimited')"
               />
             </div>
@@ -266,7 +266,7 @@
               <AdminRowAction v-if="row.status === 'active' || row.status === 'expired'" @click="handleExtend(row)" :label="t('admin.subscriptions.adjust')" icon="calendar" />
               <UDropdownMenu v-if="row.status === 'active'" :items="rowMenuItems(row)" :content="{ align: 'end' }">
                 <UButton
-                  icon="i-lucide-ellipsis-vertical"
+                  icon="i-kubai-more-vertical"
                   color="neutral"
                   variant="ghost"
                   size="sm"
@@ -321,7 +321,7 @@
             >
               <template v-if="selectedUser" #trailing>
                 <UButton
-                  icon="i-lucide-x"
+                  icon="i-kubai-x"
                   color="neutral"
                   variant="link"
                   size="sm"
@@ -359,7 +359,7 @@
             </Teleport>
           </div>
         </UFormField>
-        <UFormField :label="t('admin.subscriptions.form.group')" :help="t('admin.subscriptions.groupHint')">
+        <HintFormField :label="t('admin.subscriptions.form.group')" :hint="t('admin.subscriptions.groupHint')">
           <Select
             v-model="assignForm.group_id"
             :options="subscriptionGroupOptions"
@@ -386,10 +386,10 @@
               />
             </template>
           </Select>
-        </UFormField>
-        <UFormField :label="t('admin.subscriptions.form.validityDays')" :help="t('admin.subscriptions.validityHint')">
+        </HintFormField>
+        <HintFormField :label="t('admin.subscriptions.form.validityDays')" :hint="t('admin.subscriptions.validityHint')">
           <UInput v-model.number="assignForm.validity_days" type="number" min="1" class="w-full" />
-        </UFormField>
+        </HintFormField>
       </UForm>
       <template #footer>
         <div class="flex justify-end gap-2">
@@ -439,7 +439,7 @@
             </span>
           </p>
         </div>
-        <UFormField :label="t('admin.subscriptions.form.adjustDays')" :help="t('admin.subscriptions.adjustHint')" required>
+        <HintFormField :label="t('admin.subscriptions.form.adjustDays')" :hint="t('admin.subscriptions.adjustHint')" required>
           <UInput
             v-model.number="extendForm.days"
             type="number"
@@ -447,7 +447,7 @@
             class="w-full"
             :placeholder="t('admin.subscriptions.adjustDaysPlaceholder')"
           />
-        </UFormField>
+        </HintFormField>
       </UForm>
       <template #footer>
         <div v-if="extendingSubscription" class="flex justify-end gap-2">
@@ -499,6 +499,8 @@
     <BaseDialog
       :show="showGuideModal"
       :title="t('admin.subscriptions.guide.title')"
+      :help="t('admin.subscriptions.guide.tip')"
+      help-width-class="w-72"
       width="wide"
       close-on-click-outside
       @close="showGuideModal = false"
@@ -518,7 +520,7 @@
             to="/admin/groups"
             variant="link"
             color="primary"
-            trailing-icon="i-lucide-arrow-right"
+            trailing-icon="i-kubai-arrow-right"
             class="ml-7 px-0"
             :label="t('admin.subscriptions.guide.step1.link')"
             @click="showGuideModal = false"
@@ -530,7 +532,6 @@
             </div>
           </dl>
         </section>
-        <UAlert color="info" variant="subtle" icon="i-lucide-info" :description="t('admin.subscriptions.guide.tip')" />
       </div>
       <template #footer>
         <div class="flex justify-end">
@@ -563,6 +564,7 @@ import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import Select from '@/components/common/Select.vue'
@@ -776,13 +778,13 @@ const columnMenuItems = computed<DropdownMenuItem[][]>(() => [
 const rowMenuItems = (row: UserSubscription): DropdownMenuItem[][] => [[
   {
     label: t('admin.subscriptions.resetQuota'),
-    icon: 'i-lucide-rotate-ccw',
+    icon: 'i-kubai-rotate-ccw',
     disabled: resettingQuota.value && resettingSubscription.value?.id === row.id,
     onSelect: () => handleResetQuota(row)
   },
   {
     label: t('admin.subscriptions.revoke'),
-    icon: 'i-lucide-ban',
+    icon: 'i-kubai-ban',
     color: 'error',
     onSelect: () => handleRevoke(row)
   }
@@ -790,10 +792,10 @@ const rowMenuItems = (row: UserSubscription): DropdownMenuItem[][] => [[
 
 // Filter options
 const statusOptions = computed(() => [
-  { value: '', label: t('admin.subscriptions.allStatus'), icon: 'i-lucide-layers' },
-  { value: 'active', label: t('admin.subscriptions.status.active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'expired', label: t('admin.subscriptions.status.expired'), icon: 'i-lucide-calendar-off' },
-  { value: 'revoked', label: t('admin.subscriptions.status.revoked'), icon: 'i-lucide-ban', iconClass: 'text-error' }
+  { value: '', label: t('admin.subscriptions.allStatus'), icon: 'i-kubai-layers' },
+  { value: 'active', label: t('admin.subscriptions.status.active'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'expired', label: t('admin.subscriptions.status.expired'), icon: 'i-kubai-calendar-off' },
+  { value: 'revoked', label: t('admin.subscriptions.status.revoked'), icon: 'i-kubai-ban', iconClass: 'text-error' }
 ])
 
 interface AdminSubscriptionsInitCache {
@@ -983,12 +985,12 @@ const extendForm = reactive({
 
 // Group options for filter (all groups)
 const groupOptions = computed(() => [
-  { value: '', label: t('admin.subscriptions.allGroups'), icon: 'i-lucide-layers' },
+  { value: '', label: t('admin.subscriptions.allGroups'), icon: 'i-kubai-layers' },
   ...groups.value.map((g) => ({ value: g.id.toString(), label: g.name, platformIcon: g.platform }))
 ])
 
 const platformFilterOptions = computed(() => [
-  { value: '', label: t('admin.subscriptions.allPlatforms'), icon: 'i-lucide-layers' },
+  { value: '', label: t('admin.subscriptions.allPlatforms'), icon: 'i-kubai-layers' },
   ...GROUP_PLATFORM_OPTIONS
 ])
 

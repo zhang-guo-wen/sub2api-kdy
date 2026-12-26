@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/mode"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/rpc"
+	solrpc "github.com/Wei-Shaw/sub2api/internal/cryptopay/solana"
 )
 
 // What a reconciliation did to a job.
@@ -70,7 +72,11 @@ func (e *Executor) Reconcile(ctx context.Context, jobID int64) (*ReconcileResult
 	if pool == nil {
 		return nil, fmt.Errorf("no RPC pool for chain %s", job.Chain)
 	}
-	pool, err = pool.ForChain(ctx, uint64(ChainIDs[job.Chain]))
+	if isSolanaChain(job.Chain) {
+		pool, err = verifySolanaPool(ctx, pool)
+	} else {
+		pool, err = pool.ForChain(ctx, uint64(ChainIDs[job.Chain]))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +84,14 @@ func (e *Executor) Reconcile(ctx context.Context, jobID int64) (*ReconcileResult
 		// "swept" is a claim about the chain, not the chain itself: re-read the
 		// receipt and its canonical block. A proven rollback turns the record
 		// into failed so the address can be planned again.
-		observation, reason, checkErr := run.checkSwept(ctx, pool, job)
+		var observation sweptObservation
+		var reason string
+		var checkErr error
+		if isSolanaChain(job.Chain) {
+			observation, reason, checkErr = checkSolanaSweptAudit(ctx, pool, job)
+		} else {
+			observation, reason, checkErr = run.checkSwept(ctx, pool, job)
+		}
 		if checkErr != nil {
 			return nil, checkErr
 		}
@@ -126,12 +139,28 @@ func (e *Executor) Reconcile(ctx context.Context, jobID int64) (*ReconcileResult
 
 	// A signed token transfer is authoritative once it is mined.
 	if job.SweepHash != "" {
+		if isSolanaChain(job.Chain) {
+			return run.reconcileSolanaSweep(ctx, pool, job, out)
+		}
 		state, err := checkReceipt(ctx, pool, job.Chain, job.SweepHash, required)
 		if err != nil {
 			return nil, err
 		}
 		switch state {
 		case receiptConfirmed:
+			if meta, isForwarder, metaErr := run.resolveForwarderMetaForVerify(ctx, job.Chain, job.DerivationIndex, job.Address, true, job.AddressKind); metaErr != nil {
+				return nil, metaErr
+			} else if isForwarder {
+				sweptAmt, okLogs, reason, logErr := run.verifyForwarderReceiptLogs(ctx, pool, job, meta)
+				if logErr != nil {
+					return nil, logErr
+				}
+				if !okLogs {
+					return run.finishReconcile(ctx, job, out, "manual_review", reason,
+						ReconcileObserved, "confirmed forwarder sweep missing verified transfer to treasury; manual review required")
+				}
+				applyForwarderSweptAmount(job, sweptAmt)
+			}
 			return run.finishReconcile(ctx, job, out, "swept", "",
 				ReconcileConfirmed, "token transfer confirmed on chain")
 		case receiptReverted:
@@ -219,18 +248,123 @@ func (e *Executor) observeReleased(ctx context.Context, pool *rpc.Pool, job *swe
 		hash = job.GasHash
 	}
 	if hash != "" {
-		state, err := checkReceipt(ctx, pool, job.Chain, hash, required)
+		var state receiptState
+		var err error
+		if isSolanaChain(job.Chain) {
+			state, err = checkSolanaSignatureState(ctx, solrpc.NewClient(pool), hash)
+		} else {
+			state, err = checkReceipt(ctx, pool, job.Chain, hash, required)
+		}
 		if err != nil {
 			return nil, err
 		}
 		if state == receiptConfirmed && job.SweepHash != "" {
-			return e.finishReconcile(ctx, job, out, "swept", "",
+			if !isSolanaChain(job.Chain) {
+				meta, isForwarder, metaErr := e.resolveForwarderMetaForVerify(ctx, job.Chain, job.DerivationIndex, job.Address, true, job.AddressKind)
+				if metaErr != nil {
+					return nil, metaErr
+				}
+				if isForwarder {
+					sweptAmt, okLogs, reason, logErr := e.verifyForwarderReceiptLogs(ctx, pool, job, meta)
+					if logErr != nil {
+						return nil, logErr
+					}
+					if !okLogs {
+						out.Action = ReconcileObserved
+						out.Status = job.Status
+						out.Message = reason
+						return out, nil
+					}
+					applyForwarderSweptAmount(job, sweptAmt)
+				}
+			}
+			res, finErr := e.finishReconcile(ctx, job, out, "swept", "",
 				ReconcileConfirmed, "released token transfer confirmed on chain")
+			if finErr == nil && isSolanaChain(job.Chain) && e.onSolanaSwept != nil && strings.TrimSpace(job.Address) != "" {
+				e.onSolanaSwept(strings.TrimSpace(job.Address))
+			}
+			return res, finErr
 		}
 	}
 	out.Action = ReconcileObserved
 	out.Status = job.Status
 	out.Message = "job was released as stale; it stays failed unless its recorded token transfer confirms on chain"
+	return out, nil
+}
+
+// reconcileSolanaSweep settles or releases a persisted Solana sweep job using
+// finalized signature status and lastValidBlockHeight expiry (stored in sweep_nonce).
+func (e *Executor) reconcileSolanaSweep(ctx context.Context, pool *rpc.Pool, job *sweepJob, out *ReconcileResult) (*ReconcileResult, error) {
+	solClient := solrpc.NewClient(pool)
+	state, err := checkSolanaSignatureState(ctx, solClient, job.SweepHash)
+	if err != nil {
+		return nil, err
+	}
+	confirmSwept := func(msg string) (*ReconcileResult, error) {
+		res, finErr := e.finishReconcile(ctx, job, out, "swept", "", ReconcileConfirmed, msg)
+		if finErr == nil && e.onSolanaSwept != nil && strings.TrimSpace(job.Address) != "" {
+			e.onSolanaSwept(strings.TrimSpace(job.Address))
+		}
+		return res, finErr
+	}
+	switch state {
+	case receiptConfirmed:
+		return confirmSwept("solana sweep transaction finalized on chain")
+	case receiptReverted:
+		return e.reconcileSolanaRevertedSweep(ctx, job, out)
+	case receiptWaiting:
+		return e.retainUnconfirmed(ctx, job, out, false, "solana sweep transaction is not finalized yet")
+	}
+
+	// receiptAbsent: only release when finalized block height strictly exceeds
+	// lastValidBlockHeight AND a post-height signature re-check still reports absent.
+	if job.Status == "sweep_pending" {
+		lastValid, parseErr := strconv.ParseUint(strings.TrimSpace(job.SweepNonce), 10, 64)
+		if parseErr != nil || lastValid == 0 {
+			return e.finishReconcile(ctx, job, out, "manual_review",
+				"invalid solana lastValidBlockHeight in sweep_nonce; reconcile manually before releasing address",
+				ReconcileObserved, "invalid solana lastValidBlockHeight; reservation retained for manual review")
+		}
+		curHeight, heightErr := solClient.GetBlockHeight(ctx, solrpc.DefaultCommitment)
+		if heightErr != nil {
+			return nil, heightErr
+		}
+		if curHeight > lastValid {
+			recheck, recheckErr := checkSolanaSignatureState(ctx, solClient, job.SweepHash)
+			if recheckErr != nil {
+				return nil, recheckErr
+			}
+			switch recheck {
+			case receiptConfirmed:
+				return confirmSwept("solana sweep transaction finalized on chain")
+			case receiptReverted:
+				return e.reconcileSolanaRevertedSweep(ctx, job, out)
+			case receiptWaiting:
+				return e.retainUnconfirmed(ctx, job, out, false, "solana sweep transaction is not finalized yet")
+			case receiptAbsent:
+				return e.finishReconcile(ctx, job, out, "failed",
+					"stale pending released: solana blockhash expired",
+					ReconcileReleased, "solana blockhash expired without landing; address released for a new plan")
+			}
+		}
+	}
+	return e.retainUnconfirmed(ctx, job, out, false, "solana sweep transaction has no finalized status yet")
+}
+
+func (e *Executor) reconcileSolanaRevertedSweep(ctx context.Context, job *sweepJob, out *ReconcileResult) (*ReconcileResult, error) {
+	entry, err := e.handleSolanaRevertedSweep(ctx, job)
+	if err != nil {
+		return nil, err
+	}
+	if entry.Status == "manual_review" {
+		out.Action = ReconcileObserved
+		out.Status = "manual_review"
+		out.Message = entry.Error
+		return out, nil
+	}
+	out.Action = ReconcileReleased
+	out.Status = entry.Status
+	out.Message = "solana sweep transaction failed on chain; address released for a new plan"
 	return out, nil
 }
 

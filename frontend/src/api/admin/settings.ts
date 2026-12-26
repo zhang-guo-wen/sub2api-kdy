@@ -16,6 +16,21 @@ export interface DefaultSubscriptionSetting {
   validity_days: number;
 }
 
+export type BillingPricingGuardMode = 'legacy' | 'allow_warn' | 'reject';
+export type BillingFallbackPolicy = 'default' | 'strict' | 'mapping_chain';
+
+export interface BillingPricingGuardGroupOverride {
+  mode?: BillingPricingGuardMode | '';
+  fallback_policy?: BillingFallbackPolicy | '';
+}
+
+export interface BillingPricingGuardSettings {
+  mode: BillingPricingGuardMode;
+  fallback_policy: BillingFallbackPolicy;
+  free_models: string[];
+  group_overrides: Record<string, BillingPricingGuardGroupOverride>;
+}
+
 // ── 平台限额类型 ──────────────────────────────────────────────────
 export type PlatformType = "anthropic" | "openai" | "gemini" | "antigravity" | "grok"
 export type QuotaWindowType = "daily" | "weekly" | "monthly"
@@ -402,6 +417,9 @@ export interface SystemSettings {
   registration_email_suffix_whitelist: string[];
   registration_email_domain_quota_enabled: boolean;
   registration_email_alias_block_enabled: boolean;
+  registration_ip_limit_enabled: boolean;
+  registration_ip_limit_count: number;
+  registration_ip_limit_window_hours: number;
   promo_code_enabled: boolean;
   password_reset_enabled: boolean;
   frontend_url: string;
@@ -427,8 +445,13 @@ export interface SystemSettings {
   affiliate_rebate_duration_days: number;
   affiliate_rebate_per_invitee_cap: number;
   affiliate_admin_recharge_enabled: boolean;
+  affiliate_withdrawal_enabled?: boolean;
+  affiliate_withdrawal_auto_approve?: boolean;
+  affiliate_min_withdrawal_amount?: number;
   default_concurrency: number;
   default_user_rpm_limit: number;
+  ticket_min_balance?: number;
+  ticket_daily_limit?: number;
   default_subscriptions: DefaultSubscriptionSetting[];
   auth_source_default_email_balance?: number;
   auth_source_default_email_concurrency?: number;
@@ -639,6 +662,7 @@ export interface SystemSettings {
   // 两套预扣费系统的运行时开关（默认都关）
   billing_balance_preauthorization_enabled: boolean;
   billing_inflight_reservation_enabled: boolean;
+  billing_pricing_guard_settings?: BillingPricingGuardSettings;
   // 零输出客户端撤单计费策略与防刷守卫
   zero_output_client_cancel_default_policy?: 'waive_always' | 'bill_after_accepted' | 'bill_always' | string;
   zero_output_cancel_guard_enabled?: boolean;
@@ -697,6 +721,8 @@ export interface SystemSettings {
   payment_cancel_rate_limit_window_mode: string;
   payment_alipay_force_qrcode?: boolean;
   payment_alipay_mobile_precreate_deep_link?: boolean;
+  payment_auto_refund_enabled?: boolean;
+  payment_auto_refund_max_amount?: number;
   invoice_enabled?: boolean;
   invoice_api_base_url?: string;
   invoice_api_key_configured?: boolean;
@@ -704,6 +730,8 @@ export interface SystemSettings {
   invoice_cny_to_balance_rate?: number;
   invoice_default_item?: string;
   invoice_min_amount_cny?: number;
+  invoice_auto_approve_enabled?: boolean;
+  invoice_auto_approve_max_amount_cny?: number;
   invoice_webhook_url?: string;
   invoice_webhook_secret_configured?: boolean;
   payment_visible_method_alipay_source?: string;
@@ -745,6 +773,9 @@ export interface SystemSettings {
   balance_low_notify_enabled: boolean;
   balance_low_notify_threshold: number;
   balance_low_notify_recharge_url: string;
+  balance_low_notify_cooldown_minutes?: number;
+  balance_low_notify_runway_enabled?: boolean;
+  balance_low_notify_runway_tiers?: string;
   subscription_expiry_notify_enabled: boolean;
   account_quota_notify_enabled: boolean;
   account_quota_notify_emails: NotifyEmailEntry[];
@@ -794,6 +825,9 @@ export interface UpdateSettingsRequest {
   registration_email_suffix_whitelist?: string[];
   registration_email_domain_quota_enabled?: boolean;
   registration_email_alias_block_enabled?: boolean;
+  registration_ip_limit_enabled?: boolean;
+  registration_ip_limit_count?: number;
+  registration_ip_limit_window_hours?: number;
   promo_code_enabled?: boolean;
   password_reset_enabled?: boolean;
   frontend_url?: string;
@@ -814,8 +848,13 @@ export interface UpdateSettingsRequest {
   affiliate_rebate_duration_days?: number;
   affiliate_rebate_per_invitee_cap?: number;
   affiliate_admin_recharge_enabled?: boolean;
+  affiliate_withdrawal_enabled?: boolean;
+  affiliate_withdrawal_auto_approve?: boolean;
+  affiliate_min_withdrawal_amount?: number;
   default_concurrency?: number;
   default_user_rpm_limit?: number;
+  ticket_min_balance?: number;
+  ticket_daily_limit?: number;
   default_subscriptions?: DefaultSubscriptionSetting[];
   auth_source_default_email_balance?: number;
   auth_source_default_email_concurrency?: number;
@@ -999,6 +1038,7 @@ export interface UpdateSettingsRequest {
   enable_anthropic_cache_ttl_1h_injection?: boolean;
   billing_balance_preauthorization_enabled?: boolean;
   billing_inflight_reservation_enabled?: boolean;
+  billing_pricing_guard_settings?: BillingPricingGuardSettings;
   zero_output_client_cancel_default_policy?: 'waive_always' | 'bill_after_accepted' | 'bill_always';
   zero_output_cancel_guard_enabled?: boolean;
   zero_output_cancel_guard_hourly_threshold?: number;
@@ -1059,6 +1099,8 @@ export interface UpdateSettingsRequest {
   payment_cancel_rate_limit_window_mode?: string;
   payment_alipay_force_qrcode?: boolean;
   payment_alipay_mobile_precreate_deep_link?: boolean;
+  payment_auto_refund_enabled?: boolean;
+  payment_auto_refund_max_amount?: number;
   invoice_enabled?: boolean;
   invoice_api_base_url?: string;
   invoice_api_key?: string;
@@ -1067,6 +1109,8 @@ export interface UpdateSettingsRequest {
   invoice_cny_to_balance_rate?: number;
   invoice_default_item?: string;
   invoice_min_amount_cny?: number;
+  invoice_auto_approve_enabled?: boolean;
+  invoice_auto_approve_max_amount_cny?: number;
   invoice_webhook_secret?: string;
   payment_visible_method_alipay_source?: string;
   payment_visible_method_wxpay_source?: string;
@@ -1095,6 +1139,9 @@ export interface UpdateSettingsRequest {
   balance_low_notify_enabled?: boolean;
   balance_low_notify_threshold?: number;
   balance_low_notify_recharge_url?: string;
+  balance_low_notify_cooldown_minutes?: number;
+  balance_low_notify_runway_enabled?: boolean;
+  balance_low_notify_runway_tiers?: string;
   subscription_expiry_notify_enabled?: boolean;
   account_quota_notify_enabled?: boolean;
   account_quota_notify_emails?: NotifyEmailEntry[];

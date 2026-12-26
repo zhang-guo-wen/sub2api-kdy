@@ -108,6 +108,9 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 	if !h.checkSecurityAuditBeforeSubmit(c, apiKey, platform, body) {
 		return
 	}
+	if !h.checkPricingGuardBeforeSubmit(c, apiKey, platform, body) {
+		return
+	}
 
 	taskCtx, recorder, cancel, err := newAsyncImageContext(c, body, h.tasks.ExecutionTimeout())
 	if err != nil {
@@ -158,6 +161,10 @@ func (h *AsyncImageHandler) checkSecurityAuditBeforeSubmit(c *gin.Context, apiKe
 			imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", parsed.ParseErr.Error())
 			return false
 		}
+		if len(parsed.Model) > service.MaxGatewayModelNameLength {
+			imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", service.ErrModelNameTooLong.Error())
+			return false
+		}
 		model, moderationBody = parsed.Model, parsed.ModerationBody()
 	} else if h.openAI.gatewayService != nil {
 		parsed, err := h.openAI.gatewayService.ParseOpenAIImagesRequest(c, body)
@@ -176,6 +183,46 @@ func (h *AsyncImageHandler) checkSecurityAuditBeforeSubmit(c *gin.Context, apiKe
 	decision := h.openAI.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIImages, model, moderationBody)
 	if decision != nil && !decision.AllowNextStage {
 		h.openAI.openAISecurityAuditError(c, decision)
+		return false
+	}
+	return true
+}
+
+func (h *AsyncImageHandler) checkPricingGuardBeforeSubmit(c *gin.Context, apiKey *service.APIKey, platform string, body []byte) bool {
+	if h == nil || h.openAI == nil || h.openAI.gatewayService == nil || apiKey == nil {
+		return true
+	}
+	model := ""
+	sizeTier := ""
+	if platform == service.PlatformGrok {
+		parsed := service.ParseGrokMediaRequest(c.GetHeader("Content-Type"), body)
+		if parsed.ParseErr != nil {
+			return true
+		}
+		if len(parsed.Model) > service.MaxGatewayModelNameLength {
+			imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", service.ErrModelNameTooLong.Error())
+			return false
+		}
+		model = strings.TrimSpace(parsed.Model)
+		sizeTier = strings.TrimSpace(parsed.SizeTier)
+	} else {
+		parsed, err := h.openAI.gatewayService.ParseOpenAIImagesRequest(c, body)
+		if err != nil {
+			return true
+		}
+		model = strings.TrimSpace(parsed.Model)
+		sizeTier = strings.TrimSpace(parsed.SizeTier)
+	}
+	if model == "" {
+		return true
+	}
+	subscription, _ := middleware2.GetSubscriptionFromContext(c)
+	mapping := resolveChannelMappingPtr(c.Request.Context(), h.openAI.gatewayService, apiKey.GroupID, model)
+	guard := h.openAI.gatewayService.CheckPreRequestPricingGuard(
+		c.Request.Context(), apiKey, subscription, mapping, nil, model, service.BillingRequestKindImage, sizeTier, "",
+	)
+	if guard.Reject {
+		writeOpenAIPricingUnavailableError(h.openAI, c, false)
 		return false
 	}
 	return true
@@ -240,6 +287,9 @@ func (h *AsyncImageHandler) validateRequest(c *gin.Context, platform string, bod
 		if strings.TrimSpace(parsed.Model) == "" {
 			return errors.New("model is required")
 		}
+		if len(parsed.Model) > service.MaxGatewayModelNameLength {
+			return service.ErrModelNameTooLong
+		}
 		return nil
 	}
 	parsed, err := h.openAI.gatewayService.ParseOpenAIImagesRequest(c, body)
@@ -264,6 +314,8 @@ func (h *AsyncImageHandler) executeWithGateway(platform string, c *gin.Context) 
 	h.openAI.Images(c)
 }
 
+const imageTaskSettlementGrace = 30 * time.Second
+
 func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, recorder *httptest.ResponseRecorder, cancel context.CancelFunc) {
 	defer cancel()
 	defer func() {
@@ -272,6 +324,11 @@ func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, r
 			h.failTask(taskID, http.StatusInternalServerError, imageTaskErrorPayload("api_error", "image generation task panicked"))
 		}
 	}()
+	if h.tasks != nil {
+		setMediaSettlementPreflight(taskCtx, func(ctx context.Context) error {
+			return h.tasks.PrepareSettlement(ctx, taskID, imageTaskSettlementGrace)
+		})
+	}
 
 	h.execute(platform, taskCtx)
 	body := bytes.TrimSpace(recorder.Body.Bytes())
@@ -297,6 +354,11 @@ func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, r
 				}
 				return
 			}
+			if errors.Is(settlementErr, service.ErrImageStorageUnavailable) {
+				logger.L().Error("image_task.storage_unavailable_before_settlement", zap.String("task_id", taskID), zap.Error(settlementErr))
+				h.failTask(taskID, http.StatusServiceUnavailable, imageTaskErrorPayload("api_error", "image storage unavailable"))
+				return
+			}
 			logger.L().Error("image_task.media_settlement_failed", zap.String("task_id", taskID), zap.Error(settlementErr))
 			h.failTask(taskID, http.StatusServiceUnavailable, imageTaskErrorPayload("billing_error", "image result settlement failed"))
 			return
@@ -314,6 +376,7 @@ func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, r
 func persistAsyncImageResult(save func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
+	ctx = service.ContextWithImageTaskRetryState(ctx)
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		if err = save(ctx); err == nil || errors.Is(err, service.ErrImageTaskNotFound) {

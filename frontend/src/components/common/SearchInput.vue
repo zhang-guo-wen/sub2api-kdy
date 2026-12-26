@@ -12,6 +12,7 @@
       type="search"
       enterkeyhint="search"
       name="list-search"
+      data-page-search
       autocomplete="off"
       autocorrect="off"
       autocapitalize="off"
@@ -20,7 +21,7 @@
       data-bwignore="true"
       data-form-type="other"
       spellcheck="false"
-      icon="i-lucide-search"
+      icon="i-kubai-search"
       class="w-full"
       :ui="inputUi"
       :readonly="isLockedReadonly"
@@ -44,7 +45,7 @@
           @mousedown.prevent
           @click="clearInput"
         >
-          <UIcon name="i-lucide-x" class="size-3.5" aria-hidden="true" />
+          <UIcon name="i-kubai-x" class="size-3.5" aria-hidden="true" />
         </button>
       </template>
     </UInput>

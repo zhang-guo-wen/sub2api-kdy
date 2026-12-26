@@ -14,6 +14,7 @@ type ChanshuiConfig = chanshui.Config
 type ChanshuiStopCondition = chanshui.StopCondition
 type ChanshuiStopRule = chanshui.StopRule
 type ChanshuiDecision = chanshui.Decision
+type TextProbe = chanshui.Probe
 
 // ChanshuiAuditState is the persisted per-plan audit progress.
 type ChanshuiAuditState = chanshui.State
@@ -23,6 +24,7 @@ const (
 	// from runs produced before the pelican reviewer was removed.
 	QualityProviderPelican  = chanshui.ProviderPelican
 	QualityProviderChanshui = chanshui.ProviderChanshui
+	QualityProviderProbe    = chanshui.ProviderProbe
 	DefaultChanshuiBaseURL  = chanshui.DefaultBaseURL
 )
 
@@ -41,8 +43,22 @@ type ScheduledChanshuiRepository interface {
 	DeferChanshuiPlan(context.Context, int64, time.Time) error
 }
 
+// ScheduledSubsiteAuditGateRepository enforces per-subsite audit submission cooldowns.
+type ScheduledSubsiteAuditGateRepository interface {
+	ClaimSubsiteAuditGate(ctx context.Context, subsiteID int64, cooldown time.Duration) (bool, error)
+}
+
 // ScheduledChanshuiAccountState applies per-plan pause ownership on the account
 // row. Multiple failing plans must each pass before the account can resume.
 type ScheduledChanshuiAccountState interface {
 	ApplyChanshuiQualityState(context.Context, int64, int64, time.Time, bool) (bool, error)
+}
+
+// ScheduledChanshuiPauseReleaser removes quality-pause ownership markers when a
+// quality plan is deleted/disabled/turned off or when a group's quality check is
+// disabled, recomputing schedulable only when no other pause owners or unrelated
+// suspension guards remain.
+type ScheduledChanshuiPauseReleaser interface {
+	ReleaseChanshuiQualityPauseForPlan(ctx context.Context, accountID, planID int64) (bool, error)
+	ClearChanshuiQualityPausesForAccount(ctx context.Context, accountID int64, subsiteID *int64) (bool, error)
 }

@@ -182,6 +182,10 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		return
 	}
 	requestModel := requestInfo.Model
+	if len(requestModel) > service.MaxGatewayModelNameLength {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", service.ErrModelNameTooLong.Error())
+		return
+	}
 	finishModelResponse := service.InstallRequestedModelResponse(c, "openai", clientRequestedModel(c, requestModel), func() bool {
 		return service.ContextShouldReturnRequestedModel(c)
 	})
@@ -280,6 +284,22 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		h.errorResponse(c, status, code, message)
 		return
 	}
+	grokMediaChannelMapping := resolveChannelMappingPtr(c.Request.Context(), h.gatewayService, apiKey.GroupID, routingModel)
+	grokMediaKind := service.BillingRequestKindVideo
+	if endpoint.IsImageGenerationRequest() {
+		grokMediaKind = service.BillingRequestKindImage
+	}
+	deferGrokMediaGuard := false
+	if !endpoint.IsVideoLookupRequest() {
+		gmGuard := h.gatewayService.CheckPreRequestPricingGuard(
+			c.Request.Context(), apiKey, subscription, grokMediaChannelMapping, nil, routingModel, grokMediaKind, requestInfo.SizeTier, requestInfo.Resolution,
+		)
+		if gmGuard.Reject {
+			writeOpenAIPricingUnavailableError(h, c, false)
+			return
+		}
+		deferGrokMediaGuard = gmGuard.DeferToPostSelection
+	}
 
 	// 余额模式在途预留（与计费同口径估算；计费任务扣减余额缓存后才释放）。
 	inflightDone, inflightErr := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, grokMediaInflightEstimate(endpoint, routingModel, requestInfo, body))
@@ -334,7 +354,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		balanceGuard, err = preauthorizePerRequestGatewayRequest(
 			c.Request.Context(), h.balancePreauthorizer, h.gatewayService,
 			apiKey, subscription, body,
-			service.BalancePreauthorizationBillingModel(routingModel, service.ChannelMappingResult{}),
+			service.BalancePreauthorizationBillingModel(routingModel, grokMediaChannelMapping),
 			pricingAt,
 			service.PerRequestPreauthorizationEstimate{
 				RequestCount: requestInfo.N,
@@ -401,9 +421,10 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			return
 		}
 		var (
-			selection        *service.AccountSelectionResult
-			scheduleDecision service.OpenAIAccountScheduleDecision
-			routedKey        *service.APIKey
+			selection                  *service.AccountSelectionResult
+			scheduleDecision           service.OpenAIAccountScheduleDecision
+			routedKey                  *service.APIKey
+			grokMediaRouteGroupChanged bool
 		)
 		if boundLookupAccountID > 0 {
 			boundAccount, boundErr := h.gatewayService.GetVideoProviderBoundAccount(requestCtx, boundLookupAccountID, provider)
@@ -453,6 +474,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				platform,
 			)
 			if err == nil && routedKey != nil {
+				grokMediaRouteGroupChanged = keyRouteGroupChanged(apiKey, routedKey)
 				binding := keyRouteBinding{Previous: apiKey, Selected: routedKey, Subscription: &subscription}
 				if endpoint.IsImageGenerationRequest() {
 					binding.Guard, binding.Body, binding.Model, binding.PricingAt = &balanceGuard, body, routingModel, pricingAt
@@ -464,6 +486,9 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					return
 				}
 				apiKey = routedKey
+				if grokMediaRouteGroupChanged {
+					grokMediaChannelMapping = resolveChannelMappingPtr(requestCtx, h.gatewayService, apiKey.GroupID, routingModel)
+				}
 				requestCtx = service.ContextWithAPIKeyRoute(requestCtx, apiKey)
 				if balanceGuard != nil {
 					requestCtx = service.ContextWithBalancePreauthorizationGuard(requestCtx, balanceGuard)
@@ -560,6 +585,16 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		)
 
 		account := selection.Account
+		if !endpoint.IsVideoLookupRequest() && (deferGrokMediaGuard || grokMediaRouteGroupChanged) {
+			postGuard := h.gatewayService.CheckPreRequestPricingGuard(
+				requestCtx, apiKey, subscription, grokMediaChannelMapping, account, routingModel, grokMediaKind, requestInfo.SizeTier, requestInfo.Resolution,
+			)
+			if postGuard.Reject {
+				releaseRejectedKeyRouteSelection(selection)
+				writeOpenAIPricingUnavailableError(h, c, false)
+				return
+			}
+		}
 		if endpoint.IsGenerationRequest() && provider == "" {
 			eligible, eligibilityReason, eligibilityErr := h.ensureGrokMediaAccountEligibility(requestCtx, account)
 			if !eligible {
@@ -588,7 +623,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			return
 		}
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
-		setOpsSelectedAccount(c, account.ID, account.Platform, account.Name)
+		setOpsSelectedAccountModel(c, account)
 
 		admissionSessionHash := sessionHash
 		if boundLookupAccountID > 0 {
@@ -730,7 +765,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 
 		if err != nil {
 			if endpoint.IsGenerationRequest() {
-				h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), apiKey.GroupID, sessionHash, account, err)
+				h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), c, apiKey.GroupID, sessionHash, account, err)
 			}
 			if createJob != nil && !videoRequestRejected {
 				if !videoRequestStarted {
@@ -1195,6 +1230,10 @@ func recordGrokMediaUsage(
 		ChannelUsageFields: channelUsageFields,
 	}
 	if h.gatewayService.HasDurableMediaBilling() || mediaSettlementRequired(c) {
+		if err := runMediaSettlementPreflight(c); err != nil {
+			recordMediaSettlementResult(c, err)
+			return err
+		}
 		err := h.gatewayService.RecordMediaUsage(c.Request.Context(), input)
 		recordMediaSettlementResult(c, err)
 		return err

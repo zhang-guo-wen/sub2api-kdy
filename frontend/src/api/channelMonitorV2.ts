@@ -44,6 +44,8 @@ export interface MonitorMetric {
   cache_rate: number
   cache_rate_numerator: number
   cache_rate_denominator: number
+  has_samples?: boolean
+  has_cache_samples?: boolean
   ttft: LatencyMetric
   duration: LatencyMetric
   upstream_affected_requests?: number
@@ -300,7 +302,7 @@ export async function updateConfig(config: MonitorConfig) {
 
 /** One historical degradation probe that produced a verdict (success/degraded). */
 export interface MonitorQualityEvent {
-  quality_provider?: 'pelican' | 'chanshui'
+  quality_provider?: 'pelican' | 'chanshui' | 'probe'
   audit_summary?: {
     score: number | null
     candidate_model: string

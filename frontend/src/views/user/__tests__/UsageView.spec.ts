@@ -76,7 +76,7 @@ const messages: Record<string, string> = {
   'usage.stream': 'Stream',
   'usage.sync': 'Sync',
   'usage.cyber': 'Cyber',
-  'usage.claudeRefusal': 'Claude policy refusal',
+  'usage.claudeRefusal': 'Policy refusal',
   'usage.upstreamZeroOutput': 'Upstream zero output',
   'usage.compactionFilter': 'Request Kind',
   'usage.allCompactionTypes': 'All Requests',
@@ -134,6 +134,7 @@ vi.mock('vue-i18n', async () => {
 })
 
 const simpleStub = { template: '<div><slot /></div>' }
+const heroStub = { template: '<div><slot name="controls" /></div>' }
 const chartStub = { template: '<div />' }
 const statsCardsStub = { props: ['stats', 'loading'], template: '<div data-testid="stats-cards" />' }
 const endpointChartStub = { props: ['endpointStats', 'loading'], template: '<div data-testid="endpoint-chart" />' }
@@ -187,6 +188,7 @@ function mountUsageView() {
         UsageStatsCards: statsCardsStub,
         UsageTable: usageTableStub,
         UserErrorRequestsTable: chartStub,
+        UsageSpendHero: heroStub,
         ModelDistributionChart: chartStub,
         GroupDistributionChart: chartStub,
         EndpointDistributionChart: endpointChartStub,
@@ -514,8 +516,8 @@ describe('user UsageView', () => {
     await flushPromises()
 
     expect((wrapper.vm as any).compactionOptions).toEqual([
-      { value: null, label: 'All Requests', icon: 'i-lucide-layers' },
-      { value: true, label: 'Compaction Only', icon: 'i-lucide-minimize-2' },
+      { value: null, label: 'All Requests', icon: 'i-kubai-layers' },
+      { value: true, label: 'Compaction Only', icon: 'i-kubai-minimize' },
     ])
 
     query.mockClear()
@@ -922,6 +924,7 @@ describe('user UsageView refresh window', () => {
         UsageStatsCards: chartStub,
         UsageTable: chartStub,
         UserErrorRequestsTable: chartStub,
+        UsageSpendHero: heroStub,
         ModelDistributionChart: chartStub,
         GroupDistributionChart: chartStub,
         EndpointDistributionChart: chartStub,
@@ -955,6 +958,104 @@ describe('user UsageView refresh window', () => {
     expect(after.start_date).toBe(initial.start_date)
     expect(after.end_date).toBe(initial.end_date)
     expect(query).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('slides an active rolling preset and forces fresh list/stats/models/charts reload on applyFilters (#1366)', async () => {
+    const wrapper = mountWithSlider(sliderDateRangeStub({ startDate: '2026-12-06', endDate: '2026-12-07' }))
+    await flushPromises()
+    query.mockClear()
+    getStats.mockClear()
+    getDashboardModels.mockClear()
+    getDashboardSnapshotV2.mockClear()
+
+    ;(wrapper.vm as any).pagination.page = 3
+    ;(wrapper.vm as any).applyFilters()
+    await flushPromises()
+
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query).toHaveBeenLastCalledWith(
+      expect.objectContaining({ page: 1, start_date: '2026-12-06', end_date: '2026-12-07' }),
+      expect.anything(),
+    )
+    expect(getStats).toHaveBeenCalledTimes(2)
+    expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ scope: 'summary', start_date: '2026-12-06', end_date: '2026-12-07' }))
+    expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ scope: 'endpoints', start_date: '2026-12-06', end_date: '2026-12-07' }))
+    expect(getDashboardModels).toHaveBeenCalledTimes(1)
+    expect(getDashboardModels).toHaveBeenLastCalledWith(expect.objectContaining({ start_date: '2026-12-06', end_date: '2026-12-07' }))
+    expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(getDashboardSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining({ start_date: '2026-12-06', end_date: '2026-12-07' }))
+    wrapper.unmount()
+  })
+
+  it('keeps a custom window untouched on applyFilters while still forcing fresh list/stats/models/charts reload (#1366)', async () => {
+    const wrapper = mountWithSlider(sliderDateRangeStub(null))
+    await flushPromises()
+    const initial = { ...(query.mock.calls.at(-1)?.[0] ?? {}) }
+    query.mockClear()
+    getStats.mockClear()
+    getDashboardModels.mockClear()
+    getDashboardSnapshotV2.mockClear()
+
+    ;(wrapper.vm as any).applyFilters()
+    await flushPromises()
+
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0].start_date).toBe(initial.start_date)
+    expect(query.mock.calls[0][0].end_date).toBe(initial.end_date)
+    expect(getStats).toHaveBeenCalledTimes(2)
+    expect(getDashboardModels).toHaveBeenCalledTimes(1)
+    expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('slides an active rolling preset on manual request-id and error filter queries, while keeping row requestIdClick on its current window (#1366)', async () => {
+    listMyErrorRequests.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20 })
+    const wrapper = mountWithSlider(sliderDateRangeStub({ startDate: '2026-12-06', endDate: '2026-12-07' }))
+    await flushPromises()
+    const initial = { ...(query.mock.calls.at(-1)?.[0] ?? {}) }
+    const vm = wrapper.vm as any
+
+    // Clicking an existing row's request ID must stay in the row's window.
+    query.mockClear()
+    vm.handleRequestIdClick('req-existing')
+    await flushPromises()
+    expect(query).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        page: 1,
+        request_id: '=req-existing',
+        start_date: initial.start_date,
+        end_date: initial.end_date,
+      }),
+      expect.anything(),
+    )
+
+    // Submitting a manual request-id filter slides the active rolling preset to current day.
+    query.mockClear()
+    vm.filters.request_id = 'req-new'
+    vm.applyRequestIdFilter()
+    await flushPromises()
+    expect(query).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        page: 1,
+        request_id: 'req-new',
+        start_date: '2026-12-06',
+        end_date: '2026-12-07',
+      }),
+      expect.anything(),
+    )
+
+    // Submitting error filters slides the active rolling preset as well.
+    listMyErrorRequests.mockClear()
+    vm.applyErrorFilters()
+    await flushPromises()
+    expect(listMyErrorRequests).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        page: 1,
+        start_date: '2026-12-06',
+        end_date: '2026-12-07',
+      }),
+    )
     wrapper.unmount()
   })
 
@@ -1039,14 +1140,14 @@ describe('user UsageView refresh window', () => {
     expect(typeSelect).toBeTruthy()
     expect(typeSelect!.props('placeholder')).toBe('All types')
     expect(typeSelect!.props('options')).toEqual([
-      { value: null, label: 'All types', icon: 'i-lucide-layers' },
-      { value: 'ws_v2', label: 'WS', icon: 'i-lucide-cable' },
-      { value: 'live', label: 'Live', icon: 'i-lucide-radio' },
-      { value: 'stream', label: 'Stream', icon: 'i-lucide-waves' },
-      { value: 'sync', label: 'Sync', icon: 'i-lucide-arrow-left-right' },
-      { value: 'cyber', label: 'Cyber', icon: 'i-lucide-shield-ban', iconClass: 'text-error' },
-      { value: 'claude_refusal', label: 'Claude policy refusal', icon: 'i-lucide-shield-alert', iconClass: 'text-amber-500' },
-      { value: 'upstream_zero_output', label: 'Upstream zero output', icon: 'i-lucide-alert-triangle', iconClass: 'text-orange-500' },
+      { value: null, label: 'All types', icon: 'i-kubai-layers' },
+      { value: 'ws_v2', label: 'WS', icon: 'i-kubai-cable' },
+      { value: 'live', label: 'Live', icon: 'i-kubai-radio' },
+      { value: 'stream', label: 'Stream', icon: 'i-kubai-waves' },
+      { value: 'sync', label: 'Sync', icon: 'i-kubai-arrow-left-right' },
+      { value: 'cyber', label: 'Cyber', icon: 'i-kubai-shield-ban', iconClass: 'text-error' },
+      { value: 'claude_refusal', label: 'Policy refusal', icon: 'i-kubai-shield-alert', iconClass: 'text-amber-500' },
+      { value: 'upstream_zero_output', label: 'Upstream zero output', icon: 'i-kubai-triangle-alert', iconClass: 'text-orange-500' },
     ])
 
     for (const requestType of ['claude_refusal', 'upstream_zero_output', 'cyber'] as const) {

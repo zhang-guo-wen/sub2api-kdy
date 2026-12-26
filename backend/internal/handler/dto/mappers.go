@@ -33,6 +33,7 @@ func UserFromServiceShallow(u *service.User) *User {
 		BalanceNotifyThreshold:     u.BalanceNotifyThreshold,
 		BalanceNotifyExtraEmails:   NotifyEmailEntriesFromService(service.BuildNotifyEmailEntries(u)),
 		TotalRecharged:             u.TotalRecharged,
+		RefundedAmount:             u.RefundedAmount,
 		RPMLimit:                   u.RPMLimit,
 		DeletedAt:                  u.DeletedAt,
 	}
@@ -76,6 +77,7 @@ func UserFromServiceAdmin(u *service.User) *AdminUser {
 		LastUsedAt:           u.LastUsedAt,
 		GroupRates:           u.GroupRates,
 		RestrictPublicGroups: u.RestrictPublicGroups,
+		SubsiteID:            u.SubsiteID,
 	}
 }
 
@@ -279,6 +281,8 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 		ReturnRequestedModel:            g.ReturnRequestedModel,
 		SaveResponseMsgID:               g.SaveResponseMsgID,
 		RedactUpstreamErrors:            g.RedactUpstreamErrors,
+		AutoPriorityByRateEnabled:       g.AutoPriorityByRateEnabled,
+		StrictMessagesValidation:        g.StrictMessagesValidation,
 		SearchProviderBaseURL:           g.SearchProviderBaseURL,
 		SearchProviderAPIKeySet:         g.SearchProviderAPIKey != nil && *g.SearchProviderAPIKey != "",
 		ForceOpenAIFast:                 g.ForceOpenAIFast,
@@ -367,6 +371,7 @@ func groupFromServiceBase(g *service.Group) Group {
 		RPMLimit:                       g.RPMLimit,
 		MaxReasoningEffort:             g.MaxReasoningEffort,
 		MaxReasoningEffortOverLimit:    g.MaxReasoningEffortOverLimit,
+		CCSPreferredModel:              g.CCSPreferredModel,
 		CreatedAt:                      g.CreatedAt,
 		UpdatedAt:                      g.UpdatedAt,
 	}
@@ -400,7 +405,7 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		ProxyFallbackOriginID:   a.ProxyFallbackOriginID,
 		ProxyFallbackOriginName: a.ProxyFallbackOriginName,
 		Concurrency:             a.Concurrency,
-		LoadFactor:              a.LoadFactor,
+		LoadFactor:              normalizePositiveIntPtr(a.LoadFactor),
 		Priority:                a.Priority,
 		RateMultiplier:          a.BillingRateMultiplier(),
 		Status:                  a.Status,
@@ -572,6 +577,14 @@ func redactAccountManagedExtra(extra map[string]any) map[string]any {
 		}
 	}
 	return redacted
+}
+
+func normalizePositiveIntPtr(v *int) *int {
+	if v == nil || *v <= 0 {
+		return nil
+	}
+	cp := *v
+	return &cp
 }
 
 func AccountFromService(a *service.Account) *Account {
@@ -908,14 +921,15 @@ func GeneratedRedeemCodeFromService(rc *service.RedeemCode) *GeneratedRedeemCode
 }
 
 // AccountSummaryFromService returns a minimal AccountSummary for usage log display.
-// Only includes ID and Name - no sensitive fields like Credentials, Proxy, etc.
+// Only includes ID, Name, and canonicalized non-sensitive UpstreamHost - never Credentials or Proxy.
 func AccountSummaryFromService(a *service.Account) *AccountSummary {
 	if a == nil {
 		return nil
 	}
 	return &AccountSummary{
-		ID:   a.ID,
-		Name: a.Name,
+		ID:           a.ID,
+		Name:         a.Name,
+		UpstreamHost: service.ExtractAccountUpstreamHostDisplay(a),
 	}
 }
 
@@ -1035,6 +1049,12 @@ func UsageLogFromService(l *service.UsageLog) *UsageLog {
 		return nil
 	}
 	u := usageLogFromServiceUser(l)
+	// Defense in depth: regular user DTO must never expose upstream account metadata or other users' balances.
+	u.AccountSummary = nil
+	if u.UserSummary != nil {
+		u.UserSummary.Balance = nil
+		u.UserSummary.BonusBalance = nil
+	}
 	return &u
 }
 
@@ -1071,6 +1091,10 @@ func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {
 	}
 	usageLog := usageLogFromServiceUser(l)
 	usageLog.UpstreamEndpoint = l.UpstreamEndpoint
+	if usageLog.UserSummary != nil && l.User != nil {
+		bal := l.User.Balance
+		usageLog.UserSummary.Balance = &bal
+	}
 	return &AdminUsageLog{
 		UsageLog:                usageLog,
 		AccountID:               l.AccountID,

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -326,4 +327,158 @@ func requireOpsType[T any](t *testing.T, value any) T {
 	result, ok := value.(T)
 	require.True(t, ok, "unexpected payload type %T", value)
 	return result
+}
+
+func TestAccountOpsRobotRateLimitParallelDifferentWebhooksAndCancelRollback(t *testing.T) {
+	svc := NewAccountOpsService(&accountOpsSettingsStub{}, &accountOpsRepoStub{}, nil)
+	svc.SetNotificationDependencies(nil, opsTestEncryptor{}, true, "Asia/Shanghai")
+	svc.robotLast = nil // verify lazy init
+
+	urlA := "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=alpha-secret"
+	urlB := "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=beta-secret"
+	staleKey := "stale-entry"
+	cipherA, err := svc.encryptor.Encrypt(urlA)
+	require.NoError(t, err)
+	cipherB, err := svc.encryptor.Encrypt(urlB)
+	require.NoError(t, err)
+
+	svc.robotClient = &http.Client{Transport: opsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"errcode":0}`))}, nil
+	})}
+
+	// Seed an expired entry and verify it is pruned, while keys are SHA-256 hex digests (no raw URL).
+	svc.robotLast = map[string]time.Time{staleKey: time.Now().Add(-time.Minute)}
+	msg := accountOpsMessage{title: "test", plain: "test", markdown: "test"}
+	wA := AccountOpsWebhook{Provider: "wecom", urlCipher: cipherA}
+	wB := AccountOpsWebhook{Provider: "wecom", urlCipher: cipherB}
+
+	require.NoError(t, svc.sendRobot(context.Background(), wA, msg))
+	keyA := hashRobotURL(urlA)
+	svc.robotMu.Lock()
+	_, staleExists := svc.robotLast[staleKey]
+	_, rawExists := svc.robotLast[urlA]
+	slotA1 := svc.robotLast[keyA]
+	svc.robotMu.Unlock()
+	require.False(t, staleExists, "expired robotLast entry must be pruned")
+	require.False(t, rawExists, "raw webhook URL must not be stored in robotLast")
+	require.False(t, slotA1.IsZero())
+
+	// A different webhook must NOT serialize behind urlA's 3.1s cooldown.
+	start := time.Now()
+	require.NoError(t, svc.sendRobot(context.Background(), wB, msg))
+	require.Less(t, time.Since(start), time.Second)
+
+	// Cancelling a waiting call for urlA must return immediately and CAS-rollback only its own slot.
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err = svc.sendRobot(cancelCtx, wA, msg)
+	require.EqualError(t, err, "robot request cancelled")
+	svc.robotMu.Lock()
+	require.True(t, svc.robotLast[keyA].Equal(slotA1), "cancelled waiter must roll back its own reserved slot")
+	svc.robotMu.Unlock()
+
+	// Concurrent cancel must not clobber a later caller's slot.
+	svc.robotMu.Lock()
+	futureSlot := time.Now().Add(10 * time.Second)
+	svc.robotLast[keyA] = futureSlot
+	svc.robotMu.Unlock()
+	// Verify two distinct goroutines cancelling / proceeding remain race-free.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		c, stop := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer stop()
+		_ = svc.sendRobot(c, wA, msg)
+	}()
+	go func() {
+		defer wg.Done()
+		c, stop := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer stop()
+		_ = svc.sendRobot(c, wB, msg)
+	}()
+	wg.Wait()
+	svc.robotMu.Lock()
+	require.True(t, svc.robotLast[keyA].Equal(futureSlot))
+	svc.robotMu.Unlock()
+}
+
+func TestAccountOpsObserveAndDeliveryDeduplicatesByUpstream(t *testing.T) {
+	settings := &accountOpsSettingsStub{}
+	sender := &accountOpsSenderStub{}
+	repo := &accountOpsRepoStub{}
+	svc := NewAccountOpsService(settings, repo, sender)
+
+	acc1 := &Account{ID: 71, Name: "RelayOps-1", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://relay-ops.example.invalid/claude/v1"}}
+	acc2 := &Account{ID: 72, Name: "RelayOps-2", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://relay-ops.example.invalid/openai/v1"}}
+	accUID2 := &Account{ID: 73, Name: "RelayOps-UID2", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://relay-ops.example.invalid/v1"}, Extra: map[string]any{UpstreamBillingUserIDExtraKey: int64(202)}}
+	accOfficial := &Account{ID: 74, Name: "Official-1", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://api.openai.com/v1"}}
+	svc.SetNotificationDependencies(&opsMultiAccountsStub{accounts: map[int64]*Account{71: acc1, 72: acc2, 73: accUID2, 74: accOfficial}}, opsTestEncryptor{}, true, "Asia/Shanghai")
+
+	cfg := defaultAccountOpsConfig()
+	cfg.Enabled = true
+	cfg.BalanceLow = true
+	cfg.CooldownMinutes = 30
+	cfg.Recipient = "ops@example.invalid"
+	cfg.UseAdminEmail = opsBool(false)
+	require.NoError(t, svc.SaveConfig(context.Background(), cfg))
+
+	// 1. Observe() groups runtime balance_low events for ungrouped sibling accounts into the same upstream auto group.
+	lowBody := []byte(`{"error":{"code":"insufficient_balance","message":"insufficient balance"}}`)
+	svc.Observe(acc1, 402, http.Header{}, lowBody)
+	svc.Observe(acc2, 402, http.Header{}, lowBody)
+	svc.Observe(accUID2, 402, http.Header{}, lowBody)
+	svc.Observe(accOfficial, 402, http.Header{}, lowBody)
+
+	popEvent := func() AccountOpsEvent {
+		select {
+		case ev := <-svc.queue:
+			return ev
+		default:
+			t.Fatal("expected AccountOpsEvent in queue")
+			return AccountOpsEvent{}
+		}
+	}
+	ev1 := popEvent()
+	ev2 := popEvent()
+	evUID2 := popEvent()
+	evOfficial := popEvent()
+
+	require.Equal(t, ev1.GroupID, ev2.GroupID, "sibling accounts on same relay must share Observe GroupID")
+	require.True(t, strings.HasPrefix(ev1.GroupID, "auto:h1_"))
+	require.Equal(t, "relay-ops.example.invalid", ev1.GroupName)
+	require.NotEqual(t, ev1.GroupID, evUID2.GroupID, "distinct user_id must not share Observe GroupID")
+	require.Equal(t, "account:74", evOfficial.GroupID, "official API must remain per-account")
+
+	// 2. deliverNotification suppresses a second event from another group pointing to the same upstream within cooldown.
+	eGroupA := &AccountOpsEvent{ID: "ev-a", AccountID: 71, AccountName: "RelayOps-1", GroupID: "manual-group-a", GroupName: "GroupA", Kind: "balance_low", HTTPStatus: 402, Signal: "balance_error_code"}
+	eGroupB := &AccountOpsEvent{ID: "ev-b", AccountID: 72, AccountName: "RelayOps-2", GroupID: "manual-group-b", GroupName: "GroupB", Kind: "balance_low", HTTPStatus: 402, Signal: "balance_error_code"}
+	eGroupUID2 := &AccountOpsEvent{ID: "ev-uid2", AccountID: 73, AccountName: "RelayOps-UID2", GroupID: "manual-group-c", GroupName: "GroupC", Kind: "balance_low", HTTPStatus: 402, Signal: "balance_error_code"}
+
+	svc.deliverNotification(context.Background(), eGroupA)
+	require.Equal(t, "sent", repo.state)
+	require.Equal(t, 1, sender.calls)
+
+	svc.deliverNotification(context.Background(), eGroupB)
+	require.Equal(t, "suppressed", repo.state, "second group on same upstream must be suppressed within cooldown")
+	require.Equal(t, 1, sender.calls)
+
+	svc.deliverNotification(context.Background(), eGroupUID2)
+	require.Equal(t, "sent", repo.state, "distinct upstream user_id must still deliver")
+	require.Equal(t, 2, sender.calls)
+
+	// 3. Consolidated multi-account message renders affected upstream summary, while single-account omits it.
+	val, th := 2.5, 10.0
+	at := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	multiMsg := svc.notificationMessage(&AccountOpsEvent{
+		AccountID: 71, AccountName: "RelayOps-1", GroupID: "manual-group-a", GroupName: "relay-ops.example.invalid",
+		Kind: "balance_threshold", Phase: "alert", LastSeen: at,
+		Details: &AccountOpsDetails{
+			Balance: &val, Threshold: &th, Unit: "USD",
+			UpstreamHost: "relay-ops.example.invalid", AffectedAccountCount: 5, AffectedAccountNames: []string{"RelayOps-1", "RelayOps-2"},
+		},
+	})
+	require.Contains(t, multiMsg.plain, "上游范围：relay-ops.example.invalid · 共 5 个账号（RelayOps-1、RelayOps-2 等）")
+	require.Contains(t, multiMsg.html, "同上游范围")
+	require.Contains(t, multiMsg.html, "共 5 个账号")
 }

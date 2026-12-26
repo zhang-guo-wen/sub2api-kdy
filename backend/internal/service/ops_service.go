@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"math/rand/v2"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/zerooutputdiag"
 )
 
 var ErrOpsDisabled = infraerrors.NotFound("OPS_DISABLED", "Ops monitoring is disabled")
@@ -737,15 +739,27 @@ func (s *OpsService) ListUserErrorRequests(ctx context.Context, userID int64, fi
 	//（error_phase='upstream' 但 status<400,最终成功返回）记录对用户不可见——符合预期。
 	filter.Phase = ""
 	filter.IncludeRecoveredUpstream = false
+	filter.IncludeUpstreamErrors = true
 
 	list, err := s.opsRepo.ListErrorLogs(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
+
+	callerIsSubsite := s.isUserSubsiteEndUser(ctx, userID)
+	ascending := strings.EqualFold(strings.TrimSpace(filter.SortOrder), "asc")
+	groupRedactCache := make(map[int64]bool)
+
 	items := make([]*UserErrorRequest, 0, len(list.Errors))
 	for _, e := range list.Errors {
-		if r := ToUserErrorRequest(e); r != nil {
-			items = append(items, r)
+		if e == nil {
+			continue
+		}
+		redactUpstream := s.resolveGroupRedactUpstreamErrors(ctx, e, groupRedactCache)
+		isSubsite := callerIsSubsite || (e.UserSubsiteID != nil && *e.UserSubsiteID > 0)
+		expanded := ExpandUserErrorRequestsOrdered(e, redactUpstream, isSubsite, ascending)
+		if len(expanded) > 0 {
+			items = append(items, expanded...)
 		}
 	}
 	return &UserErrorRequestList{
@@ -787,11 +801,20 @@ func (s *OpsService) GetUserErrorRequestDetail(ctx context.Context, userID, id i
 // GetUserErrorRequestDetailWithScope 在 GetUserErrorRequestDetail 基础上，当
 // excludeTeamKeys 为 true（如 uak_ 鉴权）时，拦截关联团队 API Key 的错误详情。
 func (s *OpsService) GetUserErrorRequestDetailWithScope(ctx context.Context, userID, id int64, excludeTeamKeys bool) (*UserErrorRequestDetail, error) {
+	return s.GetUserErrorRequestDetailForAttempt(ctx, userID, id, 0, excludeTeamKeys)
+}
+
+// GetUserErrorRequestDetailForAttempt 返回某用户某条错误请求中指定重试次序（1-based；
+// 0 表示默认最后一次尝试）的脱敏详情。按分组 redact_upstream_errors 与分站终端用户口径脱敏。
+func (s *OpsService) GetUserErrorRequestDetailForAttempt(ctx context.Context, userID, id int64, attempt int, excludeTeamKeys bool) (*UserErrorRequestDetail, error) {
 	if s.opsRepo == nil {
 		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
 	}
 	if id <= 0 {
 		return nil, infraerrors.BadRequest("OPS_ERROR_INVALID_ID", "invalid error id")
+	}
+	if attempt < 0 {
+		return nil, infraerrors.BadRequest("OPS_ERROR_INVALID_ATTEMPT", "invalid attempt")
 	}
 	detail, err := s.opsRepo.GetErrorLogByID(ctx, id)
 	if err != nil {
@@ -814,7 +837,233 @@ func (s *OpsService) GetUserErrorRequestDetailWithScope(ctx context.Context, use
 			return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
 		}
 	}
-	return ToUserErrorRequestDetail(detail), nil
+	// Mirror GetSubsiteErrorLogDetail: block count_tokens probe rows and recovered
+	// HTTP 200 rows (except cyber_policy) so ?attempt= cannot peek at hidden
+	// failover attempts of requests that ultimately succeeded.
+	if detail.IsCountTokens {
+		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+	}
+	if detail.Type != "cyber_policy" {
+		if detail.ClientStatusCode != nil {
+			if *detail.ClientStatusCode < 400 {
+				return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+			}
+		} else if detail.StatusCode < 400 {
+			return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+		}
+	}
+	redactUpstream := s.resolveGroupRedactUpstreamErrors(ctx, &detail.OpsErrorLog, nil)
+	isSubsite := s.isUserSubsiteEndUser(ctx, userID) || (detail.UserSubsiteID != nil && *detail.UserSubsiteID > 0)
+	return ToUserErrorRequestDetailForAttempt(detail, attempt, redactUpstream, isSubsite)
+}
+
+func (s *OpsService) isUserSubsiteEndUser(ctx context.Context, userID int64) bool {
+	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.ID > 0 {
+		return true
+	}
+	if s == nil || userID <= 0 {
+		return false
+	}
+	lookupErrored := false
+	if s.apiKeyService != nil {
+		if subsiteSvc := s.apiKeyService.SubsiteService(); subsiteSvc != nil {
+			sid, err := subsiteSvc.GetUserSubsiteIDCached(ctx, userID)
+			if err == nil {
+				return sid != nil && *sid > 0
+			}
+			lookupErrored = true
+		}
+	}
+	if s.userRepo != nil {
+		u, err := s.userRepo.GetByID(ctx, userID)
+		if err == nil {
+			return u != nil && u.SubsiteID != nil && *u.SubsiteID > 0
+		}
+		return true
+	}
+	return lookupErrored
+}
+
+func (s *OpsService) resolveGroupRedactUpstreamErrors(ctx context.Context, e *OpsErrorLog, cache map[int64]bool) bool {
+	if e == nil {
+		return false
+	}
+	if e.GroupRedactUpstreamErrors != nil {
+		return *e.GroupRedactUpstreamErrors
+	}
+	if e.GroupID == nil || *e.GroupID <= 0 {
+		return false
+	}
+	gid := *e.GroupID
+	if cache != nil {
+		if cached, ok := cache[gid]; ok {
+			return cached
+		}
+	}
+	redact := true
+	if s != nil && s.apiKeyService != nil {
+		if group, err := s.apiKeyService.GetGroupByIDLite(ctx, gid); err == nil && group != nil {
+			redact = group.RedactUpstreamErrors
+		}
+	}
+	if cache != nil {
+		cache[gid] = redact
+	}
+	return redact
+}
+
+const (
+	// SubsiteUsageErrorsDefaultWindow bounds default subsite error queries to 7 days.
+	SubsiteUsageErrorsDefaultWindow = 7 * 24 * time.Hour
+	// SubsiteUsageErrorsMaxWindow caps subsite error queries to 30 days to stay index-bound.
+	SubsiteUsageErrorsMaxWindow = 30 * 24 * time.Hour
+	// SubsiteUsageErrorsMaxPageSize caps page size for subsite error log lists.
+	SubsiteUsageErrorsMaxPageSize = 100
+	// SubsiteUsageErrorsMaxPage caps page number so offset cannot inflate boundedListCountLimit.
+	SubsiteUsageErrorsMaxPage = 500
+)
+
+// ListSubsiteErrorLogs returns bounded, tenant-isolated, white-label customer
+// error logs for a subsite owner.
+func (s *OpsService) ListSubsiteErrorLogs(
+	ctx context.Context,
+	subsiteID int64,
+	filter *OpsErrorLogFilter,
+	groupNameMap map[int64]string,
+) (*SubsiteUsageErrorList, error) {
+	if s == nil || s.opsRepo == nil {
+		return nil, infraerrors.ServiceUnavailable("OPS_REPO_UNAVAILABLE", "Ops repository not available")
+	}
+	if subsiteID <= 0 {
+		return nil, infraerrors.BadRequest("INVALID_SUBSITE_ID", "invalid subsite id")
+	}
+	if filter == nil {
+		filter = &OpsErrorLogFilter{}
+	}
+	f := *filter // Shallow copy to avoid mutating caller state.
+
+	// Reject wildcard substring request_id searches (prevents wide LIKE scans).
+	if strings.HasPrefix(strings.TrimSpace(f.RequestID), "*") {
+		return nil, infraerrors.BadRequest("INVALID_REQUEST", "wildcard substring request_id search is not supported")
+	}
+
+	// Enforce strict tenant isolation and index-friendly query bounds.
+	sid := subsiteID
+	f.UserSubsiteID = &sid
+	f.View = "all"
+	f.ExcludeCountTokens = true
+	f.IncludeRecoveredUpstream = false
+	f.ModelFuzzy = true
+
+	// Clear admin-only and unbounded scan fields (no 815MB trgm Query scan).
+	f.Owner = ""
+	f.Source = ""
+	f.Phase = ""
+	f.UserQuery = ""
+	f.AccountID = nil
+	f.UpstreamRequestID = ""
+	f.ClientRequestID = ""
+	f.Query = ""
+	f.Resolved = nil
+	f.StatusCodesOther = false
+	f.ExcludeTeamKeys = false
+
+	if f.Page <= 0 {
+		f.Page = 1
+	}
+	if f.Page > SubsiteUsageErrorsMaxPage {
+		return nil, infraerrors.BadRequest("INVALID_REQUEST", "page cannot exceed 500")
+	}
+	if f.PageSize <= 0 {
+		f.PageSize = 20
+	}
+	if f.PageSize > SubsiteUsageErrorsMaxPageSize {
+		f.PageSize = SubsiteUsageErrorsMaxPageSize
+	}
+
+	now := time.Now().UTC()
+	if (f.StartTime != nil && f.StartTime.IsZero()) || (f.EndTime != nil && f.EndTime.IsZero()) {
+		return nil, infraerrors.BadRequest("INVALID_DATE_RANGE", "Invalid date boundary")
+	}
+	if f.StartTime == nil && f.EndTime == nil {
+		st := now.Add(-SubsiteUsageErrorsDefaultWindow)
+		et := now
+		f.StartTime = &st
+		f.EndTime = &et
+	} else if f.StartTime == nil {
+		st := f.EndTime.Add(-SubsiteUsageErrorsDefaultWindow)
+		f.StartTime = &st
+	} else if f.EndTime == nil {
+		et := now
+		if !f.StartTime.Before(et) {
+			et = f.StartTime.Add(SubsiteUsageErrorsDefaultWindow)
+		}
+		f.EndTime = &et
+	}
+	if !f.StartTime.Before(*f.EndTime) {
+		return nil, infraerrors.BadRequest("INVALID_DATE_RANGE", "start_date must be before end_date")
+	}
+	if f.EndTime.Sub(*f.StartTime) > SubsiteUsageErrorsMaxWindow+time.Second {
+		return nil, infraerrors.BadRequest("INVALID_DATE_RANGE", "Date range cannot exceed 30 days")
+	}
+
+	list, err := s.opsRepo.ListErrorLogs(ctx, &f)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]*SubsiteUsageError, 0, len(list.Errors))
+	for _, e := range list.Errors {
+		// Defense-in-depth: never return a row whose user_subsite_id does not match.
+		if e == nil || e.UserSubsiteID == nil || *e.UserSubsiteID != subsiteID {
+			continue
+		}
+		items = append(items, ToSubsiteUsageError(e, subsiteID, groupNameMap))
+	}
+	return &SubsiteUsageErrorList{
+		Items:    items,
+		Total:    list.Total,
+		Page:     list.Page,
+		PageSize: list.PageSize,
+	}, nil
+}
+
+// GetSubsiteErrorLogDetail returns a single tenant-owned customer error detail.
+// Returns NotFound for missing, main-site, cross-tenant, count_tokens, or
+// recovered-upstream rows to avoid existence leaks.
+func (s *OpsService) GetSubsiteErrorLogDetail(
+	ctx context.Context,
+	subsiteID, id int64,
+	groupNameMap map[int64]string,
+) (*SubsiteUsageErrorDetail, error) {
+	if s == nil || s.opsRepo == nil {
+		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+	}
+	if subsiteID <= 0 || id <= 0 {
+		return nil, infraerrors.BadRequest("OPS_ERROR_INVALID_ID", "invalid error id")
+	}
+	detail, err := s.opsRepo.GetErrorLogByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+		}
+		return nil, infraerrors.InternalServer("OPS_ERROR_LOAD_FAILED", "Failed to load ops error log").WithCause(err)
+	}
+	if detail == nil || detail.UserSubsiteID == nil || *detail.UserSubsiteID != subsiteID {
+		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+	}
+	if detail.IsCountTokens {
+		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+	}
+	if detail.Type != "cyber_policy" {
+		if detail.ClientStatusCode != nil {
+			if *detail.ClientStatusCode < 400 {
+				return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+			}
+		} else if detail.StatusCode < 400 {
+			return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+		}
+	}
+	return ToSubsiteUsageErrorDetail(detail, subsiteID, groupNameMap), nil
 }
 
 func (s *OpsService) UpdateErrorResolution(ctx context.Context, errorID int64, resolved bool, resolvedByUserID *int64) error {
@@ -965,8 +1214,12 @@ func isSensitiveKey(key string) bool {
 	case "authorization",
 		"proxy-authorization",
 		"x-api-key",
+		"api-key",
 		"api_key",
 		"apikey",
+		"x-goog-api-key",
+		"x-origin-auth",
+		"x-amz-security-token",
 		"access_token",
 		"refresh_token",
 		"id_token",
@@ -1141,6 +1394,25 @@ func shallowCopyMap(m map[string]any) map[string]any {
 	return out
 }
 
+var (
+	opsNonJSONHeaderSecretRe         = regexp.MustCompile(`(?im)\b((?:authorization|proxy-authorization|x-api-key|api-key|apikey|x-goog-api-key|x-origin-auth|cookie|set-cookie|x-amz-security-token)\s*:\s*)([^\r\n]+)`)
+	opsNonJSONUnclosedQuotedSecretRe = regexp.MustCompile(`(?i)("(?:authorization|proxy-authorization|x-api-key|api-key|api_key|apikey|x-goog-api-key|x-origin-auth|x-amz-security-token|access_token|refresh_token|id_token|session_token|token|password|passwd|passphrase|secret|client_secret|private_key|jwt|signature|cookie|set-cookie)"\s*:\s*")([^"]*)("|$)`)
+	opsNonJSONQueryOrKVSecretRe      = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|x-api-key|api-key|api_key|apikey|x-goog-api-key|x-origin-auth|x-amz-security-token|access_token|refresh_token|id_token|session_token|client_secret|password|passwd|passphrase|private_key|cookie|set-cookie|secret|token|jwt|signature)(\s*[:=]\s*)([^&\s,;'"}\]]+)`)
+	opsNonJSONGOCSPXRe               = regexp.MustCompile(`GOCSPX-[0-9A-Za-z_-]{16,}`)
+	opsNonJSONJWTRe                  = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+)
+
+func redactNonJSONOpsErrorBody(raw string) string {
+	out := zerooutputdiag.ScrubSensitiveTokens(raw)
+	out = opsNonJSONGOCSPXRe.ReplaceAllString(out, "GOCSPX-[REDACTED]")
+	out = opsNonJSONJWTRe.ReplaceAllString(out, "[REDACTED]")
+	out = opsNonJSONHeaderSecretRe.ReplaceAllString(out, `${1}[REDACTED]`)
+	out = opsNonJSONUnclosedQuotedSecretRe.ReplaceAllString(out, `${1}[REDACTED]${3}`)
+	out = opsNonJSONQueryOrKVSecretRe.ReplaceAllString(out, `${1}${2}[REDACTED]`)
+	out = zerooutputdiag.RedactTrailingPartialSecret(out)
+	return out
+}
+
 func sanitizeErrorBodyForStorage(raw string, maxBytes int) (sanitized string, truncated bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -1152,9 +1424,11 @@ func sanitizeErrorBodyForStorage(raw string, maxBytes int) (sanitized string, tr
 		return out, trunc
 	}
 
-	// Non-JSON: best-effort truncate.
-	if maxBytes > 0 && len(raw) > maxBytes {
-		return truncateString(raw, maxBytes), true
+	// Non-JSON: ALWAYS redact credentials BEFORE truncating so truncation can
+	// never slice a secret across the byte boundary and evade redaction.
+	redacted := redactNonJSONOpsErrorBody(raw)
+	if maxBytes > 0 && len(redacted) > maxBytes {
+		return zerooutputdiag.RedactTrailingPartialSecret(truncateString(redacted, maxBytes)), true
 	}
-	return raw, false
+	return redacted, false
 }

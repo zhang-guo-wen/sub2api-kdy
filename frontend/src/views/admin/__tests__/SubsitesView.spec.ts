@@ -279,10 +279,12 @@ describe('Admin SubsitesView', () => {
     expect(apiMock.activateDomain).toHaveBeenCalledWith(101, 201)
 
     await wrapper.get('[data-testid="policy-subsite-101"]').trigger('click')
-    await wrapper.get('[data-testid="policy-max-markup-input"]').setValue('4')
+    expect(wrapper.find('[data-testid="policy-max-markup-input"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="policy-freeze-days-input"]').setValue('10')
     await wrapper.get('#admin-subsite-policy-form').trigger('submit')
     await flushPromises()
-    expect(apiMock.updatePolicy).toHaveBeenCalledWith(101, expect.objectContaining({ max_markup_ratio: 4 }))
+    expect(apiMock.updatePolicy).toHaveBeenCalledWith(101, expect.objectContaining({ commission_freeze_days: 10 }))
+    expect(apiMock.updatePolicy.mock.calls[0][1]).not.toHaveProperty('max_markup_ratio')
 
     await wrapper.get('[data-testid="suspend-subsite-101"]').trigger('click')
     await wrapper.get('[data-testid="suspend-reason-input"]').setValue('Policy violation')
@@ -384,7 +386,7 @@ describe('Admin SubsitesView', () => {
     await flushPromises()
 
     await wrapper.get('[data-testid="policy-subsite-101"]').trigger('click')
-    await wrapper.get('[data-testid="policy-max-markup-input"]').setValue('25')
+    await wrapper.get('[data-testid="policy-freeze-days-input"]').setValue('400')
     await wrapper.get('#admin-subsite-policy-form').trigger('submit')
     expect(apiMock.updatePolicy).not.toHaveBeenCalled()
     expect(showErrorMock).toHaveBeenCalledWith('admin.subsites.policyDialog.validationError')
@@ -746,11 +748,88 @@ describe('Admin SubsitesView', () => {
       site_name: 'Partner Alpha Pro',
       rebate_mode: 'spread_only',
       main_site_aff_policy: 'keep_main_site',
-      max_markup_ratio: 3,
       commission_freeze_days: 7,
+      allow_online_balance_clawback: false,
     })
     // Redundant auto_approve_domains toggle is removed from policy dialog
     expect(wrapper.text()).not.toContain('admin.subsites.policyDialog.autoApproveDomainsLabel')
+    wrapper.unmount()
+  })
+
+  it('toggles allow_online_balance_clawback in policyDialog (default false) and renders policy badge when enabled', async () => {
+    apiMock.list.mockResolvedValueOnce({
+      items: [
+        {
+          id: 101,
+          owner_user_id: 900001,
+          owner_email: 'owner1@example.test',
+          owner_username: 'Owner 1',
+          status: 'active',
+          site_name: 'Partner Alpha',
+          rebate_mode: 'spread_only',
+          max_markup_ratio: 3,
+          commission_freeze_days: 7,
+          allow_online_balance_clawback: true,
+          domains: [],
+          downstream_users_count: 5,
+          available_commission: 12,
+          frozen_commission: 4,
+          total_earned: 40,
+          debt_balance: 0,
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+        {
+          id: 102,
+          owner_user_id: 900002,
+          owner_email: 'owner2@example.test',
+          owner_username: 'Owner 2',
+          status: 'active',
+          site_name: 'Partner Beta',
+          rebate_mode: 'hybrid',
+          max_markup_ratio: 2.5,
+          commission_freeze_days: 7,
+          allow_online_balance_clawback: false,
+          domains: [],
+          downstream_users_count: 0,
+          available_commission: 0,
+          frozen_commission: 0,
+          total_earned: 0,
+          debt_balance: 0,
+          created_at: '2026-10-02T00:00:00Z',
+          updated_at: '2026-10-02T00:00:00Z',
+        },
+      ],
+      total: 2,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.updatePolicy.mockResolvedValue({ id: 102, allow_online_balance_clawback: true })
+
+    const wrapper = mountAdminView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="subsite-online-clawback-badge-101"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="subsite-online-clawback-badge-102"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="policy-subsite-102"]').trigger('click')
+    await flushPromises()
+
+    const switchEl = wrapper.get('[data-testid="policy-allow-online-clawback-switch"]')
+    await switchEl.trigger('click')
+    await flushPromises()
+
+    await wrapper.get('#admin-subsite-policy-form').trigger('submit')
+    await flushPromises()
+
+    expect(apiMock.updatePolicy).toHaveBeenCalledWith(102, {
+      site_name: 'Partner Beta',
+      rebate_mode: 'hybrid',
+      main_site_aff_policy: 'keep_main_site',
+      commission_freeze_days: 7,
+      allow_online_balance_clawback: true,
+    })
     wrapper.unmount()
   })
 
@@ -954,6 +1033,167 @@ describe('Admin SubsitesView', () => {
       balance_fee: 288,
     })
     expect(showSuccessMock).toHaveBeenCalledWith('admin.subsites.selfApplyConfig.saveSuccess')
+    wrapper.unmount()
+  })
+
+  it('saves default rebate mode and freeze days (0-365), validates invalid days, and pre-fills create dialog', async () => {
+    apiMock.getConfig.mockResolvedValueOnce({
+      cname_target: 'cname.example.test',
+      db_cname_target: 'cname.example.test',
+      env_cname_target: '',
+      self_apply_enabled: true,
+      auto_approve: true,
+      min_total_recharged: 1000,
+      balance_fee: 188,
+      min_withdrawal_amount: 10,
+      default_rebate_mode: 'hybrid',
+      default_commission_freeze_days: 7,
+    })
+    apiMock.updateConfig.mockResolvedValueOnce({
+      cname_target: 'cname.example.test',
+      db_cname_target: 'cname.example.test',
+      env_cname_target: '',
+      self_apply_enabled: true,
+      auto_approve: true,
+      min_total_recharged: 1000,
+      balance_fee: 188,
+      min_withdrawal_amount: 10,
+      default_rebate_mode: 'spread_only',
+      default_commission_freeze_days: 120,
+    })
+
+    const wrapper = mountAdminView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="admin-self-apply-defaults-hint"]').exists()).toBe(true)
+
+    const freezeInput = wrapper.get('[data-testid="admin-self-apply-default-freeze-days-input"]')
+    for (const invalid of ['', '-1', '366', '1.5']) {
+      showErrorMock.mockReset()
+      await freezeInput.setValue(invalid)
+      await wrapper.get('[data-testid="admin-subsite-apply-config-card"] form').trigger('submit')
+      expect(apiMock.updateConfig).not.toHaveBeenCalled()
+      expect(showErrorMock).toHaveBeenCalledWith('admin.subsites.selfApplyConfig.defaultFreezeDaysValidationError')
+    }
+
+    const defaultModeSelect = wrapper.findComponent('[data-testid="admin-self-apply-default-rebate-mode-select"]')
+    expect(defaultModeSelect.exists()).toBe(true)
+    defaultModeSelect.vm.$emit('update:modelValue', 'spread_only')
+    await freezeInput.setValue('120')
+    await wrapper.get('[data-testid="admin-subsite-apply-config-card"] form').trigger('submit')
+    await flushPromises()
+
+    expect(apiMock.updateConfig).toHaveBeenCalledWith({
+      self_apply_enabled: true,
+      auto_approve: true,
+      min_total_recharged: 1000,
+      balance_fee: 188,
+      min_withdrawal_amount: 10,
+      default_rebate_mode: 'spread_only',
+      default_commission_freeze_days: 120,
+    })
+    expect(showSuccessMock).toHaveBeenCalledWith('admin.subsites.selfApplyConfig.saveSuccess')
+
+    await wrapper.get('[data-testid="admin-subsites-create-btn"]').trigger('click')
+    await flushPromises()
+    const createFreezeInput = wrapper.get('[data-testid="create-subsite-freeze-days-input"]').element as HTMLInputElement
+    expect(createFreezeInput.value).toBe('120')
+    wrapper.unmount()
+  })
+
+  it('loads and toggles subsite withdrawal_auto_approve independently from self-apply auto_approve', async () => {
+    apiMock.getConfig.mockResolvedValueOnce({
+      cname_target: 'cname.example.test',
+      db_cname_target: 'cname.example.test',
+      env_cname_target: '',
+      self_apply_enabled: true,
+      auto_approve: false,
+      min_total_recharged: 1000,
+      balance_fee: 188,
+      min_withdrawal_amount: 10,
+      withdrawal_auto_approve: false,
+      default_rebate_mode: 'hybrid',
+      default_commission_freeze_days: 7,
+    })
+    apiMock.updateConfig.mockResolvedValueOnce({
+      cname_target: 'cname.example.test',
+      db_cname_target: 'cname.example.test',
+      env_cname_target: '',
+      self_apply_enabled: true,
+      auto_approve: false,
+      min_total_recharged: 1000,
+      balance_fee: 188,
+      min_withdrawal_amount: 10,
+      withdrawal_auto_approve: true,
+      default_rebate_mode: 'hybrid',
+      default_commission_freeze_days: 7,
+    })
+
+    const wrapper = mountAdminView()
+    await flushPromises()
+
+    const switchEl = wrapper.get('[data-testid="admin-subsite-withdrawal-auto-approve-switch"]')
+    await switchEl.trigger('click')
+    await wrapper.get('[data-testid="admin-subsite-apply-config-card"] form').trigger('submit')
+    await flushPromises()
+
+    expect(apiMock.updateConfig).toHaveBeenCalledWith({
+      self_apply_enabled: true,
+      auto_approve: false,
+      min_total_recharged: 1000,
+      balance_fee: 188,
+      min_withdrawal_amount: 10,
+      withdrawal_auto_approve: true,
+      default_rebate_mode: 'hybrid',
+      default_commission_freeze_days: 7,
+    })
+    expect(showSuccessMock).toHaveBeenCalledWith('admin.subsites.selfApplyConfig.saveSuccess')
+    wrapper.unmount()
+  })
+
+  it('omits default policy fields on create when config has not loaded yet and preserves dirty edits on late config load', async () => {
+    let resolveConfig!: (val: unknown) => void
+    apiMock.getConfig.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveConfig = resolve }),
+    )
+    apiMock.create.mockResolvedValueOnce({ id: 999 })
+
+    const wrapper = mountAdminView()
+    await flushPromises()
+
+    // Open create dialog before config finishes loading, then submit without touching defaults.
+    await wrapper.get('[data-testid="admin-subsites-create-btn"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="create-subsite-owner-id"]').setValue('777')
+    await wrapper.get('[data-testid="create-subsite-name"]').setValue('EarlySub')
+    await wrapper.get('#admin-create-subsite-form').trigger('submit')
+    await flushPromises()
+
+    expect(apiMock.create).toHaveBeenCalledWith({
+      owner_user_id: 777,
+      site_name: 'EarlySub',
+    })
+
+    // Mark defaults dirty before the delayed GET /config resolves; dirty values must survive.
+    const defaultModeSelect = wrapper.findComponent('[data-testid="admin-self-apply-default-rebate-mode-select"]')
+    defaultModeSelect.vm.$emit('update:modelValue', 'spread_only')
+    await wrapper.get('[data-testid="admin-self-apply-default-freeze-days-input"]').setValue('45')
+    resolveConfig({
+      cname_target: 'cname.example.test',
+      db_cname_target: 'cname.example.test',
+      env_cname_target: '',
+      self_apply_enabled: true,
+      auto_approve: true,
+      min_total_recharged: 1000,
+      balance_fee: 188,
+      min_withdrawal_amount: 10,
+      default_rebate_mode: 'hybrid',
+      default_commission_freeze_days: 7,
+    })
+    await flushPromises()
+
+    expect((wrapper.get('[data-testid="admin-self-apply-default-freeze-days-input"]').element as HTMLInputElement).value).toBe('45')
+    expect(defaultModeSelect.props('modelValue')).toBe('spread_only')
     wrapper.unmount()
   })
 

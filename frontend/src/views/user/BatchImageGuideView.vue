@@ -4,8 +4,8 @@
       <template #actions>
         <UserPageHeader flush :title="t('batchImageGuide.title')" :description="t('batchImageGuide.description')">
           <template #actions>
-            <UButton color="neutral" variant="outline" icon="i-lucide-book-open" @click="showGuideModal = true">{{ t('batchImage.actions.usageGuide') }}</UButton>
-            <UButton icon="i-lucide-plus" @click="openCreateModal">{{ t('batchImage.actions.createJob') }}</UButton>
+            <UButton color="neutral" variant="outline" icon="i-kubai-book-open" @click="showGuideModal = true">{{ t('batchImage.actions.usageGuide') }}</UButton>
+            <UButton icon="i-kubai-plus" @click="openCreateModal">{{ t('batchImage.actions.createJob') }}</UButton>
           </template>
         </UserPageHeader>
       </template>
@@ -13,8 +13,17 @@
         <div class="flex flex-col gap-3">
           <!-- 服务端不再回读明文 key：本页直接调网关，需要用户手动粘贴一把 key，
                仅保存在页面内存里，刷新即消失，不落 localStorage。 -->
-          <div class="flex flex-col gap-2 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 sm:flex-row sm:items-center">
-            <p class="text-xs text-warning">{{ t('batchImage.keyPanel.hint') }}</p>
+          <div class="flex flex-col gap-2 rounded-lg border border-default bg-elevated/50 px-3 py-2 sm:flex-row sm:items-center">
+            <div class="flex items-center gap-1.5 text-xs font-medium text-default">
+              <span>API Key</span>
+              <HelpTooltip
+                trigger="auto"
+                side="bottom"
+                width-class="w-72"
+                :content="t('batchImage.keyPanel.hint')"
+                aria-label="API Key"
+              />
+            </div>
             <UInput
               v-model="manualApiKey"
               type="text"
@@ -49,10 +58,10 @@
               <Select v-model="filters.downloaded" :options="downloadFilterOptions" class="w-full" @change="applyFilters" />
             </div>
             <div class="flex flex-wrap items-center justify-start gap-2 sm:justify-end xl:shrink-0">
-              <UButton color="neutral" variant="outline" icon="i-lucide-filter-x" class="min-h-11 rounded-xl sm:h-10 sm:min-h-10 [@media(pointer:coarse)]:min-h-11" :disabled="loadingJobs" @click="resetFilters">
+              <UButton color="neutral" variant="outline" icon="i-kubai-list-x" class="min-h-11 rounded-xl sm:h-10 sm:min-h-10 [@media(pointer:coarse)]:min-h-11" :disabled="loadingJobs" @click="resetFilters">
                 {{ t('common.reset') }}
               </UButton>
-              <UButton color="neutral" variant="outline" icon="i-lucide-refresh-cw" class="min-h-11 min-w-11 justify-center rounded-xl sm:size-10 sm:min-h-10 sm:min-w-10 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11" :ui="{ leadingIcon: loadingKeys || loadingJobs ? 'animate-spin motion-reduce:animate-none' : '' }" :disabled="loadingKeys || loadingJobs" :title="t('common.refresh')" :aria-label="t('common.refresh')" @click="refreshPage" />
+              <UButton color="neutral" variant="outline" icon="i-kubai-rotate-cw" class="min-h-11 min-w-11 justify-center rounded-xl sm:size-10 sm:min-h-10 sm:min-w-10 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11" :ui="{ leadingIcon: loadingKeys || loadingJobs ? 'animate-spin motion-reduce:animate-none' : '' }" :disabled="loadingKeys || loadingJobs" :title="t('common.refresh')" :aria-label="t('common.refresh')" @click="refreshPage" />
             </div>
           </div>
 
@@ -76,7 +85,7 @@
                 color="neutral"
                 variant="outline"
                 size="sm"
-                icon="i-lucide-download"
+                icon="i-kubai-download"
                 :loading="bulkDownloading"
                 :disabled="bulkDownloading || selectedDownloadableRows.length === 0"
                 @click="downloadSelectedJobs"
@@ -87,7 +96,7 @@
                 color="error"
                 variant="outline"
                 size="sm"
-                icon="i-lucide-trash-2"
+                icon="i-kubai-trash"
                 :loading="bulkDeleting"
                 :disabled="bulkDeleting"
                 @click="deleteSelectedJobs"
@@ -136,7 +145,7 @@
                 variant="ghost"
                 size="xs"
                 square
-                :icon="expandedParentIds.has(row.id) ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'"
+                :icon="expandedParentIds.has(row.id) ? 'i-kubai-chevron-down' : 'i-kubai-chevron-right'"
                 class="mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
                 :title="expandedParentIds.has(row.id) ? t('batchImage.list.collapseChildren') : t('batchImage.list.expandChildren', { n: row.child_count }, row.child_count)"
                 :aria-label="expandedParentIds.has(row.id) ? t('batchImage.list.collapseChildren') : t('batchImage.list.expandChildren', { n: row.child_count }, row.child_count)"
@@ -212,7 +221,7 @@
                 color="neutral"
                 variant="ghost"
                 size="xs"
-                icon="i-lucide-eye"
+                icon="i-kubai-eye"
                 class="batch-row-action rounded-lg p-1.5 text-muted [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
                 :title="t('batchImage.actions.viewDetail')"
                 @click="selectJob(row.id)"
@@ -223,7 +232,7 @@
                 color="neutral"
                 variant="ghost"
                 size="xs"
-                :icon="isDownloadingJob(row.id) ? 'i-lucide-refresh-cw' : 'i-lucide-download'"
+                :icon="isDownloadingJob(row.id) ? 'i-kubai-rotate-cw' : 'i-kubai-download'"
                 class="batch-row-action rounded-lg p-1.5 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
                 :class="canDownload(row) ? 'text-muted' : 'text-dimmed opacity-50'"
                 :ui="{ leadingIcon: isDownloadingJob(row.id) ? 'animate-spin motion-reduce:animate-none' : '' }"
@@ -238,7 +247,7 @@
                   color="neutral"
                   variant="ghost"
                   size="xs"
-                  icon="i-lucide-ellipsis"
+                  icon="i-kubai-more-horizontal"
                   class="batch-row-action rounded-lg p-1.5 text-muted [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
                   :class="{ 'bg-elevated text-highlighted': openMoreJobId === row.id }"
                   :title="t('batchImage.actions.moreActions')"
@@ -293,7 +302,7 @@
               color="neutral"
               variant="outline"
               size="sm"
-              icon="i-lucide-chevron-left"
+              icon="i-kubai-chevron-left"
               class="min-h-11 sm:min-h-9"
               :disabled="pagination.page <= 1 || loadingJobs"
               @click="handlePageChange(pagination.page - 1)"
@@ -304,7 +313,7 @@
               color="neutral"
               variant="outline"
               size="sm"
-              trailing-icon="i-lucide-chevron-right"
+              trailing-icon="i-kubai-chevron-right"
               class="min-h-11 sm:min-h-9"
               :disabled="!pagination.has_more || loadingJobs"
               @click="handlePageChange(pagination.page + 1)"
@@ -330,7 +339,7 @@
               v-if="canRetry(job)"
               color="neutral"
               variant="ghost"
-              icon="i-lucide-refresh-cw"
+              icon="i-kubai-rotate-cw"
               class="min-h-11 w-full justify-start rounded-none px-3 py-2 text-left sm:min-h-0"
               :loading="retryingBatchId === job.id"
               :disabled="retryingBatchId === job.id"
@@ -342,7 +351,7 @@
               v-if="canDeleteRecord(job)"
               color="error"
               variant="ghost"
-              icon="i-lucide-trash-2"
+              icon="i-kubai-trash"
               class="min-h-11 w-full justify-start rounded-none px-3 py-2 text-left sm:min-h-0"
               :loading="deletingBatchId === job.id"
               :disabled="deletingBatchId === job.id"
@@ -471,7 +480,7 @@
       <template #footer>
         <div class="flex justify-end gap-3">
           <UButton color="neutral" variant="outline" @click="showGuideModal = false">{{ t('common.close') }}</UButton>
-          <UButton icon="i-lucide-copy" @click="copyInstruction">
+          <UButton icon="i-kubai-copy" @click="copyInstruction">
             {{ t('batchImage.actions.copyInstruction') }}
           </UButton>
         </div>
@@ -488,6 +497,7 @@ import UserPageHeader from '@/components/user/UserPageHeader.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
 import SearchInput from '@/components/common/SearchInput.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -562,21 +572,21 @@ const columns = computed<Column[]>(() => [
 ])
 
 const statusFilterOptions = computed<SelectOption[]>(() => [
-  { value: '', label: t('batchImage.filters.allStatuses'), icon: 'i-lucide-layers' },
-  { value: 'queued', label: t('batchImage.status.queued'), icon: 'i-lucide-clock', iconClass: 'text-amber-500' },
-  { value: 'running', label: t('batchImage.status.running'), icon: 'i-lucide-loader-circle', iconClass: 'text-sky-500' },
-  { value: 'processing_results', label: t('batchImage.status.processingResults'), icon: 'i-lucide-cog', iconClass: 'text-sky-500' },
-  { value: 'settling', label: t('batchImage.status.settling'), icon: 'i-lucide-calculator', iconClass: 'text-primary' },
-  { value: 'completed', label: t('batchImage.status.completed'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'failed', label: t('batchImage.status.failed'), icon: 'i-lucide-circle-x', iconClass: 'text-error' },
-  { value: 'cancelled', label: t('batchImage.status.cancelled'), icon: 'i-lucide-circle-slash' },
-  { value: 'output_deleted', label: t('batchImage.status.outputDeleted'), icon: 'i-lucide-trash-2' },
+  { value: '', label: t('batchImage.filters.allStatuses'), icon: 'i-kubai-layers' },
+  { value: 'queued', label: t('batchImage.status.queued'), icon: 'i-kubai-clock', iconClass: 'text-amber-500' },
+  { value: 'running', label: t('batchImage.status.running'), icon: 'i-kubai-loader-circle', iconClass: 'text-sky-500' },
+  { value: 'processing_results', label: t('batchImage.status.processingResults'), icon: 'i-kubai-settings', iconClass: 'text-sky-500' },
+  { value: 'settling', label: t('batchImage.status.settling'), icon: 'i-kubai-calculator', iconClass: 'text-primary' },
+  { value: 'completed', label: t('batchImage.status.completed'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'failed', label: t('batchImage.status.failed'), icon: 'i-kubai-circle-x', iconClass: 'text-error' },
+  { value: 'cancelled', label: t('batchImage.status.cancelled'), icon: 'i-kubai-circle-slash' },
+  { value: 'output_deleted', label: t('batchImage.status.outputDeleted'), icon: 'i-kubai-trash' },
 ])
 
 const downloadFilterOptions = computed<SelectOption[]>(() => [
-  { value: '', label: t('batchImage.filters.allDownloadStates'), icon: 'i-lucide-layers' },
-  { value: 'true', label: t('batchImage.filters.downloaded'), icon: 'i-lucide-download', iconClass: 'text-emerald-500' },
-  { value: 'false', label: t('batchImage.filters.notDownloaded'), icon: 'i-lucide-cloud-download' },
+  { value: '', label: t('batchImage.filters.allDownloadStates'), icon: 'i-kubai-layers' },
+  { value: 'true', label: t('batchImage.filters.downloaded'), icon: 'i-kubai-download', iconClass: 'text-emerald-500' },
+  { value: 'false', label: t('batchImage.filters.notDownloaded'), icon: 'i-kubai-cloud-download' },
 ])
 
 const form = reactive<BatchImageCreateForm>({

@@ -39,6 +39,22 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 ) (*OpenAIForwardResult, error) {
 	startTime := time.Now()
 
+	preConversionPolicyApplied := false
+	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String()), "disabled") {
+		policyBody, changed, policyErr := ApplyAnthropicReasoningEffortPolicyFromContext(ctx, body)
+		if policyErr != nil {
+			if IsReasoningEffortPolicyDenied(policyErr) {
+				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+				writeAnthropicError(c, http.StatusForbidden, "forbidden_error", policyErr.Error())
+			}
+			return nil, policyErr
+		}
+		if changed {
+			body = policyBody
+			preConversionPolicyApplied = true
+		}
+	}
+
 	// 1. Parse Anthropic request
 	var anthropicReq apicompat.AnthropicRequest
 	if err := json.Unmarshal(body, &anthropicReq); err != nil {
@@ -121,7 +137,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(chatBody, upstreamModel); normalized {
 		chatBody = normalizedBody
 	}
-	if account.Platform == PlatformOpenAI {
+	if !preConversionPolicyApplied && (account.Platform == PlatformOpenAI || account.IsCNProvider()) {
 		policyBody, changed, policyErr := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, chatBody)
 		if policyErr != nil {
 			if IsReasoningEffortPolicyDenied(policyErr) {
@@ -218,7 +234,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 		})
 		defer releaseFallback()
 		TriggerRequestBodyRelease(ctx, c, account)
-		return s.streamChatCompletionsAsAnthropic(c, resp, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
+		return s.streamChatCompletionsAsAnthropicWithAccount(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 	}
 	return s.bufferChatCompletionsAsAnthropic(c, resp, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 }
@@ -301,6 +317,20 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	serviceTier *string,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
+	return s.streamChatCompletionsAsAnthropicWithAccount(c, resp, nil, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
+}
+
+func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropicWithAccount(
+	c *gin.Context,
+	resp *http.Response,
+	account *Account,
+	originalModel string,
+	billingModel string,
+	upstreamModel string,
+	reasoningEffort *string,
+	serviceTier *string,
+	startTime time.Time,
+) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 	directOutcome := newDirectStreamOutcome(context.Background(), c, resp)
@@ -349,7 +379,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		}
 	}
 
-	scan := s.scanCCStream(c, watch.wrapResponse(resp), "openai messages chat fallback", requestID, startTime, emitChunk)
+	scan := s.scanCCStreamWithAccount(c, watch.wrapResponse(resp), account, upstreamModel, "openai messages chat fallback", requestID, startTime, emitChunk)
 	usage := scan.Usage
 
 	var upstreamErr error
@@ -357,7 +387,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	// own error; writing the upstream-error frame as well would send two errors.
 	// A mid-stream balance abort already delivered output and must never be waived
 	// as a non-billable upstream error.
-	if scan.NonBillableUpstreamError && !errors.Is(scan.Err, errOpenAIUpstreamWaitLimit) && !isBalanceHoldTopUpError(scan.Err) {
+	if scan.NonBillableUpstreamError && !errors.Is(scan.Err, errOpenAIUpstreamWaitLimit) && !isBalanceHoldTopUpError(scan.Err) && !errors.Is(scan.Err, errOpenAISSEPanic) {
 		directOutcome.MarkFailed()
 		upstreamErr = writeCompatUpstreamStreamError(c, "messages", originalModel, scan.UpstreamError)
 	}
@@ -407,6 +437,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 				writeAnthropicError(c, status, errType, message)
 			}
 			return result, scan.Err
+		}
+		if errors.Is(scan.Err, errOpenAISSEPanic) {
+			return result, errOpenAISSEPanic
 		}
 		if gone {
 			return result, nil

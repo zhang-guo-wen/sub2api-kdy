@@ -43,9 +43,10 @@ type CryptoHandler struct {
 	depositConfirmer   cryptoDepositConfirmer
 	// signer, sweepGate and poolTopUpper are optional test seams for handler
 	// contract tests. In production they are backed by cryptopay.Service.
-	signer       cryptoSignerService
-	sweepGate    cryptoSweepGateReader
-	poolTopUpper cryptoPoolTopUpper
+	signer          cryptoSignerService
+	sweepGate       cryptoSweepGateReader
+	forwarderStatus cryptoForwarderStatusReader
+	poolTopUpper    cryptoPoolTopUpper
 	// reloader is an optional test seam; production applies config through service.
 	reloader                    cryptoConfigReloader
 	staleCursorResetter         cryptoStaleCursorResetter
@@ -99,28 +100,34 @@ func (h *CryptoHandler) GetDepositAddresses(c *gin.Context) {
 		response.ErrorFrom(c, errCryptoDisabled)
 		return
 	}
-	if h.addresses != nil {
-		families := make([]string, 0, 2)
-		for _, chain := range cfg.Chains {
-			if chain == cryptopay.ChainSolana {
-				families = append(families, cryptopay.FamilySolana)
-				continue
-			}
-			if cryptopay.IsEVMChain(chain) {
-				families = append(families, cryptopay.FamilyEVM)
-			}
+	activeChains := make([]string, 0, len(cfg.Chains))
+	for _, chain := range cfg.Chains {
+		if chain == cryptopay.ChainSolana && strings.TrimSpace(cfg.RPC[cryptopay.ChainSolana]) == "" {
+			continue
 		}
-		h.addresses.SetFamilies(families)
+		activeChains = append(activeChains, chain)
 	}
-	assigned, err := h.addresses.GetOrAssign(c.Request.Context(), subject.UserID)
+	families := make([]string, 0, 2)
+	for _, chain := range activeChains {
+		if chain == cryptopay.ChainSolana {
+			families = append(families, cryptopay.FamilySolana)
+			continue
+		}
+		if cryptopay.IsEVMChain(chain) {
+			families = append(families, cryptopay.FamilyEVM)
+		}
+	}
+	assigned, err := h.addresses.GetOrAssign(c.Request.Context(), subject.UserID, families...)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
-	// 只有真正会去扫的链才下发地址。当前 NormalizeConfig 只接受 EVM 链，扫描器
-	// 也会跳过非 EVM 链，所以 solana 地址转进去永远不会入账——宁可不给，免得
-	// 用户按这个地址转账后资金静默丢失。哪天扫描器支持了，这里会自动跟着开放。
-	c.JSON(http.StatusOK, gin.H{"data": buildDepositAddressResponse(cfg.Chains, assigned)})
+	if h.service != nil {
+		if solAddr := strings.TrimSpace(assigned[cryptopay.FamilySolana]); solAddr != "" {
+			h.service.MarkSolanaAddressHot(solAddr)
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"data": buildDepositAddressResponse(activeChains, assigned)})
 }
 
 func buildDepositAddressResponse(chains []string, assigned map[string]string) gin.H {
@@ -158,7 +165,7 @@ func (h *CryptoHandler) AdminGetConfig(c *gin.Context) {
 	}
 	configured := make([]string, 0, len(cfg.RPC))
 	for chain, endpoints := range cfg.RPC {
-		if cryptopay.IsEVMChain(chain) && strings.TrimSpace(endpoints) != "" {
+		if cryptopay.KnownChain(chain) && strings.TrimSpace(endpoints) != "" {
 			configured = append(configured, chain)
 		}
 	}
@@ -173,6 +180,7 @@ func (h *CryptoHandler) AdminGetConfig(c *gin.Context) {
 	// because the console saves a diff, not the whole object.
 	cfg.NativePriceURL = ""
 	cfg.OKXC2CPriceURL = ""
+	cfg.BinanceC2CPriceURL = ""
 	// The explorer key authenticates paid account-API quota: like RPC
 	// credentials it is returned only from the fresh-2FA private view. The
 	// endpoints themselves may embed a provider key in the path, so they are
@@ -209,8 +217,9 @@ func (h *CryptoHandler) AdminGetPrivateConfig(c *gin.Context) {
 }
 
 // AdminGetCreditRate returns the effective USDT/balance conversion rate and,
-// in OKX C2C mode, the sampled lowest-10 order prices and 10-minute cache
-// metadata. Supports ?mode=custom|okx_c2c and ?refresh=1 without mutating config.
+// in C2C mode ("okx_c2c"), the sampled Binance + OKX sell-USDT top-5 trimmed
+// order prices, per-exchange breakdown, and 10-minute cache metadata. Supports
+// ?mode=custom|okx_c2c and ?refresh=1 without mutating config.
 // GET /api/v1/admin/crypto/rate
 func (h *CryptoHandler) AdminGetCreditRate(c *gin.Context) {
 	cryptoNoStore(c)
@@ -272,18 +281,26 @@ func (h *CryptoHandler) AdminUpdateConfig(c *gin.Context) {
 		response.BadRequest(c, "Gas 钱包固定使用索引 0，不能通过配置改动钱包地址")
 		return
 	}
+	// Reject explicit mutations of env-pinned CREATE2 parameters BEFORE
+	// NormalizeConfig overlays the process env vars back onto merged.
+	if patch.EVMForwarder != nil {
+		if err := cryptopay.ValidateForwarderEnvPinMutation(existing.EVMForwarder, patch.EVMForwarder, merged.Chains); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
 	merged, err = cryptopay.NormalizeConfig(merged)
 	if err != nil {
-		response.BadRequest(c, "Invalid crypto configuration")
+		response.BadRequest(c, cryptopay.SanitizeConfigError(err))
 		return
 	}
 	// The sweep destination is pinned once the signer shards exist. A host
 	// compromise that rewrites settings.crypto.config must not be able to move
-	// it through this ordinary save path: it has to pass the dedicated
-	// endpoint, which demands a fresh authenticator code and the risk phrase.
-	// This check runs before the step-up gate so the rejection is a clearly
-	// coded 409 rather than a generic second-factor prompt.
-	if err := merged.EnforceSweepDestinationLock(); err != nil {
+	// it (or alter Mode 3 EVMForwarder parameters) through this ordinary save
+	// path: it has to pass the dedicated endpoint, which demands a fresh
+	// authenticator code and the risk phrase. This check runs before the step-up
+	// gate so the rejection is a clearly coded 409 rather than a generic prompt.
+	if err := cryptopay.EnforceSweepDestinationLockForUpdate(existing, merged); err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
@@ -340,6 +357,11 @@ func (h *CryptoHandler) AdminUpdateConfig(c *gin.Context) {
 		!h.notifyWalletAction(c, "shared_address_change", "verified") {
 		return
 	}
+	forwarderChanged := evmForwarderConfigChanged(existing.EVMForwarder, merged.EVMForwarder)
+	if forwarderChanged &&
+		!h.notifyWalletAction(c, "forwarder_config_change", "verified") {
+		return
+	}
 	if err := h.saveCryptoConfigWithSharedAdmission(c.Request.Context(), existing, merged, expected); err != nil {
 		if errors.Is(err, cryptopay.ErrSharedActiveOrdersNeedRPC) {
 			response.ErrorWithDetails(c, http.StatusBadRequest,
@@ -349,6 +371,19 @@ func (h *CryptoHandler) AdminUpdateConfig(c *gin.Context) {
 		}
 		response.ErrorFrom(c, err)
 		return
+	}
+	if forwarderChanged && h.service != nil {
+		var enabled bool
+		var retiredCount int
+		if merged.EVMForwarder != nil {
+			enabled = merged.EVMForwarder.Enabled
+			retiredCount = len(merged.EVMForwarder.RetiredHubs)
+		}
+		h.service.NotifyEvent(c.Request.Context(), cryptopay.EventForwarderConfigChanged, map[string]any{
+			"enabled":            enabled,
+			"env_pinned":         cryptopay.ForwarderEnvPinned(),
+			"retired_hubs_count": retiredCount,
+		})
 	}
 	if newlyEnabled := cryptopay.NewlyEnabledScanChains(existing, merged); len(newlyEnabled) > 0 {
 		if err := h.resetStaleReenabledCursors(c.Request.Context(), newlyEnabled); err != nil {
@@ -412,6 +447,39 @@ func (h *CryptoHandler) reloadCryptoConfig(c *gin.Context) (applied bool) {
 		return true // no running service: nothing to apply
 	}
 	return reloader.ReloadWithin(c.Request.Context(), cryptoConfigApplyWait)
+}
+
+func evmForwarderConfigChanged(before, after *cryptopay.EVMForwarderConfig) bool {
+	if !cryptopay.EVMForwarderProtectedFieldsEqual(before, after) {
+		return true
+	}
+	normTokens := func(fc *cryptopay.EVMForwarderConfig) map[string][]string {
+		if fc == nil || len(fc.AllowedTokens) == 0 {
+			return nil
+		}
+		out := make(map[string][]string, len(fc.AllowedTokens))
+		for rawChain, list := range fc.AllowedTokens {
+			chain := strings.ToLower(strings.TrimSpace(rawChain))
+			if chain == "" {
+				continue
+			}
+			clean := make([]string, 0, len(list))
+			for _, tok := range list {
+				if t := strings.ToLower(strings.TrimSpace(tok)); t != "" {
+					clean = append(clean, t)
+				}
+			}
+			sort.Strings(clean)
+			if len(clean) > 0 {
+				out[chain] = clean
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	return !reflect.DeepEqual(normTokens(before), normTokens(after))
 }
 
 func cryptoConfigRequiresRisk(before, after cryptopay.CryptoConfig) bool {

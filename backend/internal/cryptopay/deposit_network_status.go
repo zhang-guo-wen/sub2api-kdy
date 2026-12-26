@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/scanner"
@@ -66,6 +67,7 @@ var depositChainBlockTime = map[string]time.Duration{
 	ChainArbitrum: 250 * time.Millisecond,
 	ChainBase:     2 * time.Second,
 	ChainXLayer:   3 * time.Second,
+	ChainSolana:   400 * time.Millisecond,
 }
 
 // depositChainBlockTimeDefault applies to a network without an entry above.
@@ -188,10 +190,11 @@ type depositNetworkMonitor struct {
 }
 
 func newDepositNetworkMonitor(store networkStatusStore, now func() time.Time) *depositNetworkMonitor {
-	m := &depositNetworkMonitor{store: store, now: now, writers: make(map[string]chan struct{}, len(evmChains))}
+	m := &depositNetworkMonitor{store: store, now: now, writers: make(map[string]chan struct{}, len(evmChains)+1)}
 	for _, chain := range evmChains {
 		m.writers[chain] = make(chan struct{}, 1)
 	}
+	m.writers[ChainSolana] = make(chan struct{}, 1)
 	return m
 }
 
@@ -201,18 +204,21 @@ func (m *depositNetworkMonitor) observer(fingerprint string) func(scanner.Deposi
 	if m == nil || m.store == nil || fingerprint == "" {
 		return nil
 	}
+	var mu sync.Mutex
 	history := make(map[string]*networkScanEvidence, len(evmChains))
 	return func(o scanner.DepositScanObservation) {
 		slot := m.writers[o.Chain]
 		if slot == nil {
 			return
 		}
+		mu.Lock()
 		state := history[o.Chain]
 		if state == nil {
 			state = &networkScanEvidence{}
 			history[o.Chain] = state
 		}
 		status, since := state.observe(o)
+		mu.Unlock()
 		backlog, backlogKnown := depositBacklogSeconds(o)
 		snapshot := networkStatusSnapshot{Status: status, ObservedMS: o.At.UnixMilli(), EvidenceMS: since.UnixMilli(), Fingerprint: fingerprint, BacklogSec: backlog, BacklogKnown: backlogKnown}
 		select {
@@ -349,7 +355,7 @@ func decodeNetworkStatusPolicy(raw string, updatedAt time.Time) (networkStatusPo
 	if json.Unmarshal([]byte(raw), &cfg) != nil {
 		return networkStatusPolicy{}, false
 	}
-	cfg, err := NormalizeConfig(cfg)
+	cfg, err := normalizeConfig(cfg, true)
 	if err != nil {
 		return networkStatusPolicy{}, false
 	}
@@ -399,6 +405,9 @@ func (s *Service) DepositNetworkStatus(ctx context.Context) DepositNetworkStatus
 	policy, ok := decodeNetworkStatusPolicy(raw, updatedAt)
 	if !ok || updatedAt.After(clock()) {
 		return report
+	}
+	if slices.Contains(policy.chains, ChainSolana) {
+		report.Networks = append(report.Networks, DepositNetworkStatusRow{Chain: ChainSolana, Status: depositStatusUnknown})
 	}
 	var snapshots map[string]networkStatusSnapshot
 	if m := s.depositNetworkStatus; policy.enabled && len(policy.chains) > 0 && m != nil && m.store != nil {

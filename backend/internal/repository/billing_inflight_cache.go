@@ -95,12 +95,14 @@ var (
 				redis.call('HDEL', KEYS[2], unpack(expired, i, math.min(i + 999, #expired)))
 			end
 		end
-		local vals = redis.call('HVALS', KEYS[2])
-		local sum = 0
-		for i = 1, #vals do
-			sum = sum + (tonumber(vals[i]) or 0)
-		end
 		local count = redis.call('ZCARD', KEYS[1])
+		local sum = 0
+		if count > 0 then
+			local vals = redis.call('HVALS', KEYS[2])
+			for i = 1, #vals do
+				sum = sum + (tonumber(vals[i]) or 0)
+			end
+		end
 		local amount = tonumber(ARGV[4])
 		local balance = tonumber(ARGV[5])
 		if count > 0 and (balance - sum) < amount then
@@ -139,6 +141,15 @@ var (
 	releaseInflightFenceScript = redis.NewScript(`
 		if redis.call('GET', KEYS[1]) == ARGV[1] then
 			return redis.call('DEL', KEYS[1])
+		end
+		return 0
+	`)
+
+	// KEYS: [1]=fence  ARGV: [1]=token [2]=fence_ttl_ms
+	// 仅续期属于当前持有者的栅栏，绝不触碰他人新持有的同名键。
+	renewInflightFenceScript = redis.NewScript(`
+		if redis.call('GET', KEYS[1]) == ARGV[1] then
+			return redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]))
 		end
 		return 0
 	`)
@@ -198,11 +209,18 @@ var (
 				redis.call('HDEL', KEYS[2], unpack(expired, i, math.min(i + 999, #expired)))
 			end
 		end
-		local pairs = redis.call('HGETALL', KEYS[2])
 		local otherSum = 0
-		for i = 1, #pairs, 2 do
-			if pairs[i] ~= ARGV[3] then
-				otherSum = otherSum + (tonumber(pairs[i+1]) or 0)
+		if redis.call('HEXISTS', KEYS[2], ARGV[3]) == 1 then
+			local pairs = redis.call('HGETALL', KEYS[2])
+			for i = 1, #pairs, 2 do
+				if pairs[i] ~= ARGV[3] then
+					otherSum = otherSum + (tonumber(pairs[i+1]) or 0)
+				end
+			end
+		else
+			local vals = redis.call('HVALS', KEYS[2])
+			for i = 1, #vals do
+				otherSum = otherSum + (tonumber(vals[i]) or 0)
 			end
 		end
 		local amount = tonumber(ARGV[4])
@@ -314,6 +332,19 @@ func (c *billingCache) releaseScopedInflightBalanceFence(ctx context.Context, sc
 	return releaseInflightFenceScript.Run(ctx, c.rdb, []string{fkey}, token).Err()
 }
 
+func (c *billingCache) renewScopedInflightBalanceFence(ctx context.Context, scope billingInflightScope, entityID int64, token string, ttl time.Duration) (bool, error) {
+	if c == nil || c.rdb == nil || entityID <= 0 || token == "" {
+		return false, nil
+	}
+	fkey := scope.fenceKey(entityID)
+	ttlMs := clampInflightTTLMs(ttl)
+	n, err := renewInflightFenceScript.Run(ctx, c.rdb, []string{fkey}, token, ttlMs).Int64()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
 // ReserveInflightBalance 实现 service.InflightBalanceReservationCache。
 func (c *billingCache) ReserveInflightBalance(ctx context.Context, userID int64, requestID string, amount, balance float64, ttl time.Duration) (bool, float64, error) {
 	return c.reserveScopedInflightBalance(ctx, userBillingInflightScope, userID, requestID, amount, balance, ttl)
@@ -344,11 +375,30 @@ func (c *billingCache) ReleaseInflightBalanceFence(ctx context.Context, userID i
 	return c.releaseScopedInflightBalanceFence(ctx, userBillingInflightScope, userID, token)
 }
 
+// RenewInflightBalanceFence 实现 service.InflightBalanceFenceRenewer。
+func (c *billingCache) RenewInflightBalanceFence(ctx context.Context, userID int64, token string, ttl time.Duration) (bool, error) {
+	return c.renewScopedInflightBalanceFence(ctx, userBillingInflightScope, userID, token, ttl)
+}
+
+// HasActiveInflightBalanceFence 实现 service.InflightBalanceFenceChecker。
+func (c *billingCache) HasActiveInflightBalanceFence(ctx context.Context, userID int64) (bool, error) {
+	if c == nil || c.rdb == nil || userID <= 0 {
+		return false, nil
+	}
+	n, err := c.rdb.Exists(ctx, userBillingInflightScope.fenceKey(userID)).Result()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 var (
 	_ service.InflightBalanceReservationCache   = (*billingCache)(nil)
 	_ service.InflightBalanceReservationRenewer = (*billingCache)(nil)
 	_ service.InflightBalanceActivityChecker    = (*billingCache)(nil)
 	_ service.InflightBalanceFence              = (*billingCache)(nil)
+	_ service.InflightBalanceFenceRenewer       = (*billingCache)(nil)
+	_ service.InflightBalanceFenceChecker       = (*billingCache)(nil)
 	_ service.SubsiteBonusInflightCache         = (*billingCache)(nil)
 )
 

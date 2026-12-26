@@ -2,6 +2,8 @@
   <BaseDialog
     :show="show"
     :title="t('admin.accounts.syncFromCrsTitle')"
+    :help="`${t('admin.accounts.syncFromCrsDesc')} ${t('admin.accounts.crsUpdateBehaviorNote')} ${t('admin.accounts.crsVersionRequirement')}`"
+    help-width-class="w-72"
     width="normal"
     close-on-click-outside
     :draft-notice="draft.restored.value && currentStep === 'input' ? t('common.draftRestored') : ''"
@@ -16,20 +18,6 @@
       class="space-y-4"
       @submit.prevent="handlePreview"
     >
-      <div class="text-sm text-gray-600 dark:text-dark-300">
-        {{ t('admin.accounts.syncFromCrsDesc') }}
-      </div>
-      <div
-        class="rounded-lg bg-gray-50 p-3 text-xs text-gray-500 dark:bg-dark-700/60 dark:text-dark-400"
-      >
-        {{ t('admin.accounts.crsUpdateBehaviorNote') }}
-      </div>
-      <div
-        class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-600 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-400"
-      >
-        {{ t('admin.accounts.crsVersionRequirement') }}
-      </div>
-
       <div class="grid grid-cols-1 gap-4">
         <UFormField :label="t('admin.accounts.crsBaseUrl')" required>
           <UInput id="crs-base-url" v-model="form.base_url" class="w-full" required :placeholder="t('admin.accounts.crsBaseUrlPlaceholder')" />

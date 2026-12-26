@@ -1,4 +1,5 @@
 import { createI18n } from 'vue-i18n'
+import type { Router } from 'vue-router'
 import { getAppRuntimeContext } from '@runtime/context'
 import { registerGlobalErrorTranslator } from '@/utils/ticketErrors'
 import { registerStepUpTranslator } from '@/utils/stepUpErrors'
@@ -39,6 +40,10 @@ const scopeLocaleLoaders: Record<LocaleScope, Record<LocaleCode, () => Promise<{
   partnerNav: {
     en: () => import('./locales/en/partnerNavLazy'),
     zh: () => import('./locales/zh/partnerNavLazy')
+  },
+  payout: {
+    en: () => import('./locales/en/payoutWithdrawals'),
+    zh: () => import('./locales/zh/payoutWithdrawals')
   },
   admin: {
     en: () => import('./locales/en/adminLazy'),
@@ -133,6 +138,7 @@ interface InstanceLocaleState {
   loadedScopes: Map<LocaleCode, Set<LocaleScope>>
   activeScopes: Set<LocaleScope>
   inflight: Map<string, Promise<void>>
+  localeSwitchSeq: number
 }
 
 const instanceLocaleStates = new WeakMap<object, InstanceLocaleState>()
@@ -144,7 +150,8 @@ function getInstanceState(instance: object): InstanceLocaleState {
       loadedCore: new Set(),
       loadedScopes: new Map(),
       activeScopes: new Set(),
-      inflight: new Map()
+      inflight: new Map(),
+      localeSwitchSeq: 0
     }
     instanceLocaleStates.set(instance, state)
   }
@@ -273,22 +280,36 @@ export async function initI18n(): Promise<void> {
   if (typeof document !== 'undefined') document.documentElement.setAttribute('lang', current)
 }
 
+let registeredRouter: Router | null = null
+
+export function registerLocaleRouter(router: Router): void {
+  registeredRouter = router
+}
+
 export async function setLocale(locale: string): Promise<void> {
   if (!isLocaleCode(locale)) {
     return
   }
 
+  const instance = getAppRuntimeContext()?.i18n ?? standaloneI18n
+  const state = getInstanceState(instance)
+  const seq = ++state.localeSwitchSeq
+
   await loadLocaleMessages(locale)
+  if (seq !== state.localeSwitchSeq) return
+
   i18n.global.locale.value = locale
   if (typeof document === 'undefined') return
   localStorage.setItem(LOCALE_KEY, locale)
   document.cookie = `app_locale=${locale}; Path=/; SameSite=Lax; Max-Age=31536000`
   document.documentElement.setAttribute('lang', locale)
 
-  // 同步更新浏览器页签标题，使其跟随语言切换
-  const { applyDocumentTitle } = await import('@/router/documentTitle')
+  // 同步更新浏览器页签标题，使其跟随语言切换（由 router/index.ts 注入，避免 i18n -> router 环依赖）
   const runtime = getAppRuntimeContext()
-  const router = runtime?.router ?? (await import('@/router')).default
+  const router = runtime?.router ?? registeredRouter
+  if (!router) return
+  const { applyDocumentTitle } = await import('@/router/documentTitle')
+  if (seq !== state.localeSwitchSeq) return
   applyDocumentTitle(router.currentRoute.value)
 }
 

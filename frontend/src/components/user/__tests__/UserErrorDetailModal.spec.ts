@@ -91,4 +91,141 @@ describe('user error detail requests', () => {
     expect(wrapper.text()).toContain('usage.errors.status499Label')
     expect(wrapper.text()).not.toContain('usage.errors.categories.upstream')
   })
+
+  it('supports custom fetchDetailFn and shows self-operated metadata only when is_self_operated is true', async () => {
+    const customFetch = vi.fn().mockResolvedValueOnce({
+      ...detail('claude-sonnet-4-5'),
+      user_email: 'buyer@sub.example',
+      request_id: 'req-self-9',
+      duration_ms: 345,
+      is_self_operated: true,
+      account_id: 88,
+      account_name: 'Own Account A',
+      upstream_model: 'claude-sonnet-4-5-upstream',
+      upstream_request_id: 'up-req-9',
+      provider_error_code: 'overloaded_error',
+      network_error_type: 'timeout',
+    })
+    const wrapper = mount(UserErrorDetailModal, {
+      props: {
+        show: false,
+        errorId: 9,
+        fetchDetailFn: customFetch,
+        extraLabels: {
+          user: 'User',
+          requestId: 'Request ID',
+          duration: 'Duration',
+          accountSection: 'Own Channel Diagnostics',
+          accountName: 'Upstream Account',
+        },
+      },
+      global: { stubs: { BaseDialog: { props: ['show'], template: '<div v-if="show"><slot /></div>' } } },
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    expect(customFetch).toHaveBeenCalledWith(9)
+    expect(getDetail).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="error-detail-self-operated-meta"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('Own Account A')
+    expect(wrapper.text()).toContain('up-req-9')
+    expect(wrapper.text()).toContain('buyer@sub.example')
+
+    // Distributed row (is_self_operated = false) hides the metadata section
+    customFetch.mockResolvedValueOnce({
+      ...detail('claude-sonnet-4-5'),
+      is_self_operated: false,
+      account_name: 'should-not-render',
+    })
+    await wrapper.setProps({ errorId: 10 })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="error-detail-self-operated-meta"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('should-not-render')
+  })
+
+  it('fetches exact retry attempt detail when attempt prop changes and supports 1-click copy', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true })
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+
+    getDetail
+      .mockResolvedValueOnce({
+        ...detail('claude-sonnet-4-5'),
+        id: 9001,
+        request_id: 'req_retry_9001',
+        key_name: 'prod-token',
+        group_name: 'Claude Pro',
+        client_ip: '203.0.113.42',
+        duration_ms: 420,
+        status_code: 429,
+        category: 'rate_limit',
+        message: 'Number of request tokens has exceeded your rate limit',
+        error_body: '{"error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your rate limit"}}',
+        attempt_index: 1,
+        attempt_total: 2,
+      })
+      .mockResolvedValueOnce({
+        ...detail('claude-sonnet-4-5'),
+        id: 9001,
+        request_id: 'req_retry_9001',
+        key_name: 'prod-token',
+        group_name: 'Claude Pro',
+        client_ip: '203.0.113.42',
+        duration_ms: 1000,
+        status_code: 400,
+        category: 'invalid_request',
+        message: 'invalid request',
+        error_body: '',
+        attempt_index: 2,
+        attempt_total: 2,
+      })
+
+    const wrapper = mount(UserErrorDetailModal, {
+      props: { show: false, errorId: 9001, attempt: 1 },
+      global: { stubs: { BaseDialog: { props: ['show'], template: '<div v-if="show"><slot /></div>' } } },
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect(getDetail).toHaveBeenNthCalledWith(1, 9001, 1)
+    expect(wrapper.find('[data-testid="detail-error-badge"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="detail-retry-attempt-badge"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="detail-request-id"]').text()).toBe('req_retry_9001')
+    expect(wrapper.find('[data-testid="detail-duration"]').text()).toBe('420ms')
+    expect(wrapper.text()).toContain('prod-token')
+    expect(wrapper.text()).toContain('Claude Pro')
+    expect(wrapper.text()).toContain('203.0.113.42')
+
+    // Copy request_id and error content.
+    await wrapper.get('[data-testid="copy-request-id-btn"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith('req_retry_9001')
+
+    await wrapper.get('[data-testid="copy-error-content-btn"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining('Number of request tokens has exceeded your rate limit'))
+
+    // Switching attempt on the same errorId re-fetches attempt 2 and falls back to status_code=400, message when error_body is empty.
+    await wrapper.setProps({ attempt: 2 })
+    await flushPromises()
+    expect(getDetail).toHaveBeenNthCalledWith(2, 9001, 2)
+    expect(wrapper.find('[data-testid="detail-duration"]').text()).toBe('1.0s')
+    expect(wrapper.get('pre').text()).toBe('status_code=400, invalid request')
+  })
+
+  it('resets loading immediately when closed while a fetch is still in flight', async () => {
+    const pending = deferred()
+    getDetail.mockReturnValueOnce(pending.promise)
+    const wrapper = await open()
+    expect(wrapper.find('.animate-spin').exists()).toBe(true)
+
+    // Close modal before the request settles.
+    await wrapper.setProps({ show: false })
+    pending.resolve(detail('late-model'))
+    await flushPromises()
+
+    // Reopen with errorId=null so no new fetch starts: loading must not stay stuck true.
+    await wrapper.setProps({ show: true, errorId: null })
+    expect(wrapper.find('.animate-spin').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('late-model')
+  })
 })

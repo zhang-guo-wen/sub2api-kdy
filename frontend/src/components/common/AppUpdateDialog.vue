@@ -4,31 +4,46 @@
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import { useAppUpdate } from '@/composables/useAppUpdate'
+import { useReleaseChangelog } from '@/composables/useReleaseChangelog'
 
 const { t } = useI18n()
 const { blockingOpen, reloadNow } = useAppUpdate()
+const { openChangelog } = useReleaseChangelog()
+
+function handleViewChangelog() {
+  void openChangelog({ force: true })
+}
 </script>
 
 <template>
   <BaseDialog
     :show="blockingOpen"
     :title="t('appUpdate.dialogTitle')"
-    :description="t('appUpdate.dialogDescription')"
+    :help="t('appUpdate.dialogHint')"
     width="narrow"
     :z-index="70"
     :close-on-escape="false"
     :close-on-click-outside="false"
     :show-close-button="false"
   >
-    <p class="text-sm text-muted" data-testid="app-update-dialog-hint">
-      {{ t('appUpdate.dialogHint') }}
+    <p class="text-sm text-muted" data-testid="app-update-dialog-description">
+      {{ t('appUpdate.dialogDescription') }}
     </p>
     <template #footer>
-      <div class="flex justify-end">
+      <div class="flex flex-wrap items-center justify-end gap-2">
+        <UButton
+          type="button"
+          color="neutral"
+          variant="outline"
+          icon="i-kubai-sparkles"
+          :label="t('appUpdate.whatsNew')"
+          data-testid="app-update-dialog-changelog"
+          @click="handleViewChangelog"
+        />
         <UButton
           type="button"
           size="lg"
-          icon="i-lucide-refresh-cw"
+          icon="i-kubai-rotate-cw"
           :label="t('appUpdate.dialogAction')"
           data-testid="app-update-dialog-refresh"
           @click="reloadNow"

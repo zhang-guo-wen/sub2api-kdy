@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent, h, nextTick } from 'vue'
+import { mount } from '@vue/test-utils'
 import { Chart as ChartJS } from 'chart.js'
 import { THEME_SWITCHING_ATTR } from '@/theme/switching'
-import { themeSwitchNoReplay } from '../chartTheme'
+import { clearChartThemeCache, themeSwitchNoReplay, useChartTheme } from '../chartTheme'
 
 type FakeChart = { config: { options: Record<string, unknown> }; options: Record<string, unknown> }
 
@@ -49,5 +51,145 @@ describe('themeSwitchNoReplay', () => {
     expect(update(chart)).toBe(false)
     document.documentElement.removeAttribute(THEME_SWITCHING_ATTR)
     expect(update(chart)).toEqual({ duration: 250 })
+  })
+})
+
+describe('useChartTheme singleton & sRGB probe', () => {
+  afterEach(() => {
+    document.documentElement.classList.remove('dark', 'unrelated-class')
+    document.getElementById('site-theme-vars')?.remove()
+    document.documentElement.querySelector('[data-chart-theme-probe]')?.remove()
+    clearChartThemeCache()
+    vi.restoreAllMocks()
+  })
+
+  it('shares one module-level computed ref across multiple charts and ignores unrelated html class changes', async () => {
+    const refs: Array<ReturnType<typeof useChartTheme>> = []
+    const ChartStub = defineComponent({
+      setup() {
+        const theme = useChartTheme()
+        refs.push(theme)
+        return () => h('div', theme.value.primary)
+      },
+    })
+
+    const w1 = mount(ChartStub)
+    const w2 = mount(ChartStub)
+    expect(refs[0]).toBe(refs[1])
+    const initialThemeObj = refs[0].value
+
+    // Adding/removing an unrelated class on <html> must not bump themeVersion or recreate ChartTheme.
+    document.documentElement.classList.add('unrelated-class')
+    await Promise.resolve()
+    await nextTick()
+    expect(refs[0].value).toBe(initialThemeObj)
+
+    // Flipping `.dark` updates the shared theme once for all mounted charts.
+    document.documentElement.classList.add('dark')
+    await Promise.resolve()
+    await nextTick()
+    expect(refs[0].value).not.toBe(initialThemeObj)
+    expect(refs[0].value).toBe(refs[1].value)
+
+    w1.unmount()
+    w2.unmount()
+  })
+
+  it('resolves color(srgb ...) on documentElement probe without touching document.body or canvas.getImageData', async () => {
+    const uaSpy = vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/159.0.0.0')
+    const bodyAppendSpy = vi.spyOn(document.body, 'appendChild')
+    const getImageDataSpy = vi.fn()
+    const origCreateElement = document.createElement.bind(document)
+    vi.spyOn(document, 'createElement').mockImplementation(((tag: string) => {
+      if (tag === 'canvas') {
+        return { width: 0, height: 0, getContext: () => ({ getImageData: getImageDataSpy }) } as unknown as HTMLCanvasElement
+      }
+      return origCreateElement(tag)
+    }) as typeof document.createElement)
+    vi.spyOn(window, 'getComputedStyle').mockReturnValue({ color: 'color(srgb 0.184314 0.388235 0.811765)' } as CSSStyleDeclaration)
+
+    let resolved: ReturnType<typeof useChartTheme> | undefined
+    const ChartStub = defineComponent({
+      setup() {
+        resolved = useChartTheme()
+        return () => h('div', resolved!.value.primary)
+      },
+    })
+
+    // `afterEach` of the previous test left `dark=false` while cached `lastDark` was `true`, so
+    // mounting under the mocked rendering engine invalidates and resolves via the sRGB probe.
+    document.documentElement.classList.remove('dark')
+    const wrapper = mount(ChartStub)
+    await nextTick()
+
+    expect(resolved!.value.primary).toBe('#2f63cf')
+    expect(bodyAppendSpy).not.toHaveBeenCalled()
+    expect(getImageDataSpy).not.toHaveBeenCalled()
+    expect(document.documentElement.querySelector('[data-chart-theme-probe]')).not.toBeNull()
+
+    wrapper.unmount()
+    expect(document.documentElement.querySelector('[data-chart-theme-probe]')).toBeNull()
+    uaSpy.mockRestore()
+  })
+
+  it('caches resolved themes by (isDark, siteThemeCss) so toggling back uses zero getComputedStyle calls', async () => {
+    const uaSpy = vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/159.0.0.0')
+    const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation(() => {
+      const dark = document.documentElement.classList.contains('dark')
+      return {
+        color: dark ? 'color(srgb 0.380392 0.639216 0.960784)' : 'color(srgb 0.184314 0.388235 0.811765)',
+      } as CSSStyleDeclaration
+    })
+
+    let resolved: ReturnType<typeof useChartTheme> | undefined
+    const ChartStub = defineComponent({
+      setup() {
+        resolved = useChartTheme()
+        return () => h('div', resolved!.value.primary)
+      },
+    })
+
+    document.documentElement.classList.remove('dark')
+    const wrapper = mount(ChartStub)
+    await nextTick()
+    const lightTheme = resolved!.value
+    expect(lightTheme.primary).toBe('#2f63cf')
+    const afterFirstLight = gcsSpy.mock.calls.length
+    expect(afterFirstLight).toBeGreaterThan(0)
+
+    // First switch to dark resolves and caches dark theme.
+    document.documentElement.classList.add('dark')
+    await Promise.resolve()
+    await nextTick()
+    const darkTheme = resolved!.value
+    expect(darkTheme.primary).toBe('#61a3f5')
+    const afterFirstDark = gcsSpy.mock.calls.length
+    expect(afterFirstDark).toBeGreaterThan(afterFirstLight)
+
+    // Switching back to light hits cache with 0 getComputedStyle calls.
+    document.documentElement.classList.remove('dark')
+    await Promise.resolve()
+    await nextTick()
+    expect(resolved!.value).toBe(lightTheme)
+    expect(gcsSpy.mock.calls.length).toBe(afterFirstDark)
+
+    // Switching back to dark also hits cache with 0 getComputedStyle calls.
+    document.documentElement.classList.add('dark')
+    await Promise.resolve()
+    await nextTick()
+    expect(resolved!.value).toBe(darkTheme)
+    expect(gcsSpy.mock.calls.length).toBe(afterFirstDark)
+
+    // Changing #site-theme-vars invalidates cache key and re-resolves.
+    const styleEl = document.createElement('style')
+    styleEl.id = 'site-theme-vars'
+    styleEl.textContent = ':root { --ui-primary: #10b981; }'
+    document.head.appendChild(styleEl)
+    await Promise.resolve()
+    await nextTick()
+    expect(gcsSpy.mock.calls.length).toBeGreaterThan(afterFirstDark)
+
+    wrapper.unmount()
+    uaSpy.mockRestore()
   })
 })

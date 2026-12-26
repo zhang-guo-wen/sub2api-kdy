@@ -33,7 +33,11 @@ func (r *groupQualityCheckRepository) GetSettings(ctx context.Context, groupID i
 		SELECT group_id, enabled, interval_minutes, last_run_at, created_at, updated_at
 		FROM group_quality_check_settings WHERE group_id = $1
 	`, groupID)
-	return scanGroupQualityCheckSettings(row)
+	settings, err := scanGroupQualityCheckSettings(row)
+	if err == sql.ErrNoRows {
+		return nil, service.ErrGroupQualitySettingsNotFound
+	}
+	return settings, err
 }
 
 func (r *groupQualityCheckRepository) ListAllSettings(ctx context.Context) ([]*service.GroupQualityCheckSettings, error) {
@@ -68,7 +72,7 @@ func (r *groupQualityCheckRepository) ListRecentResults(ctx context.Context, gro
 			WHERE r.created_at >= $2
 			  AND a.deleted_at IS NULL
 			  AND a.status = 'active'
-			  AND (a.schedulable IS TRUE OR (jsonb_typeof(a.extra->'chanshui_quality_pauses')='object' AND a.extra->'chanshui_quality_pauses'<>'{}'::jsonb))
+			  AND a.schedulable IS TRUE
 			  AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= NOW())
 			ORDER BY p.account_id, r.created_at DESC, r.id DESC
 		)
@@ -123,7 +127,7 @@ func (r *groupQualityCheckRepository) ListRecentResultsByGroupIDs(ctx context.Co
 			  AND r.created_at >= $2
 			  AND a.deleted_at IS NULL
 			  AND a.status = 'active'
-			  AND (a.schedulable IS TRUE OR (jsonb_typeof(a.extra->'chanshui_quality_pauses')='object' AND a.extra->'chanshui_quality_pauses'<>'{}'::jsonb))
+			  AND a.schedulable IS TRUE
 			  AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= NOW())
 			ORDER BY ag.group_id, p.account_id, r.created_at DESC
 		),
@@ -181,7 +185,7 @@ func (r *groupQualityCheckRepository) ListGroupBuckets(ctx context.Context, grou
 			  AND r.status IN ('success', 'degraded', 'audit_pass', 'audit_fail')
 			  AND a.deleted_at IS NULL
 			  AND a.status = 'active'
-			  AND (a.schedulable IS TRUE OR (jsonb_typeof(a.extra->'chanshui_quality_pauses')='object' AND a.extra->'chanshui_quality_pauses'<>'{}'::jsonb))
+			  AND a.schedulable IS TRUE
 			  AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= NOW())
 			ORDER BY ag.group_id, p.account_id, r.created_at DESC, r.id DESC
 		)
@@ -233,7 +237,7 @@ func (r *groupQualityCheckRepository) ListGroupEvents(ctx context.Context, group
 		  AND r.created_at >= NOW() - INTERVAL '30 days'
 		  AND a.deleted_at IS NULL
 		  AND a.status = 'active'
-		  AND (a.schedulable IS TRUE OR (jsonb_typeof(a.extra->'chanshui_quality_pauses')='object' AND a.extra->'chanshui_quality_pauses'<>'{}'::jsonb))
+		  AND a.schedulable IS TRUE
 		  AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= NOW())
 		ORDER BY r.created_at DESC, r.id DESC
 		LIMIT $2
@@ -275,7 +279,7 @@ func (r *groupQualityCheckRepository) GetGroupEventArtwork(ctx context.Context, 
 		WHERE r.id = $2 AND r.status IN ('success', 'degraded')
 		  AND a.deleted_at IS NULL
 		  AND a.status = 'active'
-		  AND (a.schedulable IS TRUE OR (jsonb_typeof(a.extra->'chanshui_quality_pauses')='object' AND a.extra->'chanshui_quality_pauses'<>'{}'::jsonb))
+		  AND a.schedulable IS TRUE
 		  AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= NOW())
 	`, groupID, resultID).Scan(&text)
 	if err == sql.ErrNoRows {

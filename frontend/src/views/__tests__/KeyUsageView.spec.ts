@@ -265,7 +265,9 @@ describe('KeyUsageView daily detail', () => {
     expect(source).not.toMatch(/\b(?:text|bg|border|divide)-(?:gray|dark)-/)
     expect(source).toContain('shimmer-kv 1.8s linear infinite')
     expect(source).toContain('@media (prefers-reduced-motion: reduce)')
-    expect(source).toContain('motion-reduce:animate-none')
+    expect(source).toContain('<LoadingSpinner')
+    const spinnerSource = readFileSync(resolve(__dirname, '../../components/common/LoadingSpinner.vue'), 'utf8')
+    expect(spinnerSource).toContain('motion-reduce:animate-none')
     expect(source).toContain('text-base sm:text-sm')
     expect(source).toContain('text-base sm:text-xs')
     expect(source).not.toMatch(/\.skeleton\s*\{[^}]*border-radius\s*:/)
@@ -302,6 +304,22 @@ describe('KeyUsageView daily detail', () => {
       expect(wrapper.get('[data-testid="key-usage-subsite-footer"]').text()).toBe('Subsite Legal Footer')
       expect(wrapper.get('[data-testid="key-usage-subsite-contact"]').attributes('href')).toBe('https://help.partner.test/')
       wrapper.unmount()
+
+      // Plain-text contact renders as non-link text.
+      appStoreState.subsiteContactUrl = '微信：partner_support'
+      const plainWrapper = mount(KeyUsageView, {
+        global: {
+          stubs: {
+            RouterLink: { props: ['to'], template: '<a :href="typeof to === \'string\' ? to : \'\'"><slot /></a>' },
+            LocaleSwitcher: true,
+            Icon: true,
+          },
+        },
+      })
+      await flushPromises()
+      expect(plainWrapper.find('[data-testid="key-usage-subsite-contact"]').exists()).toBe(false)
+      expect(plainWrapper.get('[data-testid="key-usage-subsite-contact-text"]').text()).toContain('微信：partner_support')
+      plainWrapper.unmount()
     } finally {
       appStoreState.subsiteId = 0
       appStoreState.subsiteDomain = ''

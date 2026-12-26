@@ -178,7 +178,7 @@
               <SettingGroup>
                 <SettingRow
                   :label="t('admin.settings.defaults.defaultPlatformQuotas')"
-                  :hint="t('admin.settings.defaults.defaultPlatformQuotasHint')"
+                  :hint="[t('admin.settings.defaults.defaultPlatformQuotasHint'), t('admin.settings.defaults.platformQuotaNotice')]"
                   :on="true"
                   :in-summary="false"
                   persistent-summary
@@ -202,9 +202,6 @@
                         <UInput v-model.number="form.default_platform_quotas[p as keyof DefaultPlatformQuotasMap]!.monthly" type="number" step="0.01" min="0" :placeholder="t('admin.settings.platformQuota.placeholder')" size="sm" class="w-28" />
                       </template>
                     </UTable>
-                    <p class="text-xs text-warning mt-2">
-                      {{ t("admin.settings.defaults.platformQuotaNotice") }}
-                    </p>
                   </template>
                 </SettingRow>
               </SettingGroup>
@@ -212,9 +209,62 @@
             </SettingPanel>
           </SettingsSection>
 
+          <!-- Support Ticket Settings -->
+          <SettingsSection
+            id="settings-tickets"
+            :title="t('admin.settings.tickets.title')"
+            :description="t('admin.settings.tickets.description')"
+          >
+            <SettingPanel hide-summary>
+              <SettingGroup>
+                <div class="grid">
+                  <SettingRow
+                    :label="t('admin.settings.tickets.minBalance')"
+                    :hint="t('admin.settings.tickets.minBalanceHint')"
+                    :on="true"
+                    :in-summary="false"
+                  >
+                    <template #control>
+                      <UInput
+                        v-model.number="form.ticket_min_balance"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        max="100000"
+                        placeholder="20"
+                        data-testid="settings-ticket-min-balance"
+                        class="w-full"
+                      />
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.tickets.dailyLimit')"
+                    :hint="t('admin.settings.tickets.dailyLimitHint')"
+                    :on="true"
+                    :in-summary="false"
+                  >
+                    <template #control>
+                      <UInput
+                        v-model.number="form.ticket_daily_limit"
+                        type="number"
+                        step="1"
+                        min="0"
+                        max="100"
+                        placeholder="1"
+                        data-testid="settings-ticket-daily-limit"
+                        class="w-full"
+                      />
+                    </template>
+                  </SettingRow>
+                </div>
+              </SettingGroup>
+            </SettingPanel>
+          </SettingsSection>
+
           <SettingsSection
             :title="t('admin.settings.authSourceDefaults.title')"
             :description="t('admin.settings.authSourceDefaults.description')"
+            :help="t('admin.settings.authSourceDefaults.enabledHint')"
           >
             <SettingPanel hide-summary>
               <SettingGroup>
@@ -250,10 +300,6 @@
                   :data-testid="`auth-source-${authSource.source}-panel`"
                   class="mb-3 ms-4 space-y-3 border-s border-default ps-4"
                 >
-                  <p class="text-sm text-muted">
-                    {{ t("admin.settings.authSourceDefaults.enabledHint") }}
-                  </p>
-
                   <div class="grid">
                     <SettingRow
                       :label="t('admin.settings.defaults.defaultBalance')"

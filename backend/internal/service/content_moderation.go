@@ -361,8 +361,9 @@ type ContentModerationCheckInput struct {
 }
 
 type ContentModerationInput struct {
-	Text   string
-	Images []string
+	Text          string
+	Images        []string
+	DepthExceeded bool
 }
 
 func (in *ContentModerationInput) Normalize() {
@@ -557,6 +558,7 @@ type ContentModerationService struct {
 	adminNotifier            adminBanNotifierFunc
 	adminBanNotifyLimit      *slidingWindowLimiter
 	httpClient               *http.Client
+	allowPrivateHosts        bool
 	moderationProxyCache     atomic.Pointer[moderationProxyURLCacheEntry]
 	asyncQueueMu             sync.RWMutex
 	asyncQueue               chan contentModerationTask
@@ -668,6 +670,15 @@ func NewContentModerationService(
 		}()
 	}
 	return svc
+}
+
+// SetAllowPrivateHosts configures whether main-site moderation proxy clients
+// may dial private/loopback proxy hosts per cfg.Security.URLAllowlist.AllowPrivateHosts.
+func (s *ContentModerationService) SetAllowPrivateHosts(allow bool) {
+	if s == nil {
+		return
+	}
+	s.allowPrivateHosts = allow
 }
 
 // Stop stops all background goroutines started by this service and waits for
@@ -929,6 +940,32 @@ func (s *ContentModerationService) TestAPIKeys(ctx context.Context, input TestCo
 	return &TestContentModerationAPIKeysResult{Items: items, AuditResult: auditResult, ImageCount: imageCount}, nil
 }
 
+func (s *ContentModerationService) depthExceededPreBlockDecision(input ContentModerationCheckInput, cfg *ContentModerationConfig) *ContentModerationDecision {
+	s.recordPreBlockSyncMetric(0, ContentModerationActionKeywordBlock)
+	statusCode := cfg.BlockStatus
+	if statusCode == 0 {
+		statusCode = http.StatusBadRequest
+	}
+	scores := map[string]float64{contentModerationKeywordCategory: 1.0}
+	slog.Info("content_moderation.depth_exceeded_block",
+		"user_id", input.UserID,
+		"api_key_id", input.APIKeyID,
+		"group_id", contentModerationLogGroupID(input.GroupID),
+		"endpoint", input.Endpoint,
+		"protocol", input.Protocol)
+	return &ContentModerationDecision{
+		Allowed:         false,
+		Blocked:         true,
+		Flagged:         true,
+		Message:         cfg.BlockMessage,
+		StatusCode:      statusCode,
+		HighestCategory: contentModerationKeywordCategory,
+		HighestScore:    1.0,
+		CategoryScores:  scores,
+		Action:          ContentModerationActionKeywordBlock,
+	}
+}
+
 func (s *ContentModerationService) Check(ctx context.Context, input ContentModerationCheckInput) (*ContentModerationDecision, error) {
 	allow := &ContentModerationDecision{Allowed: true, Action: ContentModerationActionAllow}
 	if s == nil || s.settingRepo == nil || s.repo == nil {
@@ -1034,6 +1071,9 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 		return allow, nil
 	}
 	content := ExtractContentModerationInput(input.Protocol, input.Body)
+	if content.DepthExceeded && cfg.Mode == ContentModerationModePreBlock {
+		return s.depthExceededPreBlockDecision(input, cfg), nil
+	}
 	if content.IsEmpty() {
 		slog.Info("content_moderation.skip_empty_input",
 			"user_id", input.UserID,
@@ -1055,7 +1095,11 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 		"image_count", len(content.Images))
 	hashText := moderationDecisionHash(content.Hash(), cfg)
 	if cfg.KeywordBlockingMode != ContentModerationKeywordModeAPIOnly && len(cfg.BlockedKeywords) > 0 {
-		if keyword, hit := runtimeSnapshot.matchBlockedKeyword(extractContentModerationKeywordText(input.Protocol, input.Body)); hit {
+		keywordInput := extractContentModerationInput(input.Protocol, input.Body, false)
+		if keywordInput.DepthExceeded && cfg.Mode == ContentModerationModePreBlock {
+			return s.depthExceededPreBlockDecision(input, cfg), nil
+		}
+		if keyword, hit := runtimeSnapshot.matchBlockedKeyword(keywordInput.Text); hit {
 			scores := map[string]float64{contentModerationKeywordCategory: 1.0}
 			if cfg.Mode == ContentModerationModePreBlock {
 				s.recordPreBlockSyncMetric(0, ContentModerationActionKeywordBlock)
@@ -2173,12 +2217,32 @@ func (s *ContentModerationService) callModeration(ctx context.Context, cfg *Cont
 	return nil, lastErr
 }
 
+func buildContentModerationEndpoint(baseURL string) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return "", errors.New("moderation base url is empty")
+	}
+	parsed, err := url.Parse(base)
+	if err != nil {
+		return "", err
+	}
+	trimmedPath := strings.TrimRight(parsed.Path, "/")
+	if strings.HasSuffix(trimmedPath, "/v1/moderations") {
+		parsed.Path = trimmedPath
+		return parsed.String(), nil
+	}
+	suffix := "/v1/moderations"
+	if trimmedPath == "/v1" || strings.HasSuffix(trimmedPath, "/v1") {
+		suffix = "moderations"
+	}
+	return url.JoinPath(base, suffix)
+}
+
 func (s *ContentModerationService) callModerationOnceWithInput(ctx context.Context, cfg *ContentModerationConfig, apiKey string, input any, httpStatus *int) (*moderationAPIResult, error) {
 	if cfg.Engine == ContentModerationEngineTypeSafe {
 		return s.callTypeSafeModeration(ctx, cfg, apiKey, input, httpStatus)
 	}
-	base := strings.TrimRight(cfg.BaseURL, "/")
-	endpoint, err := url.JoinPath(base, "/v1/moderations")
+	endpoint, err := buildContentModerationEndpoint(cfg.BaseURL)
 	if err != nil {
 		return nil, err
 	}
@@ -2338,18 +2402,19 @@ func (s *ContentModerationService) moderationHTTPClient(ctx context.Context, cfg
 	if err != nil {
 		return nil, err
 	}
-	allowPrivate := adminOutboundAllowPrivateForTest.Load()
+	allowPrivateTarget := adminOutboundAllowPrivateForTest.Load()
 	client, err := httpclient.GetClient(httpclient.Options{
 		ProxyURL:           proxyURL,
 		ValidateResolvedIP: true,
-		AllowPrivateHosts:  allowPrivate,
+		AllowPrivateHosts:  allowPrivateTarget,
+		AllowPrivateProxy:  s.allowPrivateHosts,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build moderation proxy client: %w", err)
 	}
 	// Shallow-copy the pooled proxy client so we attach a redirect guard without mutating shared state.
 	safeProxyClient := *client
-	safeProxyClient.CheckRedirect = contentModerationRedirectGuard(allowPrivate)
+	safeProxyClient.CheckRedirect = contentModerationRedirectGuard(allowPrivateTarget)
 	return &safeProxyClient, nil
 }
 

@@ -2,6 +2,9 @@
   <BaseDialog
     :show="visible"
     :title="t('adminCompliance.title')"
+    :description="t('adminCompliance.blockingNotice')"
+    :help="`${t('adminCompliance.documentSource')} ${t('adminCompliance.legalNote')}`"
+    help-width-class="w-72"
     width="wide"
     :close-on-escape="false"
     :close-on-click-outside="false"
@@ -9,18 +12,16 @@
     :z-index="80"
     @close="noop"
   >
-    <div class="space-y-5">
-      <UAlert color="warning" variant="subtle" icon="i-lucide-triangle-alert" :title="t('adminCompliance.blockingNotice')" :description="t('adminCompliance.riskNotice')" :ui="{ description: 'leading-6' }" />
-
-      <div class="grid gap-4 md:grid-cols-[minmax(0,1fr)_220px]">
-        <section class="max-h-[46dvh] min-h-[320px] overflow-y-auto rounded-lg border border-default p-5">
+    <div class="space-y-4">
+      <div class="grid gap-3 md:grid-cols-[minmax(0,1fr)_200px]">
+        <section class="max-h-[38dvh] min-h-[160px] overflow-y-auto rounded-lg border border-default p-4 sm:max-h-[46dvh] sm:min-h-[300px] sm:p-5">
           <div class="legal-document-content" v-html="renderedDocument"></div>
         </section>
 
-        <aside class="space-y-3 text-sm">
+        <aside class="flex flex-wrap items-center justify-between gap-3 text-sm md:block md:space-y-3">
           <div>
             <p class="text-xs text-muted">{{ t('adminCompliance.version') }}</p>
-            <p class="mt-1 wrap-anywhere font-mono tabular-nums text-highlighted">{{ complianceStore.status?.version || 'v2026.06.10' }}</p>
+            <p class="mt-0.5 wrap-anywhere font-mono tabular-nums text-highlighted">{{ complianceStore.status?.version || 'v2026.06.10' }}</p>
           </div>
           <ULink
             :to="documentUrl"
@@ -28,10 +29,9 @@
             rel="noopener noreferrer"
             class="inline-flex items-center gap-1.5 font-medium text-primary hover:underline"
           >
-            <UIcon name="i-lucide-external-link" class="size-4" />
+            <UIcon name="i-kubai-external-link" class="size-4" />
             {{ t('adminCompliance.openDocument') }}
           </ULink>
-          <p class="leading-6 text-muted">{{ t('adminCompliance.documentSource') }}</p>
         </aside>
       </div>
 
@@ -40,20 +40,18 @@
           {{ t('adminCompliance.inputLabel') }}
         </label>
         <p class="rounded-md bg-elevated px-3 py-2 font-mono text-sm text-highlighted">{{ expectedPhrase }}</p>
-        <Input
-          id="admin-compliance-phrase"
-          v-model="typedPhrase"
-          :placeholder="t('adminCompliance.inputPlaceholder')"
-          autocomplete="off"
-          :disabled="complianceStore.submitting"
-          :error="inputError"
-          @enter="submit"
-        />
+        <UFormField :error="inputError || false">
+          <UInput
+            id="admin-compliance-phrase"
+            v-model="typedPhrase"
+            class="w-full"
+            :placeholder="t('adminCompliance.inputPlaceholder')"
+            autocomplete="off"
+            :disabled="complianceStore.submitting"
+            @keyup.enter="submit"
+          />
+        </UFormField>
       </div>
-
-      <p class="text-xs leading-5 text-muted">
-        {{ t('adminCompliance.legalNote') }}
-      </p>
     </div>
 
     <template #footer>
@@ -61,7 +59,7 @@
         <UButton
           color="neutral"
           variant="subtle"
-          icon="i-lucide-log-out"
+          icon="i-kubai-log-out"
           :label="t('adminCompliance.logout')"
           :disabled="complianceStore.submitting"
           class="justify-center"
@@ -84,7 +82,6 @@ import { computed, ref, watch } from 'vue'
 import { marked } from 'marked'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
-import Input from '@/components/common/Input.vue'
 import { useAppStore, useAuthStore } from '@/stores'
 import { useAdminComplianceStore } from '@/stores/adminCompliance'
 import { getLocale } from '@/i18n'

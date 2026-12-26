@@ -114,6 +114,7 @@ func newSQLiteEntClientForSearchIDTest(t *testing.T) (*dbent.Client, *sql.DB) {
 			fallback_mode TEXT NOT NULL DEFAULT 'none',
 			backup_proxy_id INTEGER NULL,
 			expiry_warn_days INTEGER NOT NULL DEFAULT 7,
+			subsite_id INTEGER NULL,
 			created_at DATETIME NOT NULL,
 			updated_at DATETIME NOT NULL,
 			deleted_at DATETIME NULL
@@ -459,13 +460,13 @@ func TestUpstreamMonitorAndChannelOperations_IDSearchSQL(t *testing.T) {
 		repo := NewUpstreamMonitorRepository(db)
 
 		mock.ExpectQuery("x").
-			WithArgs("", "", "", "#55", "", int64(55)).
+			WithArgs("", "", "", "#55", "", int64(55), int64(0)).
 			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(1)))
 		mock.ExpectQuery("x").
-			WithArgs("", "", "", "#55", "", int64(55), 20, 0).
+			WithArgs("", "", "", "#55", "", int64(55), int64(0), 20, 0).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}))
 		mock.ExpectQuery("x").
-			WithArgs("", "", "", "#55", "", int64(55), 100).
+			WithArgs("", "", "", "#55", "", int64(55), int64(0), 100).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}))
 
 		_, total, err := repo.ListAccounts(ctx, service.UpstreamMonitorFilter{Search: " #55 ", Page: 1, PageSize: 20})

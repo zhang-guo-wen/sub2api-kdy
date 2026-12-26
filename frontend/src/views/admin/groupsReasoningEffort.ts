@@ -11,10 +11,7 @@ const openAIReasoningEffortValues = [
   "high",
   "xhigh",
   "max",
-] as const;
-const openAIReasoningEffortSourceValues = [
-  "none",
-  ...openAIReasoningEffortValues,
+  "ultra",
 ] as const;
 
 const anthropicReasoningEffortValues = [
@@ -34,6 +31,38 @@ const reasoningEffortMatchTypes: readonly ReasoningEffortMatchType[] = [
 export const reasoningEffortOverLimitDowngrade = "downgrade";
 export const reasoningEffortOverLimitDeny = "deny";
 export const reasoningEffortMappingDeny = "deny";
+export const reasoningEffortMappingRemove = "remove";
+export const reasoningEffortSourceUnknown = "*";
+
+const maxReasoningEffortValueLength = 64;
+const customReasoningEffortSourcePattern = /^[a-z0-9._-]+$/;
+
+const reasoningEffortSourcePresetValues = [
+  "none",
+  "disabled",
+  "off",
+  ...openAIReasoningEffortValues,
+  reasoningEffortSourceUnknown,
+] as const;
+
+const knownReasoningEffortAliases: Record<string, string> = {
+  minimal: "minimal",
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: "xhigh",
+  extrahigh: "xhigh",
+  max: "max",
+  ultra: "ultra",
+  persistent: "persistent",
+};
+
+function normalizeCanonicalReasoningEffort(
+  value: string | null | undefined,
+): string {
+  const compact = (value?.trim().toLowerCase() ?? "").replace(/[-_\s]+/g, "");
+  return knownReasoningEffortAliases[compact] ?? "";
+}
 
 const reasoningEffortValuesForPlatform = (
   platform: GroupPlatform,
@@ -61,7 +90,7 @@ export function reasoningEffortSourceOptionsForPlatform(
   platform: GroupPlatform,
 ) {
   return (supportsReasoningEffortPolicyPlatform(platform)
-    ? openAIReasoningEffortSourceValues
+    ? reasoningEffortSourcePresetValues
     : []
   ).map((value) => ({ value, label: value }));
 }
@@ -73,6 +102,10 @@ export function reasoningEffortTargetOptionsForPlatform(
   if (options.length === 0) return options;
   return [
     ...options,
+    {
+      value: reasoningEffortMappingRemove,
+      label: reasoningEffortMappingRemove,
+    },
     { value: reasoningEffortMappingDeny, label: reasoningEffortMappingDeny },
   ];
 }
@@ -81,7 +114,7 @@ export function normalizeReasoningEffortForPlatform(
   platform: GroupPlatform,
   value: string | null | undefined,
 ): string {
-  const normalized = value?.trim().toLowerCase() ?? "";
+  const normalized = normalizeCanonicalReasoningEffort(value);
   return reasoningEffortValuesForPlatform(platform).some(
     (allowed) => allowed === normalized,
   )
@@ -93,22 +126,48 @@ export function normalizeReasoningEffortSourceForPlatform(
   platform: GroupPlatform,
   value: string | null | undefined,
 ): string {
-  const normalized = value?.trim().toLowerCase() ?? "";
-  return supportsReasoningEffortPolicyPlatform(platform) &&
-    normalized === "none"
-    ? "none"
-    : normalizeReasoningEffortForPlatform(platform, value);
+  if (!supportsReasoningEffortPolicyPlatform(platform)) {
+    return "";
+  }
+  const trimmed = value?.trim() ?? "";
+  if (!trimmed) {
+    return "";
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === reasoningEffortSourceUnknown || lower === "unknown") {
+    return reasoningEffortSourceUnknown;
+  }
+  if (lower === "none") {
+    return "none";
+  }
+  const canonical = normalizeCanonicalReasoningEffort(trimmed);
+  if (canonical) {
+    return canonical;
+  }
+  if (
+    lower.length <= maxReasoningEffortValueLength &&
+    customReasoningEffortSourcePattern.test(lower)
+  ) {
+    return lower;
+  }
+  return "";
 }
 
 export function normalizeReasoningEffortTargetForPlatform(
   platform: GroupPlatform,
   value: string | null | undefined,
 ): string {
+  if (!supportsReasoningEffortPolicyPlatform(platform)) {
+    return "";
+  }
   const normalized = value?.trim().toLowerCase() ?? "";
-  return supportsReasoningEffortPolicyPlatform(platform) &&
-    normalized === reasoningEffortMappingDeny
-    ? reasoningEffortMappingDeny
-    : normalizeReasoningEffortForPlatform(platform, value);
+  if (normalized === reasoningEffortMappingDeny) {
+    return reasoningEffortMappingDeny;
+  }
+  if (normalized === reasoningEffortMappingRemove) {
+    return reasoningEffortMappingRemove;
+  }
+  return normalizeReasoningEffortForPlatform(platform, value);
 }
 
 export function normalizeReasoningEffortMatchType(
@@ -248,9 +307,15 @@ export function reasoningEffortMappingsToAPI(
   return rows.flatMap((row) => {
     const model = row.model.trim();
     return row.pairs.map((pair) => {
+      const from =
+        normalizeReasoningEffortSourceForPlatform("openai", pair.from) ||
+        pair.from.trim();
+      const to =
+        normalizeReasoningEffortTargetForPlatform("openai", pair.to) ||
+        pair.to.trim();
       const mapping: ReasoningEffortMapping = {
-        from: pair.from.trim(),
-        to: pair.to.trim(),
+        from,
+        to,
       };
       if (model) {
         mapping.match_type =
@@ -283,12 +348,16 @@ export function validateReasoningEffortMappings(
     row.pairs.forEach((pair) => {
       const from = pair.from.trim();
       const to = pair.to.trim();
+      const normalizedFrom = normalizeReasoningEffortSourceForPlatform(
+        platform,
+        from,
+      );
       if (!from) {
         errors[pair.id] = { ...errors[pair.id], from: "fromRequired" };
-      } else if (!normalizeReasoningEffortSourceForPlatform(platform, from)) {
+      } else if (!normalizedFrom) {
         errors[pair.id] = { ...errors[pair.id], from: "unsupportedFrom" };
       } else {
-        const key = `${scope}\0${from.toLowerCase()}`;
+        const key = `${scope}\0${normalizedFrom}`;
         sourcePairs.set(key, [...(sourcePairs.get(key) ?? []), pair]);
       }
       if (!to) {

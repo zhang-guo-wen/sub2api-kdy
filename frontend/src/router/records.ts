@@ -470,8 +470,7 @@ export const routes: RouteRecordRaw[] = [
   {
     path: '/admin/tickets/:id(\\d+)?',
     name: 'AdminTickets',
-    component: () => import('@/views/TicketsView.vue'),
-    props: { admin: true },
+    component: () => import('@/views/admin/AdminTicketsView.vue'),
     meta: { requiresAuth: true, requiresAdmin: true, title: 'Support inbox', titleKey: 'tickets.adminTitle' }
   },
   {
@@ -1029,6 +1028,19 @@ export const routes: RouteRecordRaw[] = [
       title: 'Affiliate Transfer Records',
       titleKey: 'nav.affiliateTransferRecords',
       descriptionKey: 'admin.affiliates.transfersDescription'
+    }
+  },
+  {
+    path: '/admin/affiliates/withdrawals',
+    name: 'AdminAffiliateWithdrawals',
+    component: () => import('@/views/admin/affiliates/AdminAffiliateWithdrawalsView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      mainSiteOnly: true,
+      title: 'Affiliate Withdrawals',
+      titleKey: 'nav.affiliateWithdrawals',
+      descriptionKey: 'admin.affiliates.withdrawalsDescription'
     }
   },
   {

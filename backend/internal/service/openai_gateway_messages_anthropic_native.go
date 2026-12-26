@@ -70,8 +70,20 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 		}
 		body = rewritten
 	}
+	if policyBody, changed, policyErr := ApplyAnthropicReasoningEffortPolicyFromContext(ctx, body); policyErr != nil {
+		if IsReasoningEffortPolicyDenied(policyErr) {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			writeAnthropicError(c, http.StatusForbidden, "forbidden_error", policyErr.Error())
+		}
+		return nil, policyErr
+	} else if changed {
+		body = policyBody
+	}
 	if normalized, changed := NormalizeGLM53AnthropicThinking(body, upstreamModel); changed {
 		body = normalized
+	}
+	if enforcedBody, enforced := enforceMiniMaxToolChoice(account, body, minimaxToolChoiceProtocolMessages); enforced {
+		body = enforcedBody
 	}
 	// 供应商原生 Anthropic 端点也可能代理 Claude 5.x 模型：套用同一条
 	// thinking 协议门（非 Claude 5.x 模型名直接 no-op，不解析 body）。
@@ -388,6 +400,9 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 		contentType = "application/json"
 	}
 	body = reverseToolNamesIfPresent(c, body)
+	if !nonBillable {
+		body = sanitizeAnthropicMessagesUsageJSON(body)
+	}
 	c.Data(resp.StatusCode, contentType, body)
 	// Invalid JSON failures on this path use billingModel, not upstreamModel.
 	s.rateLimitService.observeModelTransientSuccess(ctx, c, account, billingModel, body)
@@ -397,7 +412,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 		ResponseMsgID:            observedUpstreamResponseMessageID(c),
 		UpstreamHeaders:          resp.Header,
 		Usage:                    claudeUsageToOpenAIUsage(usage),
-		SearchCount:              usage.WebSearchRequests,
+		SearchCount:              anthropicNativeSearchCount(account, usage.WebSearchRequests),
 		Model:                    originalModel,
 		BillingModel:             billingModel,
 		UpstreamModel:            upstreamModel,
@@ -545,7 +560,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				usage.CacheReadEstimated = true
 			}
 		}
-		result := s.nativeAnthropicStreamResult(c, resp, usage, ttft.MillisecondsPtr(), clientDisconnected || watch.Gone(), originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
+		result := s.nativeAnthropicStreamResult(c, resp, account, usage, ttft.MillisecondsPtr(), clientDisconnected || watch.Gone(), originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
 		result.NonBillableUpstreamError = nonBillable
 		return result
 	}
@@ -729,6 +744,8 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 			line := string(ev.Line)
 			observedBytes := 0
 			completeDataLine := false
+			isData := false
+			isUsageLifecycleFrame := false
 			if eventType, ok := extractOpenAISSEEventLine(line); ok && eventType == "error" {
 				discardOrClosePartialEvent()
 				sawError = true
@@ -742,6 +759,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				return finishIncomplete(fmt.Errorf("stream usage incomplete: upstream interrupted"))
 			}
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
+				isData = true
 				if pendingErrorHeader == "" {
 					if gluedHeader, glued := detectGluedAnthropicSSEErrorHeader(data); glued {
 						discardOrClosePartialEvent()
@@ -778,6 +796,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					root = gjson.Parse(trimmed)
 				}
 				frameType := root.Get("type").String()
+				isUsageLifecycleFrame = frameType == "message_start" || frameType == "message_delta" || frameType == ""
 				// Parse upstream usage BEFORE decorating the client line so an
 				// explicit zero cache_creation_input_tokens in message_start
 				// can never be inflated by header-derived cache_creation injection.
@@ -889,7 +908,11 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 						keepalive.ResetInterval()
 					}
 				} else {
-					out := reverseToolNamesIfPresent(c, fb.PrepareWriteBuf(line))
+					outLine := line
+					if isData && isUsageLifecycleFrame && completeDataLine && pendingErrorHeader == "" {
+						outLine = sanitizeAnthropicMessagesUsageSSELine(outLine)
+					}
+					out := reverseToolNamesIfPresent(c, fb.PrepareWriteBuf(outLine))
 					if pendingErrorHeader != "" {
 						extra := pendingErrorLines.String()
 						combined := make([]byte, 0, len(pendingErrorHeader)+1+len(extra)+len(out)+1)
@@ -1016,6 +1039,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 func (s *OpenAIGatewayService) nativeAnthropicStreamResult(
 	c *gin.Context,
 	resp *http.Response,
+	account *Account,
 	usage *ClaudeUsage,
 	firstTokenMs *int,
 	clientDisconnect bool,
@@ -1033,7 +1057,7 @@ func (s *OpenAIGatewayService) nativeAnthropicStreamResult(
 		ResponseMsgID:    observedUpstreamResponseMessageID(c),
 		UpstreamHeaders:  resp.Header,
 		Usage:            claudeUsageToOpenAIUsage(usage),
-		SearchCount:      usage.WebSearchRequests,
+		SearchCount:      anthropicNativeSearchCount(account, usage.WebSearchRequests),
 		Model:            originalModel,
 		BillingModel:     billingModel,
 		UpstreamModel:    upstreamModel,

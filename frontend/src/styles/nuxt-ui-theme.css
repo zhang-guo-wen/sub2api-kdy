@@ -6,11 +6,12 @@
   - Dark: calm Obsidian Graphite surfaces (#15181f canvas -> #1c2029 card -> #2e3544 accented)
     with low-halation moonlit ink (4.6:1 to 13.3:1 across every surface) and softened luminous accents.
   Nuxt UI declares its defaults in `@layer theme`; these rules are unlayered, so they win.
-  Keep `--ui-radius` at 0.25rem: Nuxt UI derives the whole `rounded-*` scale from it, and
-  0.25rem reproduces Tailwind's default radii (the Appearance radius overrides it).
+  Keep `--ui-radius` aligned with DEFAULT_SITE_THEME.theme_radius (`0.375rem` = 6px):
+  Nuxt UI derives the `rounded-*` scale and tokens.css derives `--radius-*` from it.
 */
 :root {
-  --ui-radius: 0.25rem;
+  --ui-radius: 0.375rem;
+  --kl-bg: var(--ui-bg);
   /* Fallback until useSiteTheme runs: tempered Studio Blue (5.37:1 WCAG AA on card, 5.19:1 with white text). */
   --ui-primary: #2f63cf;
 
@@ -42,9 +43,17 @@
   --ui-error: #bc3b3b;
   --ui-info: #2f63cf;
 
-  /* Frame surfaces: soft studio canvas + gently recessed sidebar rail. */
+  /* 6-step categorical chart series (Light 500 OKLCH; Dark swaps to 400 below). */
+  --ui-chart-1: oklch(62.3% 0.214 259.815);
+  --ui-chart-2: oklch(69.6% 0.17 162.48);
+  --ui-chart-3: oklch(76.9% 0.188 70.08);
+  --ui-chart-4: oklch(60.6% 0.25 292.717);
+  --ui-chart-5: oklch(71.5% 0.143 215.221);
+  --ui-chart-6: oklch(64.5% 0.246 16.439);
+
+  /* Frame surfaces: soft studio canvas + gently recessed sidebar rail so elevated white active pills read immediately. */
   --app-page-bg: color-mix(in oklab, var(--ui-color-neutral-100) 86%, #ffffff);
-  --app-sidebar-bg: color-mix(in oklab, var(--ui-color-neutral-100) 86%, var(--ui-color-neutral-200));
+  --app-sidebar-bg: color-mix(in oklab, var(--ui-color-neutral-100) 68%, var(--ui-color-neutral-200));
 
   /* Quiet depth, not a glow: hairline border defines the edge, subtle shadow separates planes. */
   --app-shadow-card: 0 1px 2px rgb(15 23 42 / 0.03), 0 4px 12px -8px rgb(15 23 42 / 0.07);
@@ -75,6 +84,14 @@
   --ui-warning: #e0b35c;
   --ui-error: #e38282;
 
+  /* 6-step categorical chart series (Dark 400 OKLCH for balanced luminance on matte carbon surfaces). */
+  --ui-chart-1: oklch(70.7% 0.165 254.624);
+  --ui-chart-2: oklch(76.5% 0.177 163.223);
+  --ui-chart-3: oklch(82.8% 0.189 84.429);
+  --ui-chart-4: oklch(70.2% 0.183 293.541);
+  --ui-chart-5: oklch(78.9% 0.154 211.53);
+  --ui-chart-6: oklch(71.2% 0.194 13.428);
+
   --ui-text-dimmed: #8e8e93;
   --ui-text-muted: #9e9ea4;
   --ui-text-toned: #b5b5bb;
@@ -89,15 +106,15 @@
   --ui-bg-accented: #27272b;
   --ui-bg-inverted: #ededef;
 
-  --ui-border: #242427;
+  --ui-border: #2a2a2e;
   --ui-border-muted: #1c1c1e;
   --ui-border-accented: #343438;
   --ui-border-inverted: #ededef;
 
   --app-page-bg: #090909;
   --app-sidebar-bg: #0c0c0c;
-  /* Whisper top hairline rim + deep ambient shadow separates matte black planes cleanly. */
-  --app-shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.04), 0 1px 2px rgb(0 0 0 / 0.35), 0 8px 20px -12px rgb(0 0 0 / 0.65);
+  /* Crisp top hairline rim + deep ambient shadow separates matte black card planes cleanly. */
+  --app-shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.055), 0 1px 2px rgb(0 0 0 / 0.42), 0 10px 24px -12px rgb(0 0 0 / 0.72);
   --app-shadow-popover: inset 0 1px 0 rgb(255 255 255 / 0.055), 0 8px 20px -4px rgb(0 0 0 / 0.55), 0 20px 44px -12px rgb(0 0 0 / 0.72);
   --app-shadow-dialog: inset 0 1px 0 rgb(255 255 255 / 0.065), 0 16px 36px -10px rgb(0 0 0 / 0.62), 0 36px 80px -20px rgb(0 0 0 / 0.80);
 
@@ -108,6 +125,7 @@
   --app-amount-pending: #9e9ea4;
   /* WCAG 2.2 SC 1.4.11 (>= 3:1 across dark surfaces up to --ui-bg-accented #27272b). */
   --app-control-border: #75757a;
+  --kl-bg: var(--ui-bg);
 }
 
 /*
@@ -116,12 +134,12 @@
 */
 html:not(.dark) [role='checkbox'][data-state='unchecked'] {
   box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--ui-color-neutral-400) 78%, var(--ui-color-neutral-500));
-  background-color: #ffffff;
+  background-color: var(--ui-bg);
 }
 
 .dark [role='checkbox'][data-state='unchecked'] {
-  box-shadow: inset 0 0 0 1px #75757a;
-  background-color: #121213;
+  box-shadow: inset 0 0 0 1px var(--app-control-border);
+  background-color: var(--ui-bg);
 }
 
 html:not(.dark) [role='switch'][data-state='unchecked'] {
@@ -131,8 +149,8 @@ html:not(.dark) [role='switch'][data-state='unchecked'] {
 
 /* Keep dark-theme unchecked switches at >= 3:1 non-text contrast against dark surfaces (#121213..#27272b). */
 .dark [role='switch'][data-state='unchecked'] {
-  background-color: #27272b;
-  box-shadow: inset 0 0 0 1px #75757a;
+  background-color: var(--ui-bg-accented);
+  box-shadow: inset 0 0 0 1px var(--app-control-border);
 }
 
 /*

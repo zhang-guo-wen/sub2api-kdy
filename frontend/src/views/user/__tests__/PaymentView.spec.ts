@@ -6,6 +6,7 @@ import { formatPaymentAmount } from '@/components/payment/currency'
 import AmountInput from '@/components/payment/AmountInput.vue'
 import SubscriptionPlanCard from '@/components/payment/SubscriptionPlanCard.vue'
 import ConsoleTabs from '@/components/common/ConsoleTabs.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import en from '@/i18n/locales/en'
 import zh from '@/i18n/locales/zh'
 import type { CheckoutInfoResponse, MethodLimit, SubscriptionPlan } from '@/types/payment'
@@ -492,7 +493,14 @@ describe('PaymentView recharge center visibility', () => {
     const tabs = wrapper.getComponent(ConsoleTabs)
     expect(tabs.props('items').map((item: { key: string }) => item.key)).toEqual(['rechargeCenter', 'recharge'])
     expect(tabs.props('modelValue')).toBe('rechargeCenter')
-    expect(wrapper.get('iframe').attributes('src')).toContain('https://payment.example.test/recharge')
+    const iframe = wrapper.get('iframe')
+    expect(iframe.attributes('src')).toContain('https://payment.example.test/recharge')
+    expect(iframe.attributes('sandbox')).toBe(
+      'allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox'
+    )
+    expect(iframe.attributes('sandbox')).not.toContain('allow-top-navigation')
+    expect(iframe.attributes('allow')).toBe('payment *')
+    expect(iframe.attributes('allow')).not.toContain('clipboard-write')
     expect(zh.payment.tabRechargeCenter).toBe('支付宝 / 微信')
     expect(zh.payment.rechargeCenterTitle).toBe('支付宝 / 微信')
     expect(createOrder).not.toHaveBeenCalled()
@@ -767,7 +775,7 @@ describe('PaymentView administrator tab layout', () => {
 
     authState.isAdmin = true
     const adminWrapper = await mountLayout()
-    expect(adminWrapper.get('[data-test="payment-tabs-admin-hint"]').text()).toContain('payment.tabAdmin.dragHint')
+    expect(adminWrapper.get('[data-test="payment-tabs-admin-hint"]').getComponent(HelpTooltip).props('content')).toBe('payment.tabAdmin.dragHint')
     expect(adminWrapper.getComponent(ConsoleTabs).props('reorderable')).toBe(true)
   })
 
@@ -968,6 +976,45 @@ describe('PaymentView subscription confirmation amounts', () => {
     expect(text).toContain(fee)
     expect(text).toContain(total)
     expect(wrapper.findAll('button').some(button => button.text().includes(total))).toBe(true)
+  })
+
+  it('does not multiply CNY plan price on CNY gateway when subscription FX rate is enabled', async () => {
+    const wrapper = await mountSubscriptionConfirm({
+      checkout: {
+        subscription_usd_to_cny_rate: 7.15,
+      },
+      method: {
+        currency: 'CNY',
+      },
+      plan: {
+        price: 99,
+        currency: 'CNY',
+      },
+    })
+
+    const text = wrapper.text()
+    expect(text).toContain(formatPaymentAmount(99, 'CNY'))
+    expect(text).not.toContain(formatPaymentAmount(707.85, 'CNY'))
+    const submitBtn = wrapper.findAll('button').find(button => button.text().includes('payment.createOrder'))
+    expect(submitBtn?.attributes('disabled')).toBeUndefined()
+  })
+
+  it('marks incompatible currency payment methods unavailable and disables submit', async () => {
+    const wrapper = await mountSubscriptionConfirm({
+      checkout: {
+        subscription_usd_to_cny_rate: 7.15,
+      },
+      method: {
+        currency: 'JPY',
+      },
+      plan: {
+        price: 29,
+        currency: 'USD',
+      },
+    })
+
+    const submitBtn = wrapper.findAll('button').find(button => button.text().includes('payment.createOrder'))
+    expect(submitBtn?.attributes('disabled')).toBeDefined()
   })
 })
 
@@ -1452,6 +1499,33 @@ describe('PaymentView key rotation gate', () => {
     expect(nav.exists()).toBe(true)
     expect(nav.attributes('active')).toBe('payment')
     expect(nav.attributes('redeemenabled')).toBe('true')
+    wrapper.unmount()
+  })
+
+  it('redirects /purchase?tab=redeem directly to /redeem without fetching checkout info', async () => {
+    vi.useRealTimers()
+    routeState.path = '/purchase'
+    routeState.query = { tab: 'redeem' }
+    getCheckoutInfo.mockReset()
+    routerReplace.mockReset()
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          UButton: { template: '<button type="button"><slot /></button>' },
+          Button: { template: '<button type="button"><slot /></button>' },
+          BaseDialog: { props: ['show'], template: '<div v-if="show"><slot /><slot name="footer" /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(routerReplace).toHaveBeenCalledWith('/redeem')
+    expect(getCheckoutInfo).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('keeps header/method nav visible on cold load, delays skeleton 180ms, and hydrates warm revisits at 0ms', async () => {

@@ -8,7 +8,7 @@
           :description="t('admin.redeem.description')"
         >
           <template #actions>
-            <UButton data-test="generate-open" icon="i-lucide-plus" :label="t('admin.redeem.generateCodes')" @click="showGenerateDialog = true" />
+            <UButton data-test="generate-open" icon="i-kubai-plus" :label="t('admin.redeem.generateCodes')" @click="showGenerateDialog = true" />
           </template>
         </AdminPageHeader>
         <!-- Toolbar row (template customers page) -->
@@ -16,13 +16,13 @@
           <template #left>
             <UInput
               v-model="searchQuery"
-              icon="i-lucide-search"
+              icon="i-kubai-search"
               :placeholder="t('admin.redeem.searchCodes')"
               class="w-56 sm:w-64"
               @update:model-value="handleSearch"
             />
-            <Select v-model="filters.type" :options="filterTypeOptions" class="w-36" @change="loadCodes" />
-            <Select v-model="filters.status" :options="filterStatusOptions" class="w-36" @change="loadCodes" />
+            <Select v-model="filters.type" :options="filterTypeOptions" class="w-36" @change="handleFilterChange" />
+            <Select v-model="filters.status" :options="filterStatusOptions" class="w-36" @change="handleFilterChange" />
           </template>
           <template #right>
             <UButton
@@ -36,7 +36,7 @@
               data-test="batch-update-open"
               color="neutral"
               variant="subtle"
-              icon="i-lucide-pencil"
+              icon="i-kubai-pencil"
               :label="t('admin.redeem.batchUpdate')"
               :disabled="selectedCount === 0 || batchUpdating"
               @click="openBatchUpdateDialog"
@@ -48,7 +48,7 @@
             <UButton
               color="neutral"
               variant="outline"
-              icon="i-lucide-refresh-cw"
+              icon="i-kubai-rotate-cw"
               square
               :disabled="loading"
               :ui="{ leadingIcon: loading ? 'animate-spin' : '' }"
@@ -57,10 +57,10 @@
               @click="loadCodes"
             />
             <UDropdownMenu :items="toolbarMenuItems" :content="{ align: 'end' }">
-              <UButton color="neutral" variant="outline" trailing-icon="i-lucide-chevron-down" :label="t('common.more')" />
+              <UButton color="neutral" variant="outline" trailing-icon="i-kubai-chevron-down" :label="t('common.more')" />
             </UDropdownMenu>
             <UDropdownMenu :items="columnMenuItems" :content="{ align: 'end' }">
-              <UButton color="neutral" variant="outline" trailing-icon="i-lucide-settings-2" :aria-label="t('admin.redeem.displayColumns')">
+              <UButton color="neutral" variant="outline" trailing-icon="i-kubai-settings" :aria-label="t('admin.redeem.displayColumns')">
                 <span class="hidden sm:inline">{{ t('admin.redeem.displayColumns') }}</span>
               </UButton>
             </UDropdownMenu>
@@ -221,13 +221,6 @@
             class="w-full"
           />
         </UFormField>
-        <UAlert
-          v-if="generateForm.type === 'invitation'"
-          color="info"
-          variant="subtle"
-          icon="i-lucide-info"
-          :description="t('admin.redeem.invitationHint')"
-        />
         <template v-if="generateForm.type === 'subscription'">
           <UFormField :label="t('admin.redeem.selectGroup')">
             <Select
@@ -330,12 +323,13 @@
           <UCheckbox v-model="batchUpdateForm.update_expires_at" :label="t('admin.redeem.batchFields.expiresAt')" />
           <template v-if="batchUpdateForm.update_expires_at">
             <Select v-model="batchUpdateForm.expires_mode" :options="batchExpiryModeOptions" />
-            <UFormField
+            <HintFormField
               v-if="batchUpdateForm.expires_mode === 'custom'"
-              :help="t('admin.redeem.localTimeZoneHint', { timezone: browserTimeZone })"
+              :label="t('admin.redeem.batchFields.expiresAt')"
+              :hint="t('admin.redeem.localTimeZoneHint', { timezone: browserTimeZone })"
             >
               <UInput v-model="batchUpdateForm.expires_at_local" type="datetime-local" class="w-full" />
-            </UFormField>
+            </HintFormField>
           </template>
         </div>
         <div class="space-y-2">
@@ -374,10 +368,12 @@
     </BaseDialog>
 
     <!-- Generated Codes Result Dialog -->
-    <!-- 唯一明文入口：强制展示 ≥1 秒，只能复制一次；关闭即永久丢弃。 -->
+    <!-- 唯一明文入口：强制展示 ≥1 秒防误关，允许随时立即复制；关闭即永久丢弃。 -->
     <BaseDialog
       :show="showResultDialog"
       :title="t('admin.redeem.generatedSuccessfully')"
+      :help="t('admin.redeem.plaintextOnceOnly')"
+      help-width-class="w-72"
       width="normal"
       :close-on-click-outside="canCloseResult"
       :close-on-escape="canCloseResult"
@@ -385,9 +381,6 @@
       @close="closeResultDialog"
     >
       <p class="mb-3 text-sm text-muted">{{ t('admin.redeem.codesCreated', { count: generatedCodes.length }) }}</p>
-      <p class="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
-        {{ t('admin.redeem.plaintextOnceOnly') }}
-      </p>
       <UTextarea
         readonly
         :model-value="generatedCodesText"
@@ -398,14 +391,15 @@
       <template #footer>
         <div class="flex justify-end gap-2">
           <UButton
+            data-test="redeem-result-copy"
             :color="copiedAll ? 'success' : 'neutral'"
             variant="subtle"
-            :icon="copiedAll ? 'i-lucide-check' : 'i-lucide-copy'"
+            :icon="copiedAll ? 'i-kubai-check' : 'i-kubai-copy'"
             :label="copiedAll ? t('admin.redeem.copied') : t('admin.redeem.copyAll')"
-            :disabled="copiedAll || !canCloseResult"
             @click="copyGeneratedCodes"
           />
           <UButton
+            data-test="redeem-result-close"
             color="neutral"
             variant="subtle"
             :label="t('common.close')"
@@ -452,6 +446,7 @@ import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import Select from '@/components/common/Select.vue'
 import GroupBadge from '@/components/common/GroupBadge.vue'
 import GroupOptionItem from '@/components/common/GroupOptionItem.vue'
@@ -545,14 +540,22 @@ const textareaHeight = computed(() => {
 })
 
 const copiedAll = ref(false)
-// 生成回执是系统里唯一能看到完整卡密的地方：强制展示 ≥1 秒再允许关闭，
-// 避免「手快点了关闭、卡密永久丢失」；复制只允许一次，防止明文被反复外带。
+let copiedAllTimer: ReturnType<typeof setTimeout> | null = null
+const clearCopiedAllTimer = () => {
+  if (copiedAllTimer) {
+    clearTimeout(copiedAllTimer)
+    copiedAllTimer = null
+  }
+}
+// 生成回执是系统里唯一能看到完整卡密的地方：仅对关闭按钮保留 ≥1 秒防误触保护，
+// 复制按钮始终立即可用、可重复点击，不施加禁用锁。
 const RESULT_DIALOG_MIN_VISIBLE_MS = 1000
 const canCloseResult = ref(false)
 let resultUnlockTimer: ReturnType<typeof setTimeout> | null = null
 
 const openResultDialog = (codes: RedeemCode[]) => {
   generatedCodes.value = codes
+  clearCopiedAllTimer()
   copiedAll.value = false
   canCloseResult.value = false
   showResultDialog.value = true
@@ -568,6 +571,7 @@ const closeResultDialog = () => {
   if (!canCloseResult.value) return
   showResultDialog.value = false
   generatedCodes.value = []
+  clearCopiedAllTimer()
   copiedAll.value = false
   canCloseResult.value = false
   if (resultUnlockTimer) {
@@ -577,11 +581,14 @@ const closeResultDialog = () => {
 }
 
 const copyGeneratedCodes = async () => {
-  if (copiedAll.value) return
   const success = await clipboardCopy(generatedCodesText.value, t('admin.redeem.copied'))
   if (success) {
-    // 复制一次即锁定：按钮置灰，不能再复制第二次。
     copiedAll.value = true
+    clearCopiedAllTimer()
+    copiedAllTimer = setTimeout(() => {
+      copiedAll.value = false
+      copiedAllTimer = null
+    }, 2000)
   }
 }
 
@@ -606,36 +613,36 @@ const { visibleColumns, menuItems: columnMenuItems } = useListColumnMenu({
 })
 
 const typeOptions = computed(() => [
-  { value: 'balance', label: t('admin.redeem.balance'), icon: 'i-lucide-wallet', iconClass: 'text-emerald-500' },
-  { value: 'concurrency', label: t('admin.redeem.concurrency'), icon: 'i-lucide-zap', iconClass: 'text-amber-500' },
-  { value: 'subscription', label: t('admin.redeem.subscription'), icon: 'i-lucide-credit-card', iconClass: 'text-primary' },
-  { value: 'invitation', label: t('admin.redeem.invitation'), icon: 'i-lucide-ticket', iconClass: 'text-sky-500' }
+  { value: 'balance', label: t('admin.redeem.balance'), icon: 'i-kubai-wallet', iconClass: 'text-emerald-500' },
+  { value: 'concurrency', label: t('admin.redeem.concurrency'), icon: 'i-kubai-zap', iconClass: 'text-amber-500' },
+  { value: 'subscription', label: t('admin.redeem.subscription'), icon: 'i-kubai-credit-card', iconClass: 'text-primary' },
+  { value: 'invitation', label: t('admin.redeem.invitation'), icon: 'i-kubai-ticket', iconClass: 'text-sky-500' }
 ])
 
 const filterTypeOptions = computed(() => [
-  { value: '', label: t('admin.redeem.allTypes'), icon: 'i-lucide-layers' },
-  { value: 'balance', label: t('admin.redeem.balance'), icon: 'i-lucide-wallet', iconClass: 'text-emerald-500' },
-  { value: 'concurrency', label: t('admin.redeem.concurrency'), icon: 'i-lucide-zap', iconClass: 'text-amber-500' },
-  { value: 'subscription', label: t('admin.redeem.subscription'), icon: 'i-lucide-credit-card', iconClass: 'text-primary' },
-  { value: 'invitation', label: t('admin.redeem.invitation'), icon: 'i-lucide-ticket', iconClass: 'text-sky-500' }
+  { value: '', label: t('admin.redeem.allTypes'), icon: 'i-kubai-layers' },
+  { value: 'balance', label: t('admin.redeem.balance'), icon: 'i-kubai-wallet', iconClass: 'text-emerald-500' },
+  { value: 'concurrency', label: t('admin.redeem.concurrency'), icon: 'i-kubai-zap', iconClass: 'text-amber-500' },
+  { value: 'subscription', label: t('admin.redeem.subscription'), icon: 'i-kubai-credit-card', iconClass: 'text-primary' },
+  { value: 'invitation', label: t('admin.redeem.invitation'), icon: 'i-kubai-ticket', iconClass: 'text-sky-500' }
 ])
 
 const filterStatusOptions = computed(() => [
-  { value: '', label: t('admin.redeem.allStatus'), icon: 'i-lucide-layers' },
-  { value: 'unused', label: t('admin.redeem.unused'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'used', label: t('admin.redeem.used'), icon: 'i-lucide-check-check', iconClass: 'text-muted' },
-  { value: 'expired', label: t('admin.redeem.status.expired'), icon: 'i-lucide-calendar-off' },
-  { value: 'disabled', label: t('admin.redeem.status.disabled'), icon: 'i-lucide-ban', iconClass: 'text-error' }
+  { value: '', label: t('admin.redeem.allStatus'), icon: 'i-kubai-layers' },
+  { value: 'unused', label: t('admin.redeem.unused'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'used', label: t('admin.redeem.used'), icon: 'i-kubai-check-check', iconClass: 'text-muted' },
+  { value: 'expired', label: t('admin.redeem.status.expired'), icon: 'i-kubai-calendar-off' },
+  { value: 'disabled', label: t('admin.redeem.status.disabled'), icon: 'i-kubai-ban', iconClass: 'text-error' }
 ])
 
 const batchStatusOptions = computed(() => [
-  { value: 'unused', label: t('admin.redeem.status.unused'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'disabled', label: t('admin.redeem.status.disabled'), icon: 'i-lucide-ban', iconClass: 'text-error' }
+  { value: 'unused', label: t('admin.redeem.status.unused'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'disabled', label: t('admin.redeem.status.disabled'), icon: 'i-kubai-ban', iconClass: 'text-error' }
 ])
 
 const batchExpiryModeOptions = computed(() => [
-  { value: 'clear', label: t('admin.redeem.neverExpires'), icon: 'i-lucide-infinity' },
-  { value: 'custom', label: t('admin.redeem.customExpiry'), icon: 'i-lucide-calendar-clock' }
+  { value: 'clear', label: t('admin.redeem.neverExpires'), icon: 'i-kubai-infinity' },
+  { value: 'custom', label: t('admin.redeem.customExpiry'), icon: 'i-kubai-calendar-clock' }
 ])
 
 interface AdminRedeemInitCache {
@@ -777,6 +784,10 @@ const fetchCodes = async (silent = false) => {
   const currentController = new AbortController()
   abortController = currentController
   const cacheGen = getViewCacheGeneration()
+  const wasDefaultQuery = isDefaultRedeemQuery()
+  const requestedPageSize = pagination.page_size
+  const requestedSortBy = sortState.sort_by
+  const requestedSortOrder = sortState.sort_order
   const isSilent = silent === true && hasLoadedOnce.value
   if (!isSilent) {
     loading.value = true
@@ -793,21 +804,26 @@ const fetchCodes = async (silent = false) => {
         }
       )
     )
-    if (!response || currentController.signal.aborted || !isViewCacheGenerationCurrent(cacheGen)) {
+    if (
+      !response ||
+      currentController.signal.aborted ||
+      abortController !== currentController ||
+      !isViewCacheGenerationCurrent(cacheGen)
+    ) {
       return
     }
     codes.value = response.items
     pagination.total = response.total
     pagination.pages = response.pages
     hasLoadedOnce.value = true
-    if (isDefaultRedeemQuery()) {
+    if (wasDefaultQuery) {
       setViewCache<AdminRedeemInitCache>(REDEEM_CACHE_KEY, {
         items: response.items,
         total: response.total,
         pages: response.pages,
-        pageSize: pagination.page_size,
-        sortBy: sortState.sort_by,
-        sortOrder: sortState.sort_order
+        pageSize: requestedPageSize,
+        sortBy: requestedSortBy,
+        sortOrder: requestedSortOrder
       }, { generation: cacheGen })
     }
   } catch (error: any) {
@@ -831,6 +847,11 @@ const fetchCodes = async (silent = false) => {
 }
 
 const loadCodes = () => fetchCodes(false)
+
+const handleFilterChange = () => {
+  pagination.page = 1
+  loadCodes()
+}
 
 let searchTimeout: ReturnType<typeof setTimeout>
 const handleSearch = () => {
@@ -862,12 +883,12 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
 // Toolbar "更多" menu: CSV export, and deleting every unused code while the unused filter is on
 const toolbarMenuItems = computed<DropdownMenuItem[][]>(() => {
   const groups: DropdownMenuItem[][] = [
-    [{ label: t('admin.redeem.exportCsv'), icon: 'i-lucide-download', onSelect: () => handleExportCodes() }]
+    [{ label: t('admin.redeem.exportCsv'), icon: 'i-kubai-download', onSelect: () => handleExportCodes() }]
   ]
   if (filters.status === 'unused') {
     groups.push([{
       label: t('admin.redeem.deleteAllUnused'),
-      icon: 'i-lucide-trash',
+      icon: 'i-kubai-trash',
       color: 'error',
       onSelect: () => { showDeleteUnusedDialog.value = true }
     }])
@@ -1182,6 +1203,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   clearTimeout(searchTimeout)
+  clearCopiedAllTimer()
   if (resultUnlockTimer) clearTimeout(resultUnlockTimer)
   abortController?.abort()
 })

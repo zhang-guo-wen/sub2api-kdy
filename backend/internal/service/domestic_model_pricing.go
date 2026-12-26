@@ -19,8 +19,13 @@ const (
 	PricingCurrencyCNY = "CNY"
 
 	// DefaultDomesticCNYExchangeRate matches billing_service.go's canonical domestic conversion
-	// ratio (¥1 ≈ $0.14, i.e. 7.14 CNY per 1 USD balance unit).
+	// ratio (¥1 ≈ $0.14, i.e. 7.14 CNY per 1 USD balance unit). Preserved for existing DB rows
+	// where domestic_cny_exchange_rate is NULL so legacy channels never change billing behavior.
 	DefaultDomesticCNYExchangeRate = 7.14
+
+	// NewDomesticChannelCNYExchangeRate is the default CNY exchange rate (1:1 RMB, no USD
+	// conversion) persisted when creating a new domestic channel without an explicit rate.
+	NewDomesticChannelCNYExchangeRate = 1.0
 
 	// MaxCNYExchangeRate caps exchange rates to prevent accidental misconfiguration.
 	MaxCNYExchangeRate = 1000.0
@@ -220,9 +225,58 @@ func convertOptionalCNYPrice(price *float64, rate float64) *float64 {
 	return &converted
 }
 
+// isCNYDirectExchangeRate reports whether rate represents 1:1 RMB billing (no USD conversion).
+func isCNYDirectExchangeRate(rate float64) bool {
+	return !math.IsNaN(rate) && !math.IsInf(rate, 0) && math.Abs(rate-1.0) <= 1e-9
+}
+
+// NormalizeDisplayPricingCurrency canonicalizes a display pricing currency to "CNY" or "USD".
+func NormalizeDisplayPricingCurrency(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), PricingCurrencyCNY) {
+		return PricingCurrencyCNY
+	}
+	return PricingCurrencyUSD
+}
+
+// hasConfiguredChannelPricingValues reports whether a pricing entry carries at least one
+// explicit price or tier (including structured video pricing), distinguishing real price
+// entries from allowlist-only pass-through rows that fall back to the USD catalog.
+func hasConfiguredChannelPricingValues(p *ChannelModelPricing) bool {
+	if p == nil {
+		return false
+	}
+	if !pricingNeedsFallback(p) {
+		return true
+	}
+	if p.VideoPricing != nil {
+		if p.VideoPricing.AudioPrice != nil || len(p.VideoPricing.DurationTiers) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// DisplayPricingCurrency returns "CNY" when this pricing entry represents direct 1:1 RMB
+// pricing (not converted to USD), and "USD" otherwise.
+func (p *ChannelModelPricing) DisplayPricingCurrency() string {
+	if p == nil {
+		return PricingCurrencyUSD
+	}
+	if strings.EqualFold(strings.TrimSpace(p.displayCurrency), PricingCurrencyCNY) {
+		return PricingCurrencyCNY
+	}
+	if strings.EqualFold(strings.TrimSpace(p.PricingCurrency), PricingCurrencyCNY) &&
+		hasConfiguredChannelPricingValues(p) &&
+		p.CNYExchangeRate != nil && isCNYDirectExchangeRate(*p.CNYExchangeRate) {
+		return PricingCurrencyCNY
+	}
+	return PricingCurrencyUSD
+}
+
 // ConvertChannelPricingToBalanceUnits converts a CNY-denominated ChannelModelPricing into
 // balance-unit prices while leaving USD entries completely untouched.
-// The converted clone has PricingCurrency set to USD so repeated calls are idempotent.
+// The converted clone has PricingCurrency set to USD so repeated calls are idempotent, while
+// displayCurrency records "CNY" iff prices were directly denominated in 1:1 RMB (rate == 1).
 func ConvertChannelPricingToBalanceUnits(entry *ChannelModelPricing, channelRate *float64) *ChannelModelPricing {
 	if entry == nil {
 		return nil
@@ -234,6 +288,11 @@ func ConvertChannelPricingToBalanceUnits(entry *ChannelModelPricing, channelRate
 	cp := entry.Clone()
 	cp.PricingCurrency = PricingCurrencyUSD
 	cp.CNYExchangeRate = nil
+	if isCNYDirectExchangeRate(rate) && hasConfiguredChannelPricingValues(&cp) {
+		cp.displayCurrency = PricingCurrencyCNY
+	} else {
+		cp.displayCurrency = PricingCurrencyUSD
+	}
 	cp.InputPrice = convertOptionalCNYPrice(cp.InputPrice, rate)
 	cp.OutputPrice = convertOptionalCNYPrice(cp.OutputPrice, rate)
 	cp.CacheWritePrice = convertOptionalCNYPrice(cp.CacheWritePrice, rate)
@@ -402,6 +461,27 @@ func LookupDomesticOfficialTimePricing(model, platform string) *ChannelTimePrici
 	}
 }
 
+func isDomesticDeepSeekFlashModel(m string) bool {
+	seg := m
+	if idx := strings.LastIndex(seg, "/"); idx >= 0 {
+		seg = seg[idx+1:]
+	}
+	for _, prefix := range []string{
+		"deepseek-v4.1-flash",
+		"deepseek-v4-1-flash",
+		"deepseek-v4-flash",
+		"deepseek-flash",
+	} {
+		if seg == prefix ||
+			strings.HasPrefix(seg, prefix+"-") ||
+			strings.HasPrefix(seg, prefix+":") ||
+			strings.HasPrefix(seg, prefix+"_") {
+			return true
+		}
+	}
+	return false
+}
+
 // LookupDomesticOfficialPricing returns canonical CNY pricing and official peak/valley rules
 // for mainstream domestic models (text, image, and video).
 // Returns (nil, false) for non-domestic or unrecognized models.
@@ -413,18 +493,14 @@ func LookupDomesticOfficialPricing(model string) (*DomesticOfficialPricingSpec, 
 
 	switch {
 	// ---- DeepSeek ----
-	case strings.Contains(m, "deepseek-v4.1-flash") ||
-		strings.Contains(m, "deepseek-v4-1-flash") ||
-		strings.Contains(m, "deepseek-v4-pro-0813") ||
-		strings.Contains(m, "deepseek-v4-flash-0731") ||
-		strings.Contains(m, "deepseek-v4-flash-vision"):
+	case isDomesticDeepSeekFlashModel(m):
 		return &DomesticOfficialPricingSpec{
 			Vendor:              "deepseek",
 			BillingMode:         BillingModeToken,
 			Currency:            PricingCurrencyCNY,
-			InputPrice:          domesticFloatPtr(2.0e-6),  // ¥2.0 / MTok
-			OutputPrice:         domesticFloatPtr(8.0e-6),  // ¥8.0 / MTok
-			CacheReadPrice:      domesticFloatPtr(0.04e-6), // ¥0.04 / MTok
+			InputPrice:          domesticFloatPtr(1.0e-6),  // ¥1.0 / MTok (off-peak base; 2x peak = ¥2.0)
+			OutputPrice:         domesticFloatPtr(4.0e-6),  // ¥4.0 / MTok (off-peak base; 2x peak = ¥8.0)
+			CacheReadPrice:      domesticFloatPtr(0.02e-6), // ¥0.02 / MTok (off-peak base; 2x peak = ¥0.04)
 			OfficialTimePricing: officialDeepSeekTimePricing(),
 		}, true
 	case strings.Contains(m, "deepseek-v4-pro"):
@@ -458,7 +534,7 @@ func LookupDomesticOfficialPricing(model string) (*DomesticOfficialPricingSpec, 
 			OfficialTimePricing: officialDeepSeekTimePricing(),
 		}, true
 	case strings.HasPrefix(m, "deepseek-") || strings.Contains(m, "/deepseek-"):
-		// deepseek-v4-flash and remaining deepseek-* variants
+		// Remaining deepseek-* variants
 		return &DomesticOfficialPricingSpec{
 			Vendor:              "deepseek",
 			BillingMode:         BillingModeToken,

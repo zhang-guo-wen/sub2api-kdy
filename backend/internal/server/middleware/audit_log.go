@@ -179,9 +179,8 @@ var auditExtraAllowedKeys = map[string]struct{}{
 	"user_group_rates_old": {}, "user_group_rates_new": {}, "user_group_rates_changed": {},
 	"user_allowed_groups_old": {}, "user_allowed_groups_new": {}, "user_allowed_groups_changed": {},
 	"user_restrict_public_groups_old": {}, "user_restrict_public_groups_new": {}, "user_restrict_public_groups_changed": {},
-	// 管理员破玻璃重置 2FA：只记「授权撤销是否成功 / 用户是否已收到通知 /
-	// 是否还保留 Passkey」三个结果位；目标用户与原因写进服务层同步落库的
-	// admin.user.reset_2fa 记录，totp_secret 任何形式都不入库。
+	// 管理员破玻璃重置 2FA / 发送一次性重置密码链接审计摘要：只记标量与脱敏邮箱，绝不含明文令牌或 URL。
+	"email_masked":                   {},
 	"admin_2fa_reset_revoked_stepup": {}, "admin_2fa_reset_notified": {},
 	"admin_2fa_reset_passkey_bound": {},
 	// 刷新时的会话指纹重绑（auth.session_binding.rebind）：只记前后两端的粗粒度标签
@@ -193,6 +192,10 @@ var auditExtraAllowedKeys = map[string]struct{}{
 	"api_key_create_verification_relaxed": {},
 	// 用户个人接口密钥生命周期只记脱敏前缀与是否重置，明文密钥永不入库。
 	"personal_api_key_prefix": {}, "personal_api_key_regenerated": {},
+	// 统一收款账户与提现操作审计摘要（仅标量元信息，绝不记录验证码/二维码/收款地址敏感内容）。
+	"withdrawal_id": {}, "request_no": {}, "source_type": {}, "payout_method": {}, "withdrawal_status": {},
+	"affiliate_withdrawal_auto_approve": {}, "subsite_withdrawal_auto_approve": {},
+	"affiliate_min_withdrawal_amount": {}, "subsite_min_withdrawal_amount": {},
 }
 
 // SetAuditExtra adds allowlisted, scalar details to the current audit entry.
@@ -302,6 +305,7 @@ var auditActionOverrides = map[string]string{
 	// 谁的 2FA、原因是什么」。完整记录（目标用户、原因、重置前后状态）由
 	// 服务层同步落库，这里的中间件记录提供请求级上下文。
 	"POST /api/v1/admin/users/:id/reset-2fa":                  service.AuditActionAdminUserReset2FA,
+	"POST /api/v1/admin/users/:id/send-password-reset":        "admin.users.send_password_reset",
 	"POST /api/v1/admin/accounts/data":                        "admin.accounts.import",
 	"POST /api/v1/admin/backups":                              "admin.backups.create",
 	"POST /api/v1/admin/backups/:id/restore":                  "admin.backups.restore",
@@ -330,6 +334,7 @@ var auditActionOverrides = map[string]string{
 	"PUT /api/v1/user/security/api-key-create-verification": service.AuditActionAPIKeyCreateVerificationSet,
 	// 用户个人接口密钥（Personal API Key）创建/重置/删除。
 	"POST /api/v1/user/personal-api-key":   service.AuditActionUserPersonalAPIKeyCreate,
+	"PUT /api/v1/user/personal-api-key":    service.AuditActionUserPersonalAPIKeyUpdate,
 	"DELETE /api/v1/user/personal-api-key": service.AuditActionUserPersonalAPIKeyDelete,
 }
 
@@ -382,6 +387,8 @@ var auditAuthEvents = map[string]auditAuthEventMeta{
 	"POST /api/v1/auth/oauth/dingtalk/start": {Action: service.AuditActionOAuthLoginStart, AuthMethod: service.AuditAuthMethodOAuth, Provider: "dingtalk", Flow: "login_start", DefaultResult: service.AuditResultStarted},
 
 	// 绑定现有账号
+	"GET /api/v1/auth/oauth/github/bind/start":    {Action: service.AuditActionOAuthBind, AuthMethod: service.AuditAuthMethodOAuth, Provider: "github", Flow: "bind_start", DefaultResult: service.AuditResultStarted},
+	"GET /api/v1/auth/oauth/google/bind/start":    {Action: service.AuditActionOAuthBind, AuthMethod: service.AuditAuthMethodOAuth, Provider: "google", Flow: "bind_start", DefaultResult: service.AuditResultStarted},
 	"GET /api/v1/auth/oauth/linuxdo/bind/start":   {Action: service.AuditActionOAuthBind, AuthMethod: service.AuditAuthMethodOAuth, Provider: "linuxdo", Flow: "bind_start", DefaultResult: service.AuditResultStarted},
 	"GET /api/v1/auth/oauth/wechat/bind/start":    {Action: service.AuditActionOAuthBind, AuthMethod: service.AuditAuthMethodOAuth, Provider: "wechat", Flow: "bind_start", DefaultResult: service.AuditResultStarted},
 	"GET /api/v1/auth/oauth/oidc/bind/start":      {Action: service.AuditActionOAuthBind, AuthMethod: service.AuditAuthMethodOAuth, Provider: "oidc", Flow: "bind_start", DefaultResult: service.AuditResultStarted},
@@ -421,6 +428,7 @@ var auditAuthEvents = map[string]auditAuthEventMeta{
 	// 子站跨域一次性票据签发与兑换（明文票据绝不入审计请求体）
 	"POST /api/v1/auth/subsite-ticket":   {Action: service.AuditActionOAuthPending, AuthMethod: service.AuditAuthMethodJWT, Provider: "subsite", Flow: "subsite_ticket"},
 	"POST /api/v1/auth/subsite-exchange": {Action: service.AuditActionOAuthLogin, AuthMethod: service.AuditAuthMethodOAuth, Provider: "subsite", Flow: "subsite_exchange"},
+	"POST /api/v1/auth/handoff-exchange": {Action: service.AuditActionOAuthLogin, AuthMethod: service.AuditAuthMethodOAuth, Provider: "subsite", Flow: "handoff_exchange"},
 }
 
 // decorateAuthAuditEntry 把认证事件的上下文标记合成进审计记录。
@@ -563,11 +571,15 @@ var auditBodyOmittedRoutes = map[string]struct{}{
 	// 子站跨域一次性票据签发与兑换请求体含明文 ticket，整体不入库。
 	"POST /api/v1/auth/subsite-ticket":   {},
 	"POST /api/v1/auth/subsite-exchange": {},
+	"POST /api/v1/auth/handoff-exchange": {},
 	// 创建/重置用户个人接口密钥的请求体可能带三选一身份校验凭据，整体不入库。
 	"POST /api/v1/user/personal-api-key": {},
+	"PUT /api/v1/user/personal-api-key":  {},
 	// 分站控制台敏感/凭证与工单接口：绝不将密码重置细节、卡密批次或工单正文落入平台审计请求体。
 	"POST /api/v1/subsite-admin/users/:id/reset-password": {},
+	"PUT /api/v1/user/password/email":                     {},
 	"POST /api/v1/subsite-admin/redeem-codes":             {},
+	"POST /api/v1/subsite-admin/bonus-redeem-codes":       {},
 	"POST /api/v1/subsite-admin/redeem-codes/lookup":      {},
 	"POST /api/v1/subsite-admin/tickets":                  {},
 	"POST /api/v1/subsite-admin/tickets/attachments":      {},

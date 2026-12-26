@@ -28,7 +28,7 @@ func TestChanshuiAccountStateSQLGuardsAndAtomicOutbox(t *testing.T) {
 			require.Contains(t, q, "deleted_at IS NULL AND status='active'")
 			require.Contains(t, q, "p.account_id=$1")
 			require.Contains(t, q, "p.enabled=TRUE AND p.quality_check_enabled=TRUE")
-			require.Contains(t, q, "p.quality_provider='chanshui' AND p.updated_at=$4")
+			require.Contains(t, q, "p.quality_provider IN ('chanshui','probe') AND p.updated_at=$4")
 			require.Contains(t, q, "jsonb_typeof(extra->'chanshui_quality_pauses')='object'")
 			require.Equal(t, []any{int64(2), int64(3), service.SchedulerOutboxEventAccountChanged, now}, exec.execArgs[0])
 			if paused {
@@ -97,4 +97,39 @@ func TestChanshuiClearErrorPreservesOwnedPause(t *testing.T) {
 	require.Contains(t, q, "extra->'chanshui_quality_pauses'<>'{}'::jsonb THEN FALSE")
 	require.Contains(t, q, "status='error' AND deleted_at IS NULL")
 	require.Contains(t, q, "INSERT INTO scheduler_outbox")
+}
+
+func TestChanshuiPauseReleaseAndTenantScopedClearSQL(t *testing.T) {
+	t.Run("ReleaseChanshuiQualityPauseForPlan removes single plan owner and respects guards", func(t *testing.T) {
+		exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+		repo := newAccountRepositoryWithSQL(nil, exec, nil)
+		changed, err := repo.ReleaseChanshuiQualityPauseForPlan(context.Background(), 22, 9)
+		require.NoError(t, err)
+		require.True(t, changed)
+		require.Len(t, exec.execQueries, 1)
+		q := normalizeSQLWhitespace(exec.execQueries[0])
+		require.Contains(t, q, "WITH prior_stamp AS MATERIALIZED")
+		require.Contains(t, q, "? $2::bigint::text")
+		require.Contains(t, q, "- $2::bigint::text")
+		require.Contains(t, q, "status='active'")
+		require.Contains(t, q, "INSERT INTO scheduler_outbox")
+		require.NotContains(t, q, "p.enabled=TRUE", "must release even after plan is deleted or disabled")
+		require.Equal(t, []any{int64(22), int64(9), service.SchedulerOutboxEventAccountChanged}, exec.execArgs[0])
+	})
+
+	t.Run("ClearChanshuiQualityPausesForAccount enforces subsite_id when scoped", func(t *testing.T) {
+		exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+		repo := newAccountRepositoryWithSQL(nil, exec, nil)
+		subID := int64(77)
+		changed, err := repo.ClearChanshuiQualityPausesForAccount(context.Background(), 22, &subID)
+		require.NoError(t, err)
+		require.True(t, changed)
+		require.Len(t, exec.execQueries, 1)
+		q := normalizeSQLWhitespace(exec.execQueries[0])
+		require.Contains(t, q, "AND subsite_id=$3")
+		require.Contains(t, q, "-'chanshui_quality_pauses'")
+		require.Contains(t, q, "status='active'")
+		require.Contains(t, q, "INSERT INTO scheduler_outbox")
+		require.Equal(t, []any{int64(22), service.SchedulerOutboxEventAccountChanged, int64(77)}, exec.execArgs[0])
+	})
 }

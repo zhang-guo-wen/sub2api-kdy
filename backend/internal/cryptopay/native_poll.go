@@ -396,8 +396,11 @@ func (s *Service) startNativePoller(parent context.Context, interval time.Durati
 		interval = DefaultNativePollSeconds * time.Second
 	}
 	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
 	s.nativeCancel = cancel
+	s.nativeDone = done
 	go func() {
+		defer close(done)
 		defer cancel()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -491,9 +494,26 @@ func (s nativeServiceSink) ScanNativeOutflow(ctx context.Context, chain scanner.
 // a row, so it must not run once per poll per chain; an imported mnemonic
 // changes it, and a reload rebuilds the resolver.
 type hotAddressResolver struct {
-	mu    sync.Mutex
-	svc   *Service
-	value string
+	mu          sync.Mutex
+	svc         *Service
+	value       string
+	solanaValue string
+}
+
+func (r *hotAddressResolver) resolveLocked(ctx context.Context) error {
+	if r.svc == nil || r.svc.wallet == nil {
+		return errors.New("wallet is not available")
+	}
+	hot, err := r.svc.wallet.HotAddresses(ctx)
+	if err != nil {
+		return err
+	}
+	if hot == nil {
+		return errors.New("hot addresses unavailable")
+	}
+	r.value = strings.ToLower(strings.TrimSpace(hot.EVM))
+	r.solanaValue = strings.TrimSpace(hot.Solana)
+	return nil
 }
 
 func (r *hotAddressResolver) address(ctx context.Context) (string, error) {
@@ -502,15 +522,25 @@ func (r *hotAddressResolver) address(ctx context.Context) (string, error) {
 	if r.value != "" {
 		return r.value, nil
 	}
-	if r.svc == nil || r.svc.wallet == nil {
-		return "", errors.New("wallet is not available")
-	}
-	hot, err := r.svc.wallet.HotAddresses(ctx)
-	if err != nil {
+	if err := r.resolveLocked(ctx); err != nil {
 		return "", err
 	}
-	r.value = strings.ToLower(hot.EVM)
 	return r.value, nil
+}
+
+func (r *hotAddressResolver) solanaAddress(ctx context.Context) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.solanaValue != "" {
+		return r.solanaValue, nil
+	}
+	if err := r.resolveLocked(ctx); err != nil {
+		return "", err
+	}
+	if !validSolanaAddress(r.solanaValue) {
+		return "", errors.New("solana hot wallet address unavailable")
+	}
+	return r.solanaValue, nil
 }
 
 // reset drops the cached address so a newly imported hot mnemonic is picked up
@@ -522,6 +552,7 @@ func (r *hotAddressResolver) reset() {
 	}
 	r.mu.Lock()
 	r.value = ""
+	r.solanaValue = ""
 	r.mu.Unlock()
 }
 
@@ -534,6 +565,16 @@ func (s *Service) hotAddress(ctx context.Context) (string, error) {
 		return (&hotAddressResolver{svc: s}).address(ctx)
 	}
 	return resolver.address(ctx)
+}
+
+// hotSolanaAddress returns the cached Solana gas/fee-payer pubkey from hotResolver
+// so Solana scan ticks never re-lock wallet.Manager or spam crypto_signer_audit.
+func (s *Service) hotSolanaAddress(ctx context.Context) (string, error) {
+	resolver := s.hotResolver
+	if resolver == nil {
+		return (&hotAddressResolver{svc: s}).solanaAddress(ctx)
+	}
+	return resolver.solanaAddress(ctx)
 }
 
 // newExplorerClient builds the account-API client from the saved config. A
@@ -552,6 +593,14 @@ func newExplorerClient(cfg CryptoConfig) (*explorer.Client, error) {
 	return explorer.NewClient(explorer.Config{Endpoints: endpoints, APIKey: cfg.ExplorerAPIKey})
 }
 
+// shouldSkipNativeTxListPoll reports whether the account-API txlist poller
+// should be skipped because block scanning already owns native deposits and no
+// explorer API key is configured. Explicit native_scan="txlist" still runs and
+// reports the missing key so operator intent stays visible.
+func shouldSkipNativeTxListPoll(cfg CryptoConfig) bool {
+	return cfg.NativeScan == NativeScanBlocks && strings.TrimSpace(cfg.ExplorerAPIKey) == ""
+}
+
 // newNativePoll wires the production seams for one reload. Caller holds no
 // lock requirement beyond constructing it.
 func (s *Service) newNativePoll(cfg CryptoConfig, chainConfigs []scanner.ChainConfig, worker *scanner.Worker,
@@ -560,20 +609,36 @@ func (s *Service) newNativePoll(cfg CryptoConfig, chainConfigs []scanner.ChainCo
 	// A chain without an RPC pool cannot verify a receipt or read a head; the
 	// block worker skips it silently, so the poller must not turn that known
 	// state into a repeating error.
+	pools := make(map[string]*rpc.Pool, len(s.pools))
+	for chain, pool := range s.pools {
+		pools[chain] = pool
+	}
 	reachable := poll.chains[:0]
 	for _, chain := range poll.chains {
-		if s.pools[chain.Chain] != nil {
+		if pools[chain.Chain] != nil {
 			reachable = append(reachable, chain)
 		}
 	}
 	poll.chains = reachable
+	if shouldSkipNativeTxListPoll(cfg) {
+		if len(poll.chains) > 0 {
+			names := make([]string, len(poll.chains))
+			for i, chain := range poll.chains {
+				names[i] = chain.Chain
+			}
+			slog.Warn("[cryptopay] native txlist outflow poll skipped: no explorer API key configured while native_scan=blocks",
+				"chains", names)
+		}
+		poll.chains = nil
+		return poll
+	}
 	poll.lister = client
 	poll.cursor = scanner.NewNamespacedCursorStore(s.db, "native-txlist:")
 	poll.sink = nativeServiceSink{svc: s, worker: worker}
 	poll.addresses = addressLister
 	poll.hotWallet = s.hotAddress
 	poll.head = func(ctx context.Context, chain string) (uint64, error) {
-		pool := s.pools[chain]
+		pool := pools[chain]
 		if pool == nil {
 			return 0, fmt.Errorf("no RPC pool configured for chain %s", chain)
 		}
@@ -587,13 +652,16 @@ func (s *Service) newNativePoll(cfg CryptoConfig, chainConfigs []scanner.ChainCo
 	return poll
 }
 
-// stopNativePoller cancels the running address poller, if any. It is safe to
-// call repeatedly and while holding s.mu.
-func (s *Service) stopNativePollerLocked() {
+// stopNativePollerLocked cancels the running address poller, if any, and
+// returns its done channel so the caller can wait after releasing s.mu.
+func (s *Service) stopNativePollerLocked() chan struct{} {
 	if s.nativeCancel != nil {
 		s.nativeCancel()
 		s.nativeCancel = nil
 	}
+	done := s.nativeDone
+	s.nativeDone = nil
+	return done
 }
 
 // pollNativeOutflowsIdle keeps the hot-wallet native guard alive while the
@@ -602,7 +670,7 @@ func (s *Service) stopNativePollerLocked() {
 // budget as the enabled path, so disabling deposits does not disable theft
 // detection.
 func (s *Service) pollNativeOutflowsIdle(ctx context.Context, cfg CryptoConfig, pools map[string]*rpc.Pool) error {
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || shouldSkipNativeTxListPoll(cfg) {
 		return nil
 	}
 	interval := time.Duration(cfg.NativePollSeconds) * time.Second
@@ -652,7 +720,7 @@ func (s *Service) pollNativeOutflowsIdle(ctx context.Context, cfg CryptoConfig, 
 			}
 			return pool.BlockNumber(ctx)
 		},
-		report:           nativeFailureReporter(),
+		report:           s.idleGuardPools.nativeReportFunc(),
 		now:              time.Now,
 		seen:             map[string]time.Time{},
 		seenTTL:          30 * time.Minute,

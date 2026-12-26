@@ -76,6 +76,9 @@ type AdminService interface {
 
 	// Account management
 	ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string) ([]Account, int64, error)
+	// ListAccountUpstreamHosts returns distinct canonical upstream host buckets
+	// across all matching main-site accounts (ignoring any upstream_host filter).
+	ListAccountUpstreamHosts(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]AccountUpstreamHostSummary, error)
 	// ListAccountsForSchedulerScoreFilter 返回符合过滤条件的全部账号（不分页），
 	// 作为账号列表页计算 OpenAI 调度分数的过滤范围池。
 	ListAccountsForSchedulerScoreFilter(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]Account, error)
@@ -323,6 +326,9 @@ type CreateGroupInput struct {
 	ReturnRequestedModel           bool
 	SaveResponseMsgID              bool
 	RedactUpstreamErrors           *bool
+	AutoPriorityByRateEnabled      bool
+	StrictMessagesValidation       bool
+	CCSPreferredModel              string
 	AllowLive                      bool
 	ForceOpenAIFast                bool
 	FreeOpenAIFast                 bool
@@ -430,6 +436,9 @@ type UpdateGroupInput struct {
 	ReturnRequestedModel           *bool
 	SaveResponseMsgID              *bool
 	RedactUpstreamErrors           *bool
+	AutoPriorityByRateEnabled      *bool
+	StrictMessagesValidation       *bool
+	CCSPreferredModel              *string
 	AllowLive                      *bool
 	ForceOpenAIFast                *bool
 	FreeOpenAIFast                 *bool
@@ -461,27 +470,33 @@ type UpdateGroupInput struct {
 }
 
 type CreateAccountInput struct {
-	ProxyMode          string // 受限写入在验权后选择代理。
-	Name               string
-	Notes              *string
-	Platform           string
-	Type               string
-	Credentials        map[string]any
-	Extra              map[string]any
-	ProxyID            *int64
-	Concurrency        int
-	Priority           int
-	RateMultiplier     *float64 // 账号计费倍率（>=0，允许 0）
-	LoadFactor         *int
-	GroupIDs           []int64
-	ExpiresAt          *int64
-	AutoPauseOnExpired *bool
-	ProbeEnabled       *bool
+	ProxyMode                   string // 受限写入在验权后选择代理。
+	Name                        string
+	Notes                       *string
+	Platform                    string
+	Type                        string
+	Credentials                 map[string]any
+	Extra                       map[string]any
+	ProxyID                     *int64
+	Concurrency                 int
+	Priority                    int
+	RateMultiplier              *float64 // 账号计费倍率（>=0，允许 0）
+	LoadFactor                  *int
+	GroupIDs                    []int64
+	ExpiresAt                   *int64
+	AutoPauseOnExpired          *bool
+	ProbeEnabled                *bool
+	RateSyncEnabled             *bool
+	ProbeIntervalMinutes        *int
+	ProbeBalanceIntervalMinutes *int
 	// SkipDefaultGroupBind prevents auto-binding to platform default group when GroupIDs is empty.
 	SkipDefaultGroupBind bool
 	// SkipMixedChannelCheck skips the mixed channel risk check when binding groups.
 	// This should only be set when the caller has explicitly confirmed the risk.
 	SkipMixedChannelCheck bool
+	// SkipCreateDefaults skips applying new-account API-key creation defaults (#1257)
+	// when restoring exported backup records via ImportData.
+	SkipCreateDefaults bool
 }
 
 // ShadowOptions is the input for CreateShadow.
@@ -494,42 +509,46 @@ type ShadowOptions struct {
 }
 
 type UpdateAccountInput struct {
-	ProxyMode             string // 受限写入在验权后选择代理。
-	Name                  string
-	Notes                 *string
-	Type                  string // Account type: oauth, setup-token, apikey
-	Credentials           map[string]any
-	Extra                 map[string]any
-	ProxyID               *int64
-	Concurrency           *int     // 使用指针区分"未提供"和"设置为0"
-	Priority              *int     // 使用指针区分"未提供"和"设置为0"
-	RateMultiplier        *float64 // 账号计费倍率（>=0，允许 0）
-	LoadFactor            *int
-	Status                string
-	GroupIDs              *[]int64
-	ExpiresAt             *int64
-	AutoPauseOnExpired    *bool
-	ProbeEnabled          *bool
-	RateSyncEnabled       *bool
-	SkipMixedChannelCheck bool // 跳过混合渠道检查（用户已确认风险）
+	ProxyMode                   string // 受限写入在验权后选择代理。
+	Name                        string
+	Notes                       *string
+	Type                        string // Account type: oauth, setup-token, apikey
+	Credentials                 map[string]any
+	Extra                       map[string]any
+	ProxyID                     *int64
+	Concurrency                 *int     // 使用指针区分"未提供"和"设置为0"
+	Priority                    *int     // 使用指针区分"未提供"和"设置为0"
+	RateMultiplier              *float64 // 账号计费倍率（>=0，允许 0）
+	LoadFactor                  *int
+	Status                      string
+	GroupIDs                    *[]int64
+	ExpiresAt                   *int64
+	AutoPauseOnExpired          *bool
+	ProbeEnabled                *bool
+	RateSyncEnabled             *bool
+	ProbeIntervalMinutes        *int
+	ProbeBalanceIntervalMinutes *int
+	SkipMixedChannelCheck       bool // 跳过混合渠道检查（用户已确认风险）
 }
 
 // BulkUpdateAccountsInput describes the payload for bulk updating accounts.
 type BulkUpdateAccountsInput struct {
-	AccountIDs     []int64
-	Filters        *BulkUpdateAccountFilters
-	Name           string
-	ProxyID        *int64
-	Concurrency    *int
-	Priority       *int
-	RateMultiplier *float64 // 账号计费倍率（>=0，允许 0）
-	LoadFactor     *int
-	Status         string
-	Schedulable    *bool
-	GroupIDs       *[]int64
-	Credentials    map[string]any
-	Extra          map[string]any
-	ProbeEnabled   *bool
+	AccountIDs                  []int64
+	Filters                     *BulkUpdateAccountFilters
+	Name                        string
+	ProxyID                     *int64
+	Concurrency                 *int
+	Priority                    *int
+	RateMultiplier              *float64 // 账号计费倍率（>=0，允许 0）
+	LoadFactor                  *int
+	Status                      string
+	Schedulable                 *bool
+	GroupIDs                    *[]int64
+	Credentials                 map[string]any
+	Extra                       map[string]any
+	ProbeEnabled                *bool
+	ProbeIntervalMinutes        *int
+	ProbeBalanceIntervalMinutes *int
 	// SkipMixedChannelCheck skips the mixed channel risk check when binding groups.
 	// This should only be set when the caller has explicitly confirmed the risk.
 	SkipMixedChannelCheck bool
@@ -614,6 +633,7 @@ type UpdateProxyInput struct {
 	Port           int
 	Username       string
 	Password       string
+	ClearPassword  bool
 	Status         string
 	ExpiresAt      *time.Time
 	ClearExpiresAt bool
@@ -696,6 +716,14 @@ type ProxyExitInfoProber interface {
 	ProbeProxy(ctx context.Context, proxyURL string) (*ProxyExitInfo, int64, error)
 }
 
+// PublicProxyExitInfoProber probes a proxy strictly under public-hosts-only
+// SSRF policy (ValidateResolvedIP=true, AllowPrivateHosts=false,
+// InsecureSkipVerify=false, fixed built-in HTTPS probe URLs only, redirect guard,
+// and sanitized errors with zero internal IP/DNS leakage).
+type PublicProxyExitInfoProber interface {
+	ProbeProxyPublicOnly(ctx context.Context, proxyURL string) (*ProxyExitInfo, int64, error)
+}
+
 type groupExistenceBatchReader interface {
 	ExistsByIDs(ctx context.Context, ids []int64) (map[int64]bool, error)
 }
@@ -756,32 +784,33 @@ var ErrRPMStatusUnavailable = infraerrors.New(http.StatusNotImplemented, "RPM_ST
 
 // adminServiceImpl implements AdminService
 type adminServiceImpl struct {
-	cfg                  *config.Config
-	userRepo             UserRepository
-	groupRepo            GroupRepository
-	groupDuplicateRepo   GroupDuplicateRepository
-	emptyGroupDeleteRepo EmptyGroupDeleteRepository
-	accountRepo          AccountRepository
-	accountDuplicateRepo AccountDuplicateRepository
-	accountBillingRepo   AccountBillingSettingsRepository
-	proxyRepo            ProxyRepository
-	apiKeyRepo           APIKeyRepository
-	redeemCodeRepo       RedeemCodeRepository
-	userGroupRateRepo    UserGroupRateRepository
-	userRPMCache         UserRPMCache
-	billingCacheService  *BillingCacheService
-	proxyProber          ProxyExitInfoProber
-	proxyLatencyCache    ProxyLatencyCache
-	authCacheInvalidator APIKeyAuthCacheInvalidator
-	entClient            *dbent.Client // 用于开启数据库事务
-	settingService       *SettingService
-	defaultSubAssigner   DefaultSubscriptionAssigner
-	userSubRepo          UserSubscriptionRepository
-	privacyClientFactory PrivacyClientFactory
-	runtimeBlocker       AccountRuntimeBlocker
-	affiliateService     adminRechargeAffiliateAccruer
-	compositeRouteRepo   CompositeModelRouteRepository
-	compositeResolver    *CompositeRouteResolver
+	cfg                    *config.Config
+	userRepo               UserRepository
+	groupRepo              GroupRepository
+	groupDuplicateRepo     GroupDuplicateRepository
+	emptyGroupDeleteRepo   EmptyGroupDeleteRepository
+	accountRepo            AccountRepository
+	accountDuplicateRepo   AccountDuplicateRepository
+	accountBillingRepo     AccountBillingSettingsRepository
+	proxyRepo              ProxyRepository
+	apiKeyRepo             APIKeyRepository
+	redeemCodeRepo         RedeemCodeRepository
+	userGroupRateRepo      UserGroupRateRepository
+	userRPMCache           UserRPMCache
+	billingCacheService    *BillingCacheService
+	proxyProber            ProxyExitInfoProber
+	proxyLatencyCache      ProxyLatencyCache
+	authCacheInvalidator   APIKeyAuthCacheInvalidator
+	entClient              *dbent.Client // 用于开启数据库事务
+	settingService         *SettingService
+	defaultSubAssigner     DefaultSubscriptionAssigner
+	userSubRepo            UserSubscriptionRepository
+	privacyClientFactory   PrivacyClientFactory
+	runtimeBlocker         AccountRuntimeBlocker
+	circuitBreakerResetter func(ctx context.Context, accountID int64, clearTempUnschedCache bool)
+	affiliateService       adminRechargeAffiliateAccruer
+	compositeRouteRepo     CompositeModelRouteRepository
+	compositeResolver      *CompositeRouteResolver
 	// 分组平台变更后用来失效渠道缓存；可为 nil（缓存会在 TTL 到期后自然重建）
 	channelCacheInvalidator ChannelCacheInvalidator
 	// 分组改价后异步通知订阅该分组的用户；可为 nil
@@ -794,6 +823,16 @@ type adminServiceImpl struct {
 	userPlatformQuotaRepo UserPlatformQuotaRepository
 	// 分组变更后失效模型广场缓存（并广播跨实例失效）；可为 nil
 	modelPlazaInvalidator func()
+}
+
+// SetAccountCircuitBreakerResetter wires an optional callback invoked when an
+// admin disables an account's automatic circuit breaker so any in-process
+// cooldown/runtime block is cleared immediately.
+func (s *adminServiceImpl) SetAccountCircuitBreakerResetter(fn func(ctx context.Context, accountID int64, clearTempUnschedCache bool)) {
+	if s == nil {
+		return
+	}
+	s.circuitBreakerResetter = fn
 }
 
 // SetModelPlazaCacheInvalidator wires a callback invoked after group mutations
@@ -854,6 +893,18 @@ type ChannelCacheInvalidator interface {
 
 type adminRechargeAffiliateAccruer interface {
 	AccrueInviteRebate(ctx context.Context, inviteeUserID int64, baseRechargeAmount float64) (float64, error)
+}
+
+type adminBalanceAffiliateAccruer interface {
+	AccrueInviteRebateForAdminBalance(ctx context.Context, inviteeUserID int64, baseRechargeAmount float64, adjustmentID int64) (AffiliateRebateAccrualDetail, error)
+}
+
+type adminBalanceAffiliateReverser interface {
+	ReverseInviteRebateForAdminBalance(ctx context.Context, inviteeUserID int64, clawbackPrincipal float64, adjustmentID int64) (AffiliateRebateReversalDetail, error)
+}
+
+type adminBalanceOwnerOfflineRebateReconciler interface {
+	ReconcileSubsiteOwnerOfflineRebateForAdminBalance(ctx context.Context, ownerUserID int64, adjustmentID int64) (SubsiteOwnerOfflineRebateReversalDetail, error)
 }
 
 type userGroupRateBatchReader interface {

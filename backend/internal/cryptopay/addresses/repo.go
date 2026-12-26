@@ -21,7 +21,39 @@ import (
 const (
 	FamilyEVM    = "evm"
 	FamilySolana = "solana"
+
+	AddressKindHDEOA            = "hd_eoa"
+	AddressKindCreate2Forwarder = "create2_forwarder"
+
+	AddressStatusActive   = "active"
+	AddressStatusLegacy   = "legacy"
+	AddressStatusDisabled = "disabled"
 )
+
+// IsCreditableStatus reports whether deposits sent to an assignment row with
+// status should automatically credit the owning user. Both current active rows
+// and retired Mode 1 legacy rows remain auto-creditable forever; admin-disabled
+// rows stay non-creditable and route to manual reconciliation.
+func IsCreditableStatus(status string) bool {
+	return status == AddressStatusActive || status == AddressStatusLegacy
+}
+
+// ForwarderPoolEntry is one precomputed CREATE2 forwarder pool row.
+type ForwarderPoolEntry struct {
+	Index        int64
+	Address      string
+	Salt         string
+	Hub          string
+	InitCodeHash string
+}
+
+// ForwarderPoolSpec identifies the active CREATE2 forwarder parameters used
+// for newly allocated EVM deposit addresses.
+type ForwarderPoolSpec struct {
+	Hub              string
+	InitCodeHash     string
+	AutoRotateLegacy bool
+}
 
 // FamilyForChain maps a chain id to its family.
 func FamilyForChain(chain string) (string, error) {
@@ -37,12 +69,16 @@ func FamilyForChain(chain string) (string, error) {
 
 // Assignment is one row of deposit_addresses.
 type Assignment struct {
-	ID              int64
-	UserID          int64
-	Family          string
-	Address         string
-	DerivationIndex int64
-	Status          string
+	ID                    int64
+	UserID                int64
+	Family                string
+	Address               string
+	DerivationIndex       int64
+	Status                string
+	AddressKind           string
+	ForwarderSalt         string
+	ForwarderHub          string
+	ForwarderInitCodeHash string
 }
 
 // Derived is one derived address pair derived by the local wallet.
@@ -117,11 +153,15 @@ func (r *Repo) InsertPoolBatch(ctx context.Context, family string, start int64, 
 	return nil
 }
 
-// FreePoolCount counts unassigned addresses for a family.
+// FreePoolCount counts unassigned legacy HD EOA addresses for a family so
+// pre-generated create2_forwarder rows never starve HD EOA pool top-ups.
 func (r *Repo) FreePoolCount(ctx context.Context, family string) (int64, error) {
 	var count int64
 	err := r.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM crypto_address_pool WHERE chain_family = $1 AND status = 'free'`,
+		`SELECT COUNT(*) FROM crypto_address_pool
+		  WHERE chain_family = $1
+		    AND status = 'free'
+		    AND COALESCE(address_kind, 'hd_eoa') = 'hd_eoa'`,
 		family).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("free pool count: %w", err)
@@ -140,13 +180,23 @@ func lookupAssignment(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, userID int64, family string) (*Assignment, error) {
 	row := db.QueryRowContext(ctx,
-		`SELECT id, user_id, chain, address, derivation_index, status
-		   FROM deposit_addresses WHERE user_id = $1 AND chain = $2
-		  ORDER BY (status = 'active') DESC, id DESC
+		`SELECT d.id, d.user_id, d.chain, d.address, d.derivation_index, d.status,
+		        COALESCE(p.address_kind, 'hd_eoa'),
+		        COALESCE(p.forwarder_salt, ''),
+		        COALESCE(p.forwarder_hub, ''),
+		        COALESCE(p.forwarder_init_code_hash, '')
+		   FROM deposit_addresses d
+		   LEFT JOIN crypto_address_pool p
+		     ON p.chain_family = d.chain AND p.derivation_index = d.derivation_index
+		  WHERE d.user_id = $1 AND d.chain = $2
+		  ORDER BY (d.status = 'active') DESC, d.id DESC
 		  LIMIT 1`,
 		userID, family)
 	var a Assignment
-	err := row.Scan(&a.ID, &a.UserID, &a.Family, &a.Address, &a.DerivationIndex, &a.Status)
+	err := row.Scan(
+		&a.ID, &a.UserID, &a.Family, &a.Address, &a.DerivationIndex, &a.Status,
+		&a.AddressKind, &a.ForwarderSalt, &a.ForwarderHub, &a.ForwarderInitCodeHash,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -188,6 +238,7 @@ func (r *Repo) AssignFromPool(ctx context.Context, userID int64, family string) 
 		`SELECT id, derivation_index, address
 		   FROM crypto_address_pool
 		  WHERE chain_family = $1 AND status = 'free'
+		    AND COALESCE(address_kind, 'hd_eoa') = 'hd_eoa'
 		  ORDER BY derivation_index
 		  FOR UPDATE SKIP LOCKED
 		  LIMIT 1`, family).Scan(&poolID, &index, &address)
@@ -225,6 +276,312 @@ func (r *Repo) AssignFromPool(ctx context.Context, userID int64, family string) 
 	return &Assignment{
 		ID: assignmentID, UserID: userID, Family: family,
 		Address: address, DerivationIndex: index, Status: "active",
+		AddressKind: AddressKindHDEOA,
+	}, nil
+}
+
+// InsertForwarderPoolBatch inserts deterministic CREATE2 forwarder EVM deposit
+// addresses into crypto_address_pool; existing (evm, derivation_index) rows are skipped.
+func (r *Repo) InsertForwarderPoolBatch(ctx context.Context, entries []ForwarderPoolEntry) error {
+	if err := mode.CheckWritable(); err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	for offset := 0; offset < len(entries); offset += insertPoolBatchChunkSize {
+		end := offset + insertPoolBatchChunkSize
+		if end > len(entries) {
+			end = len(entries)
+		}
+		chunk := entries[offset:end]
+		var sb strings.Builder
+		_, _ = sb.WriteString("INSERT INTO crypto_address_pool (chain_family, derivation_index, address, status, address_kind, forwarder_salt, forwarder_hub, forwarder_init_code_hash) VALUES ")
+		args := make([]any, 0, len(chunk)*5)
+		for i, entry := range chunk {
+			if i > 0 {
+				_ = sb.WriteByte(',')
+			}
+			base := i*5 + 1
+			_, _ = sb.WriteString("('evm',$")
+			_, _ = sb.WriteString(strconv.Itoa(base))
+			_, _ = sb.WriteString(",$")
+			_, _ = sb.WriteString(strconv.Itoa(base + 1))
+			_, _ = sb.WriteString(",'free','create2_forwarder',$")
+			_, _ = sb.WriteString(strconv.Itoa(base + 2))
+			_, _ = sb.WriteString(",$")
+			_, _ = sb.WriteString(strconv.Itoa(base + 3))
+			_, _ = sb.WriteString(",$")
+			_, _ = sb.WriteString(strconv.Itoa(base + 4))
+			_ = sb.WriteByte(')')
+			args = append(args, entry.Index, entry.Address, entry.Salt, entry.Hub, entry.InitCodeHash)
+		}
+		_, _ = sb.WriteString(" ON CONFLICT (chain_family, derivation_index) DO NOTHING")
+		if _, err := r.db.ExecContext(ctx, sb.String(), args...); err != nil {
+			return fmt.Errorf("insert forwarder pool batch [%d..%d]: %w", chunk[0].Index, chunk[len(chunk)-1].Index, err)
+		}
+	}
+	return nil
+}
+
+// FreeForwarderPoolCount counts unassigned CREATE2 forwarder EVM addresses matching
+// the active hub and initCodeHash.
+func (r *Repo) FreeForwarderPoolCount(ctx context.Context, hub, initCodeHash string) (int64, error) {
+	var count int64
+	err := r.db.QueryRowContext(ctx,
+		`SELECT COUNT(*)
+		   FROM crypto_address_pool
+		  WHERE chain_family = 'evm'
+		    AND status = 'free'
+		    AND address_kind = 'create2_forwarder'
+		    AND lower(forwarder_hub) = lower($1)
+		    AND lower(forwarder_init_code_hash) = lower($2)`,
+		hub, initCodeHash).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("free forwarder pool count: %w", err)
+	}
+	return count, nil
+}
+
+// LookupAddressKind returns the stored crypto_address_pool.address_kind for
+// (family, address), or "" if absent. Solana always returns hd_eoa.
+func (r *Repo) LookupAddressKind(ctx context.Context, family, address string) (string, error) {
+	if family == FamilySolana {
+		return AddressKindHDEOA, nil
+	}
+	var kind string
+	err := r.db.QueryRowContext(ctx,
+		`SELECT COALESCE(address_kind, 'hd_eoa')
+		   FROM crypto_address_pool
+		  WHERE chain_family = $1 AND lower(address) = lower($2)
+		  LIMIT 1`, family, address).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("lookup address kind: %w", err)
+	}
+	return kind, nil
+}
+
+// CountEVMByKind returns the total EVM pool counts partitioned by hd_eoa vs create2_forwarder.
+func (r *Repo) CountEVMByKind(ctx context.Context) (hdEOA int64, forwarderCount int64, err error) {
+	err = r.db.QueryRowContext(ctx,
+		`SELECT
+		     COUNT(*) FILTER (WHERE COALESCE(address_kind, 'hd_eoa') = 'hd_eoa'),
+		     COUNT(*) FILTER (WHERE address_kind = 'create2_forwarder')
+		   FROM crypto_address_pool
+		  WHERE chain_family = 'evm'`).Scan(&hdEOA, &forwarderCount)
+	if err != nil {
+		return 0, 0, fmt.Errorf("count evm pool by kind: %w", err)
+	}
+	return hdEOA, forwarderCount, nil
+}
+
+// AssignForwarderFromPool atomically assigns one free CREATE2 forwarder EVM
+// address matching (hub, initCodeHash) to userID. Existing assignments (including
+// legacy hd_eoa or disabled rows) are returned verbatim and never overwritten.
+func (r *Repo) AssignForwarderFromPool(ctx context.Context, userID int64, hub, initCodeHash string) (*Assignment, error) {
+	if err := mode.CheckWritable(); err != nil {
+		return nil, err
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin assign forwarder tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended('crypto.deposit_assignment:' || $1::bigint::text || ':' || $2::text, 0))`,
+		userID, FamilyEVM); err != nil {
+		return nil, fmt.Errorf("lock deposit assignment: %w", err)
+	}
+	if existing, err := lookupAssignment(ctx, tx, userID, FamilyEVM); err != nil || existing != nil {
+		return existing, err
+	}
+
+	var poolID, index int64
+	var address, salt, storedHub, storedInitHash string
+	err = tx.QueryRowContext(ctx,
+		`SELECT id, derivation_index, address, forwarder_salt, forwarder_hub, forwarder_init_code_hash
+		   FROM crypto_address_pool
+		  WHERE chain_family = 'evm'
+		    AND status = 'free'
+		    AND address_kind = 'create2_forwarder'
+		    AND lower(forwarder_hub) = lower($1)
+		    AND lower(forwarder_init_code_hash) = lower($2)
+		  ORDER BY derivation_index
+		  FOR UPDATE SKIP LOCKED
+		  LIMIT 1`, hub, initCodeHash).Scan(&poolID, &index, &address, &salt, &storedHub, &storedInitHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("select free forwarder address: %w", err)
+	}
+
+	var assignmentID int64
+	err = tx.QueryRowContext(ctx,
+		`INSERT INTO deposit_addresses (user_id, chain, address, derivation_index, status)
+		 VALUES ($1, $2, $3, $4, 'active')
+		 ON CONFLICT (user_id, chain) WHERE status = 'active' DO NOTHING
+		 RETURNING id`, userID, FamilyEVM, address, index).Scan(&assignmentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		_ = tx.Rollback()
+		return r.ExistingAssignment(ctx, userID, FamilyEVM)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("insert forwarder assignment: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE crypto_address_pool
+		    SET status = 'assigned', assigned_user_id = $1, assigned_at = NOW()
+		  WHERE id = $2`, userID, poolID); err != nil {
+		return nil, fmt.Errorf("mark forwarder pool assigned: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit assign forwarder tx: %w", err)
+	}
+	return &Assignment{
+		ID:                    assignmentID,
+		UserID:                userID,
+		Family:                FamilyEVM,
+		Address:               address,
+		DerivationIndex:       index,
+		Status:                "active",
+		AddressKind:           AddressKindCreate2Forwarder,
+		ForwarderSalt:         salt,
+		ForwarderHub:          storedHub,
+		ForwarderInitCodeHash: storedInitHash,
+	}, nil
+}
+
+// assignmentMatchesForwarder reports whether a is already an active or historical
+// create2_forwarder assignment bound to the exact target (hub, initCodeHash).
+func assignmentMatchesForwarder(a *Assignment, hub, initCodeHash string) bool {
+	if a == nil || a.AddressKind != AddressKindCreate2Forwarder {
+		return false
+	}
+	wantHub := strings.TrimSpace(hub)
+	wantHash := strings.TrimSpace(initCodeHash)
+	if wantHub == "" || wantHash == "" {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(a.ForwarderHub), wantHub) &&
+		strings.EqualFold(strings.TrimSpace(a.ForwarderInitCodeHash), wantHash)
+}
+
+// RotateHDEOAAssignmentToForwarder atomically upgrades an existing active EVM
+// assignment — either Mode 1 (hd_eoa) or a retired Mode 3 create2_forwarder
+// bound to a different (hub, initCodeHash) — to a fresh active Mode 3
+// (create2_forwarder) assignment matching (hub, initCodeHash). The previous
+// active row is demoted to status='legacy' (NEVER 'disabled') so deposits sent
+// to historical Mode 1 and Mode 3 v1 addresses continue to be scanned,
+// automatically credited, and auto-swept forever. Admin-disabled rows are never
+// re-enabled or replaced; active forwarder rows already matching (hub,
+// initCodeHash) are returned untouched (idempotent). Returns (nil, nil) when no
+// free forwarder pool row matches (hub, initCodeHash) so the caller can top up
+// and retry.
+func (r *Repo) RotateHDEOAAssignmentToForwarder(ctx context.Context, userID int64, hub, initCodeHash string) (*Assignment, error) {
+	if err := mode.CheckWritable(); err != nil {
+		return nil, err
+	}
+	hub = strings.TrimSpace(hub)
+	initCodeHash = strings.TrimSpace(initCodeHash)
+	if hub == "" || initCodeHash == "" {
+		return nil, fmt.Errorf("rotate forwarder assignment: hub and init_code_hash are required")
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin rotate forwarder tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended('crypto.deposit_assignment:' || $1::bigint::text || ':' || $2::text, 0))`,
+		userID, FamilyEVM); err != nil {
+		return nil, fmt.Errorf("lock deposit assignment: %w", err)
+	}
+	existing, err := lookupAssignment(ctx, tx, userID, FamilyEVM)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		if existing.Status != AddressStatusActive || assignmentMatchesForwarder(existing, hub, initCodeHash) {
+			return existing, nil
+		}
+	}
+
+	var poolID, index int64
+	var address, salt, storedHub, storedInitHash string
+	err = tx.QueryRowContext(ctx,
+		`SELECT id, derivation_index, address, forwarder_salt, forwarder_hub, forwarder_init_code_hash
+		   FROM crypto_address_pool
+		  WHERE chain_family = 'evm'
+		    AND status = 'free'
+		    AND address_kind = 'create2_forwarder'
+		    AND lower(forwarder_hub) = lower($1)
+		    AND lower(forwarder_init_code_hash) = lower($2)
+		  ORDER BY derivation_index
+		  FOR UPDATE SKIP LOCKED
+		  LIMIT 1`, hub, initCodeHash).Scan(&poolID, &index, &address, &salt, &storedHub, &storedInitHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("select free forwarder address for rotation: %w", err)
+	}
+
+	if existing != nil {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE deposit_addresses
+			    SET status = $1
+			  WHERE id = $2 AND status = $3`,
+			AddressStatusLegacy, existing.ID, AddressStatusActive)
+		if err != nil {
+			return nil, fmt.Errorf("mark legacy evm assignment: %w", err)
+		}
+		changed, err := res.RowsAffected()
+		if err != nil || changed != 1 {
+			return nil, fmt.Errorf("mark legacy evm assignment: unexpected rows affected %d", changed)
+		}
+	}
+
+	var assignmentID int64
+	err = tx.QueryRowContext(ctx,
+		`INSERT INTO deposit_addresses (user_id, chain, address, derivation_index, status)
+		 VALUES ($1, $2, $3, $4, 'active')
+		 ON CONFLICT (user_id, chain) WHERE status = 'active' DO NOTHING
+		 RETURNING id`, userID, FamilyEVM, address, index).Scan(&assignmentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		_ = tx.Rollback()
+		return r.ExistingAssignment(ctx, userID, FamilyEVM)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("insert rotated forwarder assignment: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE crypto_address_pool
+		    SET status = 'assigned', assigned_user_id = $1, assigned_at = NOW()
+		  WHERE id = $2`, userID, poolID); err != nil {
+		return nil, fmt.Errorf("mark rotated forwarder pool assigned: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit rotate forwarder tx: %w", err)
+	}
+	return &Assignment{
+		ID:                    assignmentID,
+		UserID:                userID,
+		Family:                FamilyEVM,
+		Address:               address,
+		DerivationIndex:       index,
+		Status:                AddressStatusActive,
+		AddressKind:           AddressKindCreate2Forwarder,
+		ForwarderSalt:         salt,
+		ForwarderHub:          storedHub,
+		ForwarderInitCodeHash: storedInitHash,
 	}, nil
 }
 
@@ -249,16 +606,24 @@ func (r *Repo) ListByUser(ctx context.Context, userID int64) ([]Assignment, erro
 }
 
 // LookupByAddress maps an on-chain address back to its owner. chain selects
-// the family; EVM comparisons are case-insensitive.
+// the family; EVM comparisons are case-insensitive while Solana Base58 is exact.
 func (r *Repo) LookupByAddress(ctx context.Context, chain, address string) (*Assignment, error) {
 	family, err := FamilyForChain(chain)
 	if err != nil {
 		return nil, err
 	}
-	row := r.db.QueryRowContext(ctx,
-		`SELECT id, user_id, chain, address, derivation_index, status
-		   FROM deposit_addresses
-		  WHERE chain = $1 AND lower(address) = lower($2)`, family, address)
+	var row *sql.Row
+	if family == FamilySolana {
+		row = r.db.QueryRowContext(ctx,
+			`SELECT id, user_id, chain, address, derivation_index, status
+			   FROM deposit_addresses
+			  WHERE chain = $1 AND address = $2`, family, strings.TrimSpace(address))
+	} else {
+		row = r.db.QueryRowContext(ctx,
+			`SELECT id, user_id, chain, address, derivation_index, status
+			   FROM deposit_addresses
+			  WHERE chain = $1 AND lower(address) = lower($2)`, family, address)
+	}
 	var a Assignment
 	err = row.Scan(&a.ID, &a.UserID, &a.Family, &a.Address, &a.DerivationIndex, &a.Status)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -275,7 +640,7 @@ func (r *Repo) LookupByAddress(ctx context.Context, chain, address string) (*Ass
 // The ledger decides whether to credit or record for manual reconciliation.
 func (r *Repo) ActiveAddresses(ctx context.Context, family string) ([]string, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT address FROM deposit_addresses WHERE chain = $1 AND status IN ('active', 'disabled')`, family)
+		`SELECT address FROM deposit_addresses WHERE chain = $1 AND status IN ('active', 'legacy', 'disabled')`, family)
 	if err != nil {
 		return nil, fmt.Errorf("list active addresses: %w", err)
 	}
@@ -291,17 +656,20 @@ func (r *Repo) ActiveAddresses(ctx context.Context, family string) ([]string, er
 	return out, rows.Err()
 }
 
-// SetStatus updates an assignment's status (active/disabled).
+// SetStatus updates an assignment's status (active/legacy/disabled).
 func (r *Repo) SetStatus(ctx context.Context, id int64, status string) error {
 	if err := mode.CheckWritable(); err != nil {
 		return err
 	}
-	if status != "active" && status != "disabled" {
+	if status != AddressStatusActive && status != AddressStatusLegacy && status != AddressStatusDisabled {
 		return fmt.Errorf("invalid status %q", status)
 	}
 	_, err := r.db.ExecContext(ctx,
 		`UPDATE deposit_addresses SET status = $1 WHERE id = $2`, status, id)
 	if err != nil {
+		if status == AddressStatusActive && strings.Contains(err.Error(), "uq_deposit_addr_user_chain_active") {
+			return fmt.Errorf("another active deposit address already exists for this user; restore as 'legacy' to resume crediting")
+		}
 		return fmt.Errorf("set assignment status: %w", err)
 	}
 	return nil
@@ -322,10 +690,18 @@ func (r *Repo) CountAssignments(ctx context.Context) (total, active int64, err e
 // disabled) first, then the unassigned pool. Returns nil when the address
 // does not belong to us.
 func (r *Repo) LookupByFamily(ctx context.Context, family, address string) (*Assignment, error) {
-	row := r.db.QueryRowContext(ctx,
-		`SELECT id, user_id, chain, address, derivation_index, status
-		   FROM deposit_addresses
-		  WHERE chain = $1 AND lower(address) = lower($2)`, family, address)
+	var row *sql.Row
+	if family == FamilySolana {
+		row = r.db.QueryRowContext(ctx,
+			`SELECT id, user_id, chain, address, derivation_index, status
+			   FROM deposit_addresses
+			  WHERE chain = $1 AND address = $2`, family, strings.TrimSpace(address))
+	} else {
+		row = r.db.QueryRowContext(ctx,
+			`SELECT id, user_id, chain, address, derivation_index, status
+			   FROM deposit_addresses
+			  WHERE chain = $1 AND lower(address) = lower($2)`, family, address)
+	}
 	var a Assignment
 	err := row.Scan(&a.ID, &a.UserID, &a.Family, &a.Address, &a.DerivationIndex, &a.Status)
 	if err == nil {
@@ -337,9 +713,15 @@ func (r *Repo) LookupByFamily(ctx context.Context, family, address string) (*Ass
 	// Unassigned pool address: ours, no owner yet.
 	var poolID int64
 	var poolStatus string
-	err = r.db.QueryRowContext(ctx,
-		`SELECT id, status FROM crypto_address_pool
-		  WHERE chain_family = $1 AND lower(address) = lower($2)`, family, address).Scan(&poolID, &poolStatus)
+	if family == FamilySolana {
+		err = r.db.QueryRowContext(ctx,
+			`SELECT id, status FROM crypto_address_pool
+			  WHERE chain_family = $1 AND address = $2`, family, strings.TrimSpace(address)).Scan(&poolID, &poolStatus)
+	} else {
+		err = r.db.QueryRowContext(ctx,
+			`SELECT id, status FROM crypto_address_pool
+			  WHERE chain_family = $1 AND lower(address) = lower($2)`, family, address).Scan(&poolID, &poolStatus)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -354,14 +736,17 @@ func (r *Repo) LookupByFamily(ctx context.Context, family, address string) (*Ass
 
 // AdminRow is one address with its aggregated activity, for the admin list.
 type AdminRow struct {
-	ID            int64   `json:"id"`
-	UserID        int64   `json:"user_id"`
-	Family        string  `json:"family"`
-	Address       string  `json:"address"`
-	Status        string  `json:"status"`
-	CreditedTotal float64 `json:"credited_total"`
-	SweptTotal    float64 `json:"swept_total"`
-	DepositCount  int64   `json:"deposit_count"`
+	ID               int64   `json:"id"`
+	UserID           int64   `json:"user_id"`
+	Family           string  `json:"family"`
+	Address          string  `json:"address"`
+	Status           string  `json:"status"`
+	AddressKind      string  `json:"address_kind,omitempty"`
+	ForwarderHub     string  `json:"forwarder_hub,omitempty"`
+	HasActiveSibling bool    `json:"has_active_sibling,omitempty"`
+	CreditedTotal    float64 `json:"credited_total"`
+	SweptTotal       float64 `json:"swept_total"`
+	DepositCount     int64   `json:"deposit_count"`
 }
 
 // AdminList returns a page of addresses with aggregated credited/swept
@@ -410,18 +795,31 @@ func (r *Repo) AdminList(ctx context.Context, userID int64, family string, limit
 	// tables hold concrete chains, so the aggregation joins on address only.
 	query := `
 		SELECT a.id, a.user_id, a.chain, a.address, a.status,
+		       COALESCE(p.address_kind, 'hd_eoa'),
+		       LOWER(COALESCE(p.forwarder_hub, '')),
+		       EXISTS (
+		         SELECT 1 FROM deposit_addresses a2
+		          WHERE a2.user_id = a.user_id
+		            AND a2.chain = a.chain
+		            AND a2.status = 'active'
+		            AND a2.id <> a.id
+		       ) AS has_active_sibling,
 		       COALESCE(d.credited, 0), COALESCE(s.swept, 0), COALESCE(d.cnt, 0)
 		  FROM deposit_addresses a
+		  LEFT JOIN crypto_address_pool p
+		    ON p.chain_family = a.chain AND p.derivation_index = a.derivation_index
 		  LEFT JOIN (
 		        SELECT to_address, SUM(amount) AS credited, COUNT(*) AS cnt
 		          FROM deposit_transactions WHERE status = 'credited'
 		         GROUP BY to_address
-		  ) d ON lower(d.to_address) = lower(a.address)
+		  ) d ON ((a.chain = 'evm' AND lower(d.to_address) = lower(a.address))
+		          OR (a.chain = 'solana' AND d.to_address = a.address))
 		  LEFT JOIN (
 		        SELECT from_address, SUM(amount) AS swept
 		          FROM sweep_records WHERE status = 'swept'
 		         GROUP BY from_address
-		  ) s ON lower(s.from_address) = lower(a.address)` + where +
+		  ) s ON ((a.chain = 'evm' AND lower(s.from_address) = lower(a.address))
+		          OR (a.chain = 'solana' AND s.from_address = a.address))` + where +
 		orderByClause(sortBy, sortDir) +
 		fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
 	args = append(args, limit, offset)
@@ -435,7 +833,8 @@ func (r *Repo) AdminList(ctx context.Context, userID int64, family string, limit
 	for rows.Next() {
 		var row AdminRow
 		if err := rows.Scan(&row.ID, &row.UserID, &row.Family, &row.Address,
-			&row.Status, &row.CreditedTotal, &row.SweptTotal, &row.DepositCount); err != nil {
+			&row.Status, &row.AddressKind, &row.ForwarderHub,
+			&row.HasActiveSibling, &row.CreditedTotal, &row.SweptTotal, &row.DepositCount); err != nil {
 			return nil, 0, err
 		}
 		out = append(out, row)
@@ -481,12 +880,14 @@ func (r *Repo) AdminSummary(ctx context.Context, userID int64, family string) (*
 		        SELECT to_address, SUM(amount) AS credited, COUNT(*) AS cnt
 		          FROM deposit_transactions WHERE status = 'credited'
 		         GROUP BY to_address
-		  ) d ON lower(d.to_address) = lower(a.address)
+		  ) d ON ((a.chain = 'evm' AND lower(d.to_address) = lower(a.address))
+		          OR (a.chain = 'solana' AND d.to_address = a.address))
 		  LEFT JOIN (
 		        SELECT from_address, SUM(amount) AS swept
 		          FROM sweep_records WHERE status = 'swept'
 		         GROUP BY from_address
-		  ) s ON lower(s.from_address) = lower(a.address)`+where, args...).
+		  ) s ON ((a.chain = 'evm' AND lower(s.from_address) = lower(a.address))
+		          OR (a.chain = 'solana' AND s.from_address = a.address))`+where, args...).
 		Scan(&out.AddressCount, &out.DepositCount, &out.CreditedTotal, &out.SweptTotal)
 	if err != nil {
 		return nil, fmt.Errorf("address summary: %w", err)

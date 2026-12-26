@@ -3,7 +3,8 @@
     :show="show"
     width="wide"
     :title="subsite ? t('admin.subsites.migrationModal.title', { name: subsite.site_name }) : ''"
-    :description="t('admin.subsites.migrationModal.subtitle')"
+    :help="t('admin.subsites.migrationModal.subtitle')"
+    help-width-class="w-72"
     @close="handleClose"
   >
     <div v-if="subsite" class="space-y-4">
@@ -11,21 +12,22 @@
         v-if="subsite.status !== 'active'"
         color="warning"
         variant="subtle"
-        icon="i-lucide-triangle-alert"
+        icon="i-kubai-triangle-alert"
         :title="t('admin.subsites.migrationModal.inactiveSubsiteWarning', { status: subsite.status })"
         data-testid="migration-inactive-warning"
       />
 
-      <div class="w-full max-w-full min-w-0 overflow-x-auto border-b border-default [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      <div class="w-full max-w-full min-w-0 overflow-x-auto overflow-y-hidden border-b border-default scrollbar-hide">
         <UTabs
           v-model="activeTab"
           :items="tabItems"
           :content="false"
           variant="link"
-          class="-mb-px w-max"
+          class="w-max"
           :ui="{
             list: 'border-b-0 flex-nowrap w-max',
             trigger: 'shrink-0 grow-0 whitespace-nowrap',
+            indicator: 'bottom-0',
           }"
         />
       </div>
@@ -52,7 +54,7 @@
             <UButton
               size="xs"
               color="warning"
-              icon="i-lucide-rotate-cw"
+              icon="i-kubai-rotate-cw"
               :loading="executing"
               :disabled="subsite.status !== 'active' || executing"
               :label="t('admin.subsites.migrationModal.execute.retryPendingButton')"
@@ -144,7 +146,7 @@
             <UButton
               color="primary"
               variant="soft"
-              icon="i-lucide-scan-search"
+              icon="i-kubai-scan-search"
               :loading="previewLoading"
               :label="t('admin.subsites.migrationModal.filters.runPreview')"
               data-testid="migration-run-preview-btn"
@@ -153,7 +155,7 @@
             <UButton
               v-if="previewResult"
               color="primary"
-              icon="i-lucide-user-round-check"
+              icon="i-kubai-user-round-check"
               :loading="executing"
               :disabled="!canExecute"
               :label="t('admin.subsites.migrationModal.execute.button', { count: executableCount })"
@@ -168,7 +170,7 @@
           v-if="executeReceipt"
           color="success"
           variant="subtle"
-          icon="i-lucide-circle-check"
+          icon="i-kubai-circle-check"
           :title="t('admin.subsites.migrationModal.execute.successTitle', { id: executeReceipt.batch.id })"
           :description="
             t('admin.subsites.migrationModal.execute.successSummary', {
@@ -342,7 +344,7 @@
             </div>
             <EmptyState
               v-if="previewResult.candidates.length === 0"
-              icon="i-lucide-users"
+              icon="i-kubai-users"
               :title="t('admin.subsites.migrationModal.execute.noEligible')"
             />
             <div v-else class="max-h-80 overflow-auto">
@@ -412,7 +414,7 @@
             size="xs"
             color="neutral"
             variant="outline"
-            icon="i-lucide-refresh-cw"
+            icon="i-kubai-rotate-cw"
             :loading="batchesLoading"
             :label="t('admin.subsites.migrationModal.history.refresh')"
             data-testid="migration-history-refresh-btn"
@@ -425,7 +427,7 @@
         </div>
         <EmptyState
           v-else-if="batches.length === 0"
-          icon="i-lucide-history"
+          icon="i-kubai-history"
           :title="t('admin.subsites.migrationModal.history.empty')"
         />
         <div v-else class="space-y-3">
@@ -467,7 +469,7 @@
                   size="xs"
                   color="neutral"
                   variant="subtle"
-                  :icon="expandedBatchId === batch.id ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
+                  :icon="expandedBatchId === batch.id ? 'i-kubai-chevron-up' : 'i-kubai-chevron-down'"
                   :loading="detailLoadingId === batch.id"
                   :label="
                     expandedBatchId === batch.id
@@ -482,7 +484,7 @@
                   size="xs"
                   color="error"
                   variant="soft"
-                  icon="i-lucide-undo-2"
+                  icon="i-kubai-undo-2"
                   :label="t('admin.subsites.migrationModal.history.rollbackBatch')"
                   :data-testid="`migration-batch-rollback-${batch.id}`"
                   @click="() => openRollbackDialog(batch, [])"
@@ -508,7 +510,7 @@
                   size="xs"
                   color="error"
                   variant="solid"
-                  icon="i-lucide-undo-2"
+                  icon="i-kubai-undo-2"
                   :label="t('admin.subsites.migrationModal.history.rollbackSelected', { count: selectedRollbackUserIds.length })"
                   data-testid="migration-rollback-selected-btn"
                   @click="() => openRollbackDialog(batch, [...selectedRollbackUserIds])"
@@ -574,7 +576,7 @@
                 size="xs"
                 color="neutral"
                 variant="outline"
-                icon="i-lucide-chevron-left"
+                icon="i-kubai-chevron-left"
                 :disabled="batchesLoading || batchesPage <= 1"
                 :label="t('admin.subsites.migrationModal.history.prevPage')"
                 data-testid="migration-history-prev-btn"
@@ -584,7 +586,7 @@
                 size="xs"
                 color="neutral"
                 variant="outline"
-                trailing-icon="i-lucide-chevron-right"
+                trailing-icon="i-kubai-chevron-right"
                 :disabled="batchesLoading || batchesPage >= batchesPages"
                 :label="t('admin.subsites.migrationModal.history.nextPage')"
                 data-testid="migration-history-next-btn"
@@ -779,8 +781,8 @@ const appStore = useAppStore()
 
 const activeTab = ref<'preview' | 'history'>('preview')
 const tabItems = computed(() => [
-  { value: 'preview', label: t('admin.subsites.migrationModal.tabs.preview'), icon: 'i-lucide-scan-search' },
-  { value: 'history', label: t('admin.subsites.migrationModal.tabs.history'), icon: 'i-lucide-history' },
+  { value: 'preview', label: t('admin.subsites.migrationModal.tabs.preview'), icon: 'i-kubai-scan-search' },
+  { value: 'history', label: t('admin.subsites.migrationModal.tabs.history'), icon: 'i-kubai-history' },
 ])
 
 const ratePolicyOptions = computed(() => [

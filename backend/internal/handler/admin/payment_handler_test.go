@@ -213,6 +213,10 @@ func TestAdminPaymentHandler_RejectRefundAndMetaHydration(t *testing.T) {
 
 	paySvc := service.NewPaymentService(client, nil, nil, nil, nil, nil, nil, nil, nil)
 	h := NewPaymentHandler(paySvc, nil)
+	var notifiedUIDs []int64
+	h.SetOnUserBalanceChanged(func(uid int64) {
+		notifiedUIDs = append(notifiedUIDs, uid)
+	})
 
 	doReject := func(orderID int64, body any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(body)
@@ -253,6 +257,28 @@ func TestAdminPaymentHandler_RejectRefundAndMetaHydration(t *testing.T) {
 	require.Contains(t, wDetail.Body.String(), `"settled_refund_amount":0`)
 }
 
+type adminTestRefundProvider struct {
+	providerKey string
+}
+
+func (p adminTestRefundProvider) Name() string        { return "admin-test-refund" }
+func (p adminTestRefundProvider) ProviderKey() string { return p.providerKey }
+func (p adminTestRefundProvider) SupportedTypes() []payment.PaymentType {
+	return []payment.PaymentType{payment.PaymentType(p.providerKey)}
+}
+func (p adminTestRefundProvider) CreatePayment(context.Context, payment.CreatePaymentRequest) (*payment.CreatePaymentResponse, error) {
+	return nil, fmt.Errorf("unexpected CreatePayment call")
+}
+func (p adminTestRefundProvider) QueryOrder(context.Context, string) (*payment.QueryOrderResponse, error) {
+	return nil, fmt.Errorf("unexpected QueryOrder call")
+}
+func (p adminTestRefundProvider) VerifyNotification(context.Context, string, map[string]string) (*payment.PaymentNotification, error) {
+	return nil, fmt.Errorf("unexpected VerifyNotification call")
+}
+func (p adminTestRefundProvider) Refund(_ context.Context, req payment.RefundRequest) (*payment.RefundResponse, error) {
+	return &payment.RefundResponse{RefundID: "rf-" + req.TradeNo, Status: payment.ProviderStatusSuccess}, nil
+}
+
 func TestAdminPaymentHandler_RequestAuditIDBinding(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx := context.Background()
@@ -287,7 +313,7 @@ func TestAdminPaymentHandler_RequestAuditIDBinding(t *testing.T) {
 		RechargeCode:       "ADM-AUDIT-BIND",
 		OutTradeNo:         "sub2_adm_audit_bind",
 		PaymentType:        payment.TypeAlipay,
-		PaymentTradeNo:     "",
+		PaymentTradeNo:     "ali_audit_bind_1",
 		OrderType:          payment.OrderTypeBalance,
 		Status:             service.OrderStatusCompleted,
 		ExpiresAt:          now.Add(time.Hour),
@@ -299,7 +325,14 @@ func TestAdminPaymentHandler_RequestAuditIDBinding(t *testing.T) {
 	require.NoError(t, err)
 
 	paySvc := service.NewPaymentService(client, nil, nil, nil, nil, nil, nil, nil, nil)
+	paySvc.SetProviderFactory(func(_ context.Context, inst *service.PaymentProviderInstance) (payment.Provider, error) {
+		return adminTestRefundProvider{providerKey: inst.ProviderKey}, nil
+	})
 	h := NewPaymentHandler(paySvc, nil)
+	var notifiedUIDs []int64
+	h.SetOnUserBalanceChanged(func(uid int64) {
+		notifiedUIDs = append(notifiedUIDs, uid)
+	})
 
 	doPost := func(path string, fn gin.HandlerFunc, body any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(body)
@@ -376,7 +409,12 @@ func TestAdminPaymentHandler_RequestAuditIDBinding(t *testing.T) {
 	require.Equal(t, http.StatusOK, wApproveB.Code)
 	require.Contains(t, wApproveB.Body.String(), `"success":true`)
 
-	// 6. After approval, GetOrderDetail no longer emits active_refund_request_audit_id.
+	// 6. After approval, GetOrderDetail no longer emits active_refund_request_audit_id
+	// and RejectRefund / ProcessRefund both triggered the user balance cache invalidator.
+	require.GreaterOrEqual(t, len(notifiedUIDs), 2)
+	for _, uid := range notifiedUIDs {
+		require.Equal(t, user.ID, uid)
+	}
 	wAfter := httptest.NewRecorder()
 	cAfter, _ := gin.CreateTestContext(wAfter)
 	cAfter.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/admin/payment/orders/%d", order.ID), nil)

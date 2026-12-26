@@ -383,8 +383,11 @@ type PricingService struct {
 	cfg                    *config.Config
 	remoteClient           PricingRemoteClient
 	downloadMu             sync.Mutex
+	openRouterSyncMu       sync.Mutex
 	mu                     sync.RWMutex
 	pricingData            map[string]*LiteLLMModelPricing
+	pricingKeys            []string
+	pricingKeysSourceLen   int
 	baseNameIndex          map[string]*LiteLLMModelPricing
 	baseNameIndexSourceLen int
 	lastUpdated            time.Time
@@ -397,9 +400,19 @@ type PricingService struct {
 	// fallback/override 文件在最近一次成功重建时的内容指纹，定时器据此判断是否
 	// 需要从本地目录缓存重建叠加层。
 	customFilesHash string
+	// openRouterDecisionsDigest 记录最近一次并入的 OpenRouter 决策模型目录指纹。
+	openRouterDecisionsDigest string
+	// openRouterDecisionCards / openRouterDecisionCardsDigest 缓存最新校验通过的远端
+	// OpenRouter 决策模型价卡，确保无 data_dir 或落盘失败时仍能直接生效。
+	openRouterDecisionCards       map[string]openRouterDecisionPriceCard
+	openRouterDecisionCardsDigest string
+	// lastPrimaryBody 缓存最近一次加载的主目录原文，供无磁盘缓存目录时叠加决策模型层重建。
+	lastPrimaryBody []byte
 	// 按 (model, candidate) 去重 OpenAI image fallback 调试日志，避免高频刷屏。
 	imageFallbackLogged      sync.Map
 	imageFallbackLoggedCount atomic.Int32
+	// catalogDegraded 标记最近一次目录刷新失败或目录为空，供缺失定价守卫 fail-open。
+	catalogDegraded atomic.Bool
 
 	// 停止信号
 	stopCh     chan struct{}
@@ -454,11 +467,13 @@ func (s *PricingService) Initialize() error {
 	if err := s.checkAndUpdatePricing(); err != nil {
 		logger.LegacyPrintf("service.pricing", "[Pricing] Initial load failed, using fallback: %v", err)
 		if err := s.useFallbackPricing(); err != nil {
+			s.catalogDegraded.Store(true)
 			return fmt.Errorf("failed to load pricing data: %w", err)
 		}
 	}
 
-	// 启动定时更新
+	// 启动后台补充同步（OpenRouter 决策模型定价）与定时更新
+	s.maybeStartOpenRouterDecisionStartupSync()
 	s.startUpdateScheduler()
 
 	s.mu.RLock()
@@ -495,11 +510,12 @@ func (s *PricingService) startUpdateScheduler() {
 		return
 	}
 	remoteEnabled := strings.TrimSpace(s.cfg.Pricing.RemoteURL) != ""
+	openRouterEnabled := strings.TrimSpace(s.cfg.Pricing.OpenRouterDecisionsURL) != ""
 	watchCustom := s.hasCustomPricingFiles()
 	if !remoteEnabled {
 		logger.LegacyPrintf("service.pricing", "%s", "[Pricing] Remote sync disabled: pricing remote URL is empty")
 	}
-	if !remoteEnabled && !watchCustom {
+	if !remoteEnabled && !openRouterEnabled && !watchCustom {
 		return
 	}
 
@@ -519,8 +535,12 @@ func (s *PricingService) startUpdateScheduler() {
 			case <-ticker.C:
 				if remoteEnabled {
 					if err := s.syncWithRemote(); err != nil {
+						s.catalogDegraded.Store(true)
 						logger.LegacyPrintf("service.pricing", "[Pricing] Sync failed: %v", err)
 					}
+				}
+				if openRouterEnabled {
+					s.syncOpenRouterDecisionPricing(false)
 				}
 				if watchCustom {
 					s.reloadIfCustomFilesChanged()
@@ -616,12 +636,16 @@ func (s *PricingService) syncWithRemote() error {
 
 		s.mu.RLock()
 		localHash := s.localHash
+		hasPricingData := len(s.pricingData) > 0
 		s.mu.RUnlock()
 
 		if localHash == "" || remoteHash != localHash {
 			logger.LegacyPrintf("service.pricing", "[Pricing] Remote hash differs (local=%s remote=%s), downloading new version...",
 				localHash[:min(8, len(localHash))], remoteHash[:min(8, len(remoteHash))])
 			return s.downloadPricingData()
+		}
+		if hasPricingData {
+			s.catalogDegraded.Store(false)
 		}
 		logger.LegacyPrintf("service.pricing", "%s", "[Pricing] Hash check passed, no update needed")
 		return nil
@@ -741,7 +765,7 @@ func (s *PricingService) reloadCustomPricingLayers() error {
 	// 定价层文件可能在读取期间被替换。只有构建前后指纹一致时才提交，
 	// 否则丢弃这次混合快照并重试，避免短暂应用不匹配的 fallback/override。
 	var data map[string]*LiteLLMModelPricing
-	var fingerprint string
+	var fingerprint, orDigest string
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		s.mu.RLock()
@@ -756,7 +780,7 @@ func (s *PricingService) reloadCustomPricingLayers() error {
 		if readErr != nil {
 			return fmt.Errorf("read file failed: %w", readErr)
 		}
-		data, fingerprint, err = s.buildPricingData(body)
+		data, fingerprint, orDigest, err = s.buildPricingDataWithLayers(body)
 		if err != nil {
 			return fmt.Errorf("parse pricing data: %w", err)
 		}
@@ -772,6 +796,7 @@ func (s *PricingService) reloadCustomPricingLayers() error {
 		}
 
 		baseNameIndex := s.buildBaseNameIndex(data)
+		pricingKeys := buildSortedPricingKeys(data)
 
 		s.mu.Lock()
 		if s.catalogGen != genBefore {
@@ -783,9 +808,15 @@ func (s *PricingService) reloadCustomPricingLayers() error {
 		}
 		warnDroppedLongContextLadders(s.pricingData, data)
 		s.pricingData = data
+		s.pricingKeys = pricingKeys
+		s.pricingKeysSourceLen = len(data)
 		s.baseNameIndex = baseNameIndex
 		s.baseNameIndexSourceLen = len(data)
+		if s.openRouterDecisionsDigest != orDigest {
+			s.catalogGen++
+		}
 		s.customFilesHash = fingerprint
+		s.openRouterDecisionsDigest = orDigest
 		s.resetImageFallbackLogCache()
 		s.mu.Unlock()
 
@@ -906,6 +937,7 @@ func (s *PricingService) downloadPricingDataWithCondition(useETag bool) error {
 				s.saveLocalETag(remoteURL, diskDigest, etag)
 			}
 			s.mu.Unlock()
+			s.catalogDegraded.Store(false)
 			_ = os.Chtimes(s.getPricingFilePath(), now, now)
 			logger.LegacyPrintf("service.pricing", "%s", "[Pricing] Remote ETag unchanged (304 Not Modified), skipping download")
 			return nil
@@ -928,15 +960,10 @@ func (s *PricingService) downloadPricingDataWithCondition(useETag bool) error {
 			remoteHash[:min(8, len(remoteHash))], dataHashStr[:8])
 	}
 
-	data, customFilesHash, err := s.buildPricingData(body)
-	if err != nil {
-		return fmt.Errorf("parse pricing data: %w", err)
-	}
-
 	// 保存到本地文件
 	pricingFile := s.getPricingFilePath()
 	bodySaved := false
-	if err := os.WriteFile(pricingFile, body, 0644); err != nil {
+	if err := atomicWriteFile(pricingFile, body, 0644); err != nil {
 		logger.LegacyPrintf("service.pricing", "[Pricing] Failed to save file: %v", err)
 	} else {
 		bodySaved = true
@@ -949,7 +976,7 @@ func (s *PricingService) downloadPricingDataWithCondition(useETag bool) error {
 		syncHash = remoteHash
 	}
 	hashFile := s.getHashFilePath()
-	if err := os.WriteFile(hashFile, []byte(syncHash+"\n"), 0644); err != nil {
+	if err := atomicWriteFile(hashFile, []byte(syncHash+"\n"), 0644); err != nil {
 		logger.LegacyPrintf("service.pricing", "[Pricing] Failed to save hash: %v", err)
 	}
 	diskDigest := ""
@@ -961,26 +988,59 @@ func (s *PricingService) downloadPricingDataWithCondition(useETag bool) error {
 		s.saveLocalETag(remoteURL, "", "")
 	}
 
-	baseNameIndex := s.buildBaseNameIndex(data)
+	var (
+		data            map[string]*LiteLLMModelPricing
+		customFilesHash string
+		orDigest        string
+		baseNameIndex   map[string]*LiteLLMModelPricing
+		pricingKeys     []string
+		committed       bool
+	)
+	for attempt := 0; attempt < 3; attempt++ {
+		s.mu.RLock()
+		genBefore := s.catalogGen
+		s.mu.RUnlock()
 
-	// 更新内存数据
-	s.mu.Lock()
-	warnDroppedLongContextLadders(s.pricingData, data)
-	s.pricingData = data
-	s.baseNameIndex = baseNameIndex
-	s.baseNameIndexSourceLen = len(data)
-	s.lastUpdated = time.Now()
-	s.localHash = syncHash
-	if bodySaved {
-		s.localETag = newETag
-	} else {
-		s.localETag = ""
+		data, customFilesHash, orDigest, err = s.buildPricingDataWithLayers(body)
+		if err != nil {
+			return fmt.Errorf("parse pricing data: %w", err)
+		}
+		baseNameIndex = s.buildBaseNameIndex(data)
+		pricingKeys = buildSortedPricingKeys(data)
+
+		// 更新内存数据：若构建期间决策模型或叠加层已提交新代次，则重建避免回滚到旧价。
+		s.mu.Lock()
+		if s.catalogGen != genBefore && attempt < 2 {
+			s.mu.Unlock()
+			continue
+		}
+		warnDroppedLongContextLadders(s.pricingData, data)
+		s.pricingData = data
+		s.pricingKeys = pricingKeys
+		s.pricingKeysSourceLen = len(data)
+		s.baseNameIndex = baseNameIndex
+		s.baseNameIndexSourceLen = len(data)
+		s.lastUpdated = time.Now()
+		s.localHash = syncHash
+		if bodySaved {
+			s.localETag = newETag
+		} else {
+			s.localETag = ""
+		}
+		s.localBodyDigest = diskDigest
+		s.lastPrimaryBody = append([]byte(nil), body...)
+		s.catalogGen++
+		s.customFilesHash = customFilesHash
+		s.openRouterDecisionsDigest = orDigest
+		s.resetImageFallbackLogCache()
+		s.mu.Unlock()
+		committed = true
+		break
 	}
-	s.localBodyDigest = diskDigest
-	s.catalogGen++
-	s.customFilesHash = customFilesHash
-	s.resetImageFallbackLogCache()
-	s.mu.Unlock()
+	if !committed {
+		return fmt.Errorf("pricing catalog updated concurrently during primary refresh")
+	}
+	s.catalogDegraded.Store(len(data) == 0)
 
 	logger.LegacyPrintf("service.pricing", "[Pricing] Downloaded %d models successfully", len(data))
 	return nil
@@ -1497,19 +1557,24 @@ func (s *PricingService) mergeOverrideOnlyModels(data map[string]*LiteLLMModelPr
 	return data
 }
 
-// buildPricingData 解析目录正文并依次叠加 fallback、override-only 与 Anthropic 1h 缓存推导，
-// 返回合并结果与叠加层文件指纹。指纹在合并读取之前采样：并发改文件只会让存下的指纹落后于
-// 实际合并的数据、不会领先，下一轮定时比对因此会再次重建。
+// buildPricingData 解析目录正文并依次叠加 fallback、OpenRouter 决策模型目录、
+// override-only 与 Anthropic 1h 缓存推导，返回合并结果与叠加层文件指纹。
 func (s *PricingService) buildPricingData(body []byte) (map[string]*LiteLLMModelPricing, string, error) {
+	data, fingerprint, _, err := s.buildPricingDataWithLayers(body)
+	return data, fingerprint, err
+}
+
+func (s *PricingService) buildPricingDataWithLayers(body []byte) (map[string]*LiteLLMModelPricing, string, string, error) {
 	fingerprint := s.customPricingFilesFingerprint()
 	data, err := s.parsePricingData(body)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	data = s.mergeFallbackPricingData(data)
+	data, orDigest := s.mergeOpenRouterDecisionPricingData(data)
 	data = s.mergeOverrideOnlyModels(data)
 	s.deriveMissingAnthropic1hCacheWritePrices(data)
-	return data, fingerprint, nil
+	return data, fingerprint, orDigest, nil
 }
 
 // loadPricingData 从本地文件加载价格数据
@@ -1522,7 +1587,7 @@ func (s *PricingService) loadPricingData(filePath string) error {
 }
 
 func (s *PricingService) loadPricingDataFromBytes(data []byte, filePath string) error {
-	pricingData, customFilesHash, err := s.buildPricingData(data)
+	pricingData, customFilesHash, orDigest, err := s.buildPricingDataWithLayers(data)
 	if err != nil {
 		return fmt.Errorf("parse pricing data: %w", err)
 	}
@@ -1532,6 +1597,7 @@ func (s *PricingService) loadPricingDataFromBytes(data []byte, filePath string) 
 	hashStr := hex.EncodeToString(hash[:])
 
 	baseNameIndex := s.buildBaseNameIndex(pricingData)
+	pricingKeys := buildSortedPricingKeys(pricingData)
 
 	var (
 		loadedETag     string
@@ -1546,10 +1612,13 @@ func (s *PricingService) loadPricingDataFromBytes(data []byte, filePath string) 
 	s.mu.Lock()
 	warnDroppedLongContextLadders(s.pricingData, pricingData)
 	s.pricingData = pricingData
+	s.pricingKeys = pricingKeys
+	s.pricingKeysSourceLen = len(pricingData)
 	s.baseNameIndex = baseNameIndex
 	s.baseNameIndexSourceLen = len(pricingData)
 	s.localHash = hashStr
 	s.localBodyDigest = diskBodyDigest
+	s.lastPrimaryBody = append([]byte(nil), data...)
 	if loadedETag != "" {
 		s.localETag = loadedETag
 	} else {
@@ -1557,6 +1626,7 @@ func (s *PricingService) loadPricingDataFromBytes(data []byte, filePath string) 
 	}
 	s.catalogGen++
 	s.customFilesHash = customFilesHash
+	s.openRouterDecisionsDigest = orDigest
 	s.resetImageFallbackLogCache()
 
 	var info os.FileInfo
@@ -1569,6 +1639,7 @@ func (s *PricingService) loadPricingDataFromBytes(data []byte, filePath string) 
 		s.lastUpdated = time.Now()
 	}
 	s.mu.Unlock()
+	s.catalogDegraded.Store(len(pricingData) == 0)
 
 	sourceLabel := filePath
 	if sourceLabel == "" {
@@ -1739,7 +1810,7 @@ func (s *PricingService) useFallbackPricing() error {
 
 	pricingFile := s.getPricingFilePath()
 	wrotePricingFile := false
-	if err := os.WriteFile(pricingFile, data, 0644); err != nil { //nolint:gosec // G703: 路径为配置的数据目录 + 硬编码文件名，非请求输入
+	if err := atomicWriteFile(pricingFile, data, 0644); err != nil { //nolint:gosec // G703: 路径为配置的数据目录 + 硬编码文件名，非请求输入
 		logger.LegacyPrintf("service.pricing", "[Pricing] Failed to copy fallback: %v", err)
 	} else {
 		wrotePricingFile = true
@@ -1901,7 +1972,8 @@ func (s *PricingService) lookupIdentifiedModelPricingLocked(lookupCandidates []s
 	if s.baseNameIndex != nil && s.baseNameIndexSourceLen == len(s.pricingData) {
 		return s.baseNameIndex[baseName]
 	}
-	for key, pricing := range s.pricingData {
+	for _, key := range s.sortedPricingKeysLocked() {
+		pricing := s.pricingData[key]
 		keyBase := s.extractBaseName(strings.ToLower(key))
 		if keyBase == baseName {
 			return pricing
@@ -1909,6 +1981,25 @@ func (s *PricingService) lookupIdentifiedModelPricingLocked(lookupCandidates []s
 	}
 
 	return nil
+}
+
+func buildSortedPricingKeys(data map[string]*LiteLLMModelPricing) []string {
+	if len(data) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(data))
+	for key := range data {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (s *PricingService) sortedPricingKeysLocked() []string {
+	if len(s.pricingKeys) == len(s.pricingData) && s.pricingKeysSourceLen == len(s.pricingData) {
+		return s.pricingKeys
+	}
+	return buildSortedPricingKeys(s.pricingData)
 }
 
 // buildBaseNameIndex precomputes a deterministic baseName -> pricing index when
@@ -2155,6 +2246,7 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 		name    string   // 系列名称
 		match   []string // 用于将模型归类到此系列的模式（strings.Contains 匹配）
 		pricing []string // 用于在定价数据中查找价格的模式（nil 则复用 match；可包含低版本 fallback）
+		exclude []string // Phase 3 模糊查找时排除的更高子版本（避免 "claude-opus-4" 误命中 "claude-opus-4-5"/"4-6" 等）
 	}
 
 	// Opus 5.5 精确拦截：claude-opus-5-5 含子串 "claude-opus-5"，
@@ -2181,14 +2273,39 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 	families := []modelFamily{
 		// Opus 5 与 Opus 4.8 同价（$5/$25 per MTok）。定价数据缺失 claude-opus-5 时
 		// 必须回退到 4.8，否则会掉进 "opus-4" 系列按 $15/$75 计费（3 倍超收）。
-		{name: "opus-5", match: []string{"claude-opus-5"}, pricing: []string{"claude-opus-5", "claude-opus-4-8"}},
+		{
+			name:    "opus-5",
+			match:   []string{"claude-opus-5"},
+			pricing: []string{"claude-opus-5", "claude-opus-4-8"},
+			exclude: []string{"claude-opus-5-5", "claude-opus-5.5", "claude-opus-55"},
+		},
 		{name: "opus-4.8", match: []string{"claude-opus-4-8", "claude-opus-4.8"}, pricing: []string{"claude-opus-4-8", "claude-opus-4.8", "claude-opus-4-7"}},
 		{name: "opus-4.7", match: []string{"claude-opus-4-7", "claude-opus-4.7"}, pricing: []string{"claude-opus-4-7", "claude-opus-4.7", "claude-opus-4-6"}},
 		{name: "opus-4.6", match: []string{"claude-opus-4-6", "claude-opus-4.6"}},
 		{name: "opus-4.5", match: []string{"claude-opus-4-5", "claude-opus-4.5"}},
-		{name: "opus-4", match: []string{"claude-opus-4", "claude-3-opus"}},
+		{
+			name:  "opus-4",
+			match: []string{"claude-opus-4", "claude-3-opus"},
+			exclude: []string{
+				"claude-opus-4-5", "claude-opus-4.5",
+				"claude-opus-4-6", "claude-opus-4.6",
+				"claude-opus-4-7", "claude-opus-4.7",
+				"claude-opus-4-8", "claude-opus-4.8",
+				"claude-opus-4-9", "claude-opus-4.9",
+			},
+		},
+		{name: "sonnet-4.7", match: []string{"claude-sonnet-4-7", "claude-sonnet-4.7"}},
+		{name: "sonnet-4.6", match: []string{"claude-sonnet-4-6", "claude-sonnet-4.6"}},
 		{name: "sonnet-4.5", match: []string{"claude-sonnet-4-5", "claude-sonnet-4.5"}},
-		{name: "sonnet-4", match: []string{"claude-sonnet-4", "claude-3-5-sonnet"}},
+		{
+			name:  "sonnet-4",
+			match: []string{"claude-sonnet-4", "claude-3-5-sonnet"},
+			exclude: []string{
+				"claude-sonnet-4-5", "claude-sonnet-4.5",
+				"claude-sonnet-4-6", "claude-sonnet-4.6",
+				"claude-sonnet-4-7", "claude-sonnet-4.7",
+			},
+		},
 		{name: "sonnet-3.5", match: []string{"claude-3-5-sonnet", "claude-3.5-sonnet"}},
 		{name: "sonnet-3", match: []string{"claude-3-sonnet"}},
 		{name: "haiku-3.5", match: []string{"claude-3-5-haiku", "claude-3.5-haiku"}},
@@ -2231,6 +2348,10 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 			}
 		case strings.Contains(model, "sonnet"):
 			switch {
+			case strings.Contains(model, "4.7") || strings.Contains(model, "4-7"):
+				fallbackName = "sonnet-4.7"
+			case strings.Contains(model, "4.6") || strings.Contains(model, "4-6"):
+				fallbackName = "sonnet-4.6"
 			case strings.Contains(model, "4.5") || strings.Contains(model, "4-5"):
 				fallbackName = "sonnet-4.5"
 			case strings.Contains(model, "3-5") || strings.Contains(model, "3.5"):
@@ -2261,17 +2382,42 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 	}
 
 	// Phase 3: 在定价数据中查找该系列的价格
+	// 先查精确键，再遍历预排序的确定性键切片（禁止直接 range Go map 导致随机计价），
+	// 并排除同前缀的更高子版本（如 opus-4 禁止落到 opus-4-5/4-6/4-7/4-8）。
 	lookups := matched.pricing
 	if lookups == nil {
 		lookups = matched.match
 	}
+	var sortedKeys []string
 	for _, pattern := range lookups {
-		for key, pricing := range s.pricingData {
-			keyLower := strings.ToLower(key)
-			if strings.Contains(keyLower, pattern) {
-				logger.LegacyPrintf("service.pricing", "[Pricing] Fuzzy matched %s -> %s", model, key)
-				return pricing
+		if pricing, ok := s.pricingData[pattern]; ok && pricing != nil {
+			logger.LegacyPrintf("service.pricing", "[Pricing] Exact family matched %s -> %s", model, pattern)
+			return pricing
+		}
+		if sortedKeys == nil {
+			sortedKeys = s.sortedPricingKeysLocked()
+		}
+		for _, key := range sortedKeys {
+			pricing := s.pricingData[key]
+			if pricing == nil {
+				continue
 			}
+			keyLower := strings.ToLower(key)
+			if !strings.Contains(keyLower, pattern) {
+				continue
+			}
+			excluded := false
+			for _, ex := range matched.exclude {
+				if strings.Contains(keyLower, ex) {
+					excluded = true
+					break
+				}
+			}
+			if excluded {
+				continue
+			}
+			logger.LegacyPrintf("service.pricing", "[Pricing] Fuzzy matched %s -> %s", model, key)
+			return pricing
 		}
 	}
 
@@ -2573,12 +2719,38 @@ func (s *PricingService) GetStatus() map[string]any {
 		"model_count":  len(s.pricingData),
 		"last_updated": s.lastUpdated,
 		"local_hash":   s.localHash[:min(8, len(s.localHash))],
+		"degraded":     s.catalogDegraded.Load() || len(s.pricingData) == 0,
 	}
+}
+
+// IsCatalogDegraded reports whether the pricing catalog is currently empty or
+// failed its most recent refresh (in which case missing-price guards fail-open).
+func (s *PricingService) IsCatalogDegraded() bool {
+	if s == nil {
+		return true
+	}
+	if s.catalogDegraded.Load() {
+		return true
+	}
+	s.mu.RLock()
+	empty := len(s.pricingData) == 0
+	s.mu.RUnlock()
+	return empty
+}
+
+// SetCatalogDegraded overrides the degraded flag (used by tests and recovery probes).
+func (s *PricingService) SetCatalogDegraded(degraded bool) {
+	if s == nil {
+		return
+	}
+	s.catalogDegraded.Store(degraded)
 }
 
 // ForceUpdate 强制更新
 func (s *PricingService) ForceUpdate() error {
-	return s.downloadPricingData()
+	err := s.downloadPricingData()
+	s.syncOpenRouterDecisionPricing(true)
+	return err
 }
 
 // getPricingFilePath 获取价格文件路径
@@ -2646,9 +2818,46 @@ func (s *PricingService) saveLocalETag(remoteURL, bodyDigest, etag string) {
 		return
 	}
 	payload := pricingURLFingerprint(remoteURL) + " " + bodyDigest + " " + etag + "\n"
-	if err := os.WriteFile(etagFile, []byte(payload), 0644); err != nil {
+	if err := atomicWriteFile(etagFile, []byte(payload), 0644); err != nil {
 		logger.LegacyPrintf("service.pricing", "[Pricing] Failed to save ETag: %v", err)
 	}
+}
+
+// atomicWriteFile writes data to a sibling temp file, sets perm explicitly
+// (os.CreateTemp uses 0600), fsyncs, closes, and renames into place so
+// concurrent readers sharing DATA_DIR never observe truncated files.
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-"+filepath.Base(path)+"-*")
+	if err != nil {
+		return err
+	}
+	tmpName := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func isValidPricingFloatPtr(v *float64) bool {

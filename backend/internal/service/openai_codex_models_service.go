@@ -166,10 +166,16 @@ func (s *OpenAIGatewayService) BuildGroupConfiguredCodexModelsManifest(
 			return nil, false, fmt.Errorf("filter group configured Codex models: %w", err)
 		}
 	}
+	if filteredBody, channelChanged, filterErr := s.filterCodexManifestBodyByChannelRestriction(ctx, group, body); filterErr != nil {
+		return nil, false, fmt.Errorf("filter group configured Codex models by channel restriction: %w", filterErr)
+	} else if channelChanged {
+		body = filteredBody
+	}
 	manifest := &OpenAIModelsResponse{
 		Body: body,
 		ETag: codexModelsManifestBodyETag(body),
 	}
+	s.RememberGroupCodexModelsETag(group, manifest.ETag)
 	if codexModelsManifestETagMatches(ifNoneMatch, manifest.ETag) {
 		manifest.Body = nil
 		manifest.NotModified = true
@@ -228,15 +234,97 @@ func (s *OpenAIGatewayService) MergeGroupConfiguredCodexModels(
 			changed = true
 		}
 	}
+	if filteredBody, channelChanged, filterErr := s.filterCodexManifestBodyByChannelRestriction(ctx, group, body); filterErr != nil {
+		return fmt.Errorf("filter Codex models by channel restriction: %w", filterErr)
+	} else if channelChanged {
+		body = filteredBody
+		changed = true
+	}
 	if changed {
 		manifest.Body = body
 		manifest.ETag = codexModelsManifestBodyETag(body)
 	}
+	s.RememberGroupCodexModelsETag(group, manifest.ETag)
 	if codexModelsManifestETagMatches(ifNoneMatch, manifest.ETag) {
 		manifest.Body = nil
 		manifest.NotModified = true
 	}
 	return nil
+}
+
+func (s *OpenAIGatewayService) filterCodexManifestBodyByChannelRestriction(ctx context.Context, group *Group, body []byte) ([]byte, bool, error) {
+	if s == nil || s.channelService == nil || group == nil || group.ID <= 0 || len(body) == 0 {
+		return body, false, nil
+	}
+	if !s.channelService.ChannelRestrictsModels(ctx, group.ID) {
+		return body, false, nil
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, false, err
+	}
+	rawModels, hasModels := envelope["models"]
+	if !hasModels {
+		return body, false, nil
+	}
+	var models []json.RawMessage
+	if err := json.Unmarshal(rawModels, &models); err != nil {
+		return nil, false, err
+	}
+	slugs := make([]string, 0, len(models))
+	for _, rawModel := range models {
+		var descriptor struct {
+			Slug string `json:"slug"`
+		}
+		if err := json.Unmarshal(rawModel, &descriptor); err != nil {
+			continue
+		}
+		if slug := strings.TrimSpace(descriptor.Slug); slug != "" {
+			slugs = append(slugs, slug)
+		}
+	}
+	if len(slugs) == 0 {
+		return body, false, nil
+	}
+	allowed := s.channelService.FilterModelsAllowedByRestriction(ctx, group.ID, PlatformOpenAI, slugs)
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, slug := range allowed {
+		if slug = strings.TrimSpace(slug); slug != "" {
+			allowedSet[strings.ToLower(slug)] = struct{}{}
+		}
+	}
+	kept := make([]json.RawMessage, 0, len(models))
+	for _, rawModel := range models {
+		var descriptor struct {
+			Slug string `json:"slug"`
+		}
+		if err := json.Unmarshal(rawModel, &descriptor); err != nil {
+			kept = append(kept, rawModel)
+			continue
+		}
+		slug := strings.TrimSpace(descriptor.Slug)
+		if slug == "" {
+			kept = append(kept, rawModel)
+			continue
+		}
+		if _, ok := allowedSet[strings.ToLower(slug)]; !ok {
+			continue
+		}
+		kept = append(kept, rawModel)
+	}
+	if len(kept) == len(models) {
+		return body, false, nil
+	}
+	encoded, err := json.Marshal(kept)
+	if err != nil {
+		return nil, false, err
+	}
+	envelope["models"] = encoded
+	out, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
 }
 
 func filterCodexManifestBodyBySubsiteDisabledModels(body []byte, group *Group) ([]byte, bool, error) {
@@ -771,13 +859,14 @@ func isOpenAICodexGPTModel(modelID string) bool {
 
 func isOpenAICodexReasoningGPTModel(modelID string) bool {
 	normalized := canonicalizeOpenAIModelAliasSpelling(modelID)
-	return isOpenAIGPT6AstraModel(normalized) || openai.IsGPT6SolOrLunaModelSpelling(normalized) || openai.IsGPT61SolModelSpelling(normalized) || openai.IsGPT61TerraModelSpelling(normalized) || openai.GPT62ModelID(normalized) != "" || strings.HasPrefix(normalized, "gpt-5")
+	return isOpenAIGPT6AstraModel(normalized) || openai.IsGPT6SolOrLunaModelSpelling(normalized) || openai.IsGPT61SolModelSpelling(normalized) || openai.IsGPT61TerraModelSpelling(normalized) || openai.GPT62ModelID(normalized) != "" || openai.GPT63ModelID(normalized) != "" || strings.HasPrefix(normalized, "gpt-5")
 }
 
 func isOpenAICodexImageInputModel(modelID string) bool {
 	normalized := canonicalizeOpenAIModelAliasSpelling(modelID)
 	return isOpenAIGPT6AstraModel(normalized) ||
 		openai.GPT62ModelID(normalized) != "" ||
+		openai.GPT63ModelID(normalized) != "" ||
 		strings.HasPrefix(normalized, "gpt-5") ||
 		strings.HasPrefix(normalized, "gpt-4o") ||
 		strings.HasPrefix(normalized, "gpt-4.1") ||
@@ -1016,6 +1105,10 @@ func buildCodexModelsManifestForAccounts(
 			compositeRoutesAvailable,
 		); ok {
 			modelMetadata[modelID] = metadata
+		} else if effectivePlatform == PlatformAnthropic {
+			modelMetadata[modelID] = codexModelMetadataOverride{
+				inputModalitiesConflict: true,
+			}
 		}
 	}
 	return buildCodexModelsManifest(modelIDs, imageInputModels, searchToolModels, metadataModels, modelMetadata)
@@ -1055,8 +1148,9 @@ func buildCodexModelsManifest(
 		}
 		if imageInputModels[modelID] {
 			// Apply the capability-derived modality after upstream metadata so
-			// a stale official Astra snapshot cannot downgrade the catalog.
-			descriptor.InputModalities = []string{"text", "image"}
+			// a stale official Astra snapshot cannot downgrade the catalog,
+			// while preserving richer modalities (such as audio or video).
+			descriptor.InputModalities = ensureCodexImageInputModality(descriptor.InputModalities)
 		}
 		if metadataModelID != modelID {
 			descriptor.DisplayName = modelID
@@ -1182,9 +1276,12 @@ func uniqueCodexMappedModel(accounts []Account, platform string, modelID string)
 		if account.Platform != platform {
 			continue
 		}
-		mappedModel, matched := account.ResolveMappedModel(modelID)
-		mappedModel = strings.TrimSpace(mappedModel)
-		if !matched || mappedModel == "" {
+		_, matched := account.ResolveMappedModel(modelID)
+		if !matched {
+			continue
+		}
+		mappedModel := strings.TrimSpace(account.mappedModelForRequest(modelID))
+		if mappedModel == "" {
 			continue
 		}
 		targets[mappedModel] = struct{}{}
@@ -1241,7 +1338,7 @@ func groupCodexModelSupportsImageInput(
 			continue
 		}
 		candidates++
-		if !accountCodexModelSupportsImageInput(account, account.GetMappedModel(upstreamModel)) {
+		if !accountCodexModelSupportsImageInput(account, account.mappedModelForRequest(upstreamModel)) {
 			return false
 		}
 	}
@@ -1376,7 +1473,7 @@ func accountCodexModelSupportsImageInput(account *Account, upstreamModel string)
 				// text-only modality list. Keep explicit provider metadata
 				// authoritative for compatible hosts, but repair that stale
 				// official snapshot at the capability boundary.
-				if isOpenAIGPT6AstraModel(upstreamModel) && isOfficialOpenAICodexAccount(account) {
+				if (isOpenAIGPT6AstraModel(upstreamModel) || openai.GPT63ModelID(upstreamModel) != "") && isOfficialOpenAICodexAccount(account) {
 					return true
 				}
 				return stringSliceContains(modalities, "image")
@@ -2207,6 +2304,156 @@ func codexModelsManifestBodyETag(body []byte) string {
 	return fmt.Sprintf(`"%x"`, sum)
 }
 
+const codexGroupModelsETagCacheMaxEntries = 2048
+
+type codexGroupModelsETagEntry struct {
+	groupID   int64
+	etag      string
+	expiresAt time.Time
+}
+
+// codexGroupModelsETagCache caches the final Codex models catalog ETag per
+// group configuration in memory so WebSocket 101 handshakes can attach
+// X-Models-Etag (Codex #63533) with zero database or upstream I/O.
+type codexGroupModelsETagCache struct {
+	mu      sync.RWMutex
+	entries map[string]codexGroupModelsETagEntry
+}
+
+func codexGroupModelsETagCacheKey(group *Group, channelVer uint64) string {
+	if group == nil || group.ID <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	_, _ = fmt.Fprintf(&b, "g:%d|p:%s|pin:%t|al:%t:", group.ID, group.Platform, group.CodexModelsManifestConfig.Enabled, group.ModelAllowlistEnabled())
+	if group.ModelAllowlistEnabled() && len(group.ModelAllowlist.Models) > 0 {
+		for i, m := range group.ModelAllowlist.Models {
+			if i > 0 {
+				_ = b.WriteByte(',')
+			}
+			_, _ = b.WriteString(strings.ToLower(strings.TrimSpace(m)))
+		}
+	}
+	_, _ = fmt.Fprintf(&b, "|sfc:%t|sd:", group.SubsiteModelsFailClosed)
+	if len(group.SubsiteDisabledModels) > 0 {
+		disabled := make([]string, 0, len(group.SubsiteDisabledModels))
+		for _, m := range group.SubsiteDisabledModels {
+			if norm := strings.ToLower(strings.TrimSpace(m)); norm != "" {
+				disabled = append(disabled, norm)
+			}
+		}
+		sort.Strings(disabled)
+		for i, m := range disabled {
+			if i > 0 {
+				_ = b.WriteByte(',')
+			}
+			_, _ = b.WriteString(m)
+		}
+	}
+	if channelVer > 0 {
+		_, _ = fmt.Fprintf(&b, "|cv:%d", channelVer)
+	}
+	return b.String()
+}
+
+func (c *codexGroupModelsETagCache) get(key string, now time.Time) string {
+	if c == nil || key == "" {
+		return ""
+	}
+	c.mu.RLock()
+	entry, ok := c.entries[key]
+	c.mu.RUnlock()
+	if !ok || !now.Before(entry.expiresAt) {
+		return ""
+	}
+	return entry.etag
+}
+
+func (c *codexGroupModelsETagCache) set(key string, groupID int64, etag string, now time.Time) {
+	etag = strings.TrimSpace(etag)
+	if c == nil || key == "" || etag == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]codexGroupModelsETagEntry)
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= codexGroupModelsETagCacheMaxEntries {
+		for k, entry := range c.entries {
+			if !now.Before(entry.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= codexGroupModelsETagCacheMaxEntries {
+			// Bounded cap: drop one arbitrary key to keep memory O(1).
+			for k := range c.entries {
+				delete(c.entries, k)
+				break
+			}
+		}
+	}
+	c.entries[key] = codexGroupModelsETagEntry{
+		groupID:   groupID,
+		etag:      etag,
+		expiresAt: now.Add(openAIModelsCacheTTL),
+	}
+}
+
+func (c *codexGroupModelsETagCache) invalidate(groupID *int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) == 0 {
+		return
+	}
+	if groupID == nil {
+		clear(c.entries)
+		return
+	}
+	gid := *groupID
+	for k, entry := range c.entries {
+		if entry.groupID == gid {
+			delete(c.entries, k)
+		}
+	}
+}
+
+func (s *OpenAIGatewayService) channelCacheVersion() uint64 {
+	if s == nil || s.channelService == nil {
+		return 0
+	}
+	return s.channelService.CacheVersion()
+}
+
+// RememberGroupCodexModelsETag stores the latest Codex models catalog ETag for
+// group in memory for zero-overhead reuse on WebSocket 101 handshakes.
+func (s *OpenAIGatewayService) RememberGroupCodexModelsETag(group *Group, etag string) {
+	if s == nil || group == nil {
+		return
+	}
+	key := codexGroupModelsETagCacheKey(group, s.channelCacheVersion())
+	if key == "" {
+		return
+	}
+	s.codexGroupModelsETagCache.set(key, group.ID, etag, time.Now())
+}
+
+// CachedGroupCodexModelsETag returns the cached Codex models catalog ETag for
+// group without touching the database or upstream network.
+func (s *OpenAIGatewayService) CachedGroupCodexModelsETag(group *Group) string {
+	if s == nil || group == nil {
+		return ""
+	}
+	key := codexGroupModelsETagCacheKey(group, s.channelCacheVersion())
+	if key == "" {
+		return ""
+	}
+	return s.codexGroupModelsETagCache.get(key, time.Now())
+}
+
 // CodexModelsManifestETag returns the strong ETag for a generated client
 // catalog. It is based on the final JSON body after local filtering.
 func CodexModelsManifestETag(body []byte) string {
@@ -2250,7 +2497,7 @@ func adjustAPIKeyCodexModelsManifest(body []byte, account *Account) ([]byte, err
 		}
 		target := slug
 		if account != nil {
-			target = account.GetMappedModel(slug)
+			target = account.mappedModelForRequest(slug)
 		}
 		if base63 := openai.GPT63ModelID(target); base63 != "" {
 			target = base63
@@ -2331,7 +2578,7 @@ func convertOpenAIModelListToCodexManifestForAccount(body []byte, account *Accou
 		modelIDs = append(modelIDs, id)
 		capabilityModel := id
 		if account != nil {
-			capabilityModel = account.GetMappedModel(id)
+			capabilityModel = account.mappedModelForRequest(id)
 		}
 		metadataModels[id] = capabilityModel
 		capabilities := accountCodexToolCapabilities(account, capabilityModel)
@@ -2427,7 +2674,7 @@ func applySyncedAPIKeyCodexModelMetadata(body []byte, account *Account, overwrit
 			continue
 		}
 		slug = strings.TrimSpace(slug)
-		lookupModel := account.GetMappedModel(slug)
+		lookupModel := account.mappedModelForRequest(slug)
 		metadata, ok := snapshot.Models[lookupModel]
 		if !ok {
 			continue
@@ -2565,7 +2812,7 @@ func completeAPIKeyCodexModelsManifestMetadata(body []byte, completeAll bool, ac
 
 		capabilityModel := slug
 		if account != nil {
-			capabilityModel = account.GetMappedModel(slug)
+			capabilityModel = account.mappedModelForRequest(slug)
 		}
 		descriptor := newConfiguredCodexModelDescriptor(slug)
 		// 别名按实际目标补齐模板，避免将 GPT-5.5 的默认提示词发给 Astra。
@@ -2575,10 +2822,10 @@ func completeAPIKeyCodexModelsManifestMetadata(body []byte, completeAll bool, ac
 		}
 		descriptor.SupportsSearchTool = shouldForwardOpenAIResponsesViaRawChatCompletions(account)
 		if accountCodexModelSupportsImageInput(account, slug) {
-			descriptor.InputModalities = []string{"text", "image"}
+			descriptor.InputModalities = ensureCodexImageInputModality(descriptor.InputModalities)
 		}
 		if forceOfficialImage {
-			descriptor.InputModalities = []string{"text", "image"}
+			descriptor.InputModalities = ensureCodexImageInputModality(descriptor.InputModalities)
 			descriptor.SupportsImageDetailOriginal = true
 		}
 		defaultBody, err := json.Marshal(descriptor)
@@ -2616,7 +2863,9 @@ func completeAPIKeyCodexModelsManifestMetadata(body []byte, completeAll bool, ac
 			modelChanged = merged || modelChanged
 		}
 		if forceOfficialImage {
-			modalities, err := json.Marshal([]string{"text", "image"})
+			var existingModalities []string
+			_ = json.Unmarshal(model["input_modalities"], &existingModalities)
+			modalities, err := json.Marshal(ensureCodexImageInputModality(existingModalities))
 			if err != nil {
 				return nil, fmt.Errorf("encode input modalities for model %q: %w", slug, err)
 			}

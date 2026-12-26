@@ -172,9 +172,9 @@ function mountPanel(readOnly = false) {
     global: {
       stubs: {
         BaseDialog: {
-          props: ['show', 'title'],
+          props: ['show', 'title', 'help'],
           emits: ['close'],
-          template: '<div v-if="show" data-testid="base-dialog"><h3>{{ title }}</h3><slot /><slot name="footer" /></div>',
+          template: '<div v-if="show" data-testid="base-dialog"><h3>{{ title }}</h3><span v-if="help" data-testid="base-dialog-help">{{ help }}</span><slot /><slot name="footer" /></div>',
         },
         Select: {
           props: ['modelValue', 'options'],
@@ -297,7 +297,7 @@ describe('SubsiteOrdersPanel (Channel C Request-Only)', () => {
     await flushPromises()
 
     expect(wrapper.find('[data-testid="subsite-refund-request-dialog"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="refund-request-platform-note"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="base-dialog-help"]').text()).toContain('subsiteAdmin.finance.ordersRefundRequestNote')
     expect((wrapper.get('[data-testid="refund-request-amount-input"]').element as HTMLInputElement).value).toBe('20')
 
     await wrapper.get('[data-testid="refund-request-amount-input"]').setValue('12')
@@ -760,6 +760,30 @@ describe('SubsiteOrdersPanel (Channel C Request-Only)', () => {
     expect(lines).toHaveLength(102)
     expect(csvText.match(/SUB-EXPORT-8001/g)).toHaveLength(1)
     expect(csvText).toContain('SUB-EXPORT-8000')
+    wrapper.unmount()
+  })
+
+  it('blocks balance-order refund request submission when requested amount exceeds customer available balance', async () => {
+    apiMock.getOrder.mockResolvedValueOnce({
+      order: sampleOrders[0], // balance order, amount=14
+      user_balance: 5,
+      auditLogs: [],
+    })
+    const wrapper = mountPanel()
+    await (wrapper.vm as { ensureLoaded: () => Promise<void> }).ensureLoaded()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="request-refund-order-701"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="refund-request-reason-input"]').setValue('Insufficient balance test')
+    expect(wrapper.find('[data-testid="refund-request-insufficient-balance-alert"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="refund-request-submit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    await wrapper.get('[data-testid="refund-request-amount-input"]').setValue('5')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="refund-request-insufficient-balance-alert"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="refund-request-submit-btn"]').element as HTMLButtonElement).disabled).toBe(false)
     wrapper.unmount()
   })
 })

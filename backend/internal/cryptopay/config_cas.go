@@ -29,6 +29,10 @@ func LoadConfigForUpdate(ctx context.Context, store SettingStore) (cfg CryptoCon
 	}
 	raw, err := atomicStore.GetCryptoSettingUncached(ctx, SettingKeyCryptoConfig)
 	if errors.Is(err, ErrSettingNotFound) {
+		if ForwarderEnvPinned() {
+			cfg, err = normalizeConfig(DefaultCryptoConfig(), true)
+			return cfg, nil, err
+		}
 		return DefaultCryptoConfig(), nil, nil
 	}
 	if err != nil {
@@ -40,7 +44,7 @@ func LoadConfigForUpdate(ctx context.Context, store SettingStore) (cfg CryptoCon
 			return cfg, nil, fmt.Errorf("crypto config: invalid JSON: %w", err)
 		}
 	}
-	cfg, err = NormalizeConfig(cfg)
+	cfg, err = normalizeConfig(cfg, true)
 	return cfg, &raw, err
 }
 

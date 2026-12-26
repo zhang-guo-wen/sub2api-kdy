@@ -21,6 +21,8 @@ const (
 	EndpointChatCompletions      = "/v1/chat/completions"
 	EndpointEmbeddings           = "/v1/embeddings"
 	EndpointAlphaSearch          = "/v1/alpha/search"
+	EndpointDeepSeekToolsSearch  = service.DeepSeekToolsPathSearch
+	EndpointDeepSeekToolsFetch   = service.DeepSeekToolsPathFetch
 	EndpointResponses            = "/v1/responses"
 	EndpointResponsesCompact     = "/v1/responses/compact"
 	EndpointResponsesInputTokens = "/v1/responses/input_tokens"
@@ -32,6 +34,7 @@ const (
 	EndpointVideosEdits          = "/v1/videos/edits"
 	EndpointVideosExtensions     = "/v1/videos/extensions"
 	EndpointVideos               = "/v1/videos"
+	EndpointFiles                = "/v1/files"
 	EndpointGeminiModels         = "/v1beta/models"
 )
 
@@ -90,6 +93,10 @@ func NormalizeInboundEndpoint(path string) string {
 		return EndpointEmbeddings
 	case strings.Contains(path, EndpointAlphaSearch) || isBareOrSubpathOf(strings.TrimRight(path, "/"), "/alpha/search") || isBareOrSubpathOf(strings.TrimRight(path, "/"), "/backend-api/codex/alpha/search"):
 		return EndpointAlphaSearch
+	case strings.Contains(path, EndpointDeepSeekToolsSearch) || isBareOrSubpathOf(strings.TrimRight(path, "/"), "/tools/search"):
+		return EndpointDeepSeekToolsSearch
+	case strings.Contains(path, EndpointDeepSeekToolsFetch) || isBareOrSubpathOf(strings.TrimRight(path, "/"), "/tools/fetch"):
+		return EndpointDeepSeekToolsFetch
 	case strings.Contains(path, EndpointChatCompletions):
 		return EndpointChatCompletions
 	case strings.Contains(path, EndpointMessages) || isAnthropicMessagesAliasPath(path):
@@ -112,6 +119,8 @@ func NormalizeInboundEndpoint(path string) string {
 		return EndpointVideosExtensions
 	case strings.Contains(path, EndpointVideos) || strings.Contains(path, "/videos/"):
 		return EndpointVideos
+	case isOpenAIFilesEndpointPath(path):
+		return EndpointFiles
 	case strings.Contains(path, EndpointResponsesCompact) || isResponsesCompactAliasPath(path):
 		return EndpointResponsesCompact
 	case strings.Contains(path, EndpointResponses) || isResponsesRootAliasPath(path):
@@ -121,6 +130,16 @@ func NormalizeInboundEndpoint(path string) string {
 	default:
 		return path
 	}
+}
+
+func isOpenAIFilesEndpointPath(path string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(path), "/")
+	if trimmed == "" {
+		return false
+	}
+	return isBareOrSubpathOf(trimmed, EndpointFiles) ||
+		isBareOrSubpathOf(trimmed, "/openai"+EndpointFiles) ||
+		isBareOrSubpathOf(trimmed, "/files")
 }
 
 func isAnthropicMessagesAliasPath(path string) bool {
@@ -212,7 +231,7 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
 
 	switch platform {
 	case service.PlatformOpenAI, service.PlatformGrok:
-		if inbound == EndpointEmbeddings || inbound == EndpointAlphaSearch || inbound == EndpointResponsesInputTokens || inbound == EndpointImagesGenerations || inbound == EndpointImagesEdits || inbound == EndpointVideosGenerations || inbound == EndpointVideosEdits || inbound == EndpointVideosExtensions || inbound == EndpointVideos {
+		if inbound == EndpointEmbeddings || inbound == EndpointAlphaSearch || inbound == EndpointResponsesInputTokens || inbound == EndpointImagesGenerations || inbound == EndpointImagesEdits || inbound == EndpointVideosGenerations || inbound == EndpointVideosEdits || inbound == EndpointVideosExtensions || inbound == EndpointVideos || inbound == EndpointFiles {
 			return inbound
 		}
 		// OpenAI forwards everything to the Responses API.

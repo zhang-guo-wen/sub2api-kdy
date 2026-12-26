@@ -2,9 +2,13 @@ package repository
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
@@ -13,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/requestcapture"
@@ -21,17 +26,22 @@ import (
 )
 
 const (
-	defaultUpstreamRequestGzipMinBytes     = 4096
-	maxUpstreamRequestGzipBytes            = 32 * 1024 * 1024
-	upstreamRequestGzipMinSavingsBytes     = 64
-	upstreamRequestGzipSmallPoolCap        = 64 * 1024
-	upstreamRequestGzipMediumPoolCap       = 256 * 1024
-	upstreamRequestGzipLargePoolCap        = 1024 * 1024
-	upstreamRequestGzipXLargePoolCap       = 4 * 1024 * 1024
-	upstreamRequestGzipEarlyAbortMinBytes  = 64 * 1024
-	upstreamRequestGzipEarlyAbortCheckStep = 64 * 1024
-	upstreamRequestGzipUnsupportedTTL      = 10 * time.Minute
-	upstreamRequestGzipErrorPeekBytes      = 4096
+	defaultUpstreamRequestGzipMinBytes       = 4096
+	maxUpstreamRequestGzipBytes              = 32 * 1024 * 1024
+	upstreamRequestGzipMinSavingsBytes       = 64
+	upstreamRequestGzipSmallPoolCap          = 64 * 1024
+	upstreamRequestGzipMediumPoolCap         = 256 * 1024
+	upstreamRequestGzipLargePoolCap          = 1024 * 1024
+	upstreamRequestGzipXLargePoolCap         = 4 * 1024 * 1024
+	upstreamRequestGzipEarlyAbortMinBytes    = 64 * 1024
+	upstreamRequestGzipEarlyAbortCheckStep   = 64 * 1024
+	upstreamRequestGzipUnsupportedTTL        = 10 * time.Minute
+	upstreamRequestGzipAutoSupportedTTL      = 24 * time.Hour
+	upstreamRequestGzipAutoUnsupportedTTL    = 6 * time.Hour
+	upstreamRequestGzipAutoProbeLeaseTTL     = 60 * time.Second
+	upstreamRequestGzipAutoMaxCachedOrigins  = 1024
+	upstreamRequestGzipProbeTransportMaxWait = 5 * time.Second
+	upstreamRequestGzipErrorPeekBytes        = 4096
 )
 
 var (
@@ -86,9 +96,24 @@ func estimateUpstreamRequestGzipCap(contentLength int64) int {
 	if contentLength <= 0 {
 		return upstreamRequestGzipSmallPoolCap
 	}
-	// JSON payloads typically compress 4-6x; estimating contentLength/4 + 512
-	// avoids jumping straight into oversized tiers while keeping growth rare.
-	est := int(contentLength/4) + 512
+	if contentLength >= int64(maxUpstreamRequestGzipBytes)*4 {
+		return maxUpstreamRequestGzipBytes
+	}
+	// BestSpeed (level 1) gzip on mixed JSON/code/reasoning payloads typically
+	// compresses 2.2-3.5x (~28-45% of raw size). Sizing at contentLength/2 + 512
+	// keeps requests up to ~8MiB inside the existing pooled tiers
+	// (64KiB/256KiB/1MiB/4MiB) while avoiding frequent mid-stream bytes.growSlice
+	// reallocations. For ~8-16MiB payloads, stay on the 4MiB XLargePool tier
+	// rather than falling off the pool into unpooled per-request allocations;
+	// above ~16MiB fall back to contentLength/4 + 512 (capped at 32MiB).
+	est := int(contentLength/2) + 512
+	if est > upstreamRequestGzipXLargePoolCap {
+		quarter := int(contentLength/4) + 512
+		if quarter <= upstreamRequestGzipXLargePoolCap {
+			return upstreamRequestGzipXLargePoolCap
+		}
+		est = quarter
+	}
 	if est < 8192 {
 		return 8192
 	}
@@ -284,18 +309,62 @@ func (r *pooledGzipReadCloser) Close() error {
 	return nil
 }
 
-// upstreamRequestGzipState 保存已编译的上游请求体 gzip 白名单和 415/501/400 临时熔断表。
-// 熔断表的键严格受白名单主机集合约束，不会因任意目标主机无限增长。
+type upstreamGzipOriginStatus uint8
+
+const (
+	upstreamGzipOriginUnknown upstreamGzipOriginStatus = iota
+	upstreamGzipOriginProbing
+	upstreamGzipOriginSupported
+	upstreamGzipOriginUnsupported
+)
+
+type upstreamGzipAttemptMode uint8
+
+const (
+	upstreamGzipAttemptSkip upstreamGzipAttemptMode = iota
+	upstreamGzipAttemptAllowlisted
+	upstreamGzipAttemptSupported
+	upstreamGzipAttemptProbe
+)
+
+type upstreamGzipOriginEntry struct {
+	key       string
+	hostKey   string
+	status    upstreamGzipOriginStatus
+	probeID   uint64
+	expiresAt int64
+	updatedAt int64
+}
+
+type upstreamGzipAttempt struct {
+	state     *upstreamRequestGzipState
+	cacheKey  string
+	hostKey   string
+	mode      upstreamGzipAttemptMode
+	probeID   uint64
+	rawBytes  int64
+	gzipBytes int
+}
+
+// upstreamRequestGzipState 保存已编译的上游请求体 gzip 静态白名单与按 origin 学习的自适应能力缓存。
+// 热路径读取通过 atomic.Pointer 发布的只读快照实现零锁竞争、零分配；写路径串行持锁并严格受 maxEntries 上限约束。
 type upstreamRequestGzipState struct {
+	autoEnabled          bool
 	exactOriginHostPorts map[string]struct{}
 	exactHostPorts       map[string]struct{}
 	bareHosts            map[string]struct{}
 	minBytes             int
 	unsupportedTTL       time.Duration
+	autoSupportedTTL     time.Duration
+	autoUnsupportedTTL   time.Duration
+	probeLeaseTTL        time.Duration
+	maxEntries           int
 	nowFn                func() time.Time
 
-	unsupportedMu    sync.RWMutex
-	unsupportedUntil map[string]time.Time
+	cacheSnap   atomic.Pointer[map[string]*upstreamGzipOriginEntry]
+	mu          sync.Mutex
+	entries     map[string]*upstreamGzipOriginEntry
+	nextProbeID uint64
 }
 
 func normalizeGzipAllowlistHost(raw string) string {
@@ -322,8 +391,109 @@ func defaultPortForHTTPSScheme(scheme string) string {
 	}
 }
 
-func newUpstreamRequestGzipState(entries []string, minBytes int) *upstreamRequestGzipState {
-	if len(entries) == 0 {
+func couldBeIPLiteral(host string) bool {
+	if strings.IndexByte(host, ':') >= 0 {
+		return true
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if (c < '0' || c > '9') && c != '.' {
+			return false
+		}
+	}
+	return len(host) > 0
+}
+
+func appendNormalizedUpstreamGzipOrigin(dst []byte, u *url.URL) ([]byte, int, bool) {
+	if u == nil {
+		return nil, 0, false
+	}
+	schemeRaw := strings.TrimSpace(u.Scheme)
+	var scheme, defaultPort string
+	switch {
+	case strings.EqualFold(schemeRaw, "https"):
+		scheme = "https"
+		defaultPort = "443"
+	case strings.EqualFold(schemeRaw, "http"):
+		scheme = "http"
+		defaultPort = "80"
+	default:
+		return nil, 0, false
+	}
+	rawHost := strings.TrimSpace(u.Hostname())
+	rawHost = strings.Trim(rawHost, "[]")
+	rawHost = strings.TrimRight(rawHost, ".")
+	if rawHost == "" {
+		return nil, 0, false
+	}
+	port := strings.TrimSpace(u.Port())
+	if port == "" {
+		port = defaultPort
+	}
+	if port == "" {
+		return nil, 0, false
+	}
+
+	dst = append(dst, scheme...)
+	dst = append(dst, "://"...)
+	hostStart := len(dst)
+
+	if couldBeIPLiteral(rawHost) {
+		if addr, err := netip.ParseAddr(rawHost); err == nil && addr.Zone() == "" {
+			addr = addr.Unmap()
+			if addr.Is6() {
+				dst = append(dst, '[')
+				dst = addr.AppendTo(dst)
+				dst = append(dst, ']')
+			} else {
+				dst = addr.AppendTo(dst)
+			}
+			dst = append(dst, ':')
+			dst = append(dst, port...)
+			return dst, hostStart, true
+		}
+	}
+
+	bracketed := strings.IndexByte(rawHost, ':') >= 0
+	if bracketed {
+		dst = append(dst, '[')
+	}
+	hasNonASCII := false
+	for i := 0; i < len(rawHost); i++ {
+		if rawHost[i] >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+	}
+	if hasNonASCII {
+		dst = append(dst, strings.ToLower(rawHost)...)
+	} else {
+		for i := 0; i < len(rawHost); i++ {
+			c := rawHost[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			dst = append(dst, c)
+		}
+	}
+	if bracketed {
+		dst = append(dst, ']')
+	}
+
+	dst = append(dst, ':')
+	dst = append(dst, port...)
+	return dst, hostStart, true
+}
+
+func originHostKeyFromCacheKey(cacheKey string) string {
+	if idx := strings.Index(cacheKey, "://"); idx >= 0 {
+		return cacheKey[idx+3:]
+	}
+	return cacheKey
+}
+
+func newUpstreamRequestGzipState(entries []string, minBytes int, autoEnabled bool) *upstreamRequestGzipState {
+	if len(entries) == 0 && !autoEnabled {
 		return nil
 	}
 	exactOriginHostPorts := make(map[string]struct{})
@@ -374,20 +544,25 @@ func newUpstreamRequestGzipState(entries []string, minBytes int) *upstreamReques
 			bareHosts[host] = struct{}{}
 		}
 	}
-	if len(exactOriginHostPorts) == 0 && len(exactHostPorts) == 0 && len(bareHosts) == 0 {
+	if !autoEnabled && len(exactOriginHostPorts) == 0 && len(exactHostPorts) == 0 && len(bareHosts) == 0 {
 		return nil
 	}
 	if minBytes <= 0 {
 		minBytes = defaultUpstreamRequestGzipMinBytes
 	}
 	return &upstreamRequestGzipState{
+		autoEnabled:          autoEnabled,
 		exactOriginHostPorts: exactOriginHostPorts,
 		exactHostPorts:       exactHostPorts,
 		bareHosts:            bareHosts,
 		minBytes:             minBytes,
 		unsupportedTTL:       upstreamRequestGzipUnsupportedTTL,
+		autoSupportedTTL:     upstreamRequestGzipAutoSupportedTTL,
+		autoUnsupportedTTL:   upstreamRequestGzipAutoUnsupportedTTL,
+		probeLeaseTTL:        upstreamRequestGzipAutoProbeLeaseTTL,
+		maxEntries:           upstreamRequestGzipAutoMaxCachedOrigins,
 		nowFn:                time.Now,
-		unsupportedUntil:     make(map[string]time.Time),
+		entries:              make(map[string]*upstreamGzipOriginEntry),
 	}
 }
 
@@ -400,6 +575,9 @@ func (g *upstreamRequestGzipState) now() time.Time {
 
 func (g *upstreamRequestGzipState) matchURL(u *url.URL) (string, bool) {
 	if g == nil || u == nil {
+		return "", false
+	}
+	if len(g.exactOriginHostPorts) == 0 && len(g.exactHostPorts) == 0 && len(g.bareHosts) == 0 {
 		return "", false
 	}
 	hostname := normalizeGzipAllowlistHost(u.Hostname())
@@ -429,38 +607,238 @@ func (g *upstreamRequestGzipState) matchURL(u *url.URL) (string, bool) {
 	return "", false
 }
 
-func (g *upstreamRequestGzipState) isTemporarilyDisabled(hostKey string) bool {
-	if g == nil || hostKey == "" {
-		return false
-	}
-	g.unsupportedMu.RLock()
-	until, ok := g.unsupportedUntil[hostKey]
-	g.unsupportedMu.RUnlock()
-	if !ok {
-		return false
-	}
-	if g.now().Before(until) {
-		return true
-	}
-	g.unsupportedMu.Lock()
-	if cur, exists := g.unsupportedUntil[hostKey]; exists && !g.now().Before(cur) {
-		delete(g.unsupportedUntil, hostKey)
-	}
-	g.unsupportedMu.Unlock()
-	return false
-}
-
-func (g *upstreamRequestGzipState) markUnsupported(hostKey string) {
-	if g == nil || hostKey == "" {
+func (g *upstreamRequestGzipState) publishSnapshotLocked() {
+	if len(g.entries) == 0 {
+		g.cacheSnap.Store(nil)
 		return
 	}
-	ttl := g.unsupportedTTL
-	if ttl <= 0 {
-		ttl = upstreamRequestGzipUnsupportedTTL
+	snap := maps.Clone(g.entries)
+	g.cacheSnap.Store(&snap)
+}
+
+func (g *upstreamRequestGzipState) evictIfFullLocked(keepKey string, nowNano int64) {
+	if _, exists := g.entries[keepKey]; exists {
+		return
 	}
-	g.unsupportedMu.Lock()
-	g.unsupportedUntil[hostKey] = g.now().Add(ttl)
-	g.unsupportedMu.Unlock()
+	maxEntries := g.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = upstreamRequestGzipAutoMaxCachedOrigins
+	}
+	if len(g.entries) < maxEntries {
+		return
+	}
+	for k, e := range g.entries {
+		if e == nil || nowNano >= e.expiresAt {
+			delete(g.entries, k)
+		}
+	}
+	for len(g.entries) >= maxEntries {
+		var (
+			victimKey       string
+			victimUpdatedAt int64
+			victimIsProbing bool
+			hasVictim       bool
+		)
+		for k, e := range g.entries {
+			isProbing := e.status == upstreamGzipOriginProbing
+			if !hasVictim ||
+				(victimIsProbing && !isProbing) ||
+				(victimIsProbing == isProbing && e.updatedAt < victimUpdatedAt) {
+				victimKey = k
+				victimUpdatedAt = e.updatedAt
+				victimIsProbing = isProbing
+				hasVictim = true
+			}
+		}
+		if !hasVictim {
+			break
+		}
+		delete(g.entries, victimKey)
+	}
+}
+
+func (g *upstreamRequestGzipState) purgeExpired(cacheKey string, nowNano int64) {
+	if g == nil || cacheKey == "" {
+		return
+	}
+	g.mu.Lock()
+	if cur, ok := g.entries[cacheKey]; ok && (cur == nil || nowNano >= cur.expiresAt) {
+		delete(g.entries, cacheKey)
+		g.publishSnapshotLocked()
+	}
+	g.mu.Unlock()
+}
+
+func (g *upstreamRequestGzipState) acquireAttempt(u *url.URL) (string, string, upstreamGzipAttemptMode, uint64) {
+	if g == nil || u == nil {
+		return "", "", upstreamGzipAttemptSkip, 0
+	}
+	nowNano := g.now().UnixNano()
+	var stackBuf [256]byte
+	originBytes, hostStart, hasOrigin := appendNormalizedUpstreamGzipOrigin(stackBuf[:0], u)
+
+	// Explicit allowlist takes priority over auto mode: eligible even when autoEnabled=false,
+	// and never throttled behind single-flight probing unless temporarily in unsupported cooldown.
+	if matchedHostKey, allowlisted := g.matchURL(u); allowlisted {
+		if snap := g.cacheSnap.Load(); snap != nil {
+			var (
+				entry *upstreamGzipOriginEntry
+				ok    bool
+			)
+			if hasOrigin {
+				entry, ok = (*snap)[string(originBytes)]
+			} else {
+				entry, ok = (*snap)[matchedHostKey]
+			}
+			if ok && entry != nil && entry.status == upstreamGzipOriginUnsupported {
+				if nowNano < entry.expiresAt {
+					return "", "", upstreamGzipAttemptSkip, 0
+				}
+				g.purgeExpired(entry.key, nowNano)
+			}
+		}
+		if hasOrigin {
+			originKey := string(originBytes)
+			return originKey, originKey[hostStart:], upstreamGzipAttemptAllowlisted, 0
+		}
+		return matchedHostKey, matchedHostKey, upstreamGzipAttemptAllowlisted, 0
+	}
+
+	if !g.autoEnabled || !hasOrigin {
+		return "", "", upstreamGzipAttemptSkip, 0
+	}
+
+	// Lock-free, zero-allocation hot path: read immutable snapshot published by atomic.Pointer.
+	if snap := g.cacheSnap.Load(); snap != nil {
+		if entry, ok := (*snap)[string(originBytes)]; ok && entry != nil && nowNano < entry.expiresAt {
+			switch entry.status {
+			case upstreamGzipOriginSupported:
+				return entry.key, entry.hostKey, upstreamGzipAttemptSupported, 0
+			case upstreamGzipOriginUnsupported, upstreamGzipOriginProbing:
+				return "", "", upstreamGzipAttemptSkip, 0
+			}
+		}
+	}
+
+	// Slow path: unknown or expired origin -> acquire single-flight probe lease.
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	nowNano = g.now().UnixNano()
+	if entry, ok := g.entries[string(originBytes)]; ok && entry != nil && nowNano < entry.expiresAt {
+		switch entry.status {
+		case upstreamGzipOriginSupported:
+			return entry.key, entry.hostKey, upstreamGzipAttemptSupported, 0
+		case upstreamGzipOriginUnsupported, upstreamGzipOriginProbing:
+			return "", "", upstreamGzipAttemptSkip, 0
+		}
+	}
+
+	originKey := string(originBytes)
+	g.evictIfFullLocked(originKey, nowNano)
+	canonicalKey := originKey
+	if existing, ok := g.entries[originKey]; ok && existing != nil && existing.key != "" {
+		canonicalKey = existing.key
+	}
+	hostKey := originHostKeyFromCacheKey(canonicalKey)
+	g.nextProbeID++
+	probeID := g.nextProbeID
+	leaseTTL := g.probeLeaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = upstreamRequestGzipAutoProbeLeaseTTL
+	}
+	g.entries[canonicalKey] = &upstreamGzipOriginEntry{
+		key:       canonicalKey,
+		hostKey:   hostKey,
+		status:    upstreamGzipOriginProbing,
+		probeID:   probeID,
+		expiresAt: nowNano + int64(leaseTTL),
+		updatedAt: nowNano,
+	}
+	g.publishSnapshotLocked()
+	return canonicalKey, hostKey, upstreamGzipAttemptProbe, probeID
+}
+
+func (g *upstreamRequestGzipState) releaseProbe(cacheKey string, probeID uint64) {
+	if g == nil || cacheKey == "" || probeID == 0 {
+		return
+	}
+	g.mu.Lock()
+	if cur, ok := g.entries[cacheKey]; ok && cur != nil &&
+		cur.status == upstreamGzipOriginProbing && cur.probeID == probeID {
+		delete(g.entries, cacheKey)
+		g.publishSnapshotLocked()
+	}
+	g.mu.Unlock()
+}
+
+func (g *upstreamRequestGzipState) markSupported(cacheKey string) {
+	if g == nil || cacheKey == "" {
+		return
+	}
+	ttl := g.autoSupportedTTL
+	if ttl <= 0 {
+		ttl = upstreamRequestGzipAutoSupportedTTL
+	}
+	g.mu.Lock()
+	nowNano := g.now().UnixNano()
+	if cur, ok := g.entries[cacheKey]; ok && cur != nil &&
+		cur.status == upstreamGzipOriginUnsupported && nowNano < cur.expiresAt {
+		// Never let a stale probe overwrite a fresh unsupported verdict.
+		g.mu.Unlock()
+		return
+	}
+	g.evictIfFullLocked(cacheKey, nowNano)
+	var canonicalKey string
+	if existing, ok := g.entries[cacheKey]; ok && existing != nil && existing.key != "" {
+		canonicalKey = existing.key
+	} else {
+		canonicalKey = strings.Clone(cacheKey)
+	}
+	g.entries[canonicalKey] = &upstreamGzipOriginEntry{
+		key:       canonicalKey,
+		hostKey:   originHostKeyFromCacheKey(canonicalKey),
+		status:    upstreamGzipOriginSupported,
+		expiresAt: nowNano + int64(ttl),
+		updatedAt: nowNano,
+	}
+	g.publishSnapshotLocked()
+	g.mu.Unlock()
+}
+
+func (g *upstreamRequestGzipState) markUnsupported(cacheKey string, allowlisted bool) {
+	if g == nil || cacheKey == "" {
+		return
+	}
+	var ttl time.Duration
+	if allowlisted {
+		ttl = g.unsupportedTTL
+		if ttl <= 0 {
+			ttl = upstreamRequestGzipUnsupportedTTL
+		}
+	} else {
+		ttl = g.autoUnsupportedTTL
+		if ttl <= 0 {
+			ttl = upstreamRequestGzipAutoUnsupportedTTL
+		}
+	}
+	g.mu.Lock()
+	nowNano := g.now().UnixNano()
+	g.evictIfFullLocked(cacheKey, nowNano)
+	var canonicalKey string
+	if existing, ok := g.entries[cacheKey]; ok && existing != nil && existing.key != "" {
+		canonicalKey = existing.key
+	} else {
+		canonicalKey = strings.Clone(cacheKey)
+	}
+	g.entries[canonicalKey] = &upstreamGzipOriginEntry{
+		key:       canonicalKey,
+		hostKey:   originHostKeyFromCacheKey(canonicalKey),
+		status:    upstreamGzipOriginUnsupported,
+		expiresAt: nowNano + int64(ttl),
+		updatedAt: nowNano,
+	}
+	g.publishSnapshotLocked()
+	g.mu.Unlock()
 }
 
 func (s *httpUpstreamService) getRequestGzipState() *upstreamRequestGzipState {
@@ -471,6 +849,7 @@ func (s *httpUpstreamService) getRequestGzipState() *upstreamRequestGzipState {
 		s.reqGzip = newUpstreamRequestGzipState(
 			s.cfg.Gateway.UpstreamRequestGzipHosts,
 			s.cfg.Gateway.UpstreamRequestGzipMinBytes,
+			s.cfg.Gateway.UpstreamRequestGzipAuto,
 		)
 	})
 	return s.reqGzip
@@ -699,49 +1078,53 @@ func compressUpstreamRequestBody(req *http.Request, minBytes int) ([]byte, int64
 	return out, rawBytes, true
 }
 
-func (s *httpUpstreamService) prepareGzipUpstreamRequest(req *http.Request) (*http.Request, *upstreamRequestGzipState, string, int64, int, bool) {
+func (s *httpUpstreamService) prepareGzipUpstreamRequest(req *http.Request) (*http.Request, upstreamGzipAttempt, bool) {
 	state := s.getRequestGzipState()
 	if state == nil || req == nil || req.URL == nil {
-		return req, nil, "", 0, 0, false
+		return req, upstreamGzipAttempt{}, false
 	}
 	if req.Body == nil || req.Body == http.NoBody || req.GetBody == nil {
-		return req, nil, "", 0, 0, false
+		return req, upstreamGzipAttempt{}, false
 	}
 	if !isUpstreamGzipEligibleMethod(req.Method) {
-		return req, nil, "", 0, 0, false
+		return req, upstreamGzipAttempt{}, false
 	}
 	if service.HTTPUpstreamRequestGzipDisabled(req.Context()) {
-		return req, nil, "", 0, 0, false
+		return req, upstreamGzipAttempt{}, false
 	}
 	if service.HTTPUpstreamRedirectsAllowed(req.Context()) {
-		return req, nil, "", 0, 0, false
+		return req, upstreamGzipAttempt{}, false
 	}
 	if isGrokCLIProxyRequest(req) {
-		return req, nil, "", 0, 0, false
+		return req, upstreamGzipAttempt{}, false
 	}
 	if requestcapture.FromContext(req.Context()) != nil {
-		return req, nil, "", 0, 0, false
+		return req, upstreamGzipAttempt{}, false
 	}
 	if req.ContentLength < int64(state.minBytes) || req.ContentLength > maxUpstreamRequestGzipBytes {
-		return req, nil, "", 0, 0, false
+		return req, upstreamGzipAttempt{}, false
 	}
 	if hasHeaderCaseInsensitive(req.Header, "Content-Encoding") {
-		return req, nil, "", 0, 0, false
+		return req, upstreamGzipAttempt{}, false
 	}
 	if !isUpstreamJSONContentType(getHeaderCaseInsensitive(req.Header, "Content-Type")) {
-		return req, nil, "", 0, 0, false
+		return req, upstreamGzipAttempt{}, false
 	}
 	if isSignedUpstreamRequest(req) {
-		return req, nil, "", 0, 0, false
+		return req, upstreamGzipAttempt{}, false
 	}
-	hostKey, matched := state.matchURL(req.URL)
-	if !matched || state.isTemporarilyDisabled(hostKey) {
-		return req, nil, "", 0, 0, false
+
+	cacheKey, hostKey, mode, probeID := state.acquireAttempt(req.URL)
+	if mode == upstreamGzipAttemptSkip {
+		return req, upstreamGzipAttempt{}, false
 	}
 
 	pooled, rawBytes, ok := compressUpstreamRequestBodyPooled(req, state.minBytes)
 	if !ok {
-		return req, nil, "", 0, 0, false
+		if mode == upstreamGzipAttemptProbe {
+			state.releaseProbe(cacheKey, probeID)
+		}
+		return req, upstreamGzipAttempt{}, false
 	}
 	compressedLen := len(pooled.bytes())
 
@@ -752,7 +1135,15 @@ func (s *httpUpstreamService) prepareGzipUpstreamRequest(req *http.Request) (*ht
 	gzipReq.ContentLength = int64(compressedLen)
 	gzipReq.Body = pooled.intoReadCloser()
 	gzipReq.GetBody = makeGzipRequestGetBody(req, compressedLen, state.minBytes)
-	return gzipReq, state, hostKey, rawBytes, compressedLen, true
+	return gzipReq, upstreamGzipAttempt{
+		state:     state,
+		cacheKey:  cacheKey,
+		hostKey:   hostKey,
+		mode:      mode,
+		probeID:   probeID,
+		rawBytes:  rawBytes,
+		gzipBytes: compressedLen,
+	}, true
 }
 
 type gzipPeekMultiReadCloser struct {
@@ -768,6 +1159,122 @@ func (r gzipPeekErrReader) Read([]byte) (int, error) {
 	return 0, r.err
 }
 
+var upstreamGzipUnsupportedErrorPhrases = []string{
+	"content-encoding",
+	"content encoding",
+	`invalid character '\x1f'`,
+	`invalid character '\\x1f'`,
+	`\u001f`,
+	`\x1f`,
+	"byte 0x8b",
+	"ctrl-char, code 31",
+	"invalid utf-8",
+	"invalid utf8",
+	"not valid utf-8",
+	"contain valid utf-8",
+	"empty request body",
+	"request body is empty",
+	"request body cannot be empty",
+	"required request body is missing",
+	"missing request body",
+	"unexpected end of json input",
+	// 某些上游（部分 OpenAI 兼容网关 / 图片中转节点）不识别 Content-Encoding: gzip，
+	// 把压缩后的二进制直接当 JSON 解析失败，只回一句泛化的请求体 JSON 解析错误
+	// （如 "Request body must be JSON."、"Invalid request: invalid JSON request body"、
+	// "Failed to parse the request body as JSON" 等），既不含 gzip 也不含 \x1f。
+	// 命中后只会透明明文重放一次：若明文同样命中此类错误或返回完全相同的错误体，
+	// confirmPlaintextFallbackProvesGzipUnsupported 不会把 origin 误标为不支持。
+	"must be json",
+	"must be valid json",
+	"not valid json",
+	"invalid json request body",
+	"invalid json body",
+	"invalid json payload",
+	"invalid json in request body",
+	"invalid json format",
+	"invalid json syntax",
+	"invalid json data",
+	"invalid json input",
+	`"invalid json"`,
+	`"invalid json."`,
+	"malformed json",
+	"malformed request body",
+	"json syntax error",
+	"syntax error in json",
+	"json parse error",
+	"json parsing error",
+	"json decode error",
+	"json decoding error",
+	"json unmarshal error",
+	"failed to parse request body",
+	"failed to parse the request body",
+	"failed to parse json",
+	"unable to parse request body",
+	"unable to parse json",
+	"cannot parse request body",
+	"cannot parse json",
+	"could not parse request body",
+	"could not parse json",
+	"error parsing request body",
+	"error parsing json",
+	"unable to decode request body",
+	"failed to decode request body",
+	"cannot decode request body",
+	"could not decode request body",
+	"failed to decode json",
+	"unable to decode json",
+	"cannot decode json",
+	"could not decode json",
+	"error decoding json",
+	"failed to unmarshal request body",
+	"failed to unmarshal json",
+	"error unmarshaling",
+	"expecting value: line 1 column 1",
+	"expected value at line 1 column 1",
+	"in json at position 0",
+	"无效的json",
+	"无效的 json",
+	"json格式错误",
+	"json 格式错误",
+	"json格式不正确",
+	"json 格式不正确",
+	"json解析失败",
+	"json 解析失败",
+	"解析请求体失败",
+	"请求体不是有效的json",
+	"请求体不是有效的 json",
+	"unsupported encoding",
+	"encoding not supported",
+	"unsupported compression",
+	"compression not supported",
+	"decompress",
+	"gunzip",
+}
+
+var upstreamGzipMentionErrorPhrases = []string{
+	"unsupported gzip",
+	"gzip not supported",
+	"gzip is not supported",
+	"gzip encoding",
+	"gzip compression",
+	"gzip compressed",
+	"gzip header",
+	"gzip stream",
+	"gzip body",
+	"gzip payload",
+	"gzip data",
+	"gzip format",
+	"gzip request",
+	"invalid gzip",
+	"corrupt gzip",
+	"malformed gzip",
+	"bad gzip",
+	"decode gzip",
+	"decoding gzip",
+	"gzip decode",
+	"gzip error",
+}
+
 func looksLikeUnsupportedGzipBadRequest(body []byte) bool {
 	if len(body) == 0 {
 		return false
@@ -776,50 +1283,22 @@ func looksLikeUnsupportedGzipBadRequest(body []byte) bool {
 		return true
 	}
 	lower := strings.ToLower(string(body))
-	if strings.Contains(lower, "content-encoding") ||
-		strings.Contains(lower, "content encoding") ||
-		strings.Contains(lower, `invalid character '\x1f'`) ||
-		strings.Contains(lower, `invalid character '\\x1f'`) ||
-		strings.Contains(lower, `\u001f`) ||
-		strings.Contains(lower, `\x1f`) ||
-		strings.Contains(lower, "decode byte 0x8b") ||
-		strings.Contains(lower, "unsupported encoding") ||
-		strings.Contains(lower, "encoding not supported") ||
-		strings.Contains(lower, "unsupported compression") ||
-		strings.Contains(lower, "compression not supported") ||
-		strings.Contains(lower, "decompress") ||
-		strings.Contains(lower, "gunzip") {
+	trimmed := strings.TrimSpace(lower)
+	if trimmed == "invalid json" || trimmed == "invalid json." {
 		return true
+	}
+	for _, phrase := range upstreamGzipUnsupportedErrorPhrases {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
 	}
 	if !strings.Contains(lower, "gzip") {
 		return false
 	}
 	// Require explicit compression/decoding error phrases around "gzip" so ordinary
 	// parameter validation errors (e.g. {"type":"invalid_request_error","message":"Unknown model gzip-test"})
-	// never trip plaintext replay or the 10-minute host cooldown.
-	for _, phrase := range []string{
-		"unsupported gzip",
-		"gzip not supported",
-		"gzip is not supported",
-		"gzip encoding",
-		"gzip compression",
-		"gzip compressed",
-		"gzip header",
-		"gzip stream",
-		"gzip body",
-		"gzip payload",
-		"gzip data",
-		"gzip format",
-		"gzip request",
-		"invalid gzip",
-		"corrupt gzip",
-		"malformed gzip",
-		"bad gzip",
-		"decode gzip",
-		"decoding gzip",
-		"gzip decode",
-		"gzip error",
-	} {
+	// never trip plaintext replay or negative caching.
+	for _, phrase := range upstreamGzipMentionErrorPhrases {
 		if strings.Contains(lower, phrase) {
 			return true
 		}
@@ -827,103 +1306,323 @@ func looksLikeUnsupportedGzipBadRequest(body []byte) bool {
 	return false
 }
 
-func peekGzipBadRequestBodyForClassifier(resp *http.Response, rawPrefix []byte) ([]byte, bool) {
+func peekGzipBadRequestBodyForClassifier(resp *http.Response, rawPrefix []byte) ([]byte, bool, bool) {
 	if resp == nil || len(rawPrefix) == 0 {
-		return nil, false
+		return nil, false, false
 	}
 	ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 	switch ce {
 	case "", "identity":
-		return rawPrefix, true
+		return rawPrefix, false, true
 	case "gzip", "x-gzip":
 		gz, err := gzip.NewReader(bytes.NewReader(rawPrefix))
 		if err != nil {
-			return nil, false
+			return nil, false, false
 		}
 		defer func() { _ = gz.Close() }()
 		decoded, err := io.ReadAll(io.LimitReader(gz, upstreamRequestGzipErrorPeekBytes+1))
-		if err != nil || len(decoded) == 0 || len(decoded) > upstreamRequestGzipErrorPeekBytes {
-			return nil, false
+		if err != nil || len(decoded) == 0 {
+			return nil, false, false
 		}
-		return decoded, true
+		if len(decoded) > upstreamRequestGzipErrorPeekBytes {
+			return nil, true, false
+		}
+		return decoded, false, true
 	default:
 		// Non-gzip compressed 400 responses (br/zstd/deflate) contain arbitrary
 		// binary bytes that could false-positive raw 0x1f checks; skip fallback
 		// classification and preserve the compressed stream losslessly.
-		return nil, false
+		return nil, false, false
+	}
+}
+
+func peekGzipStatusBodyLosslessly(resp *http.Response) ([]byte, bool, bool) {
+	if resp == nil || resp.Body == nil || resp.Body == http.NoBody {
+		return nil, false, false
+	}
+	origBody := resp.Body
+	// Peek up to limit+1 bytes so we only inspect complete bodies <= 4096 bytes;
+	// larger validation responses are restored losslessly without replay or negative caching.
+	prefix, err := io.ReadAll(io.LimitReader(origBody, upstreamRequestGzipErrorPeekBytes+1))
+	if err != nil {
+		resp.Body = &gzipPeekMultiReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(prefix), gzipPeekErrReader{err: err}),
+			Closer: origBody,
+		}
+		return nil, false, false
+	}
+	resp.Body = &gzipPeekMultiReadCloser{
+		Reader: io.MultiReader(bytes.NewReader(prefix), origBody),
+		Closer: origBody,
+	}
+	if len(prefix) > upstreamRequestGzipErrorPeekBytes {
+		return nil, true, false
+	}
+	if len(prefix) == 0 {
+		return nil, false, false
+	}
+	return peekGzipBadRequestBodyForClassifier(resp, prefix)
+}
+
+func inspectGzipFallbackResponse(resp *http.Response) (bool, []byte) {
+	if resp == nil {
+		return false, nil
+	}
+	switch resp.StatusCode {
+	case http.StatusUnsupportedMediaType, http.StatusNotImplemented:
+		return true, nil
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		inspectBody, tooLarge, ok := peekGzipStatusBodyLosslessly(resp)
+		if tooLarge {
+			return false, nil
+		}
+		if ok && looksLikeUnsupportedGzipBadRequest(inspectBody) {
+			return true, inspectBody
+		}
+		if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Accept-Encoding")), "identity") {
+			return true, inspectBody
+		}
+		return false, nil
+	default:
+		return false, nil
 	}
 }
 
 func shouldFallbackGzipResponse(resp *http.Response) bool {
-	if resp == nil {
+	fallback, _ := inspectGzipFallbackResponse(resp)
+	return fallback
+}
+
+func isGzipSupportConfirmedStatus(statusCode int) bool {
+	if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
+		return true
+	}
+	return statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity
+}
+
+func shouldFallbackGzipTransportError(err error, elapsed time.Duration) bool {
+	if err == nil || elapsed > upstreamRequestGzipProbeTransportMaxWait {
 		return false
 	}
-	switch resp.StatusCode {
-	case http.StatusUnsupportedMediaType, http.StatusNotImplemented:
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return false
+	}
+	var tlsRecordErr tls.RecordHeaderError
+	if errors.As(err, &tlsRecordErr) {
+		return false
+	}
+	var certInvalidErr x509.CertificateInvalidError
+	if errors.As(err, &certInvalidErr) {
+		return false
+	}
+	var unknownAuthErr x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuthErr) {
+		return false
+	}
+	var hostErr x509.HostnameError
+	if errors.As(err, &hostErr) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
 		return true
-	case http.StatusBadRequest:
-		if resp.Body == nil {
-			return false
-		}
-		origBody := resp.Body
-		// Peek up to limit+1 bytes so we only trigger fallback when the complete 400 body
-		// is <= upstreamRequestGzipErrorPeekBytes (4096 bytes); larger validation responses
-		// are restored losslessly without replay or cooldown.
-		prefix, err := io.ReadAll(io.LimitReader(origBody, upstreamRequestGzipErrorPeekBytes+1))
-		if err == nil && len(prefix) > 0 && len(prefix) <= upstreamRequestGzipErrorPeekBytes {
-			if inspectBody, ok := peekGzipBadRequestBodyForClassifier(resp, prefix); ok && looksLikeUnsupportedGzipBadRequest(inspectBody) {
-				return true
-			}
-		}
-		if err != nil {
-			resp.Body = &gzipPeekMultiReadCloser{
-				Reader: io.MultiReader(bytes.NewReader(prefix), gzipPeekErrReader{err: err}),
-				Closer: origBody,
-			}
-			return false
-		}
-		resp.Body = &gzipPeekMultiReadCloser{
-			Reader: io.MultiReader(bytes.NewReader(prefix), origBody),
-			Closer: origBody,
-		}
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "tls:") ||
+		strings.Contains(lower, "x509:") ||
+		strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "no such host") ||
+		strings.Contains(lower, "timeout") {
 		return false
+	}
+	for _, sig := range []string{
+		"connection reset",
+		"forcibly closed",
+		"broken pipe",
+		"protocol_error",
+		"refused_stream",
+		"compression_error",
+		"frame_size_error",
+		"stream error",
+		"server sent goaway",
+		"malformed http response",
+	} {
+		if strings.Contains(lower, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+func confirmPlaintextFallbackProvesGzipUnsupported(
+	gzipStatus int,
+	gzipErrBody []byte,
+	plainResp *http.Response,
+	plainErr error,
+) bool {
+	if plainErr != nil || plainResp == nil {
+		return false
+	}
+	// A transient rate-limit or server error on the plaintext replay says nothing
+	// about gzip support; do not let it change the shared origin policy.
+	if plainResp.StatusCode == http.StatusTooManyRequests ||
+		plainResp.StatusCode >= http.StatusInternalServerError {
+		return false
+	}
+	switch gzipStatus {
+	case http.StatusUnsupportedMediaType, http.StatusNotImplemented:
+		// If plaintext returns the exact same 415/501 status, the endpoint itself
+		// rejected the request rather than gzip encoding.
+		return plainResp.StatusCode != gzipStatus
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		// A 400/422 difference alone does not prove gzip is unsupported: the
+		// plaintext replay may still report the same request-body parse error.
+		if plainResp.StatusCode != http.StatusBadRequest &&
+			plainResp.StatusCode != http.StatusUnprocessableEntity {
+			return true
+		}
+		plainBody, tooLarge, ok := peekGzipStatusBodyLosslessly(plainResp)
+		if tooLarge {
+			return true
+		}
+		if !ok {
+			return plainResp.StatusCode != gzipStatus
+		}
+		if len(gzipErrBody) > 0 && bytes.Equal(bytes.TrimSpace(plainBody), bytes.TrimSpace(gzipErrBody)) {
+			return false
+		}
+		if looksLikeUnsupportedGzipBadRequest(plainBody) {
+			return false
+		}
+		return true
 	default:
-		return false
+		return true
 	}
 }
 
-// executeRequestWithOptionalGzip 仅对白名单内且满足条件的大 JSON 请求体启用 gzip.BestSpeed 压缩；
-// 若上游返回 415/501 或 400 中命中明确的不支持压缩/把 gzip 二进制当 JSON 解析特征，
-// 则对该主机临时熔断 10 分钟并透明重放明文请求，保证零故障退化。
+func executePlaintextFallback(client *http.Client, req *http.Request) (*http.Request, *http.Response, func(), error) {
+	plainBody, getBodyErr := req.GetBody()
+	if getBodyErr == nil && plainBody != nil {
+		if req.Body != nil && req.Body != http.NoBody {
+			_ = req.Body.Close()
+		}
+		plainReq := req.Clone(req.Context())
+		plainReq.Body = plainBody
+		return executeUpstreamRequestWithIdleConnRetry(client, plainReq)
+	}
+	return executeUpstreamRequestWithIdleConnRetry(client, req)
+}
+
+// executeRequestWithOptionalGzip 对满足条件的大 JSON 请求体按白名单或按 origin 自动探测启用
+// gzip.BestSpeed 压缩；若上游返回 415/501、400/422 中命中不支持压缩/把 gzip 二进制当 JSON 解析特征，
+// 或首次自动试探阶段遭遇快速传输/协议层拒绝，则先归还压缩缓冲再同请求透明重放明文一次，
+// 并依据明文结果准确更新 origin 的 supported / unsupported 缓存状态，避免误伤与重复扣费。
 func (s *httpUpstreamService) executeRequestWithOptionalGzip(client *http.Client, req *http.Request) (*http.Request, *http.Response, func(), error) {
-	gzipReq, state, hostKey, rawBytes, gzipBytes, compressed := s.prepareGzipUpstreamRequest(req)
+	gzipReq, attempt, compressed := s.prepareGzipUpstreamRequest(req)
 	if !compressed {
 		return executeUpstreamRequestWithIdleConnRetry(client, req)
 	}
 
+	startedAt := attempt.state.now()
+	probeResolved := false
+	defer func() {
+		if !probeResolved && attempt.mode == upstreamGzipAttemptProbe {
+			attempt.state.releaseProbe(attempt.cacheKey, attempt.probeID)
+		}
+	}()
+
 	finalReq, resp, releaseGzip, err := executeUpstreamRequestWithIdleConnRetry(client, gzipReq)
-	if err == nil && resp != nil && req.Context().Err() == nil && shouldFallbackGzipResponse(resp) {
-		state.markUnsupported(hostKey)
-		slog.Warn("upstream_request_gzip_unsupported_fallback",
-			"host", hostKey,
-			"status", resp.StatusCode,
-			"raw_bytes", rawBytes,
-			"gzip_bytes", gzipBytes,
-		)
-		if resp.Body != nil {
+
+	// 1. Fast post-connect transport/protocol drop during initial auto-probe:
+	//    replay plaintext once and only mark unsupported if plaintext succeeds in reaching upstream.
+	if err != nil &&
+		attempt.mode == upstreamGzipAttemptProbe &&
+		req.Context().Err() == nil &&
+		shouldFallbackGzipTransportError(err, attempt.state.now().Sub(startedAt)) {
+		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
 		releaseGzip()
-		plainBody, getBodyErr := req.GetBody()
-		if getBodyErr == nil && plainBody != nil {
-			if req.Body != nil && req.Body != http.NoBody {
-				_ = req.Body.Close()
-			}
-			plainReq := req.Clone(req.Context())
-			plainReq.Body = plainBody
-			return executeUpstreamRequestWithIdleConnRetry(client, plainReq)
+		plainFinalReq, plainResp, plainRelease, plainErr := executePlaintextFallback(client, req)
+		if plainErr == nil && plainResp != nil {
+			attempt.state.markUnsupported(attempt.cacheKey, false)
+			probeResolved = true
+			slog.Warn("upstream_request_gzip_transport_fallback",
+				"origin", attempt.cacheKey,
+				"host", attempt.hostKey,
+				"gzip_error", err.Error(),
+				"plain_status", plainResp.StatusCode,
+				"raw_bytes", attempt.rawBytes,
+				"gzip_bytes", attempt.gzipBytes,
+			)
 		}
-		return executeUpstreamRequestWithIdleConnRetry(client, req)
+		return plainFinalReq, plainResp, plainRelease, plainErr
+	}
+
+	// 2. HTTP-level gzip rejection (415/501 or signature-matched 400/422):
+	//    close response + release pooled gzip buffer, transparently replay plaintext once,
+	//    and only mark unsupported when plaintext proves the error was gzip-specific.
+	if err == nil && resp != nil && req.Context().Err() == nil {
+		if fallback, gzipErrBody := inspectGzipFallbackResponse(resp); fallback {
+			gzipStatus := resp.StatusCode
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			releaseGzip()
+			plainFinalReq, plainResp, plainRelease, plainErr := executePlaintextFallback(client, req)
+			if confirmPlaintextFallbackProvesGzipUnsupported(gzipStatus, gzipErrBody, plainResp, plainErr) {
+				attempt.state.markUnsupported(attempt.cacheKey, attempt.mode == upstreamGzipAttemptAllowlisted)
+				probeResolved = true
+				slog.Warn("upstream_request_gzip_unsupported_fallback",
+					"origin", attempt.cacheKey,
+					"host", attempt.hostKey,
+					"status", gzipStatus,
+					"plain_status", plainResp.StatusCode,
+					"raw_bytes", attempt.rawBytes,
+					"gzip_bytes", attempt.gzipBytes,
+				)
+			} else {
+				plainStatus := 0
+				if plainResp != nil {
+					plainStatus = plainResp.StatusCode
+				}
+				slog.Debug("upstream_request_gzip_fallback_not_gzip_related",
+					"origin", attempt.cacheKey,
+					"host", attempt.hostKey,
+					"status", gzipStatus,
+					"plain_status", plainStatus,
+				)
+			}
+			return plainFinalReq, plainResp, plainRelease, plainErr
+		}
+
+		// 3. Initial auto-probe succeeded (2xx or normal non-gzip 400/422): cache origin as supported.
+		if attempt.mode == upstreamGzipAttemptProbe && isGzipSupportConfirmedStatus(resp.StatusCode) {
+			attempt.state.markSupported(attempt.cacheKey)
+			probeResolved = true
+			slog.Info("upstream_request_gzip_auto_enabled",
+				"origin", attempt.cacheKey,
+				"host", attempt.hostKey,
+				"status", resp.StatusCode,
+				"raw_bytes", attempt.rawBytes,
+				"gzip_bytes", attempt.gzipBytes,
+			)
+		}
 	}
 
 	release := func() {

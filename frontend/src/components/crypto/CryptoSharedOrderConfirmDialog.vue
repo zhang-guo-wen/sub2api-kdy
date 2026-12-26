@@ -1,7 +1,13 @@
 <template>
-  <BaseDialog :show="show" :title="t('admin.crypto.sharedOrders.confirmTitle')" @close="emit('close')">
-    <form v-if="order" id="shared-order-confirm-form" class="space-y-4 text-sm" autocomplete="off" @submit.prevent="submit">
-      <div class="rounded-xl border border-default bg-elevated/40 p-3.5">
+  <BaseDialog
+    :show="show"
+    :title="t('admin.crypto.sharedOrders.confirmTitle')"
+    :help="t('admin.crypto.sharedOrders.confirmWarning')"
+    help-width-class="w-72"
+    @close="emit('close')"
+  >
+    <form v-if="order" id="shared-order-confirm-form" class="space-y-3 text-sm" autocomplete="off" @submit.prevent="submit">
+      <div class="rounded-xl border border-default bg-elevated/40 p-3">
         <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-xs sm:text-sm">
           <template v-for="row in summaryRows" :key="row.key">
             <dt class="text-muted">{{ row.label }}</dt>
@@ -13,17 +19,9 @@
         </dl>
       </div>
 
-      <UAlert
-        color="warning"
-        variant="subtle"
-        icon="i-lucide-triangle-alert"
-        :description="t('admin.crypto.sharedOrders.confirmWarning')"
-        data-testid="shared-confirm-warning"
-      />
-
-      <UFormField
+      <HintFormField
         :label="t('admin.crypto.sharedOrders.txHashLabel')"
-        :description="t('admin.crypto.sharedOrders.txHashHint')"
+        :hint="t('admin.crypto.sharedOrders.txHashHint')"
         :error="txHashError || false"
         required
       >
@@ -36,12 +34,12 @@
           class="mt-1 w-full"
           :ui="{ base: 'font-mono text-xs' }"
         />
-      </UFormField>
+      </HintFormField>
 
       <div class="grid gap-3 sm:grid-cols-2">
-        <UFormField
+        <HintFormField
           :label="t('admin.crypto.sharedOrders.logIndexLabel')"
-          :description="t('admin.crypto.sharedOrders.logIndexHint')"
+          :hint="t('admin.crypto.sharedOrders.logIndexHint')"
           :error="logIndexError || false"
         >
           <UInput
@@ -53,9 +51,9 @@
             :placeholder="t('admin.crypto.sharedOrders.logIndexPlaceholder')"
             class="mt-1 w-full"
           />
-        </UFormField>
+        </HintFormField>
 
-        <UFormField :label="t('admin.crypto.sharedOrders.noteLabel')" :description="t('admin.crypto.sharedOrders.noteHint')">
+        <UFormField :label="t('admin.crypto.sharedOrders.noteLabel')">
           <UInput
             v-model="note"
             data-testid="shared-confirm-note"
@@ -91,6 +89,7 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import type { AdminSharedOrder } from '@/api/admin/crypto'
 import { TX_HASH_RE, sharedChainLabel } from '@/utils/cryptoSharedConfig'
 

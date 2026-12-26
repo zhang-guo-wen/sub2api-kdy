@@ -103,6 +103,13 @@ func TestOpenAIFrameTTFTClassificationMatchesDataEntryPoint(t *testing.T) {
 		{name: "numeric delta compatibility", data: `{"type":"response.output_text.delta","delta":0}`, wantClient: true, wantVisible: true, wantSemantic: true},
 		{name: "empty added reasoning", data: `{"type":"response.output_item.added","item":{"type":"reasoning","summary":[]}}`, wantSemantic: true},
 		{name: "empty added text", data: `{"type":"response.content_part.added","part":{"type":"output_text","text":""}}`, wantSemantic: true},
+		{name: "whitespace added text", data: `{"type":"response.content_part.added","part":{"type":"output_text","text":" "}}`, wantSemantic: true},
+		{name: "whitespace output text done", data: `{"type":"response.output_text.done","text":" "}`},
+		{name: "non-whitespace output text done", data: `{"type":"response.output_text.done","text":"hi"}`, wantClient: true, wantVisible: true, wantSemantic: true},
+		{name: "whitespace content part done", data: `{"type":"response.content_part.done","part":{"type":"output_text","text":" "}}`},
+		{name: "whitespace message item done", data: `{"type":"response.output_item.done","item":{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":" "}]}}`},
+		{name: "empty reasoning item done", data: `{"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"type":"summary_text","text":" "}]}}`},
+		{name: "zero-arg function call item done", data: `{"type":"response.output_item.done","item":{"type":"function_call","name":"ping","arguments":""}}`, wantClient: true, wantSemantic: true},
 		{name: "tool arguments", data: `{"type":"response.function_call_arguments.done","arguments":"{}"}`, wantClient: true, wantVisible: true, wantSemantic: true},
 		{name: "partial image", data: `{"type":"response.image_generation_call.partial_image","partial_image_b64":"YWJj"}`, wantClient: true, wantVisible: true, wantSemantic: true},
 		{name: "empty completed", data: `{"type":"response.completed","response":{"output":[]}}`, wantClient: true, wantSemantic: true},
@@ -168,8 +175,8 @@ func TestSplitOpenAIConcatenatedJSONDocumentsPrefilterPreservesRepairSemantics(t
 	require.Nil(t, documents)
 }
 
-// 内置检索工具的按次计费对所有平台成立（issue #491）：账号平台不再决定是否计数，
-// 只有“写不写进计费结果”由 openAINativeSearchBillingApplies 决定。
+// 内置检索工具的按次计费由 openAINativeSearchBillingApplies 决定：
+// OpenAI / Grok / Anthropic 通道计数收费；DeepSeek 原生内置搜索/读网页不单独收工具费（0）。
 func TestOpenAIStreamingCountsNativeSearchForEveryPlatform(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tt := range []struct {
@@ -178,7 +185,7 @@ func TestOpenAIStreamingCountsNativeSearchForEveryPlatform(t *testing.T) {
 	}{
 		{platform: PlatformOpenAI, want: 1},
 		{platform: PlatformGrok, want: 1},
-		{platform: PlatformDeepseek, want: 1},
+		{platform: PlatformDeepseek, want: 0},
 		{platform: PlatformAnthropic, want: 1},
 	} {
 		t.Run(tt.platform, func(t *testing.T) {

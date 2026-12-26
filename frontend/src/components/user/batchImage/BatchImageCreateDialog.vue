@@ -1,5 +1,12 @@
 <template>
-  <BaseDialog :show="show" :title="t('batchImage.create.title')" width="wide" @close="handleClose">
+  <BaseDialog
+    :show="show"
+    :title="t('batchImage.create.title')"
+    :help="t('batchImage.create.cancelNotice')"
+    help-width-class="w-72"
+    width="wide"
+    @close="handleClose"
+  >
     <form class="space-y-5" @submit.prevent="handleSubmit">
       <div class="grid gap-4 md:grid-cols-2">
         <div class="md:col-span-2">
@@ -25,7 +32,16 @@
           <p v-if="!loadingKeys && geminiApiKeys.length === 0" class="input-hint text-warning">
             {{ t('batchImage.create.noKeysHint') }}
           </p>
-          <label class="input-label mt-3">{{ t('batchImage.create.pasteKeyLabel') }}</label>
+          <div class="mt-3 mb-1.5 flex items-center gap-1.5">
+            <label class="input-label mb-0">{{ t('batchImage.create.pasteKeyLabel') }}</label>
+            <HelpTooltip
+              trigger="auto"
+              side="bottom"
+              width-class="w-72"
+              :content="t('batchImage.create.pasteKeyHint')"
+              :aria-label="t('batchImage.create.pasteKeyLabel')"
+            />
+          </div>
           <UInput
             :model-value="manualApiKey"
             type="text"
@@ -43,7 +59,6 @@
             :placeholder="t('batchImage.create.pasteKeyPlaceholder')"
             @update:model-value="emit('update:manualApiKey', String($event ?? ''))"
           />
-          <p class="input-hint text-warning">{{ t('batchImage.create.pasteKeyHint') }}</p>
         </div>
 
         <div>
@@ -65,11 +80,18 @@
         </div>
 
         <div>
-          <label class="input-label">{{ t('batchImage.create.imageSize') }}</label>
+          <div class="mb-1.5 flex items-center gap-1.5">
+            <label class="input-label mb-0">{{ t('batchImage.create.imageSize') }}</label>
+            <HelpTooltip
+              trigger="auto"
+              side="bottom"
+              :content="t('batchImage.create.imageSizeHint')"
+              :aria-label="t('batchImage.create.imageSize')"
+            />
+          </div>
           <div class="flex h-10 w-full items-center rounded-md border border-accented bg-muted px-3 text-sm text-toned">
             1K
           </div>
-          <p class="input-hint">{{ t('batchImage.create.imageSizeHint') }}</p>
         </div>
 
         <div>
@@ -93,7 +115,16 @@
 
       <div class="space-y-3">
         <div class="flex items-center justify-between gap-3">
-          <label class="input-label mb-0">Prompt</label>
+          <div class="flex items-center gap-1.5">
+            <label class="input-label mb-0">Prompt</label>
+            <HelpTooltip
+              trigger="auto"
+              side="bottom"
+              width-class="w-72"
+              :content="t('batchImage.create.limitsHint', { maxPerItem: BATCH_IMAGE_MAX_OUTPUTS_PER_ITEM, maxPerJob: BATCH_IMAGE_MAX_OUTPUTS_PER_JOB, refLimit: selectedModelReferenceLimit })"
+              aria-label="Prompt"
+            />
+          </div>
           <span class="text-xs tabular-nums text-muted">{{ t('batchImage.create.promptAdded', { count: promptRows.length }) }}</span>
         </div>
         <div class="rounded-lg border border-default p-3">
@@ -132,7 +163,7 @@
               <UButton
                 color="neutral"
                 variant="outline"
-                icon="i-lucide-upload"
+                icon="i-kubai-upload"
                 class="h-10 w-full justify-center rounded-xl text-sm"
                 :disabled="referenceImageDrafts.length >= selectedModelReferenceLimit"
                 @click="triggerReferenceFilePicker"
@@ -140,7 +171,7 @@
                 {{ t('batchImage.create.referenceImage') }}
               </UButton>
             </div>
-            <UButton color="neutral" variant="outline" icon="i-lucide-plus" class="h-10 justify-center whitespace-nowrap rounded-xl px-4 text-sm" :disabled="!promptDraft.trim()" @click="addPromptRow">
+            <UButton color="neutral" variant="outline" icon="i-kubai-plus" class="h-10 justify-center whitespace-nowrap rounded-xl px-4 text-sm" :disabled="!promptDraft.trim()" @click="addPromptRow">
               {{ t('common.add') }}
             </UButton>
           </div>
@@ -156,7 +187,7 @@
                 variant="ghost"
                 size="xs"
                 square
-                icon="i-lucide-x"
+                icon="i-kubai-x"
                 class="text-dimmed [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
                 :title="t('batchImage.create.removeReferenceImage')"
                 :aria-label="t('batchImage.create.removeReferenceImage')"
@@ -164,9 +195,6 @@
               />
             </span>
           </div>
-          <p class="mt-2 text-xs text-muted">
-            {{ t('batchImage.create.limitsHint', { maxPerItem: BATCH_IMAGE_MAX_OUTPUTS_PER_ITEM, maxPerJob: BATCH_IMAGE_MAX_OUTPUTS_PER_JOB, refLimit: selectedModelReferenceLimit }) }}
-          </p>
         </div>
         <div v-if="promptRows.length" class="overflow-hidden rounded-lg border border-default">
           <div
@@ -187,7 +215,7 @@
               variant="ghost"
               size="xs"
               square
-              icon="i-lucide-trash-2"
+              icon="i-kubai-trash"
               class="min-h-11 min-w-11 shrink-0 justify-center sm:min-h-9 sm:min-w-9"
               :title="t('common.delete')"
               :aria-label="t('common.delete')"
@@ -200,9 +228,6 @@
         </div>
       </div>
 
-      <div class="rounded-lg border border-warning/30 bg-warning/10 p-3 text-sm leading-6 text-warning">
-        {{ t('batchImage.create.cancelNotice') }}
-      </div>
       <div v-if="submitting" class="rounded-lg border border-primary/30 bg-primary/10 p-3 text-sm leading-6 text-primary">
         {{ t('batchImage.create.submittingNotice') }}
       </div>
@@ -228,6 +253,7 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
 import { useAppStore } from '@/stores/app'
 import type { ApiKey } from '@/types'

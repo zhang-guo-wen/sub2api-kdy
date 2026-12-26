@@ -27,7 +27,9 @@ type UserHandler struct {
 	userPlatformQuotaRepo service.UserPlatformQuotaRepository
 	// totpService 用于「校验当前密码」类入口的 5 分钟 2FA 凭证门控。
 	// 由 wire 装配（ProvideUserHandler）；为 nil 时保持门控引入前的行为。
-	totpService *service.TotpService
+	totpService          *service.TotpService
+	subsiteConsoleSvc    *service.SubsiteConsoleService
+	balanceNotifyService *service.BalanceNotifyService
 }
 
 // NewUserHandler creates a new UserHandler
@@ -55,6 +57,66 @@ func (h *UserHandler) SetTotpService(totpService *service.TotpService) {
 		return
 	}
 	h.totpService = totpService
+}
+
+// SetSubsiteConsoleService attaches the shared payout/withdrawal service for
+// main-site user affiliate payout account & withdrawal endpoints.
+func (h *UserHandler) SetSubsiteConsoleService(consoleSvc *service.SubsiteConsoleService) {
+	if h == nil {
+		return
+	}
+	h.subsiteConsoleSvc = consoleSvc
+}
+
+// SetBalanceNotifyService attaches BalanceNotifyService for GET /api/v1/user/balance-notify/status.
+func (h *UserHandler) SetBalanceNotifyService(svc *service.BalanceNotifyService) {
+	if h == nil {
+		return
+	}
+	h.balanceNotifyService = svc
+}
+
+// SetPasswordAttemptLimiter injects the isolated per-user password-change attempt
+// limiter into UserService and AuthService (never shared with 2fa:verify:user:).
+func (h *UserHandler) SetPasswordAttemptLimiter(limiter service.APIKeyPasswordAttemptLimiter) {
+	if h == nil {
+		return
+	}
+	if h.userService != nil {
+		h.userService.SetPasswordAttemptLimiter(limiter)
+	}
+	if h.authService != nil {
+		h.authService.SetPasswordAttemptLimiter(limiter)
+	}
+}
+
+// GetBalanceNotifyStatus returns real-time balance alert & exhaustion countdown status.
+// GET /api/v1/user/balance-notify/status
+func (h *UserHandler) GetBalanceNotifyStatus(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "User not authenticated")
+		return
+	}
+	if h.balanceNotifyService == nil {
+		response.ErrorFrom(c, service.ErrServiceUnavailable)
+		return
+	}
+	status, err := h.balanceNotifyService.GetUserBalanceNotifyStatus(c.Request.Context(), subject.UserID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, status)
+}
+
+// SubsiteService exposes the attached SubsiteService for route middleware guards.
+func (h *UserHandler) SubsiteService() *service.SubsiteService {
+	if h == nil || h.subsiteConsoleSvc == nil {
+		return nil
+	}
+	return h.subsiteConsoleSvc.SubsiteService()
 }
 
 // requirePasswordVerificationTwoFactor 对「校验当前密码」类入口做 5 分钟 2FA
@@ -104,32 +166,40 @@ type ChangePasswordRequest struct {
 	NewPassword string `json:"new_password" binding:"required,min=8"`
 }
 
+// SetPasswordByEmailRequest represents setting/resetting an OAuth user's local password via email OTP.
+type SetPasswordByEmailRequest struct {
+	VerifyCode  string `json:"verify_code" binding:"required,len=6"`
+	NewPassword string `json:"new_password" binding:"required,min=8"`
+}
+
 // UpdateProfileRequest represents the update profile request payload
 type UpdateProfileRequest struct {
-	Username               *string  `json:"username"`
-	AvatarURL              *string  `json:"avatar_url"`
-	BalanceNotifyEnabled   *bool    `json:"balance_notify_enabled"`
-	BalanceNotifyThreshold *float64 `json:"balance_notify_threshold"`
+	Username                   *string  `json:"username"`
+	AvatarURL                  *string  `json:"avatar_url"`
+	BalanceNotifyEnabled       *bool    `json:"balance_notify_enabled"`
+	BalanceNotifyThreshold     *float64 `json:"balance_notify_threshold"`
+	BalanceNotifyThresholdType *string  `json:"balance_notify_threshold_type"`
 }
 
 type userProfileResponse struct {
 	dto.User
-	AvatarURL         string                                 `json:"avatar_url,omitempty"`
-	AvatarSource      *userProfileSourceContext              `json:"avatar_source,omitempty"`
-	UsernameSource    *userProfileSourceContext              `json:"username_source,omitempty"`
-	DisplayNameSource *userProfileSourceContext              `json:"display_name_source,omitempty"`
-	NicknameSource    *userProfileSourceContext              `json:"nickname_source,omitempty"`
-	ProfileSources    map[string]*userProfileSourceContext   `json:"profile_sources,omitempty"`
-	Identities        service.UserIdentitySummarySet         `json:"identities"`
-	AuthBindings      map[string]service.UserIdentitySummary `json:"auth_bindings"`
-	IdentityBindings  map[string]service.UserIdentitySummary `json:"identity_bindings"`
-	EmailBound        bool                                   `json:"email_bound"`
-	LinuxDoBound      bool                                   `json:"linuxdo_bound"`
-	OIDCBound         bool                                   `json:"oidc_bound"`
-	WeChatBound       bool                                   `json:"wechat_bound"`
-	DingTalkBound     bool                                   `json:"dingtalk_bound"`
-	GitHubBound       bool                                   `json:"github_bound"`
-	GoogleBound       bool                                   `json:"google_bound"`
+	AvatarURL                  string                                 `json:"avatar_url,omitempty"`
+	AvatarSource               *userProfileSourceContext              `json:"avatar_source,omitempty"`
+	UsernameSource             *userProfileSourceContext              `json:"username_source,omitempty"`
+	DisplayNameSource          *userProfileSourceContext              `json:"display_name_source,omitempty"`
+	NicknameSource             *userProfileSourceContext              `json:"nickname_source,omitempty"`
+	ProfileSources             map[string]*userProfileSourceContext   `json:"profile_sources,omitempty"`
+	Identities                 service.UserIdentitySummarySet         `json:"identities"`
+	AuthBindings               map[string]service.UserIdentitySummary `json:"auth_bindings"`
+	IdentityBindings           map[string]service.UserIdentitySummary `json:"identity_bindings"`
+	EmailBound                 bool                                   `json:"email_bound"`
+	LinuxDoBound               bool                                   `json:"linuxdo_bound"`
+	OIDCBound                  bool                                   `json:"oidc_bound"`
+	WeChatBound                bool                                   `json:"wechat_bound"`
+	DingTalkBound              bool                                   `json:"dingtalk_bound"`
+	GitHubBound                bool                                   `json:"github_bound"`
+	GoogleBound                bool                                   `json:"google_bound"`
+	EmailPasswordResetEligible bool                                   `json:"email_password_reset_eligible,omitempty"`
 }
 
 type userProfileSourceContext struct {
@@ -219,6 +289,77 @@ func (h *UserHandler) ChangePassword(c *gin.Context) {
 	response.Success(c, gin.H{"message": "Password changed successfully"})
 }
 
+// SendPasswordEmailCode sends a purpose-isolated email OTP to an authenticated
+// main-site OAuth user with a real provider-verified inbox so they can set a
+// local password without knowing the system-generated random placeholder password.
+// POST /api/v1/user/password/email-code
+func (h *UserHandler) SendPasswordEmailCode(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "User not authenticated")
+		return
+	}
+	if h.authService == nil {
+		response.InternalError(c, "Auth service not configured")
+		return
+	}
+
+	result, err := h.authService.SendOAuthPasswordSetCode(c.Request.Context(), subject.UserID, c.GetHeader("Accept-Language"))
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	response.Success(c, result)
+}
+
+// SetPasswordByEmail verifies the purpose-isolated email OTP and sets a new
+// local password for an authenticated OAuth user, revoking personal API keys,
+// active JWT/refresh sessions, and two-factor grants.
+// PUT /api/v1/user/password/email
+func (h *UserHandler) SetPasswordByEmail(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "User not authenticated")
+		return
+	}
+	if h.authService == nil {
+		response.InternalError(c, "Auth service not configured")
+		return
+	}
+
+	var req SetPasswordByEmailRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+
+	// If the account already has 2FA bound, require a fresh 5-minute step-up grant
+	// before overwriting the password so a stolen session + inbox cannot bypass 2FA.
+	if !h.requirePasswordVerificationTwoFactor(c, subject.UserID) {
+		return
+	}
+
+	if err := h.authService.SetPasswordByEmailCode(c.Request.Context(), subject.UserID, req.VerifyCode, req.NewPassword); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	revokeCtx, cancelRevoke := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+	defer cancelRevoke()
+	if h.totpService != nil {
+		if err := h.totpService.RevokeTwoFactorGrantsForUser(revokeCtx, subject.UserID); err != nil {
+			slog.Warn("revoke two-factor grants after email password set failed",
+				"user_id", subject.UserID, "error", err)
+		}
+	}
+	clearAllTwoFactorGrantCookies(c)
+
+	response.Success(c, gin.H{"message": "Password changed successfully"})
+}
+
 // UpdateProfile handles updating user profile
 // PUT /api/v1/users/me
 func (h *UserHandler) UpdateProfile(c *gin.Context) {
@@ -234,11 +375,29 @@ func (h *UserHandler) UpdateProfile(c *gin.Context) {
 		return
 	}
 
+	if req.BalanceNotifyThreshold != nil {
+		if err := service.ValidateBalanceLowNotifyThreshold(*req.BalanceNotifyThreshold); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+	if req.BalanceNotifyThresholdType != nil {
+		normalized := strings.ToLower(strings.TrimSpace(*req.BalanceNotifyThresholdType))
+		if normalized != "" && normalized != "fixed" && normalized != "percentage" {
+			response.BadRequest(c, "balance_notify_threshold_type must be 'fixed' or 'percentage'")
+			return
+		}
+		if normalized == "percentage" && req.BalanceNotifyThreshold != nil && *req.BalanceNotifyThreshold > 100 {
+			response.BadRequest(c, "Percentage balance notify threshold must be between 0 and 100")
+			return
+		}
+	}
 	svcReq := service.UpdateProfileRequest{
-		Username:               req.Username,
-		AvatarURL:              req.AvatarURL,
-		BalanceNotifyEnabled:   req.BalanceNotifyEnabled,
-		BalanceNotifyThreshold: req.BalanceNotifyThreshold,
+		Username:                   req.Username,
+		AvatarURL:                  req.AvatarURL,
+		BalanceNotifyEnabled:       req.BalanceNotifyEnabled,
+		BalanceNotifyThreshold:     req.BalanceNotifyThreshold,
+		BalanceNotifyThresholdType: req.BalanceNotifyThresholdType,
 	}
 	updatedUser, err := h.userService.UpdateProfile(c.Request.Context(), subject.UserID, svcReq)
 	if err != nil {
@@ -270,6 +429,88 @@ func (h *UserHandler) GetAffiliate(c *gin.Context) {
 		return
 	}
 	response.Success(c, detail)
+}
+
+type affiliatePaginatedWithSummary struct {
+	Items    any   `json:"items"`
+	Total    int64 `json:"total"`
+	Page     int   `json:"page"`
+	PageSize int   `json:"page_size"`
+	Pages    int   `json:"pages"`
+	Summary  any   `json:"summary"`
+}
+
+func computeAffiliatePaginatedPages(total int64, pageSize int) int {
+	if total <= 0 || pageSize <= 0 {
+		return 1
+	}
+	return int((total-1)/int64(pageSize) + 1)
+}
+
+// ListAffiliateRecords returns paginated affiliate ledger records strictly
+// scoped to the authenticated user along with account-wide summary totals.
+// GET /api/v1/user/aff/records
+func (h *UserHandler) ListAffiliateRecords(c *gin.Context) {
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "User not authenticated")
+		return
+	}
+
+	page, pageSize := response.ParsePagination(c)
+	if pageSize > 100 {
+		pageSize = 100
+	}
+
+	var sourceUserID *int64
+	if rawSourceUserID := strings.TrimSpace(c.Query("source_user_id")); rawSourceUserID != "" {
+		parsed, err := strconv.ParseInt(rawSourceUserID, 10, 64)
+		if err != nil || parsed <= 0 {
+			response.ErrorFrom(c, service.ErrAffiliateInvalidSourceUserID)
+			return
+		}
+		sourceUserID = &parsed
+	}
+
+	userTZ := c.Query("timezone")
+	startAt, err := service.ParseAffiliateRecordStartTime(c.Query("start_at"), userTZ)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	endAt, endExclusive, err := service.ParseAffiliateRecordEndTime(c.Query("end_at"), userTZ)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	filter := service.UserAffiliateRecordFilter{
+		Action:       c.Query("action"),
+		SourceType:   c.Query("source_type"),
+		Status:       c.Query("status"),
+		SourceUserID: sourceUserID,
+		Search:       c.Query("search"),
+		StartAt:      startAt,
+		EndAt:        endAt,
+		EndExclusive: endExclusive,
+		SortBy:       c.Query("sort_by"),
+		SortDesc:     c.Query("sort_order") != "asc",
+		Page:         page,
+		PageSize:     pageSize,
+	}
+
+	items, total, summary, err := h.affiliateService.ListUserAffiliateRecords(c.Request.Context(), subject.UserID, filter)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, affiliatePaginatedWithSummary{
+		Items:    items,
+		Total:    total,
+		Page:     page,
+		PageSize: pageSize,
+		Pages:    computeAffiliatePaginatedPages(total, pageSize),
+		Summary:  summary,
+	})
 }
 
 // TransferAffiliateQuota transfers all available affiliate quota into current balance.
@@ -468,9 +709,26 @@ func (h *UserHandler) UnbindIdentity(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	if unbound && h.authService != nil {
-		if err := h.authService.RevokeAllUserTokens(c.Request.Context(), subject.UserID); err != nil {
-			response.ErrorFrom(c, err)
+	if unbound {
+		revokeCtx, cancelRevoke := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+		defer cancelRevoke()
+
+		var revokeErr error
+		if h.authService != nil {
+			if err := h.authService.RevokeAllUserTokens(revokeCtx, subject.UserID); err != nil {
+				revokeErr = err
+				h.authService.RevokePersonalAPIKeyQuietly(revokeCtx, subject.UserID, "identity unbind")
+			}
+		}
+		if h.totpService != nil {
+			if err := h.totpService.RevokeTwoFactorGrantsForUser(revokeCtx, subject.UserID); err != nil {
+				slog.Warn("revoke two-factor grants after identity unbind failed",
+					"user_id", subject.UserID, "error", err)
+			}
+		}
+		clearAllTwoFactorGrantCookies(c)
+		if revokeErr != nil {
+			response.ErrorFrom(c, revokeErr)
 			return
 		}
 	}
@@ -672,7 +930,11 @@ func (h *UserHandler) buildUserProfileResponse(ctx context.Context, userID int64
 	if err != nil {
 		return userProfileResponse{}, err
 	}
-	return userProfileResponseFromService(user, identities), nil
+	resp := userProfileResponseFromService(user, identities)
+	if h.authService != nil {
+		resp.EmailPasswordResetEligible = h.authService.IsOAuthEmailPasswordResetEligible(ctx, user)
+	}
+	return resp, nil
 }
 
 func userProfileResponseFromService(user *service.User, identities service.UserIdentitySummarySet) userProfileResponse {

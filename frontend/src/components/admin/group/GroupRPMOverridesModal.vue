@@ -19,7 +19,7 @@
           <div class="relative min-w-0 flex-1">
             <UInput
               v-model="searchQuery"
-              icon="i-lucide-search"
+              icon="i-kubai-search"
               autocomplete="off"
               class="w-full"
               :placeholder="t('admin.groups.searchUserPlaceholder')"
@@ -57,7 +57,7 @@
             :aria-label="t('admin.groups.columns.rpmOverride')"
           />
           <UButton
-            icon="i-lucide-plus"
+            icon="i-kubai-plus"
             :label="t('common.add')"
             class="shrink-0"
             :disabled="!selectedUser || newRpm == null || newRpm < 0"
@@ -68,7 +68,7 @@
 
       <!-- 加载状态 -->
       <div v-if="loading" class="flex justify-center py-6">
-        <UIcon name="i-lucide-loader-circle" class="size-6 animate-spin text-muted" />
+        <UIcon name="i-kubai-loader-circle" class="size-6 animate-spin text-muted" />
       </div>
 
       <!-- 列表 -->
@@ -82,9 +82,8 @@
             size="sm"
             color="error"
             variant="subtle"
-            icon="i-lucide-eraser"
+            icon="i-kubai-eraser"
             :label="t('admin.groups.clearAll')"
-            :loading="clearing"
             @click="clearAllLocal"
           />
         </div>
@@ -118,12 +117,15 @@
               />
             </template>
             <template #rpm_override-header>
-              <UTooltip :text="t('admin.groups.columns.rpmOverrideHint')">
-                <span class="inline-flex items-center gap-1">
-                  {{ t('admin.groups.columns.rpmOverride') }}
-                  <UIcon name="i-lucide-info" class="size-3.5 text-dimmed" />
-                </span>
-              </UTooltip>
+              <span class="inline-flex items-center">
+                {{ t('admin.groups.columns.rpmOverride') }}
+                <HelpTooltip
+                  trigger="auto"
+                  side="bottom"
+                  :content="t('admin.groups.columns.rpmOverrideHint')"
+                  :aria-label="t('admin.groups.columns.rpmOverride')"
+                />
+              </span>
             </template>
             <template #rpm_override-cell="{ row }">
               <UInput
@@ -141,7 +143,7 @@
             </template>
             <template #actions-cell="{ row }">
               <UButton
-                icon="i-lucide-trash-2"
+                icon="i-kubai-trash"
                 color="neutral"
                 variant="ghost"
                 size="sm"
@@ -193,6 +195,7 @@ import type { GroupRPMOverrideEntry } from '@/api/admin/groups'
 import type { AdminGroup, AdminUser } from '@/types'
 import type { TableColumn } from '@nuxt/ui'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 
@@ -237,7 +240,10 @@ const newRpm = ref<number | null>(null)
 const currentPage = ref(1)
 const pageSize = ref(10)
 
-let searchTimeout: ReturnType<typeof setTimeout>
+let searchTimeout: ReturnType<typeof setTimeout> | undefined
+let loadSeq = 0
+let searchSeq = 0
+let disposed = false
 
 const tableColumns = computed<TableColumn<LocalEntry>[]>(() => [
   { accessorKey: 'user_email', header: t('admin.groups.columns.userEmail') },
@@ -265,17 +271,24 @@ const cloneEntries = (entries: GroupRPMOverrideEntry[]): LocalEntry[] => {
 }
 
 const loadEntries = async () => {
-  if (!props.group) return
+  if (!props.group || disposed) return
+  const seq = ++loadSeq
+  const groupId = props.group.id
   loading.value = true
   try {
-    serverEntries.value = await adminAPI.groups.getGroupRPMOverrides(props.group.id)
+    const entries = await adminAPI.groups.getGroupRPMOverrides(groupId)
+    if (disposed || seq !== loadSeq || !props.show || props.group?.id !== groupId) return
+    serverEntries.value = entries
     localEntries.value = cloneEntries(serverEntries.value)
     adjustPage()
   } catch (error) {
+    if (disposed || seq !== loadSeq || !props.show || props.group?.id !== groupId) return
     appStore.showError(t('admin.groups.failedToLoad'))
     console.error('Error loading RPM overrides:', error)
   } finally {
-    loading.value = false
+    if (seq === loadSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -286,12 +299,21 @@ const adjustPage = () => {
 
 watch(() => props.show, (val) => {
   if (val && props.group) {
+    searchSeq++
+    clearTimeout(searchTimeout)
     currentPage.value = 1
     searchQuery.value = ''
     searchResults.value = []
+    showDropdown.value = false
     selectedUser.value = null
     newRpm.value = null
     loadEntries()
+  } else {
+    loadSeq++
+    searchSeq++
+    clearTimeout(searchTimeout)
+    loading.value = false
+    showDropdown.value = false
   }
 }, { immediate: true })
 
@@ -302,24 +324,39 @@ const handlePageSizeChange = (newSize: number) => {
 
 const handleSearchUsers = () => {
   clearTimeout(searchTimeout)
+  const seq = ++searchSeq
   selectedUser.value = null
-  if (!searchQuery.value.trim()) {
+  const query = searchQuery.value.trim()
+  if (!query) {
     searchResults.value = []
     showDropdown.value = false
     return
   }
+  const groupId = props.group?.id
   searchTimeout = setTimeout(async () => {
+    if (disposed || seq !== searchSeq || !props.show || props.group?.id !== groupId) return
     try {
-      const res = await adminAPI.users.list(1, 10, { search: searchQuery.value.trim() })
+      const res = await adminAPI.users.list(1, 10, { search: query })
+      if (
+        disposed ||
+        seq !== searchSeq ||
+        !props.show ||
+        props.group?.id !== groupId ||
+        searchQuery.value.trim().length === 0
+      ) return
       searchResults.value = res.items
       showDropdown.value = true
     } catch {
+      if (disposed || seq !== searchSeq || !props.show || props.group?.id !== groupId) return
       searchResults.value = []
+      showDropdown.value = false
     }
   }, 300)
 }
 
 const selectUser = (user: AdminUser) => {
+  searchSeq++
+  clearTimeout(searchTimeout)
   selectedUser.value = user
   searchQuery.value = user.email
   showDropdown.value = false
@@ -328,6 +365,8 @@ const selectUser = (user: AdminUser) => {
 
 const handleAddLocal = () => {
   if (!selectedUser.value || newRpm.value == null || newRpm.value < 0) return
+  searchSeq++
+  clearTimeout(searchTimeout)
   const user = selectedUser.value
   const idx = localEntries.value.findIndex(e => e.user_id === user.id)
   const entry: LocalEntry = {
@@ -344,6 +383,8 @@ const handleAddLocal = () => {
     localEntries.value.push(entry)
   }
   searchQuery.value = ''
+  searchResults.value = []
+  showDropdown.value = false
   selectedUser.value = null
   newRpm.value = null
   adjustPage()
@@ -361,21 +402,9 @@ const removeLocal = (userId: number) => {
   adjustPage()
 }
 
-const clearing = ref(false)
-const clearAllLocal = async () => {
-  if (!props.group || clearing.value) return
-  clearing.value = true
-  try {
-    await adminAPI.groups.clearGroupRPMOverrides(props.group.id)
-    localEntries.value = []
-    serverEntries.value = []
-    appStore.showSuccess(t('admin.groups.rpmSaved'))
-  } catch (error) {
-    appStore.showError(t('admin.groups.failedToSave'))
-    console.error('Error clearing RPM overrides:', error)
-  } finally {
-    clearing.value = false
-  }
+const clearAllLocal = () => {
+  localEntries.value = []
+  adjustPage()
 }
 
 const handleCancel = () => {
@@ -404,6 +433,11 @@ const handleSave = async () => {
 }
 
 const handleClose = () => {
+  loadSeq++
+  searchSeq++
+  clearTimeout(searchTimeout)
+  loading.value = false
+  showDropdown.value = false
   if (isDirty.value) {
     localEntries.value = cloneEntries(serverEntries.value)
   }
@@ -419,6 +453,9 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  disposed = true
+  loadSeq++
+  searchSeq++
   clearTimeout(searchTimeout)
   if (typeof document !== 'undefined') {
     document.removeEventListener('click', handleClickOutside)

@@ -3,17 +3,12 @@
     <div class="surface-card overflow-hidden">
       <div class="space-y-4 border-b border-default p-4 sm:p-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="space-y-1">
-            <p class="text-xs leading-5 text-muted">
-              {{ t('admin.subsites.selfOperated.description') }}
-            </p>
-          </div>
-          <div class="flex flex-wrap gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <UButton
               size="sm"
               :color="activeSubtab === 'groups' ? 'primary' : 'neutral'"
               :variant="activeSubtab === 'groups' ? 'solid' : 'outline'"
-              icon="i-lucide-layers"
+              icon="i-kubai-layers"
               :label="t('admin.subsites.selfOperated.subtabs.groups')"
               data-testid="admin-self-operated-subtab-groups"
               @click="switchSubtab('groups')"
@@ -22,10 +17,16 @@
               size="sm"
               :color="activeSubtab === 'accounts' ? 'primary' : 'neutral'"
               :variant="activeSubtab === 'accounts' ? 'solid' : 'outline'"
-              icon="i-lucide-server"
+              icon="i-kubai-server"
               :label="t('admin.subsites.selfOperated.subtabs.accounts')"
               data-testid="admin-self-operated-subtab-accounts"
               @click="switchSubtab('accounts')"
+            />
+            <HelpTooltip
+              trigger="auto"
+              side="bottom"
+              :content="t('admin.subsites.selfOperated.description')"
+              width-class="w-72"
             />
           </div>
         </div>
@@ -141,7 +142,7 @@
           </template>
 
           <template #empty>
-            <EmptyState icon="i-lucide-layers" :title="t('admin.subsites.selfOperated.groups.empty')" />
+            <EmptyState icon="i-kubai-layers" :title="t('admin.subsites.selfOperated.groups.empty')" />
           </template>
         </DataTable>
       </div>
@@ -210,7 +211,7 @@
           </template>
 
           <template #empty>
-            <EmptyState icon="i-lucide-server" :title="t('admin.subsites.selfOperated.accounts.empty')" />
+            <EmptyState icon="i-kubai-server" :title="t('admin.subsites.selfOperated.accounts.empty')" />
           </template>
         </DataTable>
       </div>
@@ -270,6 +271,7 @@ import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import SearchInput from '@/components/common/SearchInput.vue'

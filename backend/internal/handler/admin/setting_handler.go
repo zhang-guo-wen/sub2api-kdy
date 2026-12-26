@@ -169,6 +169,9 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		RegistrationEmailSuffixWhitelist:                       settings.RegistrationEmailSuffixWhitelist,
 		RegistrationEmailDomainQuotaEnabled:                    settings.RegistrationEmailDomainQuotaEnabled,
 		RegistrationEmailAliasBlockEnabled:                     settings.RegistrationEmailAliasBlockEnabled,
+		RegistrationIPLimitEnabled:                             settings.RegistrationIPLimitEnabled,
+		RegistrationIPLimitCount:                               settings.RegistrationIPLimitCount,
+		RegistrationIPLimitWindowHours:                         settings.RegistrationIPLimitWindowHours,
 		PromoCodeEnabled:                                       settings.PromoCodeEnabled,
 		PasswordResetEnabled:                                   settings.PasswordResetEnabled,
 		FrontendURL:                                            settings.FrontendURL,
@@ -298,6 +301,8 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		CustomMenuItems:                                        dto.ParseCustomMenuItems(settings.CustomMenuItems),
 		CustomEndpoints:                                        dto.ParseCustomEndpoints(settings.CustomEndpoints),
 		TicketAdminEmail:                                       settings.TicketAdminEmail,
+		TicketMinBalance:                                       settings.TicketMinBalance,
+		TicketDailyLimit:                                       settings.TicketDailyLimit,
 		DefaultConcurrency:                                     settings.DefaultConcurrency,
 		DefaultBalance:                                         settings.DefaultBalance,
 		RiskControlEnabled:                                     settings.RiskControlEnabled,
@@ -335,6 +340,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		EnableAnthropicCacheTTL1hInjection:                     settings.EnableAnthropicCacheTTL1hInjection,
 		BalancePreauthorizationEnabled:                         settings.BalancePreauthorizationEnabled,
 		InflightReservationEnabled:                             settings.InflightReservationEnabled,
+		BillingPricingGuardSettings:                            settings.BillingPricingGuardSettings,
 		RewriteMessageCacheControl:                             settings.RewriteMessageCacheControl,
 		EnableClientDatelineNormalization:                      settings.EnableClientDatelineNormalization,
 		AntigravityUserAgentVersion:                            settings.AntigravityUserAgentVersion,
@@ -389,6 +395,9 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		BalanceLowNotifyEnabled:                                settings.BalanceLowNotifyEnabled,
 		BalanceLowNotifyThreshold:                              settings.BalanceLowNotifyThreshold,
 		BalanceLowNotifyRechargeURL:                            settings.BalanceLowNotifyRechargeURL,
+		BalanceLowNotifyCooldownMinutes:                        settings.BalanceLowNotifyCooldownMinutes,
+		BalanceLowNotifyRunwayEnabled:                          settings.BalanceLowNotifyRunwayEnabled,
+		BalanceLowNotifyRunwayTiers:                            settings.BalanceLowNotifyRunwayTiers,
 		SubscriptionExpiryNotifyEnabled:                        settings.SubscriptionExpiryNotifyEnabled,
 		AccountQuotaNotifyEnabled:                              settings.AccountQuotaNotifyEnabled,
 		AccountQuotaNotifyEmails:                               dto.NotifyEmailEntriesFromService(settings.AccountQuotaNotifyEmails),
@@ -416,6 +425,8 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		PaymentCancelRateLimitMode:                             paymentCfg.CancelRateLimitMode,
 		PaymentAlipayForceQRCode:                               paymentCfg.AlipayForceQRCode,
 		PaymentAlipayMobilePrecreateDeepLink:                   paymentCfg.AlipayMobilePrecreateDeepLink,
+		PaymentAutoRefundEnabled:                               paymentCfg.AutoRefundEnabled,
+		PaymentAutoRefundMaxAmount:                             paymentCfg.AutoRefundMaxAmount,
 		InvoiceEnabled:                                         invoiceCfg.Enabled,
 		InvoiceAPIBaseURL:                                      invoiceCfg.APIBaseURL,
 		InvoiceAPIKeyConfigured:                                invoiceCfg.APIKeyConfigured,
@@ -423,6 +434,8 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		InvoiceCNYToBalanceRate:                                invoiceCfg.CNYToBalanceRate,
 		InvoiceDefaultItem:                                     invoiceCfg.DefaultItem,
 		InvoiceMinAmountCNY:                                    invoiceCfg.MinAmountCNY,
+		InvoiceAutoApproveEnabled:                              invoiceCfg.AutoApproveEnabled,
+		InvoiceAutoApproveMaxAmountCNY:                         invoiceCfg.AutoApproveMaxAmountCNY,
 		InvoiceWebhookURL:                                      invoiceCfg.WebhookURL,
 		InvoiceWebhookSecretConfigured:                         invoiceCfg.WebhookSecretConfigured,
 
@@ -440,7 +453,10 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		ModelPlazaRequireAuth: settings.ModelPlazaRequireAuth,
 		ModelPlazaDescription: settings.ModelPlazaDescription,
 
-		AffiliateEnabled: settings.AffiliateEnabled,
+		AffiliateEnabled:               settings.AffiliateEnabled,
+		AffiliateWithdrawalEnabled:     settings.AffiliateWithdrawalEnabled,
+		AffiliateWithdrawalAutoApprove: settings.AffiliateWithdrawalAutoApprove,
+		AffiliateMinWithdrawalAmount:   settings.AffiliateMinWithdrawalAmount,
 
 		AccountSchedulingThresholds:     settings.AccountSchedulingThresholds,
 		AllowUserViewErrorRequests:      settings.AllowUserViewErrorRequests,
@@ -461,6 +477,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 
 		MaxOutputTokensCapEnabled: settings.MaxOutputTokensCapEnabled,
 		MaxOutputTokensGlobalCap:  settings.MaxOutputTokensGlobalCap,
+		ReleaseChangelog:          settings.ReleaseChangelog,
 	}
 
 	// OpenAI fast policy (stored under a dedicated setting key)

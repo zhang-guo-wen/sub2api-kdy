@@ -224,7 +224,7 @@ describe('ProfileView', () => {
 
     try {
       await flushPromises()
-      expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' })
+      expect(scrollIntoViewMock).toHaveBeenCalledWith(expect.objectContaining({ block: 'nearest', inline: 'nearest' }))
     } finally {
       wrapper.unmount()
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView
@@ -381,7 +381,7 @@ describe('ProfileView', () => {
     expect(wrapper.find('[data-testid="profile-bark-card"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="profile-webhook-channels"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="profile-passkey-card"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="two-factor-banner"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="two-factor-banner"]').exists()).toBe(false)
   })
 
   it('keeps notifications tab visible when Feishu or WeCom is enabled while Bark and balance notify are disabled', async () => {
@@ -426,5 +426,12 @@ describe('ProfileView', () => {
     const section = wrapper.get('[data-testid="profile-webhook-channels"]')
     expect(section.attributes('data-feishu')).toBe('true')
     expect(section.attributes('data-wecom')).toBe('false')
+
+    const tabListClasses = wrapper.get('[data-testid="profile-tabs-toolbar"] [role="tablist"]').classes()
+    expect(tabListClasses).toContain('overflow-y-hidden')
+    expect(tabListClasses).toContain('[scrollbar-width:none]')
+    expect(tabListClasses).toContain('[&::-webkit-scrollbar]:hidden')
+    expect(tabListClasses).not.toContain('max-md:[scrollbar-width:none]')
+    expect(tabListClasses).not.toContain('max-md:[&::-webkit-scrollbar]:hidden')
   })
 })

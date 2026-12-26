@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -84,6 +85,8 @@ type providerInstanceRow struct {
 	AllowUserRefund           bool
 	RechargeFeeRate           *float64
 	BalanceRechargeMultiplier *float64
+	decryptedConfig           map[string]string
+	hasDecryptedConfig        bool
 }
 
 // instanceCandidate pairs an instance with its pre-fetched daily usage.
@@ -96,10 +99,15 @@ type instanceCandidate struct {
 //
 // Flow:
 //  1. Query all enabled instances for providerKey, filter by supported paymentType
-//  2. Batch-query daily usage (PENDING + PAID + COMPLETED + RECHARGING) for all candidates
-//  3. Filter out instances where: single-min/max violated OR daily remaining < orderAmount
-//  4. Pick from survivors using the configured strategy (round-robin / least-amount)
-//  5. If all filtered out, fall back to full list (let the provider itself reject)
+//  2. Drop instances this process cannot actually charge through: undecryptable
+//     config or an apiBase host rejected by PAYMENT_PROVIDER_ALLOWED_HOSTS
+//  3. Batch-query daily usage (PENDING + PAID + COMPLETED + RECHARGING) for survivors
+//  4. Filter out instances where: single-min/max violated OR daily remaining < orderAmount
+//  5. Pick from survivors using the configured strategy (round-robin / least-amount)
+//  6. If all filtered out, fall back to full list (let the provider itself reject)
+//
+// Step 2 must run before selection: ranking an unusable instance first used to
+// fail checkout even when another enabled instance was healthy.
 func (lb *DefaultLoadBalancer) SelectInstance(
 	ctx context.Context,
 	providerKey string,
@@ -113,10 +121,13 @@ func (lb *DefaultLoadBalancer) SelectInstance(
 		return nil, err
 	}
 
-	// Step 2: batch-fetch daily usage for all candidates.
+	// Step 2: keep only instances this process can actually create a payment with.
+	instances = lb.filterSelectableInstances(providerKey, paymentType, instances)
+
+	// Step 3: batch-fetch daily usage for all candidates.
 	candidates := lb.attachDailyUsage(ctx, instances)
 
-	// Step 3: filter by limits.
+	// Step 4: filter by limits.
 	available := filterByLimits(candidates, paymentType, orderAmount)
 	if len(available) == 0 {
 		slog.Warn("all instances exceeded limits, using full candidate list",
@@ -125,9 +136,51 @@ func (lb *DefaultLoadBalancer) SelectInstance(
 		available = candidates
 	}
 
-	// Step 4: pick by strategy.
+	// Step 5: pick by strategy.
 	selected := lb.pickByStrategy(available, strategy)
 	return lb.buildSelection(selected.inst)
+}
+
+// filterSelectableInstances drops candidates whose stored config cannot produce
+// a usable provider: unreadable ciphertext/plaintext or an apiBase host outside
+// the operator allowlist. Checkout, QueryOrder, and refund all fail closed on
+// such rows, so selecting one would only turn a healthy deployment into a
+// failed order. When nothing survives, the unfiltered list is returned so the
+// caller still gets the specific provider error instead of a generic
+// "no instance" answer.
+func (lb *DefaultLoadBalancer) filterSelectableInstances(
+	providerKey string,
+	paymentType PaymentType,
+	instances []*providerInstanceRow,
+) []*providerInstanceRow {
+	if len(instances) == 0 {
+		return instances
+	}
+	allowedHosts, allowlistActive := ParseProviderAllowedHosts()
+	selectable := make([]*providerInstanceRow, 0, len(instances))
+	for _, inst := range instances {
+		if inst == nil {
+			continue
+		}
+		config, err := lb.cachedDecryptConfig(inst)
+		if err != nil {
+			slog.Warn("skip provider instance with unreadable config during selection",
+				"provider", inst.ProviderKey, "instance_id", inst.ID, "error", err)
+			continue
+		}
+		if err := validateProviderAllowedHostsWithSet(config, allowedHosts, allowlistActive); err != nil {
+			slog.Warn("skip provider instance blocked by apiBase allowlist during selection",
+				"provider", inst.ProviderKey, "instance_id", inst.ID, "error", err)
+			continue
+		}
+		selectable = append(selectable, inst)
+	}
+	if len(selectable) == 0 {
+		slog.Error("no selectable provider instance: every candidate has unreadable config or a disallowed apiBase host",
+			"provider", providerKey, "payment_type", paymentType, "count", len(instances))
+		return instances
+	}
+	return selectable
 }
 
 // queryEnabledInstances returns enabled instances that support paymentType.
@@ -206,7 +259,7 @@ func (lb *DefaultLoadBalancer) queryEnabledInstances(
 			}
 		} else if InstanceSupportsType(inst.SupportedTypes, paymentType) {
 			if expectedWxpayJSAPIAppID != "" && normalizeVisibleMethodSupportType(paymentType) == TypeWxpay && inst.ProviderKey == TypeWxpay {
-				config, cfgErr := lb.decryptConfig(inst.Config)
+				config, cfgErr := lb.cachedDecryptConfig(inst)
 				if cfgErr != nil {
 					slog.Warn("skip wxpay instance with unreadable config during jsapi filtering", "instance_id", inst.ID, "error", cfgErr)
 					continue
@@ -367,11 +420,25 @@ func pickLeastAmount(candidates []instanceCandidate) instanceCandidate {
 	return best
 }
 
+func (lb *DefaultLoadBalancer) cachedDecryptConfig(inst *providerInstanceRow) (map[string]string, error) {
+	if inst.hasDecryptedConfig {
+		return inst.decryptedConfig, nil
+	}
+	config, err := lb.decryptConfig(inst.Config)
+	if err != nil {
+		return nil, err
+	}
+	inst.decryptedConfig = config
+	inst.hasDecryptedConfig = true
+	return config, nil
+}
+
 func (lb *DefaultLoadBalancer) buildSelection(selected *providerInstanceRow) (*InstanceSelection, error) {
-	config, err := lb.decryptConfig(selected.Config)
+	cached, err := lb.cachedDecryptConfig(selected)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt instance %d config: %w", selected.ID, err)
 	}
+	config := maps.Clone(cached)
 	if config == nil {
 		config = map[string]string{}
 	}
@@ -392,24 +459,21 @@ func (lb *DefaultLoadBalancer) buildSelection(selected *providerInstanceRow) (*I
 }
 
 // decryptConfig parses a stored provider config.
-// New records are plaintext JSON; legacy records are AES-256-GCM ciphertext.
-// Unreadable values (legacy ciphertext without a valid key, or malformed data)
-// are treated as empty so the service keeps running while the admin re-enters
-// the config via the UI.
-//
-// TODO(deprecated-legacy-ciphertext): The AES fallback branch below is a
-// transitional compatibility shim for pre-plaintext records. Remove it (and
-// the encryptionKey field + the Decrypt import) after a few releases once all
-// live deployments have re-saved their provider configs through the UI.
+// Stored rows must be encrypted ("v2:" AES-256-GCM or legacy iv:authTag:ciphertext)
+// unless PAYMENT_CONFIG_ALLOW_PLAINTEXT_FALLBACK=true is explicitly set for a
+// one-time legacy upgrade. Unreadable or disallowed plaintext rows fail closed.
 func (lb *DefaultLoadBalancer) decryptConfig(stored string) (map[string]string, error) {
 	if stored == "" {
 		return nil, nil
 	}
 	var config map[string]string
-	if err := json.Unmarshal([]byte(stored), &config); err == nil {
-		// Pre-encryption plaintext row. Reads stay compatible; the config
-		// service re-encrypts it on the next write or lazy migration.
-		return config, nil
+	if !IsEncryptedProviderConfig(stored) {
+		if !PaymentConfigAllowPlaintextFallback() {
+			return nil, fmt.Errorf("payment provider config is unreadable: %w", ErrProviderConfigPlaintextDisallowed)
+		}
+		if err := json.Unmarshal([]byte(stored), &config); err == nil {
+			return config, nil
+		}
 	}
 	plaintext, err := DecryptProviderConfig(stored, lb.encryptionKey)
 	if err != nil {

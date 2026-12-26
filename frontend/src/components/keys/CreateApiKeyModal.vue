@@ -83,16 +83,22 @@
           data-test="key-field-group"
         >
           <template #hint>
-            <USwitch
-              v-model="formData.smart_routing"
-              :label="t('keys.smartRouting')"
-              size="sm"
-              data-test="key-smart-routing"
-            />
+            <div class="inline-flex items-center gap-1">
+              <USwitch
+                v-model="formData.smart_routing"
+                :label="t('keys.smartRouting')"
+                size="sm"
+                data-test="key-smart-routing"
+              />
+              <HelpTooltip
+                trigger="auto"
+                side="bottom"
+                width-class="w-72"
+                :content="t('keys.smartRoutingHint')"
+                :aria-label="t('keys.smartRouting')"
+              />
+            </div>
           </template>
-          <p v-if="formData.smart_routing" class="mb-3 text-xs text-muted">
-            {{ t('keys.smartRoutingHint') }}
-          </p>
 
           <div v-if="formData.smart_routing" class="space-y-3" data-test="smart-routing-editor">
             <div
@@ -111,7 +117,7 @@
                 <span v-else class="text-sm text-muted">#{{ formData.group_ids[0] }}</span>
               </div>
               <UButton
-                icon="i-lucide-arrow-down"
+                icon="i-kubai-arrow-down"
                 type="button"
                 color="neutral"
                 variant="ghost"
@@ -122,7 +128,7 @@
                 @click="moveSmartRoute(0, 1)"
               />
               <UButton
-                icon="i-lucide-x"
+                icon="i-kubai-x"
                 type="button"
                 color="error"
                 variant="ghost"
@@ -139,7 +145,7 @@
                 color="neutral"
                 variant="outline"
                 block
-                trailing-icon="i-lucide-chevron-down"
+                trailing-icon="i-kubai-chevron-down"
                 :label="t('keys.smartRoutingOtherRoutes', { count: formData.group_ids.length - 1 })"
                 :ui="{ trailingIcon: 'transition-transform duration-200 group-data-[state=open]:rotate-180' }"
               />
@@ -159,7 +165,7 @@
                       <span v-else class="text-sm text-muted">#{{ groupId }}</span>
                     </div>
                     <UButton
-                      icon="i-lucide-arrow-up"
+                      icon="i-kubai-arrow-up"
                       type="button"
                       color="neutral"
                       variant="ghost"
@@ -169,7 +175,7 @@
                       @click="moveSmartRoute(offset + 1, -1)"
                     />
                     <UButton
-                      icon="i-lucide-arrow-down"
+                      icon="i-kubai-arrow-down"
                       type="button"
                       color="neutral"
                       variant="ghost"
@@ -179,7 +185,7 @@
                       @click="moveSmartRoute(offset + 1, 1)"
                     />
                     <UButton
-                      icon="i-lucide-x"
+                      icon="i-kubai-x"
                       type="button"
                       color="error"
                       variant="ghost"
@@ -257,7 +263,7 @@
           @click="advancedOpen = !advancedOpen"
         >
           <UIcon
-            name="i-lucide-chevron-down"
+            name="i-kubai-chevron-down"
             class="key-more-chevron size-4 shrink-0"
             :class="advancedOpen ? 'rotate-180' : ''"
           />
@@ -280,14 +286,21 @@
           >
             <div class="space-y-3">
               <div class="flex items-center justify-between gap-4">
-                <span id="docs-custom-key-label" class="text-sm font-medium text-default">{{ t('keys.customKeyLabel') }}</span>
+                <div class="flex items-center gap-1">
+                  <span id="docs-custom-key-label" class="text-sm font-medium text-default">{{ t('keys.customKeyLabel') }}</span>
+                  <HelpTooltip
+                    trigger="auto"
+                    side="bottom"
+                    :content="t('keys.customKeyHint')"
+                    :aria-label="t('keys.customKeyLabel')"
+                  />
+                </div>
                 <Toggle v-model="formData.use_custom_key" aria-labelledby="docs-custom-key-label" />
               </div>
               <UFormField
                 v-if="formData.use_custom_key"
                 size="lg"
                 :error="customKeyError || undefined"
-                :help="customKeyError ? undefined : t('keys.customKeyHint')"
               >
                 <UInput
                   v-model="formData.custom_key"
@@ -300,7 +313,7 @@
               </UFormField>
             </div>
 
-            <UFormField :label="t('keys.quotaLimit')" :help="t('keys.quotaAmountHint')" size="lg">
+            <HintFormField :label="t('keys.quotaLimit')" :hint="t('keys.quotaAmountHint')" size="lg">
               <UInput
                 v-model.number="formData.quota"
                 type="number"
@@ -313,7 +326,7 @@
               >
                 <template #leading><span class="text-sm text-muted">$</span></template>
               </UInput>
-            </UFormField>
+            </HintFormField>
 
             <div class="space-y-3">
               <div class="flex items-center justify-between gap-4">
@@ -333,7 +346,7 @@
                     {{ t('keys.expiresInDays', { days }) }}
                   </UButton>
                 </div>
-                <UFormField :label="t('keys.expirationDate')" :help="t('keys.expirationDateHint')" size="lg">
+                <UFormField :label="t('keys.expirationDate')" size="lg">
                   <UInput
                     v-model="formData.expiration_date"
                     type="datetime-local"
@@ -421,6 +434,8 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import QuietStepHead from '@/components/common/QuietStepHead.vue'
 import Select from '@/components/common/Select.vue'
 import Toggle from '@/components/common/Toggle.vue'
@@ -528,7 +543,7 @@ const sealAvailableForCreate = computed(
   () => verificationFactors.value?.seal_available ?? canSealKeys.value,
 )
 const dialogDescription = computed(() =>
-  isCreateVerificationStep.value ? t('keys.createStep.verifyHint') : t('keys.createStep.detailsHint'),
+  isCreateVerificationStep.value ? t('keys.createStep.verifyHint') : undefined,
 )
 
 const hasAvailableGroups = computed(() => groups.value.length > 0)
@@ -797,13 +812,15 @@ watch(
 )
 
 watch(
-  () => authStore.user?.id ?? null,
-  (nextId, prevId) => {
-    if (nextId !== prevId) {
-      modalSessionGen += 1
-      submitting.value = false
+  [() => authStore.user?.id ?? null, () => authStore.accountDataEpoch],
+  () => {
+    modalSessionGen += 1
+    if (props.show) {
+      resetForm()
+      emit('close')
     }
   },
+  { flush: 'sync' },
 )
 
 const closeModal = () => {
@@ -874,6 +891,13 @@ const handleSubmit = async () => {
 
   const submitGen = modalSessionGen
   const submitAccountId = authStore.user?.id ?? null
+  const submitEpoch = authStore.accountDataEpoch
+  const isCurrentSubmission = () =>
+    props.show &&
+    submitGen === modalSessionGen &&
+    submitEpoch === authStore.accountDataEpoch &&
+    (authStore.user?.id ?? null) === submitAccountId
+
   submitting.value = true
   try {
     const customKey = formData.value.use_custom_key ? formData.value.custom_key : undefined
@@ -894,9 +918,7 @@ const handleSubmit = async () => {
       },
     )
 
-    if (!props.show || submitGen !== modalSessionGen || (authStore.user?.id ?? null) !== submitAccountId) {
-      return
-    }
+    if (!isCurrentSubmission()) return
 
     const { key: createdSecret, ...createdMasked } = created
     const primaryGroupId =
@@ -938,6 +960,7 @@ const handleSubmit = async () => {
     }
     emit('close')
   } catch (error: unknown) {
+    if (!isCurrentSubmission()) return
     const err = error as { reason?: string; response?: { data?: { detail?: string } } }
     const reason = err?.reason
     const isVerifyReason =
@@ -954,11 +977,9 @@ const handleSubmit = async () => {
         : reason === 'API_KEY_GROUP_REQUIRED'
           ? t('keys.groupRequiredByServer')
           : err?.response?.data?.detail || t('keys.failedToSave')
-    if (props.show && submitGen === modalSessionGen && (authStore.user?.id ?? null) === submitAccountId) {
-      appStore.showError(errorMsg)
-    }
+    appStore.showError(errorMsg)
   } finally {
-    if (submitGen === modalSessionGen) {
+    if (isCurrentSubmission()) {
       submitting.value = false
     }
   }

@@ -10,7 +10,7 @@
           <UButton
             color="neutral"
             variant="outline"
-            icon="i-lucide-refresh-cw"
+            icon="i-kubai-rotate-cw"
             square
             :disabled="loading"
             :ui="{ leadingIcon: loading ? 'animate-spin motion-reduce:animate-none' : '' }"
@@ -23,13 +23,12 @@
       </UserPageHeader>
 
       <!-- Compact inline refresh action on narrow viewports so we never waste an entire 49px toolbar row for one icon -->
-      <div v-if="!isMainSiteBlocked && !isWideNavbar" class="flex items-center justify-between gap-2 px-0.5">
-        <p class="min-w-0 flex-1 text-xs text-muted">{{ t('subsiteApply.description') }}</p>
+      <div v-if="!isMainSiteBlocked && !isWideNavbar" class="flex items-center justify-end px-0.5">
         <UButton
           size="xs"
           color="neutral"
           variant="outline"
-          icon="i-lucide-refresh-cw"
+          icon="i-kubai-rotate-cw"
           class="shrink-0"
           :disabled="loading"
           :ui="{ leadingIcon: loading ? 'animate-spin motion-reduce:animate-none' : '' }"
@@ -46,7 +45,7 @@
         data-testid="subsite-apply-main-only"
       >
         <div class="icon-orb-primary flex size-12 items-center justify-center" aria-hidden="true">
-          <UIcon name="i-lucide-shield-alert" class="size-6" />
+          <UIcon name="i-kubai-shield-alert" class="size-6" />
         </div>
         <div class="space-y-1.5">
           <h2 class="text-lg font-semibold text-highlighted">{{ t('subsiteApply.mainOnly.title') }}</h2>
@@ -59,15 +58,15 @@
       <div v-else-if="showSkeleton" class="space-y-4" data-testid="subsite-apply-loading">
         <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
           <div v-for="n in 2" :key="n" class="surface-card space-y-3 p-5">
-            <Skeleton variant="text" width="44%" height="14px" />
-            <Skeleton variant="text" width="60%" height="28px" />
-            <Skeleton variant="text" width="82%" height="12px" />
+            <USkeleton class="h-3.5 w-[44%] rounded-md" />
+            <USkeleton class="h-7 w-3/5 rounded-md" />
+            <USkeleton class="h-3 w-[82%] rounded-md" />
           </div>
         </div>
         <div class="surface-card space-y-3 p-6">
-          <Skeleton variant="text" width="36%" height="18px" />
-          <Skeleton variant="text" width="100%" height="40px" />
-          <Skeleton variant="text" width="100%" height="96px" />
+          <USkeleton class="h-4.5 w-[36%] rounded-md" />
+          <USkeleton class="h-10 w-full rounded-md" />
+          <USkeleton class="h-24 w-full rounded-md" />
         </div>
       </div>
 
@@ -78,7 +77,7 @@
         v-else-if="loadError && !status"
         color="error"
         variant="subtle"
-        icon="i-lucide-circle-alert"
+        icon="i-kubai-circle-alert"
         :title="loadError"
         data-testid="subsite-apply-load-error"
       >
@@ -96,7 +95,7 @@
         >
           <div class="flex items-start gap-4">
             <div class="icon-orb-primary flex size-12 shrink-0 items-center justify-center" aria-hidden="true">
-              <UIcon name="i-lucide-store" class="size-6" />
+              <UIcon name="i-kubai-store" class="size-6" />
             </div>
             <div class="space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
@@ -114,7 +113,7 @@
           </div>
           <UButton
             color="primary"
-            icon="i-lucide-arrow-right"
+            icon="i-kubai-arrow-right"
             trailing
             class="shrink-0 justify-center"
             to="/subsite-admin"
@@ -132,7 +131,7 @@
           <div class="flex flex-wrap items-start justify-between gap-3 border-b border-default pb-4">
             <div class="flex items-start gap-3.5">
               <div class="icon-orb-primary flex size-11 shrink-0 items-center justify-center" aria-hidden="true">
-                <UIcon name="i-lucide-clock-3" class="size-5" />
+                <UIcon name="i-kubai-clock" class="size-5" />
               </div>
               <div class="space-y-1">
                 <div class="flex flex-wrap items-center gap-2">
@@ -171,12 +170,22 @@
                       : t('subsiteApply.qualification.balance_fee')
                   }}
                 </UBadge>
-                <span class="text-sm font-semibold tabular-nums text-highlighted">
-                  {{
-                    status.application.fee_amount > 0
-                      ? t('subsiteApply.pending.feePaid', { fee: formatSubsiteUsd(status.application.fee_amount) })
-                      : t('subsiteApply.pending.feeWaived')
-                  }}
+                <span class="inline-flex items-center gap-1 text-sm font-semibold tabular-nums text-highlighted">
+                  <span>
+                    {{
+                      status.application.fee_amount > 0
+                        ? t('subsiteApply.pending.feePaid', { fee: formatSubsiteUsd(status.application.fee_amount) })
+                        : t('subsiteApply.pending.feeWaived')
+                    }}
+                  </span>
+                  <HelpTooltip
+                    v-if="status.application.fee_amount > 0"
+                    trigger="auto"
+                    side="bottom"
+                    width-class="w-72"
+                    :content="t('subsiteApply.pending.refundGuarantee', { fee: formatSubsiteUsd(status.application.fee_amount) })"
+                    :aria-label="t('subsiteApply.pending.qualificationLabel')"
+                  />
                 </span>
               </div>
             </div>
@@ -188,14 +197,6 @@
               {{ status.application.apply_reason }}
             </p>
           </div>
-
-          <UAlert
-            v-if="status.application.fee_amount > 0"
-            color="primary"
-            variant="subtle"
-            icon="i-lucide-shield-check"
-            :title="t('subsiteApply.pending.refundGuarantee', { fee: formatSubsiteUsd(status.application.fee_amount) })"
-          />
         </div>
 
         <!-- Prior Rejected / Closed Notice + Eligible Application Form -->
@@ -210,7 +211,7 @@
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-2">
                 <UIcon
-                  :name="status.application.status === 'rejected' ? 'i-lucide-circle-x' : 'i-lucide-archive'"
+                  :name="status.application.status === 'rejected' ? 'i-kubai-circle-x' : 'i-kubai-archive'"
                   class="size-4 shrink-0"
                   :class="status.application.status === 'rejected' ? 'text-error' : 'text-muted'"
                 />
@@ -251,26 +252,23 @@
           <!-- Dual-Threshold Qualification Card -->
           <div class="surface-card space-y-4 p-4 sm:p-6" data-testid="subsite-apply-threshold-card">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="space-y-0.5">
-                <div class="flex flex-wrap items-center gap-2">
-                  <h2 class="text-base font-semibold text-highlighted">{{ t('subsiteApply.threshold.title') }}</h2>
-                  <UBadge
-                    v-if="status.auto_approve"
-                    color="success"
-                    variant="subtle"
-                    size="xs"
-                    data-testid="subsite-apply-auto-approve-badge"
-                  >
-                    {{ t('subsiteApply.threshold.autoApproveBadge') }}
-                  </UBadge>
-                </div>
-                <p class="text-xs text-muted">
-                  {{
-                    status.auto_approve
-                      ? t('subsiteApply.threshold.autoApproveSubtitle')
-                      : t('subsiteApply.threshold.subtitle')
-                  }}
-                </p>
+              <div class="flex flex-wrap items-center gap-2">
+                <h2 class="text-base font-semibold text-highlighted">{{ t('subsiteApply.threshold.title') }}</h2>
+                <UBadge
+                  v-if="status.auto_approve"
+                  color="success"
+                  variant="subtle"
+                  size="xs"
+                  data-testid="subsite-apply-auto-approve-badge"
+                >
+                  {{ t('subsiteApply.threshold.autoApproveBadge') }}
+                </UBadge>
+                <HelpTooltip
+                  trigger="auto"
+                  side="bottom"
+                  :content="status.auto_approve ? t('subsiteApply.threshold.autoApproveSubtitle') : t('subsiteApply.threshold.subtitle')"
+                  width-class="w-72"
+                />
               </div>
               <div class="flex items-center gap-2 rounded-xl border border-default bg-muted/30 px-3 py-1.5" data-testid="subsite-apply-spendable-balance">
                 <span class="text-xs text-muted">{{ t('subsiteApply.threshold.spendableBalance') }}</span>
@@ -294,7 +292,7 @@
                 <div class="space-y-2">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <span class="inline-flex items-center gap-1.5 text-sm font-semibold text-highlighted">
-                      <UIcon name="i-lucide-badge-check" class="size-4 text-success" />
+                      <UIcon name="i-kubai-badge-verified" class="size-4 text-success" />
                       {{ t('subsiteApply.threshold.freeTitle') }}
                     </span>
                     <UBadge
@@ -348,7 +346,7 @@
                 <div class="space-y-2">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <span class="inline-flex items-center gap-1.5 text-sm font-semibold text-highlighted">
-                      <UIcon name="i-lucide-wallet" class="size-4 text-primary" />
+                      <UIcon name="i-kubai-wallet" class="size-4 text-primary" />
                       {{
                         t('subsiteApply.threshold.feeTitle', {
                           fee: formatSubsiteUsd(status.balance_fee),
@@ -394,7 +392,7 @@
               v-if="!status.self_apply_enabled || status.block_reason === 'self_apply_disabled'"
               color="neutral"
               variant="subtle"
-              icon="i-lucide-pause-circle"
+              icon="i-kubai-circle-pause"
               :title="t('subsiteApply.alerts.disabled')"
               data-testid="subsite-apply-disabled-alert"
             />
@@ -402,7 +400,7 @@
               v-else-if="status.block_reason === 'user_inactive'"
               color="error"
               variant="subtle"
-              icon="i-lucide-ban"
+              icon="i-kubai-ban"
               :title="t('subsiteApply.alerts.userInactive')"
               data-testid="subsite-apply-inactive-alert"
             />
@@ -410,7 +408,7 @@
               v-else-if="status.block_reason === 'insufficient_balance'"
               color="warning"
               variant="subtle"
-              icon="i-lucide-triangle-alert"
+              icon="i-kubai-triangle-alert"
               :title="
                 t('subsiteApply.alerts.insufficientBalance', {
                   fee: formatSubsiteUsd(status.balance_fee),
@@ -431,12 +429,7 @@
             data-testid="subsite-apply-form"
             @submit.prevent="handleSubmit"
           >
-            <div>
-              <h2 class="text-base font-semibold text-highlighted">{{ t('subsiteApply.form.title') }}</h2>
-              <p class="mt-0.5 text-xs text-muted">
-                {{ status.auto_approve ? t('subsiteApply.form.autoApproveSubtitle') : t('subsiteApply.form.subtitle') }}
-              </p>
-            </div>
+            <h2 class="text-base font-semibold text-highlighted">{{ t('subsiteApply.form.title') }}</h2>
 
             <UFormField :label="t('subsiteApply.fields.siteName')" required>
               <UInput
@@ -468,21 +461,22 @@
               </template>
             </UFormField>
 
-            <div class="flex flex-col gap-3 border-t border-default pt-4 sm:flex-row sm:items-center sm:justify-between">
-              <p class="text-xs text-muted">
+            <div
+              class="flex flex-col gap-3 border-t border-default pt-4 sm:flex-row sm:items-center"
+              :class="status.qualification_mode === 'cumulative_recharge' ? 'sm:justify-end' : 'sm:justify-between'"
+            >
+              <p v-if="status.qualification_mode !== 'cumulative_recharge'" class="text-xs text-muted">
                 {{
-                  status.qualification_mode === 'cumulative_recharge'
-                    ? (status.auto_approve ? t('subsiteApply.form.freeSubmitAutoNote') : t('subsiteApply.form.freeSubmitNote'))
-                    : (status.auto_approve
-                      ? t('subsiteApply.form.feeSubmitAutoNote', { fee: formatSubsiteUsd(status.balance_fee) })
-                      : t('subsiteApply.form.feeSubmitNote', { fee: formatSubsiteUsd(status.balance_fee) }))
+                  status.auto_approve
+                    ? t('subsiteApply.form.feeSubmitAutoNote', { fee: formatSubsiteUsd(status.balance_fee) })
+                    : t('subsiteApply.form.feeSubmitNote', { fee: formatSubsiteUsd(status.balance_fee) })
                 }}
               </p>
               <UButton
                 type="submit"
                 color="primary"
                 size="lg"
-                icon="i-lucide-send"
+                icon="i-kubai-send"
                 class="w-full shrink-0 justify-center rounded-xl sm:w-auto"
                 :loading="submitting"
                 :disabled="!canSubmit"
@@ -502,9 +496,9 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useMediaQuery } from '@vueuse/core'
 import AppLayout from '@/components/layout/AppLayout.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import { NAVBAR_ACTIONS_QUERY } from '@/components/layout/dashboardFrame'
 import UserPageHeader from '@/components/user/UserPageHeader.vue'
-import Skeleton from '@/components/common/Skeleton.vue'
 import { useAppStore, useAuthStore } from '@/stores'
 import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
 import {

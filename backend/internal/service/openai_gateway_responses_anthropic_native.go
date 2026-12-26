@@ -52,6 +52,9 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return nil, fmt.Errorf("parse responses request: %w", err)
 	}
+	if responsesReq.MaxOutputTokens == nil {
+		responsesReq.MaxOutputTokens = fallbackResponsesMaxOutputTokens(adaptedBody)
+	}
 	originalModel := responsesReq.Model
 	if strings.TrimSpace(originalModel) == "" {
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
@@ -177,6 +180,7 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropicForAcco
 	sawExplicitCacheCreationBuckets := false
 
 	return s.handleNativeAnthropicBufferedCommon(resp, c, openAINativeAnthropicBufferedSpec{
+		account:            account,
 		logPrefix:          "openai responses via native anthropic buffered",
 		incompletePath:     "responses_native_anthropic_buffered",
 		originalModel:      originalModel,
@@ -323,6 +327,7 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropicForAcc
 	}
 
 	return s.handleNativeAnthropicStreamingCommon(resp, c, openAINativeAnthropicStreamSpec{
+		account:         account,
 		logPrefix:       "openai responses via native anthropic stream",
 		incompletePath:  "responses_native_anthropic_stream",
 		errorStreamKind: "responses",

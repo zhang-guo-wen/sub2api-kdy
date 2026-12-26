@@ -8,6 +8,7 @@ import ConfirmHost from '@/components/common/ConfirmHost.vue'
 import StepUpGate from '@/components/auth/StepUpGate.vue'
 import AppUpdateBanner from '@/components/common/AppUpdateBanner.vue'
 import { useAppUpdate } from '@/composables/useAppUpdate'
+import { useReleaseChangelog } from '@/composables/useReleaseChangelog'
 import { stepUpSkipVisible } from '@/composables/useStepUpSkip'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
@@ -27,6 +28,8 @@ const AppLayout = defineAsyncComponent(() => import('@/components/layout/AppLayo
 const AnnouncementPopup = defineAsyncComponent(() => import('@/components/common/AnnouncementPopup.vue'))
 const AdminComplianceDialog = defineAsyncComponent(() => import('@/components/admin/AdminComplianceDialog.vue'))
 const AppUpdateDialog = defineAsyncComponent(() => import('@/components/common/AppUpdateDialog.vue'))
+const loadReleaseChangelogModal = () => import('@/components/common/ReleaseChangelogModal.vue')
+const ReleaseChangelogModal = defineAsyncComponent(loadReleaseChangelogModal)
 const StepUpSkipNotice = defineAsyncComponent(() => import('@/components/auth/StepUpSkipNotice.vue'))
 
 type SubscriptionStore = ReturnType<typeof import('@/stores/subscriptions').useSubscriptionStore>
@@ -45,6 +48,7 @@ useClientAnchorNavigation(router)
 useRouteIntentPrefetch(router)
 // 标签页开着不刷新会一直跑旧代码；发现服务端有新版前端就提示，并在下一次跳转时整页加载。
 const appUpdate = useAppUpdate()
+const releaseChangelog = useReleaseChangelog()
 let stopAppUpdate: (() => void) | null = null
 const nuxtUiLocale = useNuxtUiLocale()
 const route = useRoute()
@@ -113,6 +117,19 @@ const showAdminComplianceDialog = computed(
 const hasAnnouncementPopup = computed(() => Boolean(sessionStores.value?.announcements.currentPopup))
 const showStepUpSkipNotice = computed(() => stepUpSkipVisible.value)
 const showAppUpdateDialog = computed(() => appUpdate.blockingOpen.value)
+const showReleaseChangelogModal = computed(() => releaseChangelog.modalOpen.value)
+
+// Warm the changelog modal chunk once the console shell is active so clicking
+// "更新日志" still opens reliably even after a newer frontend build rolls out.
+watch(
+  consoleShell,
+  (active) => {
+    if (active) {
+      void loadReleaseChangelogModal().catch(() => {})
+    }
+  },
+  { immediate: true },
+)
 
 watch(
   [
@@ -207,7 +224,7 @@ watch(
 // Badge counts only. Announcement bodies, the announcement timeline and the
 // ticket lists stay lazy and are fetched by the panel that shows them.
 function refreshBadges(force = false) {
-  if (!authStore.isAuthenticated) return
+  if (!authStore.isAuthenticated || authStore.signingOut) return
   const loaded = sessionStores.value
   if (!loaded) return
   void loaded.announcements.fetchSummary(force)
@@ -216,17 +233,26 @@ function refreshBadges(force = false) {
 
 // Watch for authentication state and manage subscription data + announcements
 function onVisibilityChange() {
-  if (document.visibilityState === 'visible' && authStore.isAuthenticated) {
+  if (document.visibilityState === 'visible' && authStore.isAuthenticated && !authStore.signingOut) {
     refreshBadges()
   }
 }
 
 function onAdminComplianceRequired(event: Event) {
-  if (!authStore.isAuthenticated || !authStore.isAdmin || authStore.isAdminObserver) return
+  if (!authStore.isAuthenticated || authStore.signingOut || !authStore.isAdmin || authStore.isAdminObserver) return
   const detail = (event as CustomEvent<Record<string, string>>).detail || {}
+  const expectedEpoch = authStore.accountDataEpoch
   void loadAdminComplianceStore()
     .then((store) => {
-      if (!authStore.isAuthenticated || !authStore.isAdmin || authStore.isAdminObserver) return
+      if (
+        !authStore.isAuthenticated ||
+        authStore.signingOut ||
+        !authStore.isAdmin ||
+        authStore.isAdminObserver ||
+        authStore.accountDataEpoch !== expectedEpoch
+      ) {
+        return
+      }
       store.requireAcknowledgement(detail)
     })
     .catch((error) => {
@@ -245,26 +271,32 @@ watch(
   [
     () => authStore.isAuthenticated,
     () => authStore.user?.id ?? null,
+    () => authStore.user?.role ?? null,
     () => authStore.isSubsiteUser,
     () => authStore.user?.tenant_profile?.profile_revision ?? '',
+    () => authStore.accountDataEpoch,
   ],
-  ([isAuthenticated, userId, isSubsiteUser, profileRevision], oldValues) => {
+  ([isAuthenticated, userId, userRole, isSubsiteUser, profileRevision, accountDataEpoch], oldValues) => {
     if (typeof document === 'undefined') return
     clearLoginDelayTimers()
 
-    const [prevAuthenticated, prevUserId, prevIsSubsiteUser, prevRevision] = oldValues ?? [
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-    ]
+    const [
+      prevAuthenticated,
+      prevUserId,
+      prevUserRole,
+      prevIsSubsiteUser,
+      prevRevision,
+      prevAccountDataEpoch,
+    ] = oldValues ?? [undefined, undefined, undefined, undefined, undefined, undefined]
     const identityOrTenantChanged =
       oldValues !== undefined &&
       (prevUserId !== userId ||
+        prevUserRole !== userRole ||
         prevIsSubsiteUser !== isSubsiteUser ||
-        prevRevision !== profileRevision)
+        prevRevision !== profileRevision ||
+        prevAccountDataEpoch !== accountDataEpoch)
 
-    if (!isAuthenticated || identityOrTenantChanged) {
+    if (!isAuthenticated || authStore.signingOut || identityOrTenantChanged) {
       sessionStores.value?.subscriptions.clear()
       sessionStores.value?.announcements.reset()
       sessionStores.value?.tickets.reset()
@@ -280,11 +312,21 @@ watch(
       }
     }
 
-    if (isAuthenticated) {
+    if (isAuthenticated && !authStore.signingOut) {
       if (authStore.isAdmin && !authStore.isAdminObserver) {
         void loadAdminComplianceStore()
           .then((store) => {
-            if (!authStore.isAuthenticated || !authStore.isAdmin || authStore.isAdminObserver) return
+            if (
+              !authStore.isAuthenticated ||
+              authStore.signingOut ||
+              !authStore.isAdmin ||
+              authStore.isAdminObserver ||
+              (authStore.user?.id ?? null) !== userId ||
+              (authStore.user?.role ?? null) !== userRole ||
+              authStore.accountDataEpoch !== accountDataEpoch
+            ) {
+              return
+            }
             return store.fetchStatus()
           })
           .catch((error) => {
@@ -298,9 +340,12 @@ watch(
         .then((loaded) => {
           if (
             !authStore.isAuthenticated ||
+            authStore.signingOut ||
             (authStore.user?.id ?? null) !== userId ||
+            (authStore.user?.role ?? null) !== userRole ||
             authStore.isSubsiteUser !== isSubsiteUser ||
-            (authStore.user?.tenant_profile?.profile_revision ?? '') !== profileRevision
+            (authStore.user?.tenant_profile?.profile_revision ?? '') !== profileRevision ||
+            authStore.accountDataEpoch !== accountDataEpoch
           ) {
             return
           }
@@ -333,7 +378,7 @@ watch(
       // Register visibility change listener
       document.addEventListener('visibilitychange', onVisibilityChange)
     } else {
-      // User logged out: remove visibility listener (stores already reset above)
+      // User logged out (or sign-out in progress): remove visibility listener (stores already reset above)
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   },
@@ -381,12 +426,22 @@ onMounted(async () => {
   // Re-resolve document title now that site settings are available
   updateDocumentTitle()
 })
+const tooltipConfig = {
+  delayDuration: 400,
+  skipDelayDuration: 400,
+}
+
+const toasterConfig = {
+  ui: {
+    viewport: 'max-sm:bottom-[calc(1rem+var(--app-bottom-bar-offset,0px)+env(safe-area-inset-bottom,0px))]',
+  },
+}
 </script>
 
 <template>
   <!-- UApp provides Nuxt UI's tooltip/toast/overlay context; it renders no wrapper element.
        The app's own Toast and dialogs keep working alongside it. -->
-  <UApp :locale="nuxtUiLocale">
+  <UApp :locale="nuxtUiLocale" :tooltip="tooltipConfig" :toaster="toasterConfig">
     <NavigationProgress />
     <Transition name="shell-fade" mode="out-in" :duration="SHELL_TRANSITION_MS">
       <AppLayout v-if="consoleShell">
@@ -402,8 +457,9 @@ onMounted(async () => {
     <StepUpGate />
     <!-- 5 分钟免授权窗口内跳过 2FA 时，右下角展示「已跳过 + 剩余倒计时」 -->
     <StepUpSkipNotice v-if="showStepUpSkipNotice" />
-    <!-- 页面版本过期：底部提示条 + 敏感操作前的必须刷新对话框 -->
+    <!-- 页面版本过期：底部提示条 + 敏感操作前的必须刷新对话框 + 脱敏更新日志弹窗 -->
     <AppUpdateBanner />
     <AppUpdateDialog v-if="showAppUpdateDialog" />
+    <ReleaseChangelogModal v-if="showReleaseChangelogModal" />
   </UApp>
 </template>

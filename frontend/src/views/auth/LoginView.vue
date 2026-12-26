@@ -31,36 +31,47 @@
           data-testid="login-credentials-pane"
           :data-pane-state="paneState('credentials')"
         >
+          <UAlert
+            v-if="errorMessage"
+            role="alert"
+            color="error"
+            variant="subtle"
+            icon="i-kubai-circle-alert"
+            :description="errorMessage"
+            data-testid="login-error-alert"
+          />
+
           <!-- Email Input -->
           <div>
             <label for="email" class="input-label">
               {{ t('auth.emailLabel') }}
             </label>
-            <div class="relative">
-              <input
-                id="email"
-                ref="emailInput"
-                name="email"
-                v-model="formData.email"
-                type="email"
-                required
-                autocomplete="username"
-                :disabled="inputsLocked"
-                :readonly="isLoading || passkeyLoading"
-                :aria-invalid="Boolean(errors.email) || undefined"
-                class="input"
-                :class="{ 'input-error': errors.email }"
-                :placeholder="t('auth.emailPlaceholder')"
-                @input="errors.email = ''"
-              />
-            </div>
+            <UInput
+              id="email"
+              ref="emailInput"
+              name="email"
+              v-model="formData.email"
+              type="email"
+              required
+              autocomplete="username"
+              :disabled="inputsLocked"
+              :readonly="isLoading || passkeyLoading"
+              :aria-invalid="Boolean(errors.email) || undefined"
+              :color="errors.email ? 'error' : 'primary'"
+              :highlight="Boolean(errors.email)"
+              size="lg"
+              class="w-full"
+              :ui="{ base: ['h-10 rounded-[10px] px-3.5 text-base', errors.email ? 'input-error' : ''] }"
+              :placeholder="t('auth.emailPlaceholder')"
+              @update:model-value="errors.email = ''; errorMessage = ''"
+            />
             <p
               v-if="errors.email"
               role="alert"
               class="mt-1.5 flex items-center gap-1.5 text-xs text-error"
               data-testid="login-email-error"
             >
-              <Icon name="exclamationCircle" size="xs" class="shrink-0" />
+              <UIcon name="i-kubai-circle-alert" class="size-3.5 shrink-0" aria-hidden="true" />
               <span>{{ errors.email }}</span>
             </p>
           </div>
@@ -70,35 +81,40 @@
             <label for="password" class="input-label">
               {{ t('auth.passwordLabel') }}
             </label>
-            <div class="relative">
-              <input
-                id="password"
-                ref="passwordInput"
-                name="password"
-                v-model="formData.password"
-                :type="showPassword ? 'text' : 'password'"
-                required
-                autocomplete="current-password"
-                :disabled="inputsLocked"
-                :readonly="isLoading || passkeyLoading"
-                :aria-invalid="Boolean(errors.password) || undefined"
-                class="input pr-10"
-                :class="{ 'input-error': errors.password }"
-                :placeholder="t('auth.passwordPlaceholder')"
-                @input="errors.password = ''"
-              />
-              <button
-                type="button"
-                @click="showPassword = !showPassword"
-                :disabled="authActionDisabled"
-                :aria-pressed="showPassword"
-                :aria-label="t('auth.passwordLabel')"
-                class="absolute inset-y-0 right-0 flex items-center justify-center rounded-md pr-3 text-dimmed transition-colors hover:text-default focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary [@media(pointer:coarse)]:min-w-11"
-              >
-                <Icon v-if="showPassword" name="eyeOff" size="md" />
-                <Icon v-else name="eye" size="md" />
-              </button>
-            </div>
+            <UInput
+              id="password"
+              ref="passwordInput"
+              name="password"
+              v-model="formData.password"
+              :type="showPassword ? 'text' : 'password'"
+              required
+              autocomplete="current-password"
+              :disabled="inputsLocked"
+              :readonly="isLoading || passkeyLoading"
+              :aria-invalid="Boolean(errors.password) || undefined"
+              :color="errors.password ? 'error' : 'primary'"
+              :highlight="Boolean(errors.password)"
+              size="lg"
+              class="w-full"
+              :ui="{ base: ['h-10 rounded-[10px] pl-3.5 text-base', errors.password ? 'input-error' : ''], trailing: 'pe-1' }"
+              :placeholder="t('auth.passwordPlaceholder')"
+              @update:model-value="errors.password = ''; errorMessage = ''"
+            >
+              <template #trailing>
+                <UButton
+                  type="button"
+                  color="neutral"
+                  variant="link"
+                  size="sm"
+                  :icon="showPassword ? 'i-kubai-eye-off' : 'i-kubai-eye'"
+                  :disabled="isLoading || passkeyLoading || !publicSettingsLoaded"
+                  :aria-pressed="showPassword"
+                  :aria-label="t('auth.passwordLabel')"
+                  class="[@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
+                  @click="showPassword = !showPassword"
+                />
+              </template>
+            </UInput>
             <div class="mt-1.5 flex items-start justify-between gap-2">
               <p
                 v-if="errors.password"
@@ -106,7 +122,7 @@
                 class="flex items-center gap-1.5 text-xs text-error"
                 data-testid="login-password-error"
               >
-                <Icon name="exclamationCircle" size="xs" class="shrink-0" />
+                <UIcon name="i-kubai-circle-alert" class="size-3.5 shrink-0" aria-hidden="true" />
                 <span>{{ errors.password }}</span>
               </p>
               <span v-else></span>
@@ -143,68 +159,73 @@
               class="mt-1.5 flex items-center gap-1.5 text-xs text-error"
               data-testid="login-turnstile-error"
             >
-              <Icon name="exclamationCircle" size="xs" class="shrink-0" />
+              <UIcon name="i-kubai-circle-alert" class="size-3.5 shrink-0" aria-hidden="true" />
               <span>{{ errors.turnstile }}</span>
             </p>
           </div>
 
           <!-- Submit Button -->
-          <button
+          <UButton
             type="submit"
-            :disabled="authActionDisabled || (turnstileEnabled && !turnstileToken)"
-            class="btn btn-primary w-full"
-          >
-            <svg
-              v-if="isLoading"
-              class="-ml-1 mr-2 h-4 w-4 animate-spin text-white motion-reduce:animate-none"
-              fill="none"
-              viewBox="0 0 24 24"
-            >
-              <circle
-                class="opacity-25"
-                cx="12"
-                cy="12"
-                r="10"
-                stroke="currentColor"
-                stroke-width="4"
-              ></circle>
-              <path
-                class="opacity-75"
-                fill="currentColor"
-                d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-              ></path>
-            </svg>
-            <Icon v-else name="login" size="md" class="mr-2" />
-            {{ isLoading ? t('auth.signingIn') : t('auth.signIn') }}
-          </button>
-
-          <LoginAgreementPrompt
-            v-if="loginAgreementEnabled"
-            :accepted="agreementAccepted"
-            :documents="loginAgreementDocuments"
-            :mode="loginAgreementMode"
-            :updated-at="loginAgreementUpdatedAt"
-            :visible="showAgreementModal"
-            @accept="acceptLoginAgreement"
-            @reject="rejectLoginAgreement"
-            @open="showAgreementModal = true"
+            color="primary"
+            variant="solid"
+            size="lg"
+            block
+            :loading="isLoading"
+            :disabled="isLoading || passkeyLoading || !publicSettingsLoaded || (turnstileEnabled && !turnstileToken)"
+            icon="i-kubai-log-in"
+            class="h-10 justify-center rounded-full [@media(pointer:coarse)]:min-h-11"
+            :label="isLoading ? t('auth.signingIn') : t('auth.signIn')"
           />
 
-          <div v-if="showPasskeyLogin || showOAuthLogin" class="space-y-3 pt-1">
-            <div class="pt-2 text-center text-[13px] text-muted">
-              {{ t('auth.oauthOrContinue') }}
+          <div
+            v-if="loginAgreementEnabled"
+            ref="agreementPromptWrapRef"
+            data-testid="login-agreement-wrap"
+            class="rounded-xl transition-shadow duration-200"
+            :class="agreementHighlighted ? 'ring-2 ring-warning/70 ring-offset-2 ring-offset-(--ui-bg)' : ''"
+          >
+            <LoginAgreementPrompt
+              :accepted="agreementAccepted"
+              :documents="loginAgreementDocuments"
+              :mode="loginAgreementMode"
+              :updated-at="loginAgreementUpdatedAt"
+              :visible="showAgreementModal"
+              @accept="acceptLoginAgreement"
+              @reject="rejectLoginAgreement"
+              @open="showAgreementModal = true"
+            />
+          </div>
+
+          <div v-if="showPasskeyLogin || showOAuthLogin" class="space-y-2.5 pt-1">
+            <div class="flex items-center gap-3 pt-2">
+              <span class="h-px flex-1 bg-border" aria-hidden="true" />
+              <span class="text-xs text-muted">{{ t('auth.oauthOrContinue') }}</span>
+              <span class="h-px flex-1 bg-border" aria-hidden="true" />
             </div>
 
-            <button
+            <UButton
               v-if="showPasskeyLogin"
               type="button"
-              class="btn btn-secondary w-full"
+              color="neutral"
+              variant="outline"
+              size="lg"
+              block
+              :loading="passkeyLoading"
               :disabled="authActionDisabled"
-              @click="handlePasskeyLogin"
+              data-testid="login-passkey-btn"
+              :ui="{ base: 'auth-secondary-btn relative h-11 justify-center rounded-[10px]' }"
+              @click="() => handlePasskeyLogin()"
             >
-              <Icon name="key" size="md" class="mr-2" />
-              {{ passkeyLoading ? t('auth.passkeySigningIn') : t('auth.passkeySignIn') }}
-            </button>
+              <template v-if="!passkeyLoading" #leading>
+                <span class="pointer-events-none absolute inset-y-0 start-4 flex items-center">
+                  <UIcon name="i-kubai-key-round" class="size-5 text-muted" aria-hidden="true" />
+                </span>
+              </template>
+              <span class="w-full truncate text-center text-sm font-medium">
+                {{ passkeyLoading ? t('auth.passkeySigningIn') : t('auth.passkeySignIn') }}
+              </span>
+            </UButton>
 
             <EmailOAuthButtons
               :disabled="authActionDisabled"
@@ -327,7 +348,6 @@ import LoginAgreementPrompt from '@/components/auth/LoginAgreementPrompt.vue'
 import QuietStepHead from '@/components/common/QuietStepHead.vue'
 import TotpFactorPane from '@/components/auth/TotpFactorPane.vue'
 import PasskeyFactorPane from '@/components/auth/PasskeyFactorPane.vue'
-import Icon from '@/components/icons/Icon.vue'
 import TurnstileWidget from '@/components/CaptchaChallenge.vue'
 import { useAuthStore, useAppStore } from '@/stores'
 import { passkeyAPI } from '@/api/passkey'
@@ -401,6 +421,18 @@ const loginAgreementRevision = ref<string>('')
 const loginAgreementDocuments = ref<LoginAgreementDocument[]>([])
 const agreementAccepted = ref<boolean>(false)
 const showAgreementModal = ref<boolean>(false)
+const agreementHighlighted = ref<boolean>(false)
+const agreementPromptWrapRef = ref<HTMLElement | null>(null)
+let agreementHighlightTimer: ReturnType<typeof setTimeout> | null = null
+
+function guideToAgreementPrompt(): void {
+  agreementHighlighted.value = true
+  agreementPromptWrapRef.value?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+  if (agreementHighlightTimer) clearTimeout(agreementHighlightTimer)
+  agreementHighlightTimer = setTimeout(() => {
+    agreementHighlighted.value = false
+  }, 2400)
+}
 
 // Turnstile
 const turnstileRef = ref<InstanceType<typeof TurnstileWidget> | null>(null)
@@ -439,8 +471,14 @@ const passkeyVerifying = ref<boolean>(false)
 const passkeySupported = computed(() => passkeyAPI.isSupported())
 const totpPaneRef = ref<InstanceType<typeof TotpFactorPane> | null>(null)
 const totpVerifying = ref<boolean>(false)
-const emailInput = ref<HTMLInputElement | null>(null)
-const passwordInput = ref<HTMLInputElement | null>(null)
+type InputComponentRef = { inputRef?: HTMLInputElement | null } | HTMLInputElement | null
+const emailInput = ref<InputComponentRef>(null)
+const passwordInput = ref<InputComponentRef>(null)
+
+function resolveInputEl(target: InputComponentRef): HTMLInputElement | null {
+  if (!target) return null
+  return target instanceof HTMLInputElement ? target : target.inputRef ?? null
+}
 
 /** 把后端登录挑战转成前端状态机（缺字段时按 TOTP 单因子兼容旧后端）。 */
 function applyLoginChallenge(response: TotpLoginResponse): void {
@@ -464,7 +502,14 @@ const formData = reactive({
 })
 
 watch([() => formData.email, () => formData.password], () => {
+  errorMessage.value = ''
   if (loginChallenge.value) leaveChallenge()
+})
+
+watch(agreementAccepted, (accepted) => {
+  if (accepted) {
+    agreementHighlighted.value = false
+  }
 })
 
 const errors = reactive({
@@ -485,10 +530,9 @@ const authActionDisabled = computed(
   () => isLoading.value || passkeyLoading.value || !publicSettingsLoaded.value || agreementGateActive.value
 )
 
-// The fields are only really disabled while the page cannot take input at all. While a request is in flight they are
-// read-only instead (see the template): disabling a focused field on a phone drops the soft keyboard, the viewport
-// resizes, and the card jumps once per attempt.
-const inputsLocked = computed(() => !publicSettingsLoaded.value || agreementGateActive.value)
+// Never lock email/password inputs behind the agreement checkbox so users can type
+// or let browser password managers autofill credentials before ticking the agreement.
+const inputsLocked = computed(() => !publicSettingsLoaded.value)
 
 // Back is off while a second-factor request is in flight, same as the old modal's Cancel.
 const factorBusy = computed(() => passkeyVerifying.value || totpVerifying.value)
@@ -546,8 +590,9 @@ function arriveAtCredentials(): void {
     // They came back to fix something, and a mistyped password is by far the usual reason: cursor in the box with the
     // text selected, so the next keystroke replaces it. (An autofill edit that cancelled the step must not grab focus.)
     void nextTick(() => {
-      passwordInput.value?.focus()
-      passwordInput.value?.select()
+      const inputEl = resolveInputEl(passwordInput.value)
+      inputEl?.focus()
+      inputEl?.select()
     })
   }
 }
@@ -592,6 +637,7 @@ watch(
 
 onBeforeUnmount(() => {
   if (paneTimer) clearTimeout(paneTimer)
+  if (agreementHighlightTimer) clearTimeout(agreementHighlightTimer)
 })
 
 const showPasskeyLogin = computed(
@@ -646,7 +692,6 @@ onMounted(async () => {
     oidcOAuthProviderName.value = settings.oidc_oauth_provider_name || 'OIDC'
     githubOAuthEnabled.value = settings.github_oauth_enabled
     googleOAuthEnabled.value = settings.google_oauth_enabled
-    backendModeEnabled.value = settings.backend_mode_enabled
     passwordResetEnabled.value = settings.password_reset_enabled
     passkeyEnabled.value = settings.passkey_enabled === true
     const isIsolated = Boolean(settings.tenant_isolated) || (settings.subsite_id ?? 0) > 0
@@ -674,7 +719,7 @@ onMounted(async () => {
   // precise pointer, and only once the field is enabled and no agreement dialog is in front of it.
   if (!showAgreementModal.value && window.matchMedia?.('(pointer: fine)').matches) {
     await nextTick()
-    emailInput.value?.focus()
+    resolveInputEl(emailInput.value)?.focus()
   }
 })
 
@@ -812,6 +857,8 @@ function validateForm(): boolean {
     appStore.showWarning(t('legal.loginAgreementPrompt.loginRequiredWarning'))
     if (loginAgreementMode.value !== 'checkbox') {
       showAgreementModal.value = true
+    } else {
+      guideToAgreementPrompt()
     }
     return false
   }

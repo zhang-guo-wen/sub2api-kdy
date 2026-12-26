@@ -2,12 +2,13 @@
   <BaseDialog
     :show="show"
     :title="t('admin.accounts.tempUnschedulable.statusTitle')"
+    :help="isActive ? t('admin.accounts.recoverStateHint') : undefined"
     width="normal"
     @close="handleClose"
   >
     <div class="space-y-4">
       <div v-if="loading" class="flex items-center justify-center py-8">
-        <UIcon name="i-lucide-loader-circle" class="size-6 animate-spin text-dimmed" />
+        <UIcon name="i-kubai-loader-circle" class="size-6 animate-spin text-dimmed" />
       </div>
 
       <div v-else-if="!isActive" class="py-6 text-center text-sm text-muted">
@@ -15,10 +16,6 @@
       </div>
 
       <div v-else class="space-y-4">
-        <div class="rounded-md bg-success/10 px-3 py-2 text-sm text-success">
-          {{ t('admin.accounts.recoverStateHint') }}
-        </div>
-
         <div class="border-b border-default pb-3">
           <p class="text-xs text-muted">
             {{ t('admin.accounts.tempUnschedulable.accountName') }}
@@ -111,7 +108,7 @@
       <div class="flex justify-end gap-3">
         <UButton color="neutral" variant="subtle" :label="t('common.close')" @click="handleClose" />
         <UButton :disabled="!isActive || resetting" @click="handleReset">
-          <UIcon v-if="resetting" name="i-lucide-loader-circle" class="size-4 animate-spin" />
+          <UIcon v-if="resetting" name="i-kubai-loader-circle" class="size-4 animate-spin" />
           {{ t('admin.accounts.recoverState') }}
         </UButton>
       </div>

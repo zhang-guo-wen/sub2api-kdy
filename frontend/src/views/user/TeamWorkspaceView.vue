@@ -18,7 +18,7 @@
           <UButton
             color="neutral"
             variant="ghost"
-            icon="i-lucide-arrow-left"
+            icon="i-kubai-arrow-left"
             class="min-h-11 sm:min-h-0"
             to="/teams"
             :label="t('teams.workspace.backToList')"
@@ -38,7 +38,7 @@
           <UButton
             color="neutral"
             variant="outline"
-            icon="i-lucide-refresh-cw"
+            icon="i-kubai-rotate-cw"
             square
             class="min-h-11 min-w-11 sm:min-h-0 sm:min-w-0"
             :disabled="loading || refreshing"
@@ -78,7 +78,7 @@
         v-else-if="loadError && !team"
         color="error"
         variant="subtle"
-        icon="i-lucide-circle-alert"
+        icon="i-kubai-circle-alert"
         :title="t('teams.workspace.loadFailed')"
         :description="loadError"
         data-testid="team-workspace-error"
@@ -100,14 +100,14 @@
           v-if="team.status === 'disabled'"
           color="warning"
           variant="subtle"
-          icon="i-lucide-triangle-alert"
+          icon="i-kubai-triangle-alert"
           :title="t('teams.workspace.disabledNotice')"
           data-testid="workspace-disabled-alert"
         />
 
         <!-- Sticky Tabs Bar -->
         <div
-          class="sticky top-0 z-20 -mx-1 overflow-x-auto border-b border-default bg-(--app-page-bg)/90 px-1 py-2 backdrop-blur-md [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [@media(prefers-reduced-transparency:reduce)]:bg-(--app-page-bg) [@media(prefers-reduced-transparency:reduce)]:backdrop-blur-none"
+          class="sticky top-0 z-20 -mx-1 overflow-x-auto overflow-y-hidden border-b border-default bg-(--app-page-bg)/98 px-1 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           data-testid="workspace-tabs-bar"
         >
           <ConsoleTabs
@@ -131,7 +131,7 @@
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <div class="surface-card flex flex-col justify-between p-5">
               <p class="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-muted">
-                <UIcon name="i-lucide-wallet" class="size-4 text-primary" aria-hidden="true" />
+                <UIcon name="i-kubai-wallet" class="size-4 text-primary" aria-hidden="true" />
                 {{ isAdminOrOwner ? t('teams.overview.balanceLabel') : t('teams.overview.myQuotaLabel') }}
               </p>
               <template v-if="isAdminOrOwner">
@@ -158,7 +158,7 @@
 
             <div class="surface-card flex flex-col justify-between p-5">
               <p class="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-muted">
-                <UIcon name="i-lucide-users" class="size-4 text-primary" aria-hidden="true" />
+                <UIcon name="i-kubai-users" class="size-4 text-primary" aria-hidden="true" />
                 {{ t('teams.overview.membersLabel') }}
               </p>
               <p class="mt-2 text-2xl font-semibold tabular-nums text-highlighted" data-testid="kpi-team-members">
@@ -172,7 +172,7 @@
 
             <div class="surface-card flex flex-col justify-between p-5">
               <p class="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-muted">
-                <UIcon name="i-lucide-key-round" class="size-4 text-primary" aria-hidden="true" />
+                <UIcon name="i-kubai-key-round" class="size-4 text-primary" aria-hidden="true" />
                 {{ t('teams.overview.keysLabel') }}
               </p>
               <p class="mt-2 text-2xl font-semibold tabular-nums text-highlighted" data-testid="kpi-team-keys">
@@ -190,7 +190,7 @@
 
             <div class="surface-card flex flex-col justify-between p-5">
               <p class="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-muted">
-                <UIcon name="i-lucide-activity" class="size-4 text-success" aria-hidden="true" />
+                <UIcon name="i-kubai-activity" class="size-4 text-success" aria-hidden="true" />
                 {{ t('teams.overview.spendLabel') }}
               </p>
               <p class="mt-2 text-2xl font-semibold tabular-nums text-highlighted" data-testid="kpi-team-spend">
@@ -210,14 +210,13 @@
           <div class="surface-card flex flex-wrap items-center justify-between gap-3 p-4 sm:p-5">
             <div>
               <h2 class="text-sm font-semibold text-highlighted">{{ t('teams.overview.quickActionsTitle') }}</h2>
-              <p class="mt-0.5 text-xs text-muted">{{ t('teams.overview.quickActionsDesc') }}</p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <UButton
                 v-if="isAdminOrOwner"
                 color="primary"
                 variant="soft"
-                icon="i-lucide-arrow-down-to-line"
+                icon="i-kubai-arrow-down-to-line"
                 class="min-h-11 sm:min-h-0"
                 :label="t('teams.billing.depositAction')"
                 data-testid="overview-deposit-btn"
@@ -227,7 +226,7 @@
                 v-if="isAdminOrOwner"
                 color="neutral"
                 variant="outline"
-                icon="i-lucide-user-plus"
+                icon="i-kubai-user-plus"
                 class="min-h-11 sm:min-h-0"
                 :label="t('teams.invitations.createAction')"
                 @click="setActiveTab('members'); openCreateInviteDialog()"
@@ -236,7 +235,7 @@
                 v-if="canCreateTeamKey"
                 color="neutral"
                 variant="outline"
-                icon="i-lucide-key-round"
+                icon="i-kubai-key-round"
                 class="min-h-11 sm:min-h-0"
                 :label="t('teams.keys.createAction')"
                 @click="setActiveTab('keys'); openCreateKeyModal()"
@@ -244,7 +243,7 @@
               <UButton
                 color="neutral"
                 variant="ghost"
-                icon="i-lucide-bar-chart-3"
+                icon="i-kubai-chart-bar-increasing"
                 class="min-h-11 sm:min-h-0"
                 :label="t('teams.overview.viewUsage')"
                 @click="setActiveTab('usage')"
@@ -274,7 +273,7 @@
             </div>
             <EmptyState
               v-else-if="topMemberBreakdown.length === 0"
-              icon="i-lucide-bar-chart-2"
+              icon="i-kubai-chart-bar"
               :title="t('teams.usage.noData')"
             />
             <ul v-else class="divide-y divide-default rounded-xl border border-default">
@@ -327,7 +326,7 @@
               <UButton
                 v-if="isAdminOrOwner"
                 color="primary"
-                icon="i-lucide-user-plus"
+                icon="i-kubai-user-plus"
                 size="sm"
                 class="min-h-11 sm:min-h-0"
                 :label="t('teams.invitations.createAction')"
@@ -401,7 +400,7 @@
                     color="neutral"
                     variant="ghost"
                     size="xs"
-                    icon="i-lucide-pencil"
+                    icon="i-kubai-pencil"
                     :title="t('common.edit')"
                     :aria-label="t('common.edit')"
                     :data-testid="`edit-member-${row.user_id}`"
@@ -411,7 +410,7 @@
                     color="neutral"
                     variant="ghost"
                     size="xs"
-                    icon="i-lucide-rotate-ccw"
+                    icon="i-kubai-rotate-ccw"
                     :title="t('teams.members.resetQuota')"
                     :aria-label="t('teams.members.resetQuota')"
                     :data-testid="`reset-member-quota-${row.user_id}`"
@@ -421,7 +420,7 @@
                     color="error"
                     variant="ghost"
                     size="xs"
-                    icon="i-lucide-user-minus"
+                    icon="i-kubai-user-minus"
                     :title="t('teams.members.remove')"
                     :aria-label="t('teams.members.remove')"
                     :data-testid="`remove-member-${row.user_id}`"
@@ -432,7 +431,7 @@
               </template>
 
               <template #empty>
-                <EmptyState icon="i-lucide-users" :title="t('teams.members.empty')" />
+                <EmptyState icon="i-kubai-users" :title="t('teams.members.empty')" />
               </template>
             </DataTable>
           </div>
@@ -442,13 +441,12 @@
             <div class="flex flex-wrap items-center justify-between gap-3 border-b border-default p-4 sm:px-5">
               <div>
                 <h2 class="text-sm font-semibold text-highlighted">{{ t('teams.invitations.title') }}</h2>
-                <p class="mt-0.5 text-xs text-muted">{{ t('teams.invitations.subtitle') }}</p>
               </div>
               <UButton
                 color="neutral"
                 variant="outline"
                 size="sm"
-                icon="i-lucide-link-2"
+                icon="i-kubai-link-2"
                 class="min-h-11 sm:min-h-0"
                 :label="t('teams.invitations.createAction')"
                 @click="openCreateInviteDialog"
@@ -501,7 +499,7 @@
                     color="error"
                     variant="ghost"
                     size="xs"
-                    icon="i-lucide-ban"
+                    icon="i-kubai-ban"
                     :label="t('teams.invitations.revoke')"
                     :data-testid="`revoke-invite-${row.id}`"
                     @click="confirmRevokeInvite = row"
@@ -511,7 +509,7 @@
               </template>
 
               <template #empty>
-                <EmptyState icon="i-lucide-mail" :title="t('teams.invitations.empty')" />
+                <EmptyState icon="i-kubai-mail" :title="t('teams.invitations.empty')" />
               </template>
             </DataTable>
 
@@ -564,7 +562,7 @@
               <UButton
                 v-if="canCreateTeamKey"
                 color="primary"
-                icon="i-lucide-plus"
+                icon="i-kubai-plus"
                 class="min-h-11 shrink-0 justify-center sm:min-h-0"
                 :label="t('teams.keys.createAction')"
                 data-testid="create-team-key-btn"
@@ -585,7 +583,7 @@
                     <span class="font-medium text-highlighted wrap-anywhere">{{ row.name }}</span>
                     <UIcon
                       v-if="row.ip_whitelist?.length > 0 || row.ip_blacklist?.length > 0"
-                      name="i-lucide-shield"
+                      name="i-kubai-shield"
                       class="size-3.5 shrink-0 text-primary"
                     />
                   </div>
@@ -605,7 +603,7 @@
                     color="neutral"
                     variant="ghost"
                     size="xs"
-                    icon="i-lucide-copy"
+                    icon="i-kubai-copy"
                     :title="t('common.copy')"
                     :aria-label="t('common.copy')"
                     @click.stop="copyTeamKeyPlaintext(sessionPlaintexts[row.id])"
@@ -651,7 +649,7 @@
                     color="neutral"
                     variant="ghost"
                     size="xs"
-                    icon="i-lucide-square-terminal"
+                    icon="i-kubai-square-terminal"
                     :disabled="!sessionPlaintexts[row.id]"
                     :title="sessionPlaintexts[row.id] ? t('teams.keys.useAction') : t('teams.keys.useUnavailableHint')"
                     :aria-label="sessionPlaintexts[row.id] ? t('teams.keys.useAction') : t('teams.keys.useUnavailableHint')"
@@ -662,7 +660,7 @@
                     color="neutral"
                     variant="ghost"
                     size="xs"
-                    icon="i-lucide-pencil"
+                    icon="i-kubai-pencil"
                     :title="t('common.edit')"
                     :aria-label="t('common.edit')"
                     :data-testid="`edit-team-key-${row.id}`"
@@ -672,7 +670,7 @@
                     color="warning"
                     variant="ghost"
                     size="xs"
-                    icon="i-lucide-refresh-cw"
+                    icon="i-kubai-rotate-cw"
                     :title="t('teams.keys.regenerateAction')"
                     :aria-label="t('teams.keys.regenerateAction')"
                     :data-testid="`regenerate-team-key-${row.id}`"
@@ -682,7 +680,7 @@
                     color="error"
                     variant="ghost"
                     size="xs"
-                    icon="i-lucide-trash-2"
+                    icon="i-kubai-trash"
                     :title="t('common.delete')"
                     :aria-label="t('common.delete')"
                     :data-testid="`delete-team-key-${row.id}`"
@@ -693,7 +691,7 @@
 
               <template #empty>
                 <EmptyState
-                  icon="i-lucide-key-round"
+                  icon="i-kubai-key-round"
                   :title="t('teams.keys.emptyTitle')"
                   :description="t('teams.keys.emptyDescription')"
                   :action-text="canCreateTeamKey ? t('teams.keys.createAction') : undefined"
@@ -830,7 +828,7 @@
                 <span class="font-medium tabular-nums text-highlighted">{{ formatTeamUsd(row.actual_cost, 4) }}</span>
               </template>
               <template #empty>
-                <EmptyState icon="i-lucide-users" :title="t('teams.usage.noData')" />
+                <EmptyState icon="i-kubai-users" :title="t('teams.usage.noData')" />
               </template>
             </DataTable>
           </div>
@@ -870,7 +868,7 @@
                 <span class="text-xs font-medium tabular-nums text-highlighted">{{ formatTeamUsd(row.actual_cost, 6) }}</span>
               </template>
               <template #empty>
-                <EmptyState icon="i-lucide-file-text" :title="t('teams.usage.noLogs')" />
+                <EmptyState icon="i-kubai-file-text" :title="t('teams.usage.noLogs')" />
               </template>
             </DataTable>
 
@@ -904,7 +902,7 @@
               <div class="mt-4 flex flex-wrap gap-2">
                 <UButton
                   color="primary"
-                  icon="i-lucide-arrow-down-to-line"
+                  icon="i-kubai-arrow-down-to-line"
                   class="min-h-11 sm:min-h-0"
                   :label="t('teams.billing.depositAction')"
                   data-testid="open-deposit-btn"
@@ -914,7 +912,7 @@
                   v-if="isOwner"
                   color="neutral"
                   variant="outline"
-                  icon="i-lucide-arrow-up-from-line"
+                  icon="i-kubai-arrow-up-from-line"
                   class="min-h-11 sm:min-h-0"
                   :label="t('teams.billing.withdrawAction')"
                   data-testid="open-withdraw-btn"
@@ -984,7 +982,7 @@
                 <span class="text-xs text-muted wrap-anywhere">{{ row.note || row.ref_id || '—' }}</span>
               </template>
               <template #empty>
-                <EmptyState icon="i-lucide-receipt-text" :title="t('teams.billing.emptyLedger')" />
+                <EmptyState icon="i-kubai-receipt" :title="t('teams.billing.emptyLedger')" />
               </template>
             </DataTable>
 
@@ -1077,9 +1075,15 @@
             </div>
 
             <div class="flex items-center justify-between gap-3 rounded-xl border border-default bg-muted/30 px-4 py-3">
-              <div class="min-w-0">
+              <div class="flex min-w-0 items-center gap-1.5">
                 <p class="text-sm font-medium text-highlighted">{{ t('teams.fields.allowMemberKeyCreation') }}</p>
-                <p class="text-xs text-muted">{{ t('teams.createDialog.allowMemberKeyHint') }}</p>
+                <HelpTooltip
+                  trigger="auto"
+                  side="bottom"
+                  width-class="w-72"
+                  :content="t('teams.createDialog.allowMemberKeyHint')"
+                  :aria-label="t('teams.fields.allowMemberKeyCreation')"
+                />
               </div>
               <USwitch v-model="settingsForm.allow_member_key_creation" />
             </div>
@@ -1168,13 +1172,13 @@
         <UFormField :label="t('teams.members.statusLabel')">
           <Select v-model="memberEditForm.status" :options="memberStatusOptions" :searchable="false" />
         </UFormField>
-        <UFormField :label="t('teams.members.quotaLimitLabel')" :hint="t('teams.members.quotaLimitHint')">
+        <HintFormField :label="t('teams.members.quotaLimitLabel')" :hint="t('teams.members.quotaLimitHint')">
           <UInput v-model.number="memberEditForm.quota_limit" type="number" min="0" step="any" class="w-full">
             <template #leading>
               <span class="text-xs text-muted">$</span>
             </template>
           </UInput>
-        </UFormField>
+        </HintFormField>
       </form>
       <template #footer>
         <div class="flex justify-end gap-2">
@@ -1193,18 +1197,12 @@
     <!-- Create Invitation Dialog -->
     <BaseDialog
       :show="inviteDialogOpen"
-      :title="t('teams.invitations.createDialogTitle')"
+      :title="createdInviteToken ? t('teams.invitations.createdTitle') : t('teams.invitations.createDialogTitle')"
+      :description="createdInviteToken ? t('teams.invitations.createdOnceHint') : undefined"
       width="normal"
       @close="closeInviteDialog"
     >
       <div v-if="createdInviteToken" class="space-y-4" data-testid="created-invite-token-panel">
-        <UAlert
-          color="success"
-          variant="subtle"
-          icon="i-lucide-check-circle-2"
-          :title="t('teams.invitations.createdTitle')"
-          :description="t('teams.invitations.createdOnceHint')"
-        />
         <div class="space-y-2">
           <p class="text-xs font-medium text-muted">{{ t('teams.invitations.shareLinkLabel') }}</p>
           <div class="flex items-start gap-2 rounded-xl border border-default bg-muted p-3">
@@ -1215,7 +1213,7 @@
               color="primary"
               variant="soft"
               size="xs"
-              icon="i-lucide-copy"
+              icon="i-kubai-copy"
               :label="t('common.copy')"
               @click="copyInviteLink(createdInviteUrl)"
             />
@@ -1415,7 +1413,6 @@
     <BaseDialog
       :show="depositDialogOpen"
       :title="t('teams.billing.depositTitle')"
-      :description="t('teams.billing.depositDescription')"
       width="narrow"
       @close="closeDepositDialog"
     >
@@ -1469,7 +1466,6 @@
     <BaseDialog
       :show="withdrawDialogOpen"
       :title="t('teams.billing.withdrawTitle')"
-      :description="t('teams.billing.withdrawDescription')"
       width="narrow"
       @close="closeWithdrawDialog"
     >
@@ -1573,7 +1569,7 @@
         <UAlert
           color="error"
           variant="subtle"
-          icon="i-lucide-triangle-alert"
+          icon="i-kubai-triangle-alert"
           :title="t('teams.settings.dissolveWarning')"
         />
         <div v-if="hasAnyVerificationFactor" class="rounded-xl border border-default bg-muted/25 p-3.5">
@@ -1687,23 +1683,23 @@
         </div>
 
         <div class="flex min-w-0 items-center gap-2 text-sm">
-          <UIcon name="i-lucide-key-round" class="size-4 shrink-0 text-dimmed" aria-hidden="true" />
+          <UIcon name="i-kubai-key-round" class="size-4 shrink-0 text-dimmed" aria-hidden="true" />
           <span class="text-xs text-muted">{{ t('teams.keys.detachedReceiptKeyLabel') }}:</span>
           <span class="truncate font-medium text-highlighted" data-testid="detached-secret-receipt-key-name">
             {{ activeDetachedReceipt.keyName }}
           </span>
         </div>
 
-        <div class="flex items-start gap-2 rounded-lg bg-muted p-3 ring ring-inset ring-default">
+        <div class="flex items-center gap-2 rounded-lg bg-muted p-3 ring ring-inset ring-default">
           <code
-            class="min-w-0 flex-1 wrap-anywhere font-mono text-xs leading-5 text-highlighted"
+            class="block min-w-0 flex-1 whitespace-nowrap truncate select-all font-mono text-xs leading-5 text-highlighted"
             data-testid="detached-secret-receipt-value"
           >{{ activeDetachedReceipt.secret }}</code>
           <UButton
             color="neutral"
             variant="soft"
             size="xs"
-            icon="i-lucide-copy"
+            icon="i-kubai-copy"
             :label="t('common.copy')"
             class="shrink-0"
             data-testid="detached-secret-receipt-copy"
@@ -1718,14 +1714,14 @@
             color="neutral"
             variant="outline"
             size="sm"
-            icon="i-lucide-arrow-up-right"
+            icon="i-kubai-arrow-up-right"
             :label="t('teams.keys.detachedReceiptOpenTeam')"
             data-testid="detached-secret-receipt-open-team"
             @click="openDetachedReceiptTeam(activeDetachedReceipt)"
           />
           <UButton
             color="primary"
-            icon="i-lucide-check"
+            icon="i-kubai-check"
             :label="t('teams.keys.detachedReceiptDone')"
             data-testid="detached-secret-receipt-done"
             @click="dismissDetachedReceipt(activeDetachedReceipt.id)"
@@ -1768,7 +1764,7 @@
               color="neutral"
               variant="soft"
               size="xs"
-              icon="i-lucide-copy"
+              icon="i-kubai-copy"
               :label="t('common.copy')"
               class="shrink-0"
               data-testid="detached-invite-receipt-copy-link"
@@ -1788,7 +1784,7 @@
               color="neutral"
               variant="soft"
               size="xs"
-              icon="i-lucide-copy"
+              icon="i-kubai-copy"
               :label="t('common.copy')"
               class="shrink-0"
               data-testid="detached-invite-receipt-copy-token"
@@ -1804,14 +1800,14 @@
             color="neutral"
             variant="outline"
             size="sm"
-            icon="i-lucide-arrow-up-right"
+            icon="i-kubai-arrow-up-right"
             :label="t('teams.invitations.detachedReceiptOpenTeam')"
             data-testid="detached-invite-receipt-open-team"
             @click="openDetachedInviteReceiptTeam(activeDetachedInviteReceipt)"
           />
           <UButton
             color="primary"
-            icon="i-lucide-check"
+            icon="i-kubai-check"
             :label="t('teams.invitations.detachedReceiptDone')"
             data-testid="detached-invite-receipt-done"
             @click="dismissDetachedInviteReceipt(activeDetachedInviteReceipt.id)"
@@ -1845,6 +1841,8 @@ import ConsoleTabs from '@/components/common/ConsoleTabs.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import Pagination from '@/components/common/Pagination.vue'
@@ -1985,7 +1983,7 @@ const teamSwitcherOptions = computed<SelectOption[]>(() =>
   teamsStore.myTeams.map((item) => ({
     value: item.id,
     label: item.name,
-    icon: 'i-lucide-users-round',
+    icon: 'i-kubai-users-round',
     iconClass: 'text-primary',
   })),
 )
@@ -2132,13 +2130,13 @@ const memberEditForm = reactive<{ role: 'admin' | 'member'; status: 'active' | '
 })
 
 const inviteRoleOptions = computed<SelectOption[]>(() => [
-  { value: 'member', label: t('teams.roles.member'), icon: 'i-lucide-user' },
-  { value: 'admin', label: t('teams.roles.admin'), icon: 'i-lucide-shield' },
+  { value: 'member', label: t('teams.roles.member'), icon: 'i-kubai-user' },
+  { value: 'admin', label: t('teams.roles.admin'), icon: 'i-kubai-shield' },
 ])
 
 const memberStatusOptions = computed<SelectOption[]>(() => [
-  { value: 'active', label: t('teams.memberStatus.active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'suspended', label: t('teams.memberStatus.suspended'), icon: 'i-lucide-circle-pause', iconClass: 'text-amber-500' },
+  { value: 'active', label: t('teams.memberStatus.active'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'suspended', label: t('teams.memberStatus.suspended'), icon: 'i-kubai-circle-pause', iconClass: 'text-amber-500' },
 ])
 
 function openEditMemberDialog(row: TeamMember): void {
@@ -2227,8 +2225,8 @@ const inviteForm = reactive<{
 })
 
 const inviteTypeOptions = computed<SelectOption[]>(() => [
-  { value: 'direct', label: t('teams.inviteTypes.direct'), icon: 'i-lucide-mail' },
-  { value: 'link', label: t('teams.inviteTypes.link'), icon: 'i-lucide-link' },
+  { value: 'direct', label: t('teams.inviteTypes.direct'), icon: 'i-kubai-mail' },
+  { value: 'link', label: t('teams.inviteTypes.link'), icon: 'i-kubai-link' },
 ])
 
 function buildInviteUrl(token: string): string {
@@ -2348,15 +2346,15 @@ const sessionPlaintexts = reactive<Record<number, string>>({})
 let keysReqSeq = 0
 
 const keyStatusOptions = computed<SelectOption[]>(() => [
-  { value: '', label: t('teams.keys.allStatus'), icon: 'i-lucide-layers' },
-  { value: 'active', label: t('common.active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'inactive', label: t('common.inactive'), icon: 'i-lucide-circle-slash' },
+  { value: '', label: t('teams.keys.allStatus'), icon: 'i-kubai-layers' },
+  { value: 'active', label: t('common.active'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'inactive', label: t('common.inactive'), icon: 'i-kubai-circle-slash' },
 ])
 
 const keyEditStatusOptions = computed<SelectOption[]>(() => {
   const options: SelectOption[] = [
-    { value: 'active', label: t('common.active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-    { value: 'inactive', label: t('common.inactive'), icon: 'i-lucide-circle-slash' },
+    { value: 'active', label: t('common.active'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+    { value: 'inactive', label: t('common.inactive'), icon: 'i-kubai-circle-slash' },
   ]
   const currentStatus = editingKey.value?.status
   if (currentStatus && currentStatus !== 'active' && currentStatus !== 'inactive') {
@@ -3078,8 +3076,8 @@ let settingsBaseline: SettingsFormState | null = null
 const dirtySettingsFields = new Set<SettingsFormKey>()
 
 const teamStatusOptions = computed<SelectOption[]>(() => [
-  { value: 'active', label: t('teams.status.active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'disabled', label: t('teams.status.disabled'), icon: 'i-lucide-ban', iconClass: 'text-error' },
+  { value: 'active', label: t('teams.status.active'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'disabled', label: t('teams.status.disabled'), icon: 'i-kubai-ban', iconClass: 'text-error' },
 ])
 
 function buildSettingsSnapshot(detail: TeamDetail): SettingsFormState {
@@ -3331,9 +3329,8 @@ async function loadTeamDetailOnly(
   const seq = ++detailReqSeq
   const cacheGen = getViewCacheGeneration()
   const detail = await teamsAPI.getTeamDetail(targetTeamId)
-  if (!isViewCacheGenerationCurrent(cacheGen)) return
+  if (!isViewCacheGenerationCurrent(cacheGen) || isUnmounted || seq !== detailReqSeq || expectedVisit !== workspaceVisitSeq || teamId.value !== targetTeamId) return
   setViewCache(teamDetailCacheKey(targetTeamId), detail, { generation: cacheGen })
-  if (isUnmounted || seq !== detailReqSeq || expectedVisit !== workspaceVisitSeq || teamId.value !== targetTeamId) return
   team.value = detail
   syncSettingsForm(detail, preserveDirtySettings)
   teamsStore.setActiveTeamId(detail.id)

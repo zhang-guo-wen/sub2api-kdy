@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 
 import ModelDistributionChart from '../ModelDistributionChart.vue'
 
@@ -217,5 +218,66 @@ describe('ModelDistributionChart', () => {
     await setupState.toggleBreakdown('model', 'model-a')
     expect(setupState.expandedKey).toBeNull()
     expect(setupState.breakdownLoading).toBe(false)
+  })
+
+  it('renders a full-width table without doughnut when layout is table', () => {
+    const wrapper = mount(ModelDistributionChart, {
+      props: {
+        modelStats,
+        layout: 'table',
+        showAccountCost: false,
+      },
+      global: {
+        stubs: {
+          LoadingSpinner: true,
+        },
+      },
+    })
+
+    expect(wrapper.find('.chart-data').exists()).toBe(false)
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('model-a')
+    expect(wrapper.findAll('thead th')).toHaveLength(5)
+    wrapper.unmount()
+  })
+
+  it('anchors the underline metric indicator to the bottom edge in table layout', async () => {
+    const wrapper = mount(ModelDistributionChart, {
+      props: {
+        modelStats,
+        layout: 'table',
+        showMetricToggle: true,
+        showAccountCost: false,
+      },
+      global: {
+        stubs: {
+          LoadingSpinner: true,
+        },
+      },
+    })
+    await nextTick()
+
+    const list = wrapper.get('[data-slot="list"]')
+    expect(list.classes()).toContain('border-b')
+    expect(list.classes()).toContain('border-default')
+    expect(list.classes()).not.toContain('bg-elevated')
+    expect(list.classes()).not.toContain('w-full')
+    expect(list.classes()).not.toContain('-mb-px')
+
+    const trigger = wrapper.get('[data-slot="trigger"]')
+    expect(trigger.classes()).toContain('py-1.5')
+    expect(trigger.classes()).not.toContain('py-1')
+
+    // jsdom has no layout resize observer; toggling the controlled metric triggers TabsIndicator's watcher to measure and mount.
+    await wrapper.setProps({ metric: 'actual_cost' })
+    await nextTick()
+
+    const indicator = wrapper.get('[data-slot="indicator"]')
+    expect(indicator.classes()).toContain('top-auto')
+    expect(indicator.classes()).toContain('-bottom-px')
+    expect(indicator.classes()).toContain('h-0.5')
+    expect(indicator.classes()).not.toContain('inset-y-1')
+    wrapper.unmount()
   })
 })

@@ -130,6 +130,8 @@ type RefundPlan struct {
 	PriorRefundedAmount      float64
 	RefundEventID            string
 	InstallmentID            string
+	ReusedUnresolvedAttempt  bool
+	ResolvedProviderKey      string
 	PendingAuditID           int64
 	RequirePendingAuditMatch bool
 	ActiveRequestAuditID     int64
@@ -138,6 +140,9 @@ type RefundPlan struct {
 	ConsumedRollbackMarker   string
 	RetainedBalanceDeducted  float64
 	RetainedSubDaysDeducted  int
+	HeldBalanceAmount        float64
+	HeldBalanceToConsume     float64
+	HeldBalanceToRelease     float64
 	GatewayAmount            float64
 	Reason                   string
 	Force                    bool
@@ -147,14 +152,45 @@ type RefundPlan struct {
 	SubDaysToDeduct          int
 	SubscriptionID           int64
 	SubscriptionRevoked      bool
+	// AutoRefund marks an automatic user-initiated refund execution so audit
+	// entries attribute operator "auto_refund" + metadata "autoRefund": true,
+	// and confirmed provider rejection restores the pre-request order status
+	// (COMPLETED / PARTIALLY_REFUNDED) while releasing the freshly created hold.
+	AutoRefund bool
+	// AuditOperator overrides the default "admin" operator recorded in refund
+	// execution audit logs (e.g. "auto_refund").
+	AuditOperator string
+}
+
+func (p *RefundPlan) auditOperator() string {
+	if p != nil {
+		if op := strings.TrimSpace(p.AuditOperator); op != "" {
+			return op
+		}
+		if p.AutoRefund {
+			return "auto_refund"
+		}
+	}
+	return "admin"
+}
+
+func (p *RefundPlan) applyAuditMeta(detail map[string]any) {
+	if p != nil && p.AutoRefund && detail != nil {
+		detail["autoRefund"] = true
+	}
 }
 
 type RefundResult struct {
-	Success         bool    `json:"success"`
-	Warning         string  `json:"warning,omitempty"`
-	RequireForce    bool    `json:"require_force,omitempty"`
-	BalanceDeducted float64 `json:"balance_deducted,omitempty"`
-	SubDaysDeducted int     `json:"subscription_days_deducted,omitempty"`
+	UserID                  int64   `json:"-"`
+	OrderStatus             string  `json:"-"`
+	ProviderPending         bool    `json:"-"`
+	ConfirmedProviderFailed bool    `json:"-"`
+	GatewayError            error   `json:"-"`
+	Success                 bool    `json:"success"`
+	Warning                 string  `json:"warning,omitempty"`
+	RequireForce            bool    `json:"require_force,omitempty"`
+	BalanceDeducted         float64 `json:"balance_deducted,omitempty"`
+	SubDaysDeducted         int     `json:"subscription_days_deducted,omitempty"`
 }
 
 type DashboardStats struct {
@@ -219,6 +255,13 @@ type PaymentService struct {
 	depositAddressResolver DepositAddressResolver
 	// invoiceChecker blocks refunds on payment orders locked by an active invoice request.
 	invoiceChecker InvoiceOrderChecker
+	// concurrencySvc reads live in-flight gateway request counts for the Dekker
+	// balance-mutation fence before freezing balance on refund requests.
+	concurrencySvc SubsiteUserConcurrencyReader
+	// onUserBalanceChanged notifies process-local /api/v1/auth/me caches whenever
+	// a refund lifecycle transition mutates users.balance or users.frozen_balance.
+	onUserBalanceChangedMu sync.RWMutex
+	onUserBalanceChanged   func(userID int64)
 	// ledgerService centralizes authoritative balance mutations, live wallet sync,
 	// auth cache invalidation, and post-commit settlement steps. Guarded by
 	// ledgerMu so struct-literal PaymentService instances in tests lazily initialize safely.
@@ -226,6 +269,8 @@ type PaymentService struct {
 	ledgerService *LedgerService
 	// orderIDGen overrides random payment order ID generation in tests.
 	orderIDGen func() (int64, error)
+	// providerFactory optionally overrides per-instance payment provider instantiation (e.g. handler tests).
+	providerFactory func(ctx context.Context, inst *PaymentProviderInstance) (payment.Provider, error)
 }
 
 // InvoiceOrderChecker checks whether a payment order is linked to an active invoice request.
@@ -237,6 +282,38 @@ type InvoiceOrderChecker interface {
 func (s *PaymentService) SetInvoiceChecker(checker InvoiceOrderChecker) {
 	if s != nil {
 		s.invoiceChecker = checker
+	}
+}
+
+// SetConcurrencyService attaches the live gateway concurrency reader used for the
+// Dekker in-flight balance fence on balance-freezing refund requests.
+func (s *PaymentService) SetConcurrencyService(concurrencySvc SubsiteUserConcurrencyReader) {
+	if s != nil {
+		s.concurrencySvc = concurrencySvc
+	}
+}
+
+// SetOnUserBalanceChanged registers a non-blocking callback invoked after a
+// committed refund balance or frozen_balance mutation so local /api/v1/auth/me
+// caches reflect the updated wallet immediately.
+func (s *PaymentService) SetOnUserBalanceChanged(fn func(userID int64)) {
+	if s == nil {
+		return
+	}
+	s.onUserBalanceChangedMu.Lock()
+	s.onUserBalanceChanged = fn
+	s.onUserBalanceChangedMu.Unlock()
+}
+
+func (s *PaymentService) notifyUserBalanceChanged(userID int64) {
+	if s == nil || userID <= 0 {
+		return
+	}
+	s.onUserBalanceChangedMu.RLock()
+	fn := s.onUserBalanceChanged
+	s.onUserBalanceChangedMu.RUnlock()
+	if fn != nil {
+		fn(userID)
 	}
 }
 
@@ -314,6 +391,13 @@ func (s *PaymentService) SetSubsiteService(subsiteService *SubsiteService) {
 	s.subsiteService = subsiteService
 }
 
+// SetProviderFactory injects a custom per-instance provider constructor.
+func (s *PaymentService) SetProviderFactory(fn func(ctx context.Context, inst *PaymentProviderInstance) (payment.Provider, error)) {
+	if s != nil {
+		s.providerFactory = fn
+	}
+}
+
 func (s *PaymentService) SubsiteService() *SubsiteService {
 	if s == nil {
 		return nil
@@ -364,6 +448,10 @@ func (s *PaymentService) loadProviders(ctx context.Context) {
 		}
 		if inst.PaymentMode != "" {
 			cfg["paymentMode"] = inst.PaymentMode
+		}
+		if err := validateProviderAllowedHosts(inst.ProviderKey, cfg); err != nil {
+			slog.Warn("[PaymentService] provider host blocked by allowlist", "instanceID", inst.ID, "key", inst.ProviderKey, "error", err)
+			continue
 		}
 		instID := fmt.Sprintf("%d", inst.ID)
 		p, err := provider.CreateProvider(inst.ProviderKey, instID, cfg)

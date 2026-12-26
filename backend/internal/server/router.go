@@ -143,6 +143,10 @@ func configureAccountVerificationBudgets(handlers *handler.Handlers, redisClient
 	}
 	if handlers.Totp != nil {
 		handlers.Totp.SetTwoFactorRateLimiter(twoFactorLimiter)
+		handlers.Totp.SetPasswordAttemptLimiter(middleware2.NewTotpSetupPasswordRateLimiter(redisClient))
+	}
+	if handlers.User != nil {
+		handlers.User.SetPasswordAttemptLimiter(middleware2.NewPasswordChangeRateLimiter(redisClient))
 	}
 	if handlers.Passkey != nil {
 		handlers.Passkey.SetTwoFactorRateLimiter(twoFactorLimiter)
@@ -246,6 +250,11 @@ func SetupRouter(
 			monitorService.SetLeaderLock(nil, db)
 		}
 		monitorService.SetNotificationHub(service.DefaultNotificationHub())
+		if handlers.Admin.Account != nil {
+			if probeService := handlers.Admin.Account.UpstreamBillingProbeService(); probeService != nil {
+				monitorService.SetProbeService(probeService)
+			}
+		}
 		handlers.Admin.UpstreamMonitor = adminhandler.NewUpstreamMonitorHandler(monitorService)
 		if gin.Mode() != gin.TestMode {
 			startRouterLoopWithShutdown(handlers, &upstreamMonitorStarted, monitorService.Start)
@@ -415,6 +424,10 @@ func registerRoutes(
 
 	// API v1
 	v1 := r.Group("/api/v1")
+	v1.Use(middleware2.PanelRequestBodyLimit(
+		middleware2.DefaultPanelRequestBodyLimit,
+		middleware2.DefaultPanelRequestBodyLimitOverrides(),
+	))
 
 	// 面板 API 限流器：认证接口按用户 ID、公开接口按安全客户端 IP，
 	// 防止高频刷管理面接口打爆数据库（阈值可在系统设置中调整）。

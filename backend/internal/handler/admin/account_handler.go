@@ -11,6 +11,7 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -137,63 +138,71 @@ func NewAccountHandler(
 
 // CreateAccountRequest represents create account request
 type CreateAccountRequest struct {
-	Name                    string         `json:"name" binding:"required"`
-	Notes                   *string        `json:"notes"`
-	Platform                string         `json:"platform" binding:"required"`
-	Type                    string         `json:"type" binding:"required,oneof=oauth setup-token apikey upstream bedrock service_account cloudflare"`
-	Credentials             map[string]any `json:"credentials" binding:"required"`
-	Extra                   map[string]any `json:"extra"`
-	ProxyID                 *int64         `json:"proxy_id"`
-	Concurrency             int            `json:"concurrency"`
-	Priority                int            `json:"priority"`
-	RateMultiplier          *float64       `json:"rate_multiplier"`
-	LoadFactor              *int           `json:"load_factor"`
-	GroupIDs                []int64        `json:"group_ids"`
-	ExpiresAt               *int64         `json:"expires_at"`
-	AutoPauseOnExpired      *bool          `json:"auto_pause_on_expired"`
-	ProbeEnabled            *bool          `json:"upstream_billing_probe_enabled"`
-	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+	Name                        string         `json:"name" binding:"required"`
+	Notes                       *string        `json:"notes"`
+	Platform                    string         `json:"platform" binding:"required"`
+	Type                        string         `json:"type" binding:"required,oneof=oauth setup-token apikey upstream bedrock service_account cloudflare"`
+	Credentials                 map[string]any `json:"credentials" binding:"required"`
+	Extra                       map[string]any `json:"extra"`
+	ProxyID                     *int64         `json:"proxy_id"`
+	Concurrency                 int            `json:"concurrency"`
+	Priority                    int            `json:"priority"`
+	RateMultiplier              *float64       `json:"rate_multiplier"`
+	LoadFactor                  *int           `json:"load_factor"`
+	GroupIDs                    []int64        `json:"group_ids"`
+	ExpiresAt                   *int64         `json:"expires_at"`
+	AutoPauseOnExpired          *bool          `json:"auto_pause_on_expired"`
+	ProbeEnabled                *bool          `json:"upstream_billing_probe_enabled"`
+	RateSyncEnabled             *bool          `json:"upstream_billing_rate_sync_enabled"`
+	ProbeIntervalMinutes        *int           `json:"upstream_billing_probe_interval_minutes"`
+	ProbeBalanceIntervalMinutes *int           `json:"upstream_billing_probe_balance_interval_minutes"`
+	ConfirmMixedChannelRisk     *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
 }
 
 // UpdateAccountRequest represents update account request
 // 使用指针类型来区分"未提供"和"设置为0"
 type UpdateAccountRequest struct {
-	Name                    string         `json:"name"`
-	Notes                   *string        `json:"notes"`
-	Type                    string         `json:"type" binding:"omitempty,oneof=oauth setup-token apikey upstream bedrock service_account cloudflare"`
-	Credentials             map[string]any `json:"credentials"`
-	Extra                   map[string]any `json:"extra"`
-	ProxyID                 *int64         `json:"proxy_id"`
-	Concurrency             *int           `json:"concurrency"`
-	Priority                *int           `json:"priority"`
-	RateMultiplier          *float64       `json:"rate_multiplier"`
-	LoadFactor              *int           `json:"load_factor"`
-	Status                  string         `json:"status" binding:"omitempty,oneof=active inactive error"`
-	GroupIDs                *[]int64       `json:"group_ids"`
-	ExpiresAt               *int64         `json:"expires_at"`
-	AutoPauseOnExpired      *bool          `json:"auto_pause_on_expired"`
-	ProbeEnabled            *bool          `json:"upstream_billing_probe_enabled"`
-	RateSyncEnabled         *bool          `json:"upstream_billing_rate_sync_enabled"`
-	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+	Name                        string         `json:"name"`
+	Notes                       *string        `json:"notes"`
+	Type                        string         `json:"type" binding:"omitempty,oneof=oauth setup-token apikey upstream bedrock service_account cloudflare"`
+	Credentials                 map[string]any `json:"credentials"`
+	Extra                       map[string]any `json:"extra"`
+	ProxyID                     *int64         `json:"proxy_id"`
+	Concurrency                 *int           `json:"concurrency"`
+	Priority                    *int           `json:"priority"`
+	RateMultiplier              *float64       `json:"rate_multiplier"`
+	LoadFactor                  *int           `json:"load_factor"`
+	Status                      string         `json:"status" binding:"omitempty,oneof=active inactive error"`
+	GroupIDs                    *[]int64       `json:"group_ids"`
+	ExpiresAt                   *int64         `json:"expires_at"`
+	AutoPauseOnExpired          *bool          `json:"auto_pause_on_expired"`
+	ProbeEnabled                *bool          `json:"upstream_billing_probe_enabled"`
+	RateSyncEnabled             *bool          `json:"upstream_billing_rate_sync_enabled"`
+	ProbeIntervalMinutes        *int           `json:"upstream_billing_probe_interval_minutes"`
+	ProbeBalanceIntervalMinutes *int           `json:"upstream_billing_probe_balance_interval_minutes"`
+	SkipAutoProbe               *bool          `json:"skip_auto_probe"`
+	ConfirmMixedChannelRisk     *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
 }
 
 // BulkUpdateAccountsRequest represents the payload for bulk editing accounts
 type BulkUpdateAccountsRequest struct {
-	AccountIDs              []int64                   `json:"account_ids"`
-	Filters                 *BulkUpdateAccountFilters `json:"filters"`
-	Name                    string                    `json:"name"`
-	ProxyID                 *int64                    `json:"proxy_id"`
-	Concurrency             *int                      `json:"concurrency"`
-	Priority                *int                      `json:"priority"`
-	RateMultiplier          *float64                  `json:"rate_multiplier"`
-	LoadFactor              *int                      `json:"load_factor"`
-	Status                  string                    `json:"status" binding:"omitempty,oneof=active inactive error"`
-	Schedulable             *bool                     `json:"schedulable"`
-	GroupIDs                *[]int64                  `json:"group_ids"`
-	Credentials             map[string]any            `json:"credentials"`
-	Extra                   map[string]any            `json:"extra"`
-	ProbeEnabled            *bool                     `json:"upstream_billing_probe_enabled"`
-	ConfirmMixedChannelRisk *bool                     `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+	AccountIDs                  []int64                   `json:"account_ids"`
+	Filters                     *BulkUpdateAccountFilters `json:"filters"`
+	Name                        string                    `json:"name"`
+	ProxyID                     *int64                    `json:"proxy_id"`
+	Concurrency                 *int                      `json:"concurrency"`
+	Priority                    *int                      `json:"priority"`
+	RateMultiplier              *float64                  `json:"rate_multiplier"`
+	LoadFactor                  *int                      `json:"load_factor"`
+	Status                      string                    `json:"status" binding:"omitempty,oneof=active inactive error"`
+	Schedulable                 *bool                     `json:"schedulable"`
+	GroupIDs                    *[]int64                  `json:"group_ids"`
+	Credentials                 map[string]any            `json:"credentials"`
+	Extra                       map[string]any            `json:"extra"`
+	ProbeEnabled                *bool                     `json:"upstream_billing_probe_enabled"`
+	ProbeIntervalMinutes        *int                      `json:"upstream_billing_probe_interval_minutes"`
+	ProbeBalanceIntervalMinutes *int                      `json:"upstream_billing_probe_balance_interval_minutes"`
+	ConfirmMixedChannelRisk     *bool                     `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
 }
 
 type BulkUpdateAccountFilters struct {
@@ -1212,6 +1221,14 @@ func (h *AccountHandler) Create(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if err := service.ValidateAccountCircuitBreakerExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := service.ValidateCountTokensRateLimitFallbackExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 
 	// 确定是否跳过混合渠道检查
 	skipCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
@@ -1222,22 +1239,25 @@ func (h *AccountHandler) Create(c *gin.Context) {
 
 	result, err := executeAdminIdempotent(c, "admin.accounts.create", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
 		account, execErr := h.adminService.CreateAccount(ctx, &service.CreateAccountInput{
-			Name:                  req.Name,
-			Notes:                 req.Notes,
-			Platform:              req.Platform,
-			Type:                  req.Type,
-			Credentials:           req.Credentials,
-			Extra:                 req.Extra,
-			ProxyID:               req.ProxyID,
-			Concurrency:           req.Concurrency,
-			Priority:              req.Priority,
-			RateMultiplier:        req.RateMultiplier,
-			LoadFactor:            req.LoadFactor,
-			GroupIDs:              req.GroupIDs,
-			ExpiresAt:             req.ExpiresAt,
-			AutoPauseOnExpired:    req.AutoPauseOnExpired,
-			ProbeEnabled:          req.ProbeEnabled,
-			SkipMixedChannelCheck: skipCheck,
+			Name:                        req.Name,
+			Notes:                       req.Notes,
+			Platform:                    req.Platform,
+			Type:                        req.Type,
+			Credentials:                 req.Credentials,
+			Extra:                       req.Extra,
+			ProxyID:                     req.ProxyID,
+			Concurrency:                 req.Concurrency,
+			Priority:                    req.Priority,
+			RateMultiplier:              req.RateMultiplier,
+			LoadFactor:                  req.LoadFactor,
+			GroupIDs:                    req.GroupIDs,
+			ExpiresAt:                   req.ExpiresAt,
+			AutoPauseOnExpired:          req.AutoPauseOnExpired,
+			ProbeEnabled:                req.ProbeEnabled,
+			RateSyncEnabled:             req.RateSyncEnabled,
+			ProbeIntervalMinutes:        req.ProbeIntervalMinutes,
+			ProbeBalanceIntervalMinutes: req.ProbeBalanceIntervalMinutes,
+			SkipMixedChannelCheck:       skipCheck,
 		})
 		if execErr != nil {
 			return nil, execErr
@@ -1361,6 +1381,14 @@ func (h *AccountHandler) Update(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if err := service.ValidateAccountCircuitBreakerExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := service.ValidateCountTokensRateLimitFallbackExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 
 	// 确定是否跳过混合渠道检查
 	skipCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
@@ -1368,38 +1396,49 @@ func (h *AccountHandler) Update(c *gin.Context) {
 	// base_url / api_base_urls 是服务端主动出站的目标地址：改到内网等于把账号
 	// 变成内网请求代理。只有真实变更才要求 step-up，普通编辑不打断。
 	var outboundChange *accountOutboundCredentialChange
-	if credentialsTouchOutbound(req.Credentials) {
+	var existingBeforeUpdate *service.Account
+	needPreUpdateSnapshot := credentialsTouchOutbound(req.Credentials) ||
+		(h.upstreamBillingProbe != nil && (len(req.Credentials) > 0 || req.ProxyID != nil || req.Extra != nil || req.RateSyncEnabled != nil || req.ProbeEnabled != nil))
+	if needPreUpdateSnapshot {
 		existing, loadErr := h.adminService.GetAccount(c.Request.Context(), accountID)
 		if loadErr != nil {
-			response.ErrorFrom(c, loadErr)
-			return
-		}
-		outboundChange = detectAccountOutboundChange(existing.Credentials, req.Credentials)
-		if outboundChange != nil {
-			if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
+			if credentialsTouchOutbound(req.Credentials) {
+				response.ErrorFrom(c, loadErr)
 				return
+			}
+		} else {
+			existingBeforeUpdate = existing
+			if credentialsTouchOutbound(req.Credentials) {
+				outboundChange = detectAccountOutboundChange(existing.Credentials, req.Credentials)
+				if outboundChange != nil {
+					if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
+						return
+					}
+				}
 			}
 		}
 	}
 
 	account, err := h.adminService.UpdateAccount(c.Request.Context(), accountID, &service.UpdateAccountInput{
-		Name:                  req.Name,
-		Notes:                 req.Notes,
-		Type:                  req.Type,
-		Credentials:           req.Credentials,
-		Extra:                 req.Extra,
-		ProxyID:               req.ProxyID,
-		Concurrency:           req.Concurrency, // 指针类型，nil 表示未提供
-		Priority:              req.Priority,    // 指针类型，nil 表示未提供
-		RateMultiplier:        req.RateMultiplier,
-		LoadFactor:            req.LoadFactor,
-		Status:                req.Status,
-		GroupIDs:              req.GroupIDs,
-		ExpiresAt:             req.ExpiresAt,
-		AutoPauseOnExpired:    req.AutoPauseOnExpired,
-		ProbeEnabled:          req.ProbeEnabled,
-		RateSyncEnabled:       req.RateSyncEnabled,
-		SkipMixedChannelCheck: skipCheck,
+		Name:                        req.Name,
+		Notes:                       req.Notes,
+		Type:                        req.Type,
+		Credentials:                 req.Credentials,
+		Extra:                       req.Extra,
+		ProxyID:                     req.ProxyID,
+		Concurrency:                 req.Concurrency, // 指针类型，nil 表示未提供
+		Priority:                    req.Priority,    // 指针类型，nil 表示未提供
+		RateMultiplier:              req.RateMultiplier,
+		LoadFactor:                  req.LoadFactor,
+		Status:                      req.Status,
+		GroupIDs:                    req.GroupIDs,
+		ExpiresAt:                   req.ExpiresAt,
+		AutoPauseOnExpired:          req.AutoPauseOnExpired,
+		ProbeEnabled:                req.ProbeEnabled,
+		RateSyncEnabled:             req.RateSyncEnabled,
+		ProbeIntervalMinutes:        req.ProbeIntervalMinutes,
+		ProbeBalanceIntervalMinutes: req.ProbeBalanceIntervalMinutes,
+		SkipMixedChannelCheck:       skipCheck,
 	})
 	if err != nil {
 		// 检查是否为混合渠道错误
@@ -1427,12 +1466,70 @@ func (h *AccountHandler) Update(c *gin.Context) {
 	if len(req.Credentials) > 0 {
 		h.scheduleOpenAIResponsesProbe(account)
 	}
+	if h.accountTestService != nil && account != nil && account.Platform == service.PlatformOpenAI {
+		if len(req.Credentials) > 0 || (req.Extra != nil && (req.Extra[service.OpenAIMultimodalModeExtraKey] != nil || req.Extra[service.OpenAIMultimodalAutoProbeExtraKey] != nil)) {
+			h.accountTestService.ClearOpenAIMultimodalUnsupportedCache(c.Request.Context(), accountID)
+		}
+	}
 	if h.upstreamBillingProbe != nil {
-		h.upstreamBillingProbe.InvalidateAccountCache(accountID)
+		skipAutoProbe := req.SkipAutoProbe != nil && *req.SkipAutoProbe
+		shouldAutoProbe := !skipAutoProbe && service.ShouldAutoProbeAccountAfterUpdate(account) &&
+			accountProbeRefreshNeededAfterUpdate(existingBeforeUpdate, account, req.Credentials, req.ProxyID, req.ProbeEnabled, req.RateSyncEnabled)
+		if shouldAutoProbe {
+			h.upstreamBillingProbe.ScheduleAccountProbeAsync(accountID)
+		} else {
+			h.upstreamBillingProbe.InvalidateAccountCache(accountID)
+		}
 	}
 	invalidateDashboardStatsCaches(c.Request.Context())
 
 	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
+}
+
+// accountProbeRefreshNeededAfterUpdate reports whether an account edit rotated
+// credentials/endpoint/proxy or newly enabled upstream probing/rate-sync so an
+// immediate background probe should refresh cached multiplier and balance.
+func accountProbeRefreshNeededAfterUpdate(
+	before *service.Account,
+	after *service.Account,
+	reqCredentials map[string]any,
+	reqProxyID *int64,
+	reqProbeEnabled *bool,
+	reqRateSyncEnabled *bool,
+) bool {
+	if after == nil {
+		return false
+	}
+	if before == nil {
+		// Fallback when pre-update snapshot was unavailable: trigger on explicit credential/rate-sync change.
+		if len(reqCredentials) > 0 || reqProxyID != nil {
+			return true
+		}
+		return (reqRateSyncEnabled != nil && *reqRateSyncEnabled) || (reqProbeEnabled != nil && *reqProbeEnabled)
+	}
+	if before.Platform != after.Platform || before.Type != after.Type {
+		return true
+	}
+	if (before.ProxyID == nil) != (after.ProxyID == nil) ||
+		(before.ProxyID != nil && after.ProxyID != nil && *before.ProxyID != *after.ProxyID) {
+		return true
+	}
+	for _, key := range []string{"api_key", "base_url", "api_base_urls", "header_override_enabled", "header_overrides"} {
+		if !reflect.DeepEqual(before.Credentials[key], after.Credentials[key]) {
+			return true
+		}
+	}
+	if service.UpstreamExtraOriginsChanged(before.Extra, after.Extra) {
+		return true
+	}
+	prevSync, _ := before.Extra[service.UpstreamBillingRateSyncEnabledExtraKey].(bool)
+	nextSync, _ := after.Extra[service.UpstreamBillingRateSyncEnabledExtraKey].(bool)
+	if !prevSync && nextSync {
+		return true
+	}
+	prevProbe, _ := before.Extra[service.UpstreamBillingProbeEnabledExtraKey].(bool)
+	nextProbe, _ := after.Extra[service.UpstreamBillingProbeEnabledExtraKey].(bool)
+	return !prevProbe && nextProbe
 }
 
 // scheduleOpenAIResponsesProbe 异步触发 OpenAI APIKey 账号的 Responses API 能力探测。
@@ -1487,6 +1584,9 @@ type TestAccountRequest struct {
 	ModelID string `json:"model_id"`
 	Prompt  string `json:"prompt"`
 	Mode    string `json:"mode"`
+	// Optional policy group ID to apply reasoning_effort_mappings &
+	// max_reasoning_effort consistently during manual account testing.
+	GroupID *int64 `json:"group_id,omitempty"`
 	// Optional media for Grok (and future) real generation tests.
 	// ImageDataURL / AudioDataURL are data:<mime>;base64,... payloads.
 	ImageDataURL string `json:"image_data_url"`
@@ -1520,7 +1620,25 @@ func (h *AccountHandler) Test(c *gin.Context) {
 	// Allow empty body, model_id is optional
 	_ = c.ShouldBindJSON(&req)
 
+	var policyGroupID *int64
+	if req.GroupID != nil && *req.GroupID != 0 {
+		if *req.GroupID < 0 {
+			response.BadRequest(c, "Invalid group ID")
+			return
+		}
+		if h.adminService != nil {
+			grp, grpErr := h.adminService.GetGroup(c.Request.Context(), *req.GroupID)
+			if grpErr != nil || grp == nil {
+				response.BadRequest(c, "Group not found")
+				return
+			}
+		}
+		gid := *req.GroupID
+		policyGroupID = &gid
+	}
+
 	opts := service.AccountTestOptions{
+		GroupID:      policyGroupID,
 		ImageDataURL: req.ImageDataURL,
 		AudioDataURL: req.AudioDataURL,
 	}
@@ -1867,6 +1985,14 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		return
 	}
 	if err := service.ValidateZeroOutputBillingProfileExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := service.ValidateAccountCircuitBreakerExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := service.ValidateCountTokensRateLimitFallbackExtra(req.Extra); err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
@@ -2409,24 +2535,47 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 				})
 				continue
 			}
+			if err := service.ValidateAccountCircuitBreakerExtra(item.Extra); err != nil {
+				failed++
+				results = append(results, gin.H{
+					"name":    item.Name,
+					"success": false,
+					"error":   err.Error(),
+				})
+				continue
+			}
+			if err := service.ValidateCountTokensRateLimitFallbackExtra(item.Extra); err != nil {
+				failed++
+				results = append(results, gin.H{
+					"name":    item.Name,
+					"success": false,
+					"error":   err.Error(),
+				})
+				continue
+			}
 
 			skipCheck := item.ConfirmMixedChannelRisk != nil && *item.ConfirmMixedChannelRisk
 
 			account, err := h.adminService.CreateAccount(ctx, &service.CreateAccountInput{
-				Name:                  item.Name,
-				Notes:                 item.Notes,
-				Platform:              item.Platform,
-				Type:                  item.Type,
-				Credentials:           item.Credentials,
-				Extra:                 item.Extra,
-				ProxyID:               item.ProxyID,
-				Concurrency:           item.Concurrency,
-				Priority:              item.Priority,
-				RateMultiplier:        item.RateMultiplier,
-				GroupIDs:              item.GroupIDs,
-				ExpiresAt:             item.ExpiresAt,
-				AutoPauseOnExpired:    item.AutoPauseOnExpired,
-				SkipMixedChannelCheck: skipCheck,
+				Name:                        item.Name,
+				Notes:                       item.Notes,
+				Platform:                    item.Platform,
+				Type:                        item.Type,
+				Credentials:                 item.Credentials,
+				Extra:                       item.Extra,
+				ProxyID:                     item.ProxyID,
+				Concurrency:                 item.Concurrency,
+				Priority:                    item.Priority,
+				RateMultiplier:              item.RateMultiplier,
+				LoadFactor:                  item.LoadFactor,
+				GroupIDs:                    item.GroupIDs,
+				ExpiresAt:                   item.ExpiresAt,
+				AutoPauseOnExpired:          item.AutoPauseOnExpired,
+				ProbeEnabled:                item.ProbeEnabled,
+				RateSyncEnabled:             item.RateSyncEnabled,
+				ProbeIntervalMinutes:        item.ProbeIntervalMinutes,
+				ProbeBalanceIntervalMinutes: item.ProbeBalanceIntervalMinutes,
+				SkipMixedChannelCheck:       skipCheck,
 			})
 			if err != nil {
 				failed++
@@ -2618,6 +2767,14 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if err := service.ValidateAccountCircuitBreakerExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := service.ValidateCountTokensRateLimitFallbackExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 
 	// 批量改 credentials 同样能改写 base_url / api_base_urls：要求 step-up，
 	// 否则单条更新上的门控可以绕过。
@@ -2646,7 +2803,9 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 		req.GroupIDs != nil ||
 		len(req.Credentials) > 0 ||
 		len(req.Extra) > 0 ||
-		req.ProbeEnabled != nil
+		req.ProbeEnabled != nil ||
+		req.ProbeIntervalMinutes != nil ||
+		req.ProbeBalanceIntervalMinutes != nil
 
 	if !hasUpdates {
 		response.BadRequest(c, "No updates provided")
@@ -2654,21 +2813,23 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 	}
 
 	result, err := h.adminService.BulkUpdateAccounts(accountManualSchedulingContext(c, req.Schedulable != nil), &service.BulkUpdateAccountsInput{
-		AccountIDs:            req.AccountIDs,
-		Filters:               toServiceBulkUpdateAccountFilters(req.Filters),
-		Name:                  req.Name,
-		ProxyID:               req.ProxyID,
-		Concurrency:           req.Concurrency,
-		Priority:              req.Priority,
-		RateMultiplier:        req.RateMultiplier,
-		LoadFactor:            req.LoadFactor,
-		Status:                req.Status,
-		Schedulable:           req.Schedulable,
-		GroupIDs:              req.GroupIDs,
-		Credentials:           req.Credentials,
-		Extra:                 req.Extra,
-		ProbeEnabled:          req.ProbeEnabled,
-		SkipMixedChannelCheck: skipCheck,
+		AccountIDs:                  req.AccountIDs,
+		Filters:                     toServiceBulkUpdateAccountFilters(req.Filters),
+		Name:                        req.Name,
+		ProxyID:                     req.ProxyID,
+		Concurrency:                 req.Concurrency,
+		Priority:                    req.Priority,
+		RateMultiplier:              req.RateMultiplier,
+		LoadFactor:                  req.LoadFactor,
+		Status:                      req.Status,
+		Schedulable:                 req.Schedulable,
+		GroupIDs:                    req.GroupIDs,
+		Credentials:                 req.Credentials,
+		Extra:                       req.Extra,
+		ProbeEnabled:                req.ProbeEnabled,
+		ProbeIntervalMinutes:        req.ProbeIntervalMinutes,
+		ProbeBalanceIntervalMinutes: req.ProbeBalanceIntervalMinutes,
+		SkipMixedChannelCheck:       skipCheck,
 	})
 	if err != nil {
 		var mixedErr *service.MixedChannelError
@@ -2691,13 +2852,44 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 
 	if result != nil && result.Success > 0 {
 		if h.upstreamBillingProbe != nil {
-			for _, id := range req.AccountIDs {
-				h.upstreamBillingProbe.InvalidateAccountCache(id)
+			targetIDs := result.SuccessIDs
+			if len(targetIDs) == 0 {
+				targetIDs = req.AccountIDs
+			}
+			probeDisabled := req.ProbeEnabled != nil && !*req.ProbeEnabled
+			shouldAutoProbe := !probeDisabled &&
+				(bulkCredentialsTouchProbeIdentity(req.Credentials) ||
+					req.ProxyID != nil ||
+					(req.ProbeEnabled != nil && *req.ProbeEnabled))
+			scheduled := make(map[int64]struct{})
+			if shouldAutoProbe && len(targetIDs) > 0 {
+				if accounts, getErr := h.adminService.GetAccountsByIDs(c.Request.Context(), targetIDs); getErr == nil {
+					for _, acc := range accounts {
+						if acc != nil && service.ShouldAutoProbeAccountAfterUpdate(acc) {
+							h.upstreamBillingProbe.ScheduleAccountProbeAsync(acc.ID)
+							scheduled[acc.ID] = struct{}{}
+						}
+					}
+				}
+			}
+			for _, id := range targetIDs {
+				if _, ok := scheduled[id]; !ok {
+					h.upstreamBillingProbe.InvalidateAccountCache(id)
+				}
 			}
 		}
 		invalidateDashboardStatsCaches(c.Request.Context())
 	}
 	response.Success(c, result)
+}
+
+func bulkCredentialsTouchProbeIdentity(credentials map[string]any) bool {
+	for _, key := range []string{"api_key", "base_url", "api_base_urls", "header_override_enabled", "header_overrides"} {
+		if _, ok := credentials[key]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func toServiceBulkUpdateAccountFilters(filters *BulkUpdateAccountFilters) *service.BulkUpdateAccountFilters {
@@ -3129,56 +3321,117 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 	RespondAvailableModels(c, h.accountTestService, account)
 }
 
-// RespondAvailableModels writes the available models list for an account, shared
-// between main-admin and subsite self-operated console handlers.
-func RespondAvailableModels(c *gin.Context, accountTestService *service.AccountTestService, account *service.Account) {
-	// TypeSafe accounts serve only the native System One model.
+// explicitAccountModelMappingKeys extracts deterministically sorted, trimmed,
+// deduplicated model keys explicitly configured on account.Credentials["model_mapping"].
+// Reading credentials directly (instead of account.GetModelMapping) preserves exact
+// operator-configured allowlists on platforms like Grok/Antigravity/GoogleOne whose
+// GetModelMapping injects synthetic defaults or passthrough entries.
+func explicitAccountModelMappingKeys(account *service.Account) []string {
+	if account == nil || account.Credentials == nil {
+		return nil
+	}
+	raw, exists := account.Credentials["model_mapping"]
+	if !exists || raw == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	keys := make([]string, 0)
+	addKey := func(k string) {
+		if strings.TrimSpace(k) == "" {
+			return
+		}
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
+	switch mapping := raw.(type) {
+	case map[string]any:
+		for k, v := range mapping {
+			if _, ok := v.(string); ok {
+				addKey(k)
+			}
+		}
+	case map[string]string:
+		for k := range mapping {
+			addKey(k)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func accountModelDisplayName(account *service.Account, modelID string) string {
+	if account != nil {
+		if meta, ok := account.GetUpstreamModelMetadata(modelID); ok {
+			if display := strings.TrimSpace(meta.DisplayName); display != "" {
+				return display
+			}
+		}
+	}
+	return modelID
+}
+
+// RespondAvailableModels writes the locally configured available models list for
+// an account, shared between main-admin and subsite self-operated console handlers.
+// It never calls upstream to fetch live models: clicking "Test Account" reads
+// exclusively from the account's existing configured model list (falling back to
+// local platform defaults only when no model list is configured).
+func RespondAvailableModels(c *gin.Context, _ *service.AccountTestService, account *service.Account) {
+	if account == nil {
+		response.Success(c, []claude.Model{})
+		return
+	}
+	configuredKeys := explicitAccountModelMappingKeys(account)
+
+	// Handle TypeSafe accounts: honor configured model list first, fallback to jev-latest.
 	if account.IsTypeSafe() {
+		if len(configuredKeys) > 0 {
+			models := make([]claude.Model, 0, len(configuredKeys))
+			for _, modelID := range configuredKeys {
+				models = append(models, claude.Model{
+					ID:          modelID,
+					Type:        "model",
+					DisplayName: accountModelDisplayName(account, modelID),
+				})
+			}
+			response.Success(c, models)
+			return
+		}
 		response.Success(c, []claude.Model{{ID: typesafe.JevLatestModel, Type: "model", DisplayName: typesafe.JevLatestModel}})
 		return
 	}
 
-	// Handle OpenAI accounts
+	// Handle OpenAI accounts: never pull upstream models during account testing.
 	if account.IsOpenAI() {
-		// Prefer the shared, account-keyed upstream catalog. If discovery fails,
-		// retain the legacy local catalog below so the test dialog remains usable.
-		if accountTestService != nil {
-			if models, fetchErr := accountTestService.FetchOpenAIAccountModels(c.Request.Context(), account); fetchErr == nil {
-				response.Success(c, models)
-				return
-			}
-		}
-		// OpenAI 自动透传会绕过常规模型改写，测试/模型列表也应回落到默认模型集。
-		if account.IsOpenAIPassthroughEnabled() {
+		// OpenAI 自动透传（未开启透传白名单过滤时）会绕过模型白名单限制，回落到默认模型集。
+		if account.IsOpenAIPassthroughEnabled() && !account.IsOpenAIPassthroughModelFilterEnabled() {
 			response.Success(c, openai.DefaultModels)
 			return
 		}
 
-		mapping := account.GetModelMapping()
-		if len(mapping) == 0 {
+		if len(configuredKeys) == 0 {
 			response.Success(c, openai.DefaultModels)
 			return
 		}
 
-		// Return mapped models
-		var models []openai.Model
-		for requestedModel := range mapping {
-			var found bool
-			for _, dm := range openai.DefaultModels {
-				if dm.ID == requestedModel {
-					models = append(models, dm)
-					found = true
-					break
-				}
+		defaultByID := make(map[string]openai.Model, len(openai.DefaultModels))
+		for _, dm := range openai.DefaultModels {
+			defaultByID[dm.ID] = dm
+		}
+		models := make([]openai.Model, 0, len(configuredKeys))
+		for _, requestedModel := range configuredKeys {
+			if dm, found := defaultByID[requestedModel]; found {
+				models = append(models, dm)
+				continue
 			}
-			if !found {
-				models = append(models, openai.Model{
-					ID:          requestedModel,
-					Object:      "model",
-					Type:        "model",
-					DisplayName: requestedModel,
-				})
-			}
+			models = append(models, openai.Model{
+				ID:          requestedModel,
+				Object:      "model",
+				Type:        "model",
+				DisplayName: accountModelDisplayName(account, requestedModel),
+			})
 		}
 		response.Success(c, models)
 		return
@@ -3198,61 +3451,63 @@ func RespondAvailableModels(c *gin.Context, accountTestService *service.AccountT
 			return
 		}
 
-		// For API Key accounts: return models based on model_mapping
-		mapping := account.GetModelMapping()
-		if len(mapping) == 0 {
-			response.Success(c, geminicli.DefaultModels)
-			return
-		}
-
-		var models []geminicli.Model
-		for requestedModel := range mapping {
-			var found bool
+		if len(configuredKeys) > 0 {
+			defaultByID := make(map[string]geminicli.Model, len(geminicli.DefaultModels))
 			for _, dm := range geminicli.DefaultModels {
-				if dm.ID == requestedModel {
-					models = append(models, dm)
-					found = true
-					break
-				}
+				defaultByID[dm.ID] = dm
 			}
-			if !found {
+			models := make([]geminicli.Model, 0, len(configuredKeys))
+			for _, requestedModel := range configuredKeys {
+				if dm, found := defaultByID[requestedModel]; found {
+					models = append(models, dm)
+					continue
+				}
 				models = append(models, geminicli.Model{
 					ID:          requestedModel,
 					Type:        "model",
-					DisplayName: requestedModel,
+					DisplayName: accountModelDisplayName(account, requestedModel),
 					CreatedAt:   "",
 				})
 			}
+			response.Success(c, models)
+			return
 		}
-		response.Success(c, models)
+
+		response.Success(c, geminicli.DefaultModels)
 		return
 	}
 
-	// Handle Antigravity accounts: return Claude + Gemini models
+	// Handle Antigravity accounts: honor explicit model_mapping first, else default catalog.
 	if account.Platform == service.PlatformAntigravity {
-		// 直接复用 antigravity.DefaultModels()，与 /v1/models 端点保持同步
-		response.Success(c, antigravity.DefaultModels())
+		defaultModels := antigravity.DefaultModels()
+		if len(configuredKeys) == 0 {
+			response.Success(c, defaultModels)
+			return
+		}
+		defaultByID := make(map[string]antigravity.ClaudeModel, len(defaultModels))
+		for _, dm := range defaultModels {
+			defaultByID[dm.ID] = dm
+		}
+		models := make([]antigravity.ClaudeModel, 0, len(configuredKeys))
+		for _, requestedModel := range configuredKeys {
+			if dm, found := defaultByID[requestedModel]; found {
+				models = append(models, dm)
+				continue
+			}
+			models = append(models, antigravity.ClaudeModel{
+				ID:          requestedModel,
+				Type:        "model",
+				DisplayName: accountModelDisplayName(account, requestedModel),
+			})
+		}
+		response.Success(c, models)
 		return
 	}
 
 	// Handle Grok accounts
 	if account.Platform == service.PlatformGrok {
 		defaultModels := xai.DefaultModels()
-
-		hasExplicitMapping := false
-		switch rawMapping := account.Credentials["model_mapping"].(type) {
-		case map[string]any:
-			hasExplicitMapping = len(rawMapping) > 0
-		case map[string]string:
-			hasExplicitMapping = len(rawMapping) > 0
-		}
-		if !hasExplicitMapping {
-			response.Success(c, defaultModels)
-			return
-		}
-
-		mapping := account.GetModelMapping()
-		if len(mapping) == 0 {
+		if len(configuredKeys) == 0 {
 			response.Success(c, defaultModels)
 			return
 		}
@@ -3262,14 +3517,8 @@ func RespondAvailableModels(c *gin.Context, accountTestService *service.AccountT
 			defaultByID[model.ID] = model
 		}
 
-		requestedModels := make([]string, 0, len(mapping))
-		for requestedModel := range mapping {
-			requestedModels = append(requestedModels, requestedModel)
-		}
-		sort.Strings(requestedModels)
-
-		var models []xai.Model
-		for _, requestedModel := range requestedModels {
+		models := make([]xai.Model, 0, len(configuredKeys))
+		for _, requestedModel := range configuredKeys {
 			if defaultModel, found := defaultByID[requestedModel]; found {
 				models = append(models, defaultModel)
 				continue
@@ -3278,49 +3527,115 @@ func RespondAvailableModels(c *gin.Context, accountTestService *service.AccountT
 				ID:          requestedModel,
 				Object:      "model",
 				OwnedBy:     "xai",
-				DisplayName: requestedModel,
+				DisplayName: accountModelDisplayName(account, requestedModel),
 			})
 		}
 		response.Success(c, models)
 		return
 	}
 
+	// Handle Cline & Command Code accounts
+	if account.Platform == service.PlatformCline {
+		if len(configuredKeys) > 0 {
+			models := make([]claude.Model, 0, len(configuredKeys))
+			for _, modelID := range configuredKeys {
+				models = append(models, claude.Model{
+					ID:          modelID,
+					Type:        "model",
+					DisplayName: accountModelDisplayName(account, modelID),
+				})
+			}
+			response.Success(c, models)
+			return
+		}
+		response.Success(c, []claude.Model{{ID: service.DefaultClineTestModel, Type: "model", DisplayName: service.DefaultClineTestModel}})
+		return
+	}
+	if account.Platform == service.PlatformCommandCode {
+		if len(configuredKeys) > 0 {
+			models := make([]claude.Model, 0, len(configuredKeys))
+			for _, modelID := range configuredKeys {
+				models = append(models, claude.Model{
+					ID:          modelID,
+					Type:        "model",
+					DisplayName: accountModelDisplayName(account, modelID),
+				})
+			}
+			response.Success(c, models)
+			return
+		}
+		response.Success(c, []claude.Model{{ID: service.DefaultCommandCodeTestModel, Type: "model", DisplayName: service.DefaultCommandCodeTestModel}})
+		return
+	}
+
+	// Non-Anthropic platforms without static default catalogs (e.g. kimi, deepseek, zhipu, minimax)
+	// must never fall through to Claude default models when unmapped.
+	if account.Platform != "" && account.Platform != service.PlatformAnthropic {
+		if len(configuredKeys) > 0 {
+			models := make([]claude.Model, 0, len(configuredKeys))
+			for _, requestedModel := range configuredKeys {
+				models = append(models, claude.Model{
+					ID:          requestedModel,
+					Type:        "model",
+					DisplayName: accountModelDisplayName(account, requestedModel),
+				})
+			}
+			response.Success(c, models)
+			return
+		}
+		if snapshot := account.GetUpstreamModelMetadataSnapshot(); snapshot != nil && len(snapshot.Models) > 0 {
+			keys := make([]string, 0, len(snapshot.Models))
+			for modelID := range snapshot.Models {
+				keys = append(keys, modelID)
+			}
+			sort.Strings(keys)
+			models := make([]claude.Model, 0, len(keys))
+			for _, modelID := range keys {
+				display := snapshot.Models[modelID].DisplayName
+				if strings.TrimSpace(display) == "" {
+					display = modelID
+				}
+				models = append(models, claude.Model{
+					ID:          modelID,
+					Type:        "model",
+					DisplayName: display,
+				})
+			}
+			response.Success(c, models)
+			return
+		}
+		response.Success(c, []claude.Model{})
+		return
+	}
+
 	// Handle Claude/Anthropic accounts
-	// For OAuth and Setup-Token accounts: return default models
+	// For OAuth and Setup-Token accounts: neither connection testing nor OAuth
+	// forwarding applies model_mapping, so stay on the default catalog.
 	if account.IsOAuth() {
 		response.Success(c, claude.DefaultModels)
 		return
 	}
-
-	// For API Key accounts: return models based on model_mapping
-	mapping := account.GetModelMapping()
-	if len(mapping) == 0 {
-		// No mapping configured, return default models
+	if len(configuredKeys) == 0 {
 		response.Success(c, claude.DefaultModels)
 		return
 	}
 
-	// Return mapped models (keys of the mapping are the available model IDs)
-	var models []claude.Model
-	for requestedModel := range mapping {
-		// Try to find display info from default models
-		var found bool
-		for _, dm := range claude.DefaultModels {
-			if dm.ID == requestedModel {
-				models = append(models, dm)
-				found = true
-				break
-			}
+	defaultByID := make(map[string]claude.Model, len(claude.DefaultModels))
+	for _, dm := range claude.DefaultModels {
+		defaultByID[dm.ID] = dm
+	}
+	models := make([]claude.Model, 0, len(configuredKeys))
+	for _, requestedModel := range configuredKeys {
+		if dm, found := defaultByID[requestedModel]; found {
+			models = append(models, dm)
+			continue
 		}
-		// If not found in defaults, create a basic entry
-		if !found {
-			models = append(models, claude.Model{
-				ID:          requestedModel,
-				Type:        "model",
-				DisplayName: requestedModel,
-				CreatedAt:   "",
-			})
-		}
+		models = append(models, claude.Model{
+			ID:          requestedModel,
+			Type:        "model",
+			DisplayName: accountModelDisplayName(account, requestedModel),
+			CreatedAt:   "",
+		})
 	}
 
 	response.Success(c, models)

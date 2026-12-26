@@ -232,9 +232,12 @@ type SettingService struct {
 	cfg                   *config.Config
 	// billingPreauthRuntimeCache 缓存「预扣费系统运行时开关」的 SettingsService 视图，
 	// 短 TTL，避免计费热路径每请求打 settings 表。
-	billingPreauthRuntimeCache         atomic.Value // *cachedBillingPreauthorizationRuntime
-	onUpdate                           func()       // Callback when settings are updated (for cache invalidation)
-	version                            string       // Application version
+	billingPreauthRuntimeCache atomic.Value // *cachedBillingPreauthorizationRuntime
+	// billingPricingGuardCache 缓存「缺失定价守卫与计费回退策略」（5s TTL，无锁读取）。
+	billingPricingGuardCache           atomic.Pointer[cachedBillingPricingGuardSettings]
+	billingPricingGuardSF              singleflight.Group
+	onUpdate                           func() // Callback when settings are updated (for cache invalidation)
+	version                            string // Application version
 	webSearchManagerBuilder            WebSearchManagerBuilder
 	antigravityUAVersionCache          atomic.Value // *cachedAntigravityUserAgentVersion
 	antigravityUAVersionSF             singleflight.Group
@@ -341,6 +344,10 @@ type SettingService struct {
 
 	maxOutputTokensCapCache atomic.Value // *cachedMaxOutputTokensCapSettings
 	maxOutputTokensCapSF    singleflight.Group
+
+	githubReleaseClient          GitHubReleaseClient
+	releaseChangelogHistoryCache atomic.Value // *cachedReleaseChangelogHistory
+	releaseChangelogHistorySF    singleflight.Group
 
 	// Cross-instance settings invalidation. settingsVersion is bumped on every
 	// settings change this process observes (local write or peer broadcast) and

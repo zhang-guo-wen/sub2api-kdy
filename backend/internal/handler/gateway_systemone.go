@@ -68,6 +68,10 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	if len(model) > service.MaxGatewayModelNameLength {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", service.ErrModelNameTooLong.Error())
+		return
+	}
 	ensureCompositeTargetPlatform(c, apiKey, model)
 	if apiKey.Group.Platform != service.PlatformTypeSafe &&
 		(apiKey.Group.Platform != service.PlatformComposite || !compositeTargetPlatformAllowed(c, apiKey, model, service.PlatformTypeSafe)) {
@@ -84,18 +88,16 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	pricingCtx, pricingAt := service.WithGatewayTokenRequestPricing(c.Request.Context())
 	c.Request = c.Request.WithContext(pricingCtx)
-	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, model)
+	channelMapping := resolveChannelMappingPtr(c.Request.Context(), h.gatewayService, apiKey.GroupID, model)
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 
 	streamStarted := false
-	userRelease, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, false, &streamStarted)
+	userRelease, err := h.concurrencyHelper.AcquireUserSlotWithWaitForBilling(c, subject.UserID, subject.Concurrency, false, &streamStarted)
 	if err != nil {
 		reqLog.Warn("systemone.user_slot_acquire_failed", zap.Error(err))
 		h.handleConcurrencyError(c, err, "user", false)
 		return
 	}
-	// 在请求结束或 Context 取消时确保释放槽位，避免客户端断开造成泄漏。
-	userRelease = wrapReleaseOnDone(c.Request.Context(), userRelease)
 	if userRelease != nil {
 		defer userRelease()
 	}
@@ -108,6 +110,14 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 		h.errorResponse(c, status, code, message)
 		return
 	}
+	sysOnePricingGuard := h.gatewayService.CheckPreRequestPricingGuard(
+		c.Request.Context(), apiKey, subscription, channelMapping, nil, model, service.BillingRequestKindToken, service.PlatformTypeSafe,
+	)
+	if sysOnePricingGuard.Reject {
+		writeAnthropicPricingUnavailableError(h, c, false)
+		return
+	}
+	deferSysOnePricingGuard := sysOnePricingGuard.DeferToPostSelection
 	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
 	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(c, model, body))
 	if err != nil {
@@ -181,6 +191,16 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 			}
 		}
 		account := selection.Account
+		if deferSysOnePricingGuard {
+			postGuard := h.gatewayService.CheckPreRequestPricingGuard(
+				c.Request.Context(), apiKey, subscription, channelMapping, account, model, service.BillingRequestKindToken, service.PlatformTypeSafe,
+			)
+			if postGuard.Reject {
+				releaseRejectedKeyRouteSelection(selection)
+				writeAnthropicPricingUnavailableError(h, c, false)
+				return
+			}
+		}
 
 		accountRelease := selection.ReleaseFunc
 		if !selection.Acquired {
@@ -225,7 +245,14 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 		}
 		account = latest
 		accountRelease = wrapReleaseOnDone(c.Request.Context(), accountRelease)
-		setOpsSelectedAccount(c, account.ID, account.Platform, account.Name)
+		if !h.gatewayService.HasSystemOneModelPricing(c.Request.Context(), apiKey, channelMapping, account, model) {
+			if accountRelease != nil {
+				accountRelease()
+			}
+			writeAnthropicPricingUnavailableError(h, c, false)
+			return
+		}
+		setOpsSelectedAccountModel(c, account)
 		service.SetOpsUpstreamModel(c, model)
 
 		forwardStart := time.Now()

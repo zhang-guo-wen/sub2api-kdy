@@ -32,6 +32,7 @@ type User struct {
 	BalanceNotifyThreshold     *float64           `json:"balance_notify_threshold"`
 	BalanceNotifyExtraEmails   []NotifyEmailEntry `json:"balance_notify_extra_emails"`
 	TotalRecharged             float64            `json:"total_recharged"`
+	RefundedAmount             float64            `json:"refunded_amount,omitempty"`
 
 	// RPMLimit 用户级每分钟请求数上限（0 = 不限制），仅在所用分组未设置 rpm_limit 时作为兜底生效。
 	RPMLimit int `json:"rpm_limit"`
@@ -53,6 +54,8 @@ type AdminUser struct {
 	// RestrictPublicGroups 为 true 时，该用户仅可使用 allowed_groups 中列出的
 	// 公开分组。这是管理侧的权限开关，不下发给用户自身的接口。
 	RestrictPublicGroups bool `json:"restrict_public_groups"`
+	// SubsiteID 标识该用户归属的分站（仅管理员接口返回，普通用户 DTO 严禁透出）。
+	SubsiteID *int64 `json:"subsite_id,omitempty"`
 }
 
 // APIKey 是 API Key 的对外展示模型。
@@ -226,6 +229,8 @@ type Group struct {
 	MaxReasoningEffort string `json:"max_reasoning_effort"`
 	// MaxReasoningEffortOverLimit 超过上限时的访问控制：downgrade（默认）或 deny。
 	MaxReasoningEffortOverLimit string `json:"max_reasoning_effort_over_limit"`
+	// CCSPreferredModel 可选的 CCS 导入首选模型预设（留空时省略，由客户端自动选择）。
+	CCSPreferredModel string `json:"ccs_preferred_model,omitempty"`
 
 	// Display hints for the viewer, filled only by GET /groups/available. They
 	// never affect pricing. recent_rate_change is the latest base rate edit of
@@ -273,6 +278,10 @@ type AdminGroup struct {
 	SaveResponseMsgID bool `json:"save_response_msg_id"`
 	// RedactUpstreamErrors controls whether upstream error bodies/messages are redacted for clients.
 	RedactUpstreamErrors bool `json:"redact_upstream_errors"`
+	// AutoPriorityByRateEnabled controls whether bound accounts are auto-reordered by cost rate on rate changes.
+	AutoPriorityByRateEnabled bool `json:"auto_priority_by_rate_enabled"`
+	// StrictMessagesValidation controls whether POST /v1/messages enforces strict parameter contract and rejects unknown top-level fields.
+	StrictMessagesValidation bool `json:"strict_messages_validation"`
 	// 搜索上游配置仅供主管理员读取，普通分组及其嵌套 DTO 不携带。
 	// 密钥本身永不返回，只暴露是否已配置。
 	SearchProviderBaseURL   *string `json:"search_provider_base_url"`
@@ -853,10 +862,12 @@ type UsageLog struct {
 
 // UsageUserSummary is the minimum user identity needed by usage list rows.
 type UsageUserSummary struct {
-	ID        int64      `json:"id"`
-	Email     string     `json:"email"`
-	Username  string     `json:"username,omitempty"`
-	DeletedAt *time.Time `json:"deleted_at,omitempty"`
+	ID           int64      `json:"id"`
+	Email        string     `json:"email"`
+	Username     string     `json:"username,omitempty"`
+	Balance      *float64   `json:"balance,omitempty"`
+	BonusBalance *float64   `json:"bonus_balance,omitempty"`
+	DeletedAt    *time.Time `json:"deleted_at,omitempty"`
 }
 
 // UsageAPIKeySummary is the minimum API key identity needed by usage list rows.
@@ -967,8 +978,9 @@ type UsageCleanupTask struct {
 // AccountSummary is a minimal account info for usage log display.
 // It intentionally excludes sensitive fields like Credentials, Proxy, etc.
 type AccountSummary struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	UpstreamHost string `json:"upstream_host,omitempty"`
 }
 
 type Setting struct {

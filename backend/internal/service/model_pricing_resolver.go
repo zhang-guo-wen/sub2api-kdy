@@ -41,6 +41,10 @@ type ResolvedPricing struct {
 	// 渠道定价原始配置（用于区间模式下获取 ImageOutputPrice）
 	channelPricing *ChannelModelPricing
 
+	// basePricingFound 记录在应用渠道/分组 token 覆盖前，基础价格表（LiteLLM/fallback）
+	// 是否确实返回了非空定价，用于区分“空渠道价卡且无基础价”与“显式 $0 价卡”。
+	basePricingFound bool
+
 	longContextPricingEnabled bool
 }
 
@@ -148,6 +152,7 @@ func (r *ModelPricingResolver) resolveInternal(ctx context.Context, input Pricin
 		BasePricing:            basePricing,
 		Source:                 source,
 		SupportsCacheBreakdown: basePricing != nil && basePricing.SupportsCacheBreakdown,
+		basePricingFound:       basePricing != nil,
 	}
 	resolved.longContextPricingEnabled = longContextPricingEnabled
 
@@ -175,6 +180,7 @@ func (r *ModelPricingResolver) resolveConfiguredPricing(config *ChannelModelPric
 		return resolved
 	}
 	resolved.BasePricing, _ = r.resolveBasePricing(model)
+	resolved.basePricingFound = resolved.BasePricing != nil
 	resolved.SupportsCacheBreakdown = resolved.BasePricing != nil && resolved.BasePricing.SupportsCacheBreakdown
 	r.applyTokenOverrides(config, resolved)
 	return resolved
@@ -249,17 +255,15 @@ func (r *ModelPricingResolver) lookupChannelPricingNormalized(ctx context.Contex
 	return r.channelService.GetChannelModelPricing(ctx, groupID, normalized)
 }
 
-// resolveChannelPerRequestPrice returns an explicit non-negative channel-level
-// per_request price for the model (0 = explicit free), or nil when none exists.
-// Only exact model name matches are accepted so wildcard patterns like
-// "deepseek-*" cannot accidentally apply across heterogeneous tool units.
-func (r *ModelPricingResolver) resolveChannelPerRequestPrice(ctx context.Context, group *Group, model string) *float64 {
+// resolveChannelPerRequestPricingEntry returns the exact-matching channel per_request pricing
+// entry and its validated non-negative unit price (0 = explicit free), or (nil, nil) when none exists.
+func (r *ModelPricingResolver) resolveChannelPerRequestPricingEntry(ctx context.Context, group *Group, model string) (*ChannelModelPricing, *float64) {
 	if r == nil || group == nil || group.ID <= 0 {
-		return nil
+		return nil, nil
 	}
 	chPricing := r.lookupChannelPricingNormalized(ctx, group.ID, model)
 	if chPricing == nil || chPricing.BillingMode != BillingModePerRequest || chPricing.PerRequestPrice == nil {
-		return nil
+		return nil, nil
 	}
 	target := normalizeChannelPricingModelName(model)
 	exactMatch := false
@@ -270,13 +274,13 @@ func (r *ModelPricingResolver) resolveChannelPerRequestPrice(ctx context.Context
 		}
 	}
 	if !exactMatch {
-		return nil
+		return nil, nil
 	}
 	p := *chPricing.PerRequestPrice
 	if math.IsNaN(p) || math.IsInf(p, 0) || p < 0 {
-		return nil
+		return nil, nil
 	}
-	return &p
+	return chPricing, &p
 }
 
 // applyChannelOverrides 应用渠道定价覆盖
@@ -324,8 +328,14 @@ func (r *ModelPricingResolver) applyTokenOverrides(chPricing *ChannelModelPricin
 			break
 		}
 	}
-	resolved.BasePricing.FastMultiplier = chPricing.FastMultiplier
-	resolved.BasePricing.FlexMultiplier = chPricing.FlexMultiplier
+	if chPricing.FastMultiplier != nil {
+		fast := *chPricing.FastMultiplier
+		resolved.BasePricing.FastMultiplier = &fast
+	}
+	if chPricing.FlexMultiplier != nil {
+		flex := *chPricing.FlexMultiplier
+		resolved.BasePricing.FlexMultiplier = &flex
+	}
 	// 渠道显式 Ultra Fast 倍率优先于模型自有倍率；nil/非正回退模型默认。
 	if chPricing.UltrafastMultiplier != nil && *chPricing.UltrafastMultiplier > 0 {
 		resolved.BasePricing.UltrafastMultiplierOverride = chPricing.UltrafastMultiplier

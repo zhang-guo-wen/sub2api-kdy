@@ -30,7 +30,7 @@
           :aria-label="siteName"
           @click="closeMobile"
         >
-          <UIcon name="i-lucide-home" class="size-5" aria-hidden="true" />
+          <UIcon name="i-kubai-home" class="size-5" aria-hidden="true" />
         </router-link>
       </div>
     </template>
@@ -41,7 +41,7 @@
         <UDashboardSearchButton
           :collapsed="false"
           tooltip
-          class="console-search-trigger h-9 w-full bg-transparent ring-default"
+          class="console-search-trigger h-9 w-full rounded-xl bg-default text-muted ring-default hover:bg-default hover:ring-accented focus-visible:ring-primary"
         />
       </div>
       <UDashboardSearchButton
@@ -51,81 +51,114 @@
         class="console-search-trigger shrink-0 bg-transparent ring-default"
       />
 
-      <!-- Fixed compact balance + today-used card (with live sync breathing ring) & 1-click Recharge + Usage CTAs. -->
+      <!-- Fixed compact balance + today-used card (with live sync breathing ring) & 1-click Recharge + Usage CTAs.
+           Keep the vertical slot height consistent when collapsed so main navigation icons never jump on the Y axis. -->
       <div
-        v-if="!collapsed && showSidebarBalanceCard"
-        data-testid="sidebar-balance-card"
-        class="sidebar-balance-wrap shrink-0 space-y-1.5 border-b border-default/60 pb-2"
+        v-if="showSidebarBalanceCard"
+        class="sidebar-balance-slot shrink-0 border-b border-default/60 pb-2"
       >
         <div
-          class="sidebar-balance-card relative rounded-xl border bg-default transition-colors"
-          :class="isActive('/billing') || isActive('/orders') ? 'border-accented' : 'border-default'"
-          :data-sync="balanceSync"
-          :aria-busy="balanceSync === 'loading'"
-          :style="{ '--balance-flash': `${FLASH_CYCLE_MS}ms` }"
+          v-if="!collapsed"
+          data-testid="sidebar-balance-card"
+          class="sidebar-balance-wrap shrink-0 space-y-1.5"
+        >
+          <div
+            class="sidebar-balance-card relative rounded-xl border bg-default transition-colors"
+            :class="isActive('/billing') || isActive('/orders') ? 'border-accented' : 'border-default'"
+            :data-sync="balanceSync"
+            :aria-busy="balanceSync === 'loading'"
+            :style="{ '--balance-flash': `${FLASH_CYCLE_MS}ms` }"
+          >
+            <router-link
+              to="/billing"
+              data-testid="sidebar-balance-link"
+              class="block overflow-hidden rounded-[inherit] px-3 py-2.5 transition-colors hover:bg-elevated/60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+              @click="closeMobile"
+            >
+              <div class="flex min-w-0 items-center justify-between gap-2 text-[12.5px] leading-5">
+                <span class="min-w-0 truncate text-muted">{{ t('connectHub.sidebar.balanceLabel') }}</span>
+                <span
+                  class="shrink-0 font-mono font-semibold tabular-nums"
+                  :class="sidebarBalance <= 0 ? 'text-warning' : 'text-highlighted'"
+                  data-testid="sidebar-balance-value"
+                >
+                  {{ sidebarFormattedBalance }}
+                </span>
+              </div>
+              <div class="mt-1 flex min-w-0 items-center justify-between gap-2 text-[12.5px] leading-5">
+                <span class="min-w-0 truncate text-muted">{{ t('connectHub.sidebar.todayUsedLabel') }}</span>
+                <span class="shrink-0 font-mono font-semibold tabular-nums text-highlighted" data-testid="sidebar-today-used-value">
+                  {{ sidebarFormattedTodayUsed }}
+                </span>
+              </div>
+              <div v-if="sidebarFrozenBalance > 0" class="mt-1 flex min-w-0 items-center justify-between gap-2 text-[12px] leading-5">
+                <span class="min-w-0 truncate text-muted">{{ t('connectHub.sidebar.frozenLabel') }}</span>
+                <span class="shrink-0 font-mono font-medium tabular-nums text-warning">{{ formatSidebarMoney(sidebarFrozenBalance) }}</span>
+              </div>
+              <div v-else-if="sidebarBonusBalance > 0" class="mt-1 flex min-w-0 items-center justify-between gap-2 text-[12px] leading-5">
+                <span class="min-w-0 truncate text-muted">{{ t('connectHub.sidebar.bonusLabel') }}</span>
+                <span class="shrink-0 font-mono font-medium tabular-nums text-success">{{ formatSidebarMoney(sidebarBonusBalance) }}</span>
+              </div>
+            </router-link>
+          </div>
+
+          <!-- Direct 1-click quick actions under balance: Primary Recharge CTA + Usage. -->
+          <div class="grid gap-1.5" :class="sidebarRechargePath ? 'grid-cols-2' : 'grid-cols-1'">
+            <router-link
+              v-if="sidebarRechargePath"
+              :to="sidebarRechargePath"
+              data-testid="sidebar-quick-recharge"
+              :data-active="String(isRechargeRouteActive)"
+              class="flex min-h-9 min-w-0 items-center justify-center gap-1.5 rounded-xl px-2.5 text-[13px] font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+              :class="isRechargeRouteActive
+                ? 'bg-primary text-inverted ring-2 ring-primary/35 ring-offset-1 ring-offset-(--app-sidebar-bg)'
+                : 'bg-primary text-inverted hover:bg-primary/90'"
+              @click="closeMobile"
+            >
+              <UIcon name="i-kubai-currency-dollar" class="size-4 shrink-0" aria-hidden="true" />
+              <span class="min-w-0 truncate">{{ t('connectHub.sidebar.recharge') }}</span>
+            </router-link>
+
+            <router-link
+              to="/usage"
+              data-testid="sidebar-quick-usage"
+              :data-active="String(isActive('/usage'))"
+              class="flex min-h-9 min-w-0 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+              :class="isActive('/usage')
+                ? 'border-accented bg-white font-semibold text-highlighted shadow-xs dark:bg-elevated dark:shadow-none'
+                : 'border-default bg-default/70 text-toned hover:border-accented hover:bg-elevated/80 hover:text-highlighted'"
+              @click="closeMobile"
+            >
+              <UIcon name="i-kubai-chart-line" class="size-4 shrink-0" aria-hidden="true" />
+              <span class="min-w-0 truncate">{{ t('connectHub.sidebar.usage') }}</span>
+            </router-link>
+          </div>
+        </div>
+
+        <!-- Collapsed mini balance stack preserving Y-axis alignment of the navigation list below. -->
+        <div
+          v-else
+          data-testid="sidebar-balance-mini"
+          class="flex h-[112px] flex-col items-center justify-center gap-2"
         >
           <router-link
             to="/billing"
-            data-testid="sidebar-balance-link"
-            class="block overflow-hidden rounded-[inherit] px-3 py-2.5 transition-colors hover:bg-elevated/60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+            :title="`${t('connectHub.sidebar.balanceLabel')} ${sidebarFormattedBalance}`"
+            :aria-label="`${t('connectHub.sidebar.balanceLabel')} ${sidebarFormattedBalance}`"
+            class="flex size-9 items-center justify-center rounded-xl border border-default bg-default text-toned transition-colors hover:border-accented hover:text-highlighted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
             @click="closeMobile"
           >
-            <div class="flex min-w-0 items-center justify-between gap-2 text-[12.5px] leading-5">
-              <span class="min-w-0 truncate text-muted">{{ t('connectHub.sidebar.balanceLabel') }}</span>
-              <span
-                class="shrink-0 font-mono font-semibold tabular-nums"
-                :class="sidebarBalance <= 0 ? 'text-warning' : 'text-highlighted'"
-                data-testid="sidebar-balance-value"
-              >
-                {{ sidebarFormattedBalance }}
-              </span>
-            </div>
-            <div class="mt-1 flex min-w-0 items-center justify-between gap-2 text-[12.5px] leading-5">
-              <span class="min-w-0 truncate text-muted">{{ t('connectHub.sidebar.todayUsedLabel') }}</span>
-              <span class="shrink-0 font-mono font-semibold tabular-nums text-highlighted" data-testid="sidebar-today-used-value">
-                {{ sidebarFormattedTodayUsed }}
-              </span>
-            </div>
-            <div v-if="sidebarFrozenBalance > 0" class="mt-1 flex min-w-0 items-center justify-between gap-2 text-[12px] leading-5">
-              <span class="min-w-0 truncate text-muted">{{ t('connectHub.sidebar.frozenLabel') }}</span>
-              <span class="shrink-0 font-mono font-medium tabular-nums text-warning">{{ formatSidebarMoney(sidebarFrozenBalance) }}</span>
-            </div>
-            <div v-else-if="sidebarBonusBalance > 0" class="mt-1 flex min-w-0 items-center justify-between gap-2 text-[12px] leading-5">
-              <span class="min-w-0 truncate text-muted">{{ t('connectHub.sidebar.bonusLabel') }}</span>
-              <span class="shrink-0 font-mono font-medium tabular-nums text-success">{{ formatSidebarMoney(sidebarBonusBalance) }}</span>
-            </div>
+            <UIcon name="i-kubai-wallet" class="size-4" aria-hidden="true" />
           </router-link>
-        </div>
-
-        <!-- Direct 1-click quick actions under balance: Primary Recharge CTA + Usage. -->
-        <div class="grid gap-1.5" :class="sidebarRechargePath ? 'grid-cols-2' : 'grid-cols-1'">
           <router-link
             v-if="sidebarRechargePath"
             :to="sidebarRechargePath"
-            data-testid="sidebar-quick-recharge"
-            :data-active="String(isRechargeRouteActive)"
-            class="flex min-h-9 min-w-0 items-center justify-center gap-1.5 rounded-xl px-2.5 text-[13px] font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-            :class="isRechargeRouteActive
-              ? 'bg-primary text-inverted ring-2 ring-primary/35 ring-offset-1 ring-offset-(--app-sidebar-bg)'
-              : 'bg-primary text-inverted hover:bg-primary/90'"
+            :title="t('connectHub.sidebar.recharge')"
+            :aria-label="t('connectHub.sidebar.recharge')"
+            class="flex size-9 items-center justify-center rounded-xl bg-primary text-inverted transition-colors hover:bg-primary/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
             @click="closeMobile"
           >
-            <UIcon name="i-lucide-circle-dollar-sign" class="size-4 shrink-0" aria-hidden="true" />
-            <span class="min-w-0 truncate">{{ t('connectHub.sidebar.recharge') }}</span>
-          </router-link>
-
-          <router-link
-            to="/usage"
-            data-testid="sidebar-quick-usage"
-            :data-active="String(isActive('/usage'))"
-            class="flex min-h-9 min-w-0 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-            :class="isActive('/usage')
-              ? 'border-accented bg-elevated text-highlighted'
-              : 'border-default bg-default/70 text-toned hover:border-accented hover:bg-elevated/80 hover:text-highlighted'"
-            @click="closeMobile"
-          >
-            <UIcon name="i-lucide-chart-line" class="size-4 shrink-0" aria-hidden="true" />
-            <span class="min-w-0 truncate">{{ t('connectHub.sidebar.usage') }}</span>
+            <UIcon name="i-kubai-currency-dollar" class="size-4" aria-hidden="true" />
           </router-link>
         </div>
       </div>
@@ -136,7 +169,7 @@
         <UNavigationMenu
           v-if="mainNavItems.length"
           v-model="expandedGroups"
-          :items="toMenuItems(mainNavItems, collapsed)"
+          :items="collapsed ? collapsedMenuItems : expandedMenuItems"
           :collapsed="collapsed"
           orientation="vertical"
           tooltip
@@ -282,6 +315,7 @@ import { useSubsiteOwnerAccess } from '@/composables/useSubsiteOwnerAccess'
 import { useSubsiteApplicationAccess } from '@/composables/useSubsiteApplicationAccess'
 import { resetTodaySpendCache, useTodaySpendSummary } from '@/composables/useTodaySpendSummary'
 import { FLASH_CYCLE_MS, useBalanceSyncIndicator } from '@/composables/useBalanceSyncIndicator'
+import { useReleaseChangelog } from '@/composables/useReleaseChangelog'
 import { SIDEBAR_TOUR_ANCHORS, SIDEBAR_TOUR_SELECTORS } from '@/components/Guide/anchors'
 import UserMenu from './UserMenu.vue'
 import { applyFeatureFlags, isOperationsPageActive, useOperationsNavigation } from '@/components/admin/operations/opsNavigation'
@@ -335,6 +369,7 @@ const { canUseBatchImage, refreshBatchImageAccess } = useBatchImageAccess()
 const { ownsSubsite, refreshSubsiteOwnerAccess } = useSubsiteOwnerAccess()
 const { subsiteAppPending, subsiteAppOwns, refreshSubsiteApplicationAccess } = useSubsiteApplicationAccess()
 const { todayCost, todayCostUserId, refreshTodaySpend } = useTodaySpendSummary()
+const { openChangelog } = useReleaseChangelog()
 const balanceSync = useBalanceSyncIndicator(() => authStore.userSyncState ?? 'fresh')
 
 // The store stays the source of truth (UDashboardGroup persists the collapsed state too).
@@ -422,15 +457,26 @@ const sidebarFormattedTodayUsed = computed(() => {
   }
   return formatSidebarMoney(todayCost.value ?? 0)
 })
-const sidebarRechargePath = computed(() => {
-  if (authStore.isSimpleMode) return ''
-  if (isFeatureFlagEnabled(FeatureFlags.payment)) return '/purchase'
-  if (isFeatureFlagEnabled(FeatureFlags.crypto)) return '/deposit'
-  return '/redeem'
+const unifiedRechargePath = computed(() => {
+  if (!authStore.isSimpleMode && flagPayment()) return '/purchase'
+  if (flagCrypto()) return '/deposit'
+  if (!authStore.isSimpleMode) return '/redeem'
+  return ''
 })
+const sidebarRechargePath = computed(() => (authStore.isSimpleMode ? '' : unifiedRechargePath.value))
 const isRechargeRouteActive = computed(
   () => isActive('/purchase') || isActive('/deposit') || isActive('/redeem'),
 )
+
+function buildRechargeNavItem(): NavItem[] {
+  if (!unifiedRechargePath.value) return []
+  return [{
+    path: unifiedRechargePath.value,
+    label: t('billing.rechargeChannels.onlineTitle'),
+    icon: 'i-kubai-credit-card',
+    active: isRechargeRouteActive.value,
+  }]
+}
 const showSidebarBalanceCard = computed(
   () => Boolean(authStore.user) && !isAdmin.value && !authStore.isSimpleMode && !appStore.backendModeEnabled,
 )
@@ -453,7 +499,7 @@ const customUserNavItems = computed<NavItem[]>(() =>
   customMenuItemsForUser.value.map((item): NavItem => ({
     path: `/custom/${item.id}`,
     label: item.label,
-    icon: 'i-lucide-file-text',
+    icon: 'i-kubai-file-text',
     iconSvg: item.icon_svg?.trim() || undefined,
   })),
 )
@@ -487,62 +533,44 @@ const connectGuideItems = computed<NavItem[]>(() =>
 // with zero L2 sub-panel page-swaps.
 function buildUserNavItems(): NavItem[] {
   const workspaceItems: NavItem[] = [
-    { path: '/dashboard', label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard' },
-    { path: '/keys', label: t('nav.apiKeys'), icon: 'i-lucide-key-round' },
+    { path: '/dashboard', label: t('nav.dashboard'), icon: 'i-kubai-layout-dashboard' },
+    { path: '/keys', label: t('nav.apiKeys'), icon: 'i-kubai-key-round' },
     ...(sidebarCollapsed.value
-      ? [{ path: '/usage', label: t('nav.usage'), icon: 'i-lucide-chart-column', hideInSimpleMode: true }]
+      ? [{ path: '/usage', label: t('nav.usage'), icon: 'i-kubai-chart-column-increasing', hideInSimpleMode: true }]
       : []),
-    { path: '/monitor', label: t('nav.channelStatus'), icon: 'i-lucide-activity', featureFlag: flagChannelMonitor },
-    { path: '/available-channels', label: t('nav.availableChannels'), icon: 'i-lucide-layers', hideInSimpleMode: true, featureFlag: flagAvailableChannels },
+    { path: '/monitor', label: t('nav.channelStatus'), icon: 'i-kubai-activity', featureFlag: flagChannelMonitor },
+    { path: '/available-channels', label: t('nav.availableChannels'), icon: 'i-kubai-layers', hideInSimpleMode: true, featureFlag: flagAvailableChannels },
   ]
   const billingItems: NavItem[] = [
-    {
-      path: '/purchase',
-      label: t('billing.rechargeChannels.onlineTitle'),
-      icon: 'i-lucide-credit-card',
-      hideInSimpleMode: true,
-      featureFlag: flagPayment,
-    },
-    {
-      path: '/deposit',
-      label: t('billing.rechargeChannels.usdtTitle'),
-      icon: 'i-lucide-wallet',
-      featureFlag: flagCrypto,
-    },
-    {
-      path: '/redeem',
-      label: t('billing.rechargeChannels.redeemTitle'),
-      icon: 'i-lucide-gift',
-      hideInSimpleMode: true,
-    },
+    ...buildRechargeNavItem(),
     {
       path: '/billing',
       label: flagInvoice() ? t('connectHub.sidebar.viewBillingInvoices') : t('nav.billing'),
-      icon: 'i-lucide-receipt',
+      icon: 'i-kubai-receipt',
       hideInSimpleMode: true,
       active: isActive('/billing') || isActive('/orders'),
     },
   ]
   const toolItems: NavItem[] = [
-    { path: '/infinite-canvas', label: t('nav.infiniteCanvas'), icon: 'i-lucide-frame', featureFlag: flagAITools },
-    { path: '/batch-image', label: t('nav.batchImage'), icon: 'i-lucide-images', hideInSimpleMode: true, featureFlag: flagBatchImageAccess },
-    { path: '/teams', label: t('nav.teams'), icon: 'i-lucide-users-round', hideInSimpleMode: true, featureFlag: flagTeams },
+    { path: '/infinite-canvas', label: t('nav.infiniteCanvas'), icon: 'i-kubai-frame', featureFlag: flagAITools },
+    { path: '/batch-image', label: t('nav.batchImage'), icon: 'i-kubai-images', hideInSimpleMode: true, featureFlag: flagBatchImageAccess },
+    { path: '/teams', label: t('nav.teams'), icon: 'i-kubai-users-round', hideInSimpleMode: true, featureFlag: flagTeams },
   ]
   const connectGroup: NavItem[] = connectGuideItems.value.length > 0
     ? [{
         path: '#group-connect',
         label: t('nav.connectGuide'),
-        icon: 'i-lucide-plug',
+        icon: 'i-kubai-plug',
         expandOnly: true,
         children: connectGuideItems.value,
       }]
     : []
   const accountItems: NavItem[] = [
-    { path: '/tickets', label: t('tickets.title'), icon: 'i-lucide-message-circle' },
-    { path: '/affiliate', label: t('nav.affiliate'), icon: 'i-lucide-user-plus', hideInSimpleMode: true, featureFlag: flagAffiliate },
-    { path: '/subsite-admin', label: t('nav.subsiteAdmin'), icon: 'i-lucide-store', hideInSimpleMode: true, featureFlag: flagSubsiteOwner },
-    { path: '/profile', label: t('nav.profile'), icon: 'i-lucide-user' },
-    { path: '/security', label: t('nav.securityRecords'), icon: 'i-lucide-shield-check' },
+    { path: '/tickets', label: t('tickets.title'), icon: 'i-kubai-message-circle' },
+    { path: '/affiliate', label: t('nav.affiliate'), icon: 'i-kubai-user-plus', hideInSimpleMode: true, featureFlag: flagAffiliate },
+    { path: '/subsite-admin', label: t('nav.subsiteAdmin'), icon: 'i-kubai-store', hideInSimpleMode: true, featureFlag: flagSubsiteOwner },
+    { path: '/profile', label: t('nav.profile'), icon: 'i-kubai-user' },
+    { path: '/security', label: t('nav.securityRecords'), icon: 'i-kubai-shield-check' },
     ...customUserNavItems.value,
   ]
 
@@ -579,23 +607,21 @@ function buildPersonalNavItems(): NavItem[] {
       id: '#section-workspace',
       label: t('nav.sectionWorkspace'),
       items: [
-        { path: '/keys', label: t('nav.apiKeys'), icon: 'i-lucide-key-round' },
-        { path: '/usage', label: t('nav.usage'), icon: 'i-lucide-chart-column', hideInSimpleMode: true },
-        { path: '/monitor', label: t('nav.channelStatus'), icon: 'i-lucide-activity', featureFlag: flagChannelMonitor },
-        { path: '/available-channels', label: t('nav.availableChannels'), icon: 'i-lucide-layers', hideInSimpleMode: true, featureFlag: flagAvailableChannels },
+        { path: '/keys', label: t('nav.apiKeys'), icon: 'i-kubai-key-round' },
+        { path: '/usage', label: t('nav.usage'), icon: 'i-kubai-chart-column-increasing', hideInSimpleMode: true },
+        { path: '/monitor', label: t('nav.channelStatus'), icon: 'i-kubai-activity', featureFlag: flagChannelMonitor },
+        { path: '/available-channels', label: t('nav.availableChannels'), icon: 'i-kubai-layers', hideInSimpleMode: true, featureFlag: flagAvailableChannels },
       ],
     },
     {
       id: '#section-billing',
       label: t('nav.sectionBilling'),
       items: [
-        { path: '/purchase', label: t('billing.rechargeChannels.onlineTitle'), icon: 'i-lucide-credit-card', hideInSimpleMode: true, featureFlag: flagPayment },
-        { path: '/deposit', label: t('billing.rechargeChannels.usdtTitle'), icon: 'i-lucide-wallet', featureFlag: flagCrypto },
-        { path: '/redeem', label: t('billing.rechargeChannels.redeemTitle'), icon: 'i-lucide-gift', hideInSimpleMode: true },
+        ...buildRechargeNavItem(),
         {
           path: '/billing',
           label: flagInvoice() ? t('connectHub.sidebar.viewBillingInvoices') : t('nav.billing'),
-          icon: 'i-lucide-receipt',
+          icon: 'i-kubai-receipt',
           hideInSimpleMode: true,
           active: isActive('/billing') || isActive('/orders'),
         },
@@ -605,9 +631,9 @@ function buildPersonalNavItems(): NavItem[] {
       id: '#section-tools',
       label: t('nav.sectionTools'),
       items: [
-        { path: '/infinite-canvas', label: t('nav.infiniteCanvas'), icon: 'i-lucide-frame', featureFlag: flagAITools },
-        { path: '/batch-image', label: t('nav.batchImage'), icon: 'i-lucide-images', hideInSimpleMode: true, featureFlag: flagBatchImageAccess },
-        { path: '/teams', label: t('nav.teams'), icon: 'i-lucide-users-round', hideInSimpleMode: true, featureFlag: flagTeams },
+        { path: '/infinite-canvas', label: t('nav.infiniteCanvas'), icon: 'i-kubai-frame', featureFlag: flagAITools },
+        { path: '/batch-image', label: t('nav.batchImage'), icon: 'i-kubai-images', hideInSimpleMode: true, featureFlag: flagBatchImageAccess },
+        { path: '/teams', label: t('nav.teams'), icon: 'i-kubai-users-round', hideInSimpleMode: true, featureFlag: flagTeams },
       ],
     },
     {
@@ -619,11 +645,11 @@ function buildPersonalNavItems(): NavItem[] {
       id: '#section-account',
       label: t('nav.sectionAccount'),
       items: [
-        { path: '/tickets', label: t('tickets.title'), icon: 'i-lucide-message-circle' },
-        { path: '/affiliate', label: t('nav.affiliate'), icon: 'i-lucide-user-plus', hideInSimpleMode: true, featureFlag: flagAffiliate },
-        { path: '/subsite-admin', label: t('nav.subsiteAdmin'), icon: 'i-lucide-store', hideInSimpleMode: true, featureFlag: flagSubsiteOwner },
-        { path: '/profile', label: t('nav.profile'), icon: 'i-lucide-user' },
-        { path: '/security', label: t('nav.securityRecords'), icon: 'i-lucide-shield-check' },
+        { path: '/tickets', label: t('tickets.title'), icon: 'i-kubai-message-circle' },
+        { path: '/affiliate', label: t('nav.affiliate'), icon: 'i-kubai-user-plus', hideInSimpleMode: true, featureFlag: flagAffiliate },
+        { path: '/subsite-admin', label: t('nav.subsiteAdmin'), icon: 'i-kubai-store', hideInSimpleMode: true, featureFlag: flagSubsiteOwner },
+        { path: '/profile', label: t('nav.profile'), icon: 'i-kubai-user' },
+        { path: '/security', label: t('nav.securityRecords'), icon: 'i-kubai-shield-check' },
         ...customUserNavItems.value,
       ],
     },
@@ -649,7 +675,7 @@ const customAdminNavItems = computed<NavItem[]>(() =>
   customMenuItemsForAdmin.value.map((cm): NavItem => ({
     path: `/custom/${cm.id}`,
     label: cm.label,
-    icon: 'i-lucide-file-text',
+    icon: 'i-kubai-file-text',
     iconSvg: cm.icon_svg?.trim() || undefined,
   })),
 )
@@ -683,10 +709,23 @@ watch(
   { immediate: true },
 )
 
+const SANITIZED_SVG_CACHE_LIMIT = 100
+const sanitizedSvgCache = new Map<string, string>()
+
 function renderSanitizedSvg(rawSvg: unknown): string {
   const sanitizer = svgSanitizer.value
-  if (!sanitizer || typeof rawSvg !== 'string' || !rawSvg.trim()) return ''
-  return sanitizer(rawSvg)
+  if (!sanitizer || typeof rawSvg !== 'string') return ''
+  const trimmed = rawSvg.trim()
+  if (!trimmed) return ''
+  const cached = sanitizedSvgCache.get(trimmed)
+  if (cached !== undefined) return cached
+  const clean = sanitizer(trimmed)
+  if (sanitizedSvgCache.size >= SANITIZED_SVG_CACHE_LIMIT) {
+    const oldestKey = sanitizedSvgCache.keys().next().value
+    if (oldestKey !== undefined) sanitizedSvgCache.delete(oldestKey)
+  }
+  sanitizedSvgCache.set(trimmed, clean)
+  return clean
 }
 
 function flattenNavSections(sections: NavSection[]): NavItem[] {
@@ -724,7 +763,7 @@ const adminOpsSubPanelItems = computed<NavItem[]>(() => {
     }
   }
   const infra = finalizeNav([
-    { path: '/admin/proxies', label: t('nav.proxies'), icon: 'i-lucide-server' },
+    { path: '/admin/proxies', label: t('nav.proxies'), icon: 'i-kubai-server' },
   ])
   if (infra.length > 0) {
     items.push({ path: '#ops-infra', label: t('nav.adminSubPanelOpsInfra'), section: true }, ...infra)
@@ -738,29 +777,30 @@ const adminCommerceSubPanelItems = computed<NavItem[]>(() =>
       id: '#commerce-payments',
       label: t('nav.adminSubPanelCommercePayments'),
       items: [
-        { path: '/admin/orders/dashboard', label: t('nav.paymentDashboard'), icon: 'i-lucide-bar-chart-3', hideInSimpleMode: true, featureFlag: flagAdminPayment },
-        { path: '/admin/orders', label: t('nav.orderManagement'), icon: 'i-lucide-clipboard-list', hideInSimpleMode: true, active: route.path === '/admin/orders', featureFlag: flagAdminPayment },
-        { path: '/admin/orders/plans', label: t('nav.paymentPlans'), icon: 'i-lucide-package', hideInSimpleMode: true, featureFlag: flagAdminPayment },
-        { path: '/admin/orders/invoices', label: t('nav.invoiceManagement'), icon: 'i-lucide-file-text', hideInSimpleMode: true, featureFlag: flagAdminInvoice },
+        { path: '/admin/orders/dashboard', label: t('nav.paymentDashboard'), icon: 'i-kubai-chart-bar-increasing', hideInSimpleMode: true, featureFlag: flagAdminPayment },
+        { path: '/admin/orders', label: t('nav.orderManagement'), icon: 'i-kubai-clipboard-list', hideInSimpleMode: true, active: route.path === '/admin/orders', featureFlag: flagAdminPayment },
+        { path: '/admin/orders/plans', label: t('nav.paymentPlans'), icon: 'i-kubai-package', hideInSimpleMode: true, featureFlag: flagAdminPayment },
+        { path: '/admin/orders/invoices', label: t('nav.invoiceManagement'), icon: 'i-kubai-file-text', hideInSimpleMode: true, featureFlag: flagAdminInvoice },
       ],
     },
     {
       id: '#commerce-topup',
       label: t('nav.adminSubPanelCommerceTopup'),
       items: [
-        { path: '/admin/crypto', label: t('nav.cryptoDeposits'), icon: 'i-lucide-wallet', hideInSimpleMode: true },
-        { path: '/admin/redeem', label: t('nav.redeemCodes'), icon: 'i-lucide-ticket', hideInSimpleMode: true },
-        { path: '/admin/promo-codes', label: t('nav.promoCodes'), icon: 'i-lucide-badge-percent', hideInSimpleMode: true },
-        { path: '/admin/subscriptions', label: t('nav.subscriptions'), icon: 'i-lucide-credit-card', hideInSimpleMode: true },
+        { path: '/admin/crypto', label: t('nav.cryptoDeposits'), icon: 'i-kubai-wallet', hideInSimpleMode: true },
+        { path: '/admin/redeem', label: t('nav.redeemCodes'), icon: 'i-kubai-ticket', hideInSimpleMode: true },
+        { path: '/admin/promo-codes', label: t('nav.promoCodes'), icon: 'i-kubai-badge-percent', hideInSimpleMode: true },
+        { path: '/admin/subscriptions', label: t('nav.subscriptions'), icon: 'i-kubai-credit-card', hideInSimpleMode: true },
       ],
     },
     {
       id: '#commerce-affiliate',
       label: t('nav.affiliateManagement'),
       items: [
-        { path: '/admin/affiliates/invites', label: t('nav.affiliateInviteRecords'), icon: 'i-lucide-user-plus', hideInSimpleMode: true, featureFlag: flagAffiliate },
-        { path: '/admin/affiliates/rebates', label: t('nav.affiliateRebateRecords'), icon: 'i-lucide-coins', hideInSimpleMode: true, featureFlag: flagAffiliate },
-        { path: '/admin/affiliates/transfers', label: t('nav.affiliateTransferRecords'), icon: 'i-lucide-arrow-left-right', hideInSimpleMode: true, featureFlag: flagAffiliate },
+        { path: '/admin/affiliates/invites', label: t('nav.affiliateInviteRecords'), icon: 'i-kubai-user-plus', hideInSimpleMode: true, featureFlag: flagAffiliate },
+        { path: '/admin/affiliates/rebates', label: t('nav.affiliateRebateRecords'), icon: 'i-kubai-coins', hideInSimpleMode: true, featureFlag: flagAffiliate },
+        { path: '/admin/affiliates/transfers', label: t('nav.affiliateTransferRecords'), icon: 'i-kubai-arrow-left-right', hideInSimpleMode: true, featureFlag: flagAffiliate },
+        { path: '/admin/affiliates/withdrawals', label: t('nav.affiliateWithdrawals'), icon: 'i-kubai-banknote', hideInSimpleMode: true, featureFlag: flagAffiliate },
       ],
     },
   ]),
@@ -772,10 +812,10 @@ const adminSecuritySubPanelItems = computed<NavItem[]>(() =>
       id: '#security-risk',
       label: t('nav.securityAudit'),
       items: [
-        { path: '/admin/risk-control', label: t('nav.contentModeration'), icon: 'i-lucide-shield-alert', featureFlag: flagRiskControl },
-        { path: '/admin/ip-risk', label: t('nav.ipRisk'), icon: 'i-lucide-shield-ban', featureFlag: flagRiskControl },
-        { path: '/admin/ip-audit', label: t('nav.ipAudit'), icon: 'i-lucide-radar', featureFlag: flagRiskControl },
-        { path: '/admin/prompt-audit', label: t('nav.promptAudit'), icon: 'i-lucide-file-search', featureFlag: flagRiskControl },
+        { path: '/admin/risk-control', label: t('nav.contentModeration'), icon: 'i-kubai-shield-alert', featureFlag: flagRiskControl },
+        { path: '/admin/ip-risk', label: t('nav.ipRisk'), icon: 'i-kubai-shield-ban', featureFlag: flagRiskControl },
+        { path: '/admin/ip-audit', label: t('nav.ipAudit'), icon: 'i-kubai-radar', featureFlag: flagRiskControl },
+        { path: '/admin/prompt-audit', label: t('nav.promptAudit'), icon: 'i-kubai-file-search', featureFlag: flagRiskControl },
         { path: '/admin/security-penalties', label: t('nav.securityPenalties'), icon: 'i-lucide-gavel', featureFlag: flagRiskControl },
       ],
     },
@@ -783,10 +823,10 @@ const adminSecuritySubPanelItems = computed<NavItem[]>(() =>
       id: '#security-ecosystem',
       label: t('nav.adminSubPanelSecurityEcosystem'),
       items: [
-        { path: '/admin/subsites', label: t('nav.subsiteManagement'), icon: 'i-lucide-network', hideInSimpleMode: true, featureFlag: flagSubsite },
-        { path: '/admin/teams', label: t('nav.teamManagement'), icon: 'i-lucide-users-round', hideInSimpleMode: true },
-        { path: '/admin/announcements', label: t('nav.announcements'), icon: 'i-lucide-megaphone' },
-        { path: '/admin/audit-logs', label: t('nav.auditLogs'), icon: 'i-lucide-scroll-text', hideInSimpleMode: true },
+        { path: '/admin/subsites', label: t('nav.subsiteManagement'), icon: 'i-kubai-network', hideInSimpleMode: true, featureFlag: flagSubsite },
+        { path: '/admin/teams', label: t('nav.teamManagement'), icon: 'i-kubai-users-round', hideInSimpleMode: true },
+        { path: '/admin/announcements', label: t('nav.announcements'), icon: 'i-kubai-megaphone' },
+        { path: '/admin/audit-logs', label: t('nav.auditLogs'), icon: 'i-kubai-scroll', hideInSimpleMode: true },
       ],
     },
   ]),
@@ -794,11 +834,11 @@ const adminSecuritySubPanelItems = computed<NavItem[]>(() =>
 
 function buildSimpleAdminNavItems(): NavItem[] {
   const simpleItems: NavItem[] = [
-    { path: '/admin/dashboard', label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard' },
+    { path: '/admin/dashboard', label: t('nav.dashboard'), icon: 'i-kubai-layout-dashboard' },
     {
       path: '/admin/ops-center',
       label: t('opsCenter.title'),
-      icon: 'i-lucide-gauge',
+      icon: 'i-kubai-gauge',
       expandOnly: true,
       children: operationsNavigation.value.map(area => ({
         path: area.items[0].path,
@@ -806,15 +846,15 @@ function buildSimpleAdminNavItems(): NavItem[] {
         active: area.items.some(item => isOperationsPageActive(item.path, route.path)),
       })),
     },
-    { path: '/admin/groups', label: t('nav.groups'), icon: 'i-lucide-folder' },
-    { path: '/admin/accounts', label: t('nav.accounts'), icon: 'i-lucide-globe' },
-    { path: '/admin/announcements', label: t('nav.announcements'), icon: 'i-lucide-megaphone' },
-    { path: '/admin/tickets', label: t('tickets.adminTitle'), icon: 'i-lucide-message-circle' },
-    { path: '/admin/proxies', label: t('nav.proxies'), icon: 'i-lucide-server' },
+    { path: '/admin/groups', label: t('nav.groups'), icon: 'i-kubai-folder' },
+    { path: '/admin/accounts', label: t('nav.accounts'), icon: 'i-kubai-globe' },
+    { path: '/admin/announcements', label: t('nav.announcements'), icon: 'i-kubai-megaphone' },
+    { path: '/admin/tickets', label: t('tickets.adminTitle'), icon: 'i-kubai-message-circle' },
+    { path: '/admin/proxies', label: t('nav.proxies'), icon: 'i-kubai-server' },
     {
       path: '/admin/security-audit',
       label: t('nav.securityAudit'),
-      icon: 'i-lucide-shield',
+      icon: 'i-kubai-shield',
       expandOnly: true,
       featureFlag: flagRiskControl,
       children: [
@@ -825,9 +865,9 @@ function buildSimpleAdminNavItems(): NavItem[] {
         { path: '/admin/security-penalties', label: t('nav.securityPenalties') },
       ],
     },
-    { path: '/admin/usage', label: t('nav.usage'), icon: 'i-lucide-chart-column' },
-    { path: '/keys', label: t('nav.apiKeys'), icon: 'i-lucide-key-round' },
-    { path: '/admin/settings', label: t('nav.settings'), icon: 'i-lucide-settings' },
+    { path: '/admin/usage', label: t('nav.usage'), icon: 'i-kubai-chart-column-increasing' },
+    { path: '/keys', label: t('nav.apiKeys'), icon: 'i-kubai-key-round' },
+    { path: '/admin/settings', label: t('nav.settings'), icon: 'i-kubai-settings' },
     ...customAdminNavItems.value,
   ]
   return finalizeNav(simpleItems)
@@ -837,7 +877,7 @@ function buildSimpleAdminNavItems(): NavItem[] {
 // module groups (zero L2 wipeout; also renders as flyout triggers in the 4rem collapsed rail).
 const adminNavItems = computed((): NavItem[] => {
   if (authStore.isAdminObserver) {
-    return [{ path: '/admin/usage', label: t('nav.usage'), icon: 'i-lucide-chart-column' }]
+    return [{ path: '/admin/usage', label: t('nav.usage'), icon: 'i-kubai-chart-column-increasing' }]
   }
   if (authStore.isSimpleMode) {
     return buildSimpleAdminNavItems()
@@ -848,13 +888,13 @@ const adminNavItems = computed((): NavItem[] => {
       id: '#admin-core',
       label: t('nav.adminSectionCore'),
       items: [
-        { path: '/admin/dashboard', label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard' },
-        { path: '/admin/users', label: t('nav.users'), icon: 'i-lucide-users', hideInSimpleMode: true },
-        { path: '/admin/groups', label: t('nav.groups'), icon: 'i-lucide-folder' },
-        { path: '/admin/accounts', label: t('nav.accounts'), icon: 'i-lucide-globe' },
-        { path: '/admin/usage', label: t('nav.usage'), icon: 'i-lucide-chart-column' },
-        { path: '/admin/tickets', label: t('tickets.adminTitle'), icon: 'i-lucide-message-circle' },
-        { path: '/admin/settings', label: t('nav.settings'), icon: 'i-lucide-settings' },
+        { path: '/admin/dashboard', label: t('nav.dashboard'), icon: 'i-kubai-layout-dashboard' },
+        { path: '/admin/users', label: t('nav.users'), icon: 'i-kubai-users', hideInSimpleMode: true },
+        { path: '/admin/groups', label: t('nav.groups'), icon: 'i-kubai-folder' },
+        { path: '/admin/accounts', label: t('nav.accounts'), icon: 'i-kubai-globe' },
+        { path: '/admin/usage', label: t('nav.usage'), icon: 'i-kubai-chart-column-increasing' },
+        { path: '/admin/tickets', label: t('tickets.adminTitle'), icon: 'i-kubai-message-circle' },
+        { path: '/admin/settings', label: t('nav.settings'), icon: 'i-kubai-settings' },
       ],
     },
     {
@@ -865,7 +905,7 @@ const adminNavItems = computed((): NavItem[] => {
           ? [{
               path: '/admin/ops-center',
               label: t('opsCenter.title'),
-              icon: 'i-lucide-gauge',
+              icon: 'i-kubai-gauge',
               expandOnly: true,
               children: adminOpsSubPanelItems.value,
             }]
@@ -874,7 +914,7 @@ const adminNavItems = computed((): NavItem[] => {
           ? [{
               path: '/admin/commerce',
               label: t('nav.adminModuleCommerce'),
-              icon: 'i-lucide-landmark',
+              icon: 'i-kubai-landmark',
               hideInSimpleMode: true,
               expandOnly: true,
               children: adminCommerceSubPanelItems.value,
@@ -884,7 +924,7 @@ const adminNavItems = computed((): NavItem[] => {
           ? [{
               path: '/admin/security-audit',
               label: t('nav.adminModuleSecurity'),
-              icon: 'i-lucide-shield',
+              icon: 'i-kubai-shield',
               hideInSimpleMode: true,
               expandOnly: true,
               children: adminSecuritySubPanelItems.value,
@@ -894,7 +934,7 @@ const adminNavItems = computed((): NavItem[] => {
           ? [{
               path: '#admin-personal',
               label: t('nav.myAccount'),
-              icon: 'i-lucide-user-cog',
+              icon: 'i-kubai-user-cog',
               hideInSimpleMode: true,
               expandOnly: true,
               children: personalNavItems.value,
@@ -1044,6 +1084,9 @@ function toMenuItems(items: NavItem[], collapsed: boolean): NavigationMenuItem[]
   })
 }
 
+const expandedMenuItems = computed<NavigationMenuItem[]>(() => toMenuItems(mainNavItems.value, false))
+const collapsedMenuItems = computed<NavigationMenuItem[]>(() => toMenuItems(mainNavItems.value, true))
+
 interface FlyoutRow {
   key: string
   label: string
@@ -1097,7 +1140,7 @@ const secondaryNavItems = computed((): NavigationMenuItem[] => {
   if (authStore.user && modelPlazaEnabled.value) {
     items.push({
       label: t('nav.modelPlaza'),
-      icon: 'i-lucide-layout-grid',
+      icon: 'i-kubai-layout-grid',
       to: { path: '/model-plaza', query: { embedded: '1' } },
       active: route.path === '/model-plaza',
       onSelect: closeMobile,
@@ -1108,7 +1151,7 @@ const secondaryNavItems = computed((): NavigationMenuItem[] => {
     const external = isExternalDocsUrl(docUrl.value)
     items.push({
       label: t('nav.docs'),
-      icon: 'i-lucide-book-open',
+      icon: 'i-kubai-book-open',
       to: docUrl.value,
       ...(external ? { target: '_blank' as const, rel: 'noopener noreferrer' } : { onSelect: closeMobile }),
       'aria-label': t('nav.docs')
@@ -1117,7 +1160,7 @@ const secondaryNavItems = computed((): NavigationMenuItem[] => {
   if (showSubsiteSecondaryEntry.value) {
     items.push({
       label: ownsSubsiteResolved.value ? t('nav.subsiteAdmin') : t('nav.openSubsite'),
-      icon: 'i-lucide-store',
+      icon: 'i-kubai-store',
       to: ownsSubsiteResolved.value ? '/subsite-admin' : '/subsite-apply',
       active: ownsSubsiteResolved.value ? isActive('/subsite-admin') : isActive('/subsite-apply'),
       ...(subsiteAppPending.value && !ownsSubsiteResolved.value
@@ -1125,6 +1168,17 @@ const secondaryNavItems = computed((): NavigationMenuItem[] => {
         : {}),
       onSelect: closeMobile,
       'aria-label': ownsSubsiteResolved.value ? t('nav.subsiteAdmin') : t('nav.openSubsite')
+    })
+  }
+  if (authStore.user) {
+    items.push({
+      label: t('nav.changelog'),
+      icon: 'i-kubai-history',
+      onSelect: () => {
+        closeMobile()
+        void openChangelog()
+      },
+      'aria-label': t('nav.changelog')
     })
   }
   return items
@@ -1199,7 +1253,24 @@ watch(showSidebarBalanceCard, (visible) => {
   }
 })
 
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
+}
+
+function handleSidebarShortcut(event: KeyboardEvent) {
+  if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return
+  if (event.key !== '\\' && event.code !== 'Backslash') return
+  if (isEditableEventTarget(event.target)) return
+  event.preventDefault()
+  sidebarCollapsed.value = !sidebarCollapsed.value
+}
+
 onMounted(() => {
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', handleSidebarShortcut)
+  }
   if (isFeatureFlagEnabled(FeatureFlags.aiTools)) {
     void refreshBatchImageAccess()
   }
@@ -1244,6 +1315,9 @@ function revealActiveLink(nav: HTMLElement | null) {
 }
 
 onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleSidebarShortcut)
+  }
   if (sidebarNavRef.value) {
     appStore.sidebarScrollTop = sidebarNavRef.value.scrollTop
   }
@@ -1270,7 +1344,7 @@ onBeforeUnmount(() => {
   flex: 1 1 auto;
   flex-direction: column;
   align-items: flex-start;
-  gap: 1px;
+  gap: 3px;
 }
 
 .sidebar-brand-link {
@@ -1294,6 +1368,10 @@ onBeforeUnmount(() => {
 
 .sidebar-brand-title-link {
   border-radius: 4px;
+}
+
+.sidebar-brand-title-link:focus-visible {
+  outline-offset: 1px;
 }
 
 .sidebar-brand-home-link {
@@ -1399,7 +1477,7 @@ html:not(.dark) .sidebar-version > button:not([class*='bg-amber']) {
   box-shadow:
     inset 0 0 0 1px var(--balance-live),
     0 0 10px 0 color-mix(in oklab, var(--balance-live) 45%, transparent);
-  animation: sidebar-balance-breathe 3.6s ease-in-out infinite;
+  animation: sidebar-balance-breathe 3.6s ease-in-out 2 forwards;
 }
 
 @keyframes sidebar-balance-flash {
@@ -1571,8 +1649,10 @@ html:not(.dark) .sidebar-version > button:not([class*='bg-amber']) {
   }
 }
 
-/* Nav density & Studio quiet active pill (aiforui / Antigravity style):
-   clean neutral active surface + hairline edge + crisp highlighted text + primary leading icon.
+/* Nav density & three-step depth hierarchy:
+   - Light mode: recessed sidebar rail -> clear hover tint -> elevated #ffffff active pill
+     with crisp border + soft drop shadow + 3px theme-primary accent bar + primary leading icon.
+   - Dark mode: calm matte-carbon #1e1e21 raised pill with subtle top light rim on #0c0c0c rail.
    Mirror every rule onto `.console-sidebar-drawer` because UDashboardSidebar teleports the
    mobile slideover outside `.console-sidebar`. */
 .console-sidebar:not([data-collapsed='true']) [data-slot='link'],
@@ -1583,7 +1663,7 @@ html:not(.dark) .sidebar-version > button:not([class*='bg-amber']) {
   border-radius: 0.625rem;
   font-size: 0.875rem;
   font-weight: 500;
-  transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), color 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
+  transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), color 140ms cubic-bezier(0.23, 1, 0.32, 1), box-shadow 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 .console-sidebar [data-slot='link']:active,
@@ -1593,22 +1673,73 @@ html:not(.dark) .sidebar-version > button:not([class*='bg-amber']) {
   transform: scale(0.985);
 }
 
-.console-sidebar [data-slot='link'][aria-current='page'],
-.console-sidebar [data-slot='link'][data-active],
-.console-sidebar-drawer [data-slot='link'][aria-current='page'],
-.console-sidebar-drawer [data-slot='link'][data-active] {
-  background-color: var(--signal-nav-active, var(--ui-bg-elevated)) !important;
-  color: var(--signal-nav-active-text, var(--ui-text-highlighted)) !important;
-  box-shadow: inset 0 0 0 1px var(--ui-border-muted);
+/* Middle depth layer: clear hover feedback on unselected rows (mouse pointers only). */
+@media (hover: hover) and (pointer: fine) {
+  html:not(.dark) .console-sidebar [data-slot='link']:not([aria-current='page']):not([data-active]):hover,
+  html:not(.dark) .console-sidebar [data-slot='childLink']:not([aria-current='page']):not([data-active]):hover,
+  html:not(.dark) .console-sidebar-drawer [data-slot='link']:not([aria-current='page']):not([data-active]):hover,
+  html:not(.dark) .console-sidebar-drawer [data-slot='childLink']:not([aria-current='page']):not([data-active]):hover {
+    background-color: var(--signal-nav-hover, color-mix(in oklab, var(--ui-color-neutral-200) 70%, transparent)) !important;
+    color: var(--ui-text-highlighted);
+  }
+
+  html.dark .console-sidebar [data-slot='link']:not([aria-current='page']):not([data-active]):hover,
+  html.dark .console-sidebar [data-slot='childLink']:not([aria-current='page']):not([data-active]):hover,
+  html.dark .console-sidebar-drawer [data-slot='link']:not([aria-current='page']):not([data-active]):hover,
+  html.dark .console-sidebar-drawer [data-slot='childLink']:not([aria-current='page']):not([data-active]):hover {
+    background-color: var(--signal-nav-hover, #17171a) !important;
+    color: var(--ui-text-highlighted);
+  }
+
+  .console-sidebar [data-slot='link']:not([aria-current='page']):not([data-active]):hover::before,
+  .console-sidebar [data-slot='childLink']:not([aria-current='page']):not([data-active]):hover::before,
+  .console-sidebar-drawer [data-slot='link']:not([aria-current='page']):not([data-active]):hover::before,
+  .console-sidebar-drawer [data-slot='childLink']:not([aria-current='page']):not([data-active]):hover::before {
+    background-color: transparent !important;
+  }
 }
 
+/* Top depth layer (Light): crisp lifted white capsule + hairline border + subtle shadow + primary accent. */
+html:not(.dark) .console-sidebar [data-slot='link'][aria-current='page'],
+html:not(.dark) .console-sidebar [data-slot='link'][data-active],
+html:not(.dark) .console-sidebar-drawer [data-slot='link'][aria-current='page'],
+html:not(.dark) .console-sidebar-drawer [data-slot='link'][data-active] {
+  position: relative;
+  background-color: var(--signal-nav-active, #ffffff) !important;
+  color: var(--signal-nav-active-text, var(--ui-text-highlighted)) !important;
+  font-weight: 600;
+  box-shadow:
+    0 1px 3px rgb(15 23 42 / 0.08),
+    0 1px 1px rgb(15 23 42 / 0.04),
+    0 0 0 1px color-mix(in oklab, var(--ui-border-accented) 90%, transparent);
+}
+
+html:not(.dark) .console-sidebar:not([data-collapsed='true']) [data-slot='link'][aria-current='page']::after,
+html:not(.dark) .console-sidebar:not([data-collapsed='true']) [data-slot='link'][data-active]::after,
+html:not(.dark) .console-sidebar-drawer [data-slot='link'][aria-current='page']::after,
+html:not(.dark) .console-sidebar-drawer [data-slot='link'][data-active]::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 3px;
+  height: 18px;
+  transform: translateY(-50%);
+  border-radius: 0 9999px 9999px 0;
+  corner-shape: round;
+  background-color: var(--ui-primary);
+  pointer-events: none;
+}
+
+/* Top depth layer (Dark): preserve matte-carbon #1e1e21 raised capsule + top hairline rim. */
 html.dark .console-sidebar [data-slot='link'][aria-current='page'],
 html.dark .console-sidebar [data-slot='link'][data-active],
 html.dark .console-sidebar-drawer [data-slot='link'][aria-current='page'],
 html.dark .console-sidebar-drawer [data-slot='link'][data-active] {
   background-color: var(--signal-nav-active, var(--ui-bg-elevated)) !important;
   color: var(--signal-nav-active-text, var(--ui-text-highlighted)) !important;
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.045), inset 0 0 0 1px rgb(255 255 255 / 0.04);
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.055), inset 0 0 0 1px rgb(255 255 255 / 0.05);
 }
 
 .console-sidebar [data-slot='link'][aria-current='page']::before,
@@ -1618,18 +1749,48 @@ html.dark .console-sidebar-drawer [data-slot='link'][data-active] {
   background-color: transparent !important;
 }
 
-.console-sidebar [data-slot='link'][aria-current='page'] [data-slot='linkLeadingIcon'],
-.console-sidebar [data-slot='link'][data-active] [data-slot='linkLeadingIcon'],
-.console-sidebar-drawer [data-slot='link'][aria-current='page'] [data-slot='linkLeadingIcon'],
-.console-sidebar-drawer [data-slot='link'][data-active] [data-slot='linkLeadingIcon'] {
+html:not(.dark) .console-sidebar [data-slot='link'][aria-current='page'] [data-slot='linkLeadingIcon'],
+html:not(.dark) .console-sidebar [data-slot='link'][data-active] [data-slot='linkLeadingIcon'],
+html:not(.dark) .console-sidebar-drawer [data-slot='link'][aria-current='page'] [data-slot='linkLeadingIcon'],
+html:not(.dark) .console-sidebar-drawer [data-slot='link'][data-active] [data-slot='linkLeadingIcon'],
+html:not(.dark) .console-sidebar [data-slot='childLink'][aria-current='page'] [data-slot='childLinkIcon'],
+html:not(.dark) .console-sidebar [data-slot='childLink'][data-active] [data-slot='childLinkIcon'],
+html:not(.dark) .console-sidebar-drawer [data-slot='childLink'][aria-current='page'] [data-slot='childLinkIcon'],
+html:not(.dark) .console-sidebar-drawer [data-slot='childLink'][data-active] [data-slot='childLinkIcon'] {
+  color: var(--ui-primary) !important;
+}
+
+html.dark .console-sidebar [data-slot='link'][aria-current='page'] [data-slot='linkLeadingIcon'],
+html.dark .console-sidebar [data-slot='link'][data-active] [data-slot='linkLeadingIcon'],
+html.dark .console-sidebar-drawer [data-slot='link'][aria-current='page'] [data-slot='linkLeadingIcon'],
+html.dark .console-sidebar-drawer [data-slot='link'][data-active] [data-slot='linkLeadingIcon'],
+html.dark .console-sidebar [data-slot='childLink'][aria-current='page'] [data-slot='childLinkIcon'],
+html.dark .console-sidebar [data-slot='childLink'][data-active] [data-slot='childLinkIcon'],
+html.dark .console-sidebar-drawer [data-slot='childLink'][aria-current='page'] [data-slot='childLinkIcon'],
+html.dark .console-sidebar-drawer [data-slot='childLink'][data-active] [data-slot='childLinkIcon'] {
   color: var(--ui-text-highlighted) !important;
 }
 
-.console-sidebar [data-slot='childLink'][aria-current='page'],
-.console-sidebar-drawer [data-slot='childLink'][aria-current='page'] {
+html:not(.dark) .console-sidebar [data-slot='childLink'][aria-current='page'],
+html:not(.dark) .console-sidebar [data-slot='childLink'][data-active],
+html:not(.dark) .console-sidebar-drawer [data-slot='childLink'][aria-current='page'],
+html:not(.dark) .console-sidebar-drawer [data-slot='childLink'][data-active] {
+  background-color: var(--signal-nav-active, #ffffff) !important;
+  color: var(--signal-nav-active-text, var(--ui-text-highlighted)) !important;
+  font-weight: 600;
+  box-shadow:
+    0 1px 3px rgb(15 23 42 / 0.08),
+    0 0 0 1px color-mix(in oklab, var(--ui-border-accented) 90%, transparent);
+}
+
+html.dark .console-sidebar [data-slot='childLink'][aria-current='page'],
+html.dark .console-sidebar [data-slot='childLink'][data-active],
+html.dark .console-sidebar-drawer [data-slot='childLink'][aria-current='page'],
+html.dark .console-sidebar-drawer [data-slot='childLink'][data-active] {
   background-color: var(--signal-nav-active, var(--ui-bg-elevated)) !important;
   color: var(--signal-nav-active-text, var(--ui-text-highlighted)) !important;
-  font-weight: 500;
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.055), inset 0 0 0 1px rgb(255 255 255 / 0.05);
 }
 
 .console-sidebar:not([data-collapsed='true']) [data-slot='childLink'],

@@ -10,6 +10,13 @@
           <h2 class="text-base font-semibold text-highlighted">
             {{ t('profile.personalApiKey.title') }}
           </h2>
+          <HelpTooltip
+            trigger="auto"
+            side="bottom"
+            width-class="w-72"
+            :content="`${t('profile.personalApiKey.description')} ${t('profile.personalApiKey.securityNote')}`"
+            :aria-label="t('profile.personalApiKey.title')"
+          />
           <UBadge
             v-if="!loading && status"
             :color="status.exists ? 'success' : 'neutral'"
@@ -33,9 +40,6 @@
             }}
           </UBadge>
         </div>
-        <p class="mt-1 text-xs leading-5 text-muted sm:text-sm">
-          {{ t('profile.personalApiKey.description') }}
-        </p>
       </div>
     </div>
 
@@ -76,15 +80,15 @@
       >
         <div class="flex flex-wrap items-center gap-2">
           <span class="inline-flex items-center gap-1.5 rounded-full bg-elevated/80 px-3 py-1 text-xs font-medium text-toned ring ring-inset ring-default">
-            <UIcon name="i-lucide-eye-off" class="size-3.5 shrink-0 text-primary-500" aria-hidden="true" />
+            <UIcon name="i-kubai-eye-off" class="size-3.5 shrink-0 text-primary-500" aria-hidden="true" />
             <span>{{ t('profile.personalApiKey.chipOnce') }}</span>
           </span>
           <span class="inline-flex items-center gap-1.5 rounded-full bg-elevated/80 px-3 py-1 text-xs font-medium text-toned ring ring-inset ring-default">
-            <UIcon name="i-lucide-shield-check" class="size-3.5 shrink-0 text-primary-500" aria-hidden="true" />
+            <UIcon name="i-kubai-shield-check" class="size-3.5 shrink-0 text-primary-500" aria-hidden="true" />
             <span>{{ t('profile.personalApiKey.chipScope') }}</span>
           </span>
           <span class="inline-flex items-center gap-1.5 rounded-full bg-elevated/80 px-3 py-1 text-xs font-medium tabular-nums text-toned ring ring-inset ring-default">
-            <UIcon name="i-lucide-gauge" class="size-3.5 shrink-0 text-primary-500" aria-hidden="true" />
+            <UIcon name="i-kubai-gauge" class="size-3.5 shrink-0 text-primary-500" aria-hidden="true" />
             <span>{{ t('profile.personalApiKey.chipRateLimit', { read: status.rate_limit_rpm }) }}</span>
           </span>
         </div>
@@ -93,7 +97,7 @@
           <UButton
             type="button"
             color="primary"
-            icon="i-lucide-plus"
+            icon="i-kubai-plus"
             :loading="submitting"
             :disabled="submitting"
             data-test="personal-api-key-create"
@@ -123,11 +127,11 @@
           <div class="flex flex-wrap items-center justify-between gap-2.5">
             <div class="flex min-w-0 flex-wrap items-center gap-2.5">
               <div class="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary-500/10 text-primary-600 dark:text-primary-400">
-                <UIcon name="i-lucide-key-round" class="size-4" aria-hidden="true" />
+                <UIcon name="i-kubai-key-round" class="size-4" aria-hidden="true" />
               </div>
               <div class="min-w-0 space-y-0.5">
                 <code
-                  class="inline-block rounded-md bg-default px-2 py-0.5 font-mono text-xs font-semibold text-highlighted ring ring-inset ring-default"
+                  class="inline-block max-w-full wrap-anywhere rounded-md bg-default px-2 py-0.5 font-mono text-xs font-semibold text-highlighted ring ring-inset ring-default"
                   data-test="personal-api-key-prefix"
                 >{{ status.key_prefix }}</code>
                 <p class="text-xs text-muted">
@@ -145,8 +149,8 @@
               :color="status.allow_api_key_write ? 'neutral' : 'primary'"
               :variant="status.allow_api_key_write ? 'outline' : 'soft'"
               size="xs"
-              :icon="status.allow_api_key_write ? 'i-lucide-shield-minus' : 'i-lucide-shield-plus'"
-              class="shrink-0"
+              :icon="status.allow_api_key_write ? 'i-kubai-shield-minus' : 'i-kubai-shield-plus'"
+              class="shrink-0 max-sm:min-h-11 max-sm:px-3"
               :disabled="submitting || deleting"
               data-test="personal-api-key-toggle-write"
               @pointerenter="prefetchFactors"
@@ -192,11 +196,6 @@
           </div>
         </div>
 
-        <p class="flex items-center gap-1.5 text-xs text-muted">
-          <UIcon name="i-lucide-shield-alert" class="size-3.5 shrink-0 text-amber-500" aria-hidden="true" />
-          <span>{{ t('profile.personalApiKey.securityNote') }}</span>
-        </p>
-
         <div class="flex flex-wrap items-center justify-between gap-2.5">
           <div class="flex flex-wrap items-center gap-2">
             <AgentSetupPillButton
@@ -212,7 +211,7 @@
               color="neutral"
               variant="outline"
               size="sm"
-              icon="i-lucide-refresh-cw"
+              icon="i-kubai-rotate-cw"
               :loading="submitting"
               :disabled="submitting || deleting"
               data-test="personal-api-key-regenerate"
@@ -227,7 +226,7 @@
               color="error"
               variant="soft"
               size="sm"
-              icon="i-lucide-trash-2"
+              icon="i-kubai-trash"
               :loading="deleting"
               :disabled="submitting || deleting"
               data-test="personal-api-key-delete"
@@ -242,7 +241,7 @@
             color="neutral"
             variant="ghost"
             size="sm"
-            :icon="showExamples ? 'i-lucide-chevron-up' : 'i-lucide-code-2'"
+            :icon="showExamples ? 'i-kubai-chevron-up' : 'i-kubai-code'"
             data-test="personal-api-key-toggle-examples"
             @click="showExamples = !showExamples"
           >
@@ -261,13 +260,8 @@
           data-test="personal-api-key-examples"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div class="text-xs font-medium text-highlighted">
-                {{ t('profile.personalApiKey.examplesTitle') }}
-              </div>
-              <p class="mt-0.5 text-xs text-muted">
-                {{ t('profile.personalApiKey.examplesHint') }}
-              </p>
+            <div class="text-xs font-medium text-highlighted">
+              {{ t('profile.personalApiKey.examplesTitle') }}
             </div>
             <div class="inline-flex rounded-md bg-default p-0.5 ring ring-inset ring-default">
               <button
@@ -309,7 +303,7 @@
                 color="neutral"
                 variant="ghost"
                 size="xs"
-                icon="i-lucide-copy"
+                icon="i-kubai-copy"
                 @click="copySnippet(profileCurlExample('uak_YOUR_PERSONAL_KEY'))"
               >
                 {{ t('profile.personalApiKey.copyExample') }}
@@ -328,7 +322,7 @@
                 color="neutral"
                 variant="ghost"
                 size="xs"
-                icon="i-lucide-copy"
+                icon="i-kubai-copy"
                 @click="copySnippet(listKeysCurlExample('uak_YOUR_PERSONAL_KEY'))"
               >
                 {{ t('profile.personalApiKey.copyExample') }}
@@ -347,7 +341,7 @@
                 color="neutral"
                 variant="ghost"
                 size="xs"
-                icon="i-lucide-copy"
+                icon="i-kubai-copy"
                 @click="copySnippet(createKeyCurlExample('uak_YOUR_PERSONAL_KEY'))"
               >
                 {{ t('profile.personalApiKey.copyExample') }}
@@ -358,20 +352,26 @@
 
           <div
             v-else
-            class="flex flex-col gap-2.5 rounded-lg border border-default bg-default/80 p-3 text-xs leading-5 text-muted sm:flex-row sm:items-center sm:justify-between"
+            class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-muted"
             data-test="personal-api-key-readonly-examples-hint"
           >
-            <div class="flex items-start gap-2">
-              <UIcon name="i-lucide-info" class="mt-0.5 size-3.5 shrink-0 text-primary-500" aria-hidden="true" />
-              <span>{{ t('profile.personalApiKey.readOnlyExamplesNotice') }}</span>
-            </div>
+            <span class="inline-flex items-center gap-1">
+              <span>{{ t('profile.personalApiKey.scopeBadgeReadOnly') }}</span>
+              <HelpTooltip
+                trigger="auto"
+                side="bottom"
+                width-class="w-72"
+                :content="t('profile.personalApiKey.readOnlyExamplesNotice')"
+                :aria-label="t('profile.personalApiKey.scopeBadgeReadOnly')"
+              />
+            </span>
             <UButton
               type="button"
               color="primary"
               variant="soft"
               size="xs"
-              icon="i-lucide-shield-plus"
-              class="shrink-0 self-start sm:self-center"
+              icon="i-kubai-shield-plus"
+              class="shrink-0"
               :disabled="submitting || deleting"
               @click="startToggleWritePermission(true)"
             >
@@ -386,58 +386,42 @@
     <BaseDialog
       :show="showVerifyDialog"
       :title="verifyDialogTitle"
+      :description="dialogMode === 'regenerate' ? verifyDialogHint : undefined"
+      :help="dialogMode === 'regenerate' ? undefined : verifyDialogHint"
+      help-width-class="w-72"
       @close="closeVerifyDialog"
     >
       <div class="space-y-3" data-test="personal-api-key-verify-dialog">
-        <p class="text-sm text-muted">
-          {{ verifyDialogHint }}
-        </p>
-
         <!-- Scope selection during create / regenerate -->
         <div v-if="dialogMode === 'create' || dialogMode === 'regenerate'" class="space-y-2.5">
-          <label
-            class="flex cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-3 transition-colors"
+          <div
+            class="flex items-center gap-3 rounded-xl border px-3.5 py-2.5 transition-colors"
             :class="
               draftAllowWrite
-                ? 'border-amber-500/60 bg-amber-50/70 dark:border-amber-400/50 dark:bg-amber-950/30'
+                ? 'border-primary/40 bg-primary/5'
                 : 'border-default bg-elevated/50 hover:border-primary-500/40 dark:bg-elevated/40'
             "
           >
-            <input
-              v-model="draftAllowWrite"
-              type="checkbox"
-              :disabled="submitting"
-              class="mt-0.5 size-4 shrink-0 rounded border-gray-300 bg-white accent-primary-600 focus:ring-2 focus:ring-primary-500/40 dark:border-gray-600 dark:bg-gray-900"
-              data-test="personal-api-key-write-checkbox"
-            />
-            <span class="min-w-0 flex-1 space-y-1">
-              <span class="block text-sm font-medium text-highlighted">
+            <label class="flex min-w-0 flex-1 cursor-pointer items-center gap-3">
+              <input
+                v-model="draftAllowWrite"
+                type="checkbox"
+                :disabled="submitting"
+                class="size-4 shrink-0 rounded border-gray-300 bg-white accent-primary-600 focus:ring-2 focus:ring-primary-500/40 dark:border-gray-600 dark:bg-gray-900"
+                data-test="personal-api-key-write-checkbox"
+              />
+              <span class="min-w-0 text-sm font-medium text-highlighted">
                 {{ t('profile.personalApiKey.writeOptionLabel') }}
               </span>
-              <span class="block text-xs leading-5 text-muted">
-                {{ t('profile.personalApiKey.writeOptionHint') }}
-              </span>
-            </span>
-          </label>
-
-          <div
-            v-if="draftAllowWrite"
-            class="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/90 px-3.5 py-2.5 text-xs leading-5 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
-            data-test="personal-api-key-write-risk-notice"
-          >
-            <UIcon name="i-lucide-triangle-alert" class="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-            <span>{{ t('profile.personalApiKey.writeRiskNotice') }}</span>
+            </label>
+            <HelpTooltip
+              trigger="auto"
+              side="bottom"
+              width-class="w-72"
+              :content="`${t('profile.personalApiKey.writeOptionHint')} ${t('profile.personalApiKey.writeRiskNotice')}`"
+              :aria-label="t('profile.personalApiKey.writeOptionLabel')"
+            />
           </div>
-        </div>
-
-        <!-- Risk notice when upgrading an existing key in place -->
-        <div
-          v-else-if="dialogMode === 'enableWrite'"
-          class="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/90 px-3.5 py-2.5 text-xs leading-5 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
-          data-test="personal-api-key-write-risk-notice"
-        >
-          <UIcon name="i-lucide-triangle-alert" class="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-          <span>{{ t('profile.personalApiKey.writeRiskNotice') }}</span>
         </div>
 
         <div
@@ -513,25 +497,21 @@
     <BaseDialog
       :show="showRevealDialog"
       :title="t('profile.personalApiKey.revealTitle')"
+      :help="t('profile.personalApiKey.revealWarning')"
+      help-width-class="w-72"
       width="normal"
       :close-on-click-outside="canCloseReveal"
       :close-on-escape="canCloseReveal"
       :close-button-disabled="!canCloseReveal"
       @close="closeRevealDialog"
     >
-      <template #description>
-        <span class="inline-flex items-center gap-1.5 text-amber-600 dark:text-amber-400" data-test="personal-api-key-reveal-warning">
-          <UIcon name="i-lucide-triangle-alert" class="size-3.5 shrink-0" aria-hidden="true" />
-          {{ t('profile.personalApiKey.revealWarning') }}
-        </span>
-      </template>
 
       <div class="space-y-4" data-test="personal-api-key-reveal-dialog">
         <div class="overflow-hidden rounded-xl border border-default bg-elevated/70 shadow-xs">
           <div class="flex flex-wrap items-center justify-between gap-2 border-b border-default/70 bg-muted/50 px-3.5 py-2">
             <div class="flex items-center gap-2">
               <span class="font-mono text-[11px] font-semibold uppercase tracking-wider text-muted">
-                Personal API Key
+                {{ t('profile.personalApiKey.title') }}
               </span>
               <UBadge
                 :color="status?.allow_api_key_write ? 'warning' : 'info'"
@@ -550,7 +530,7 @@
               :color="copiedSecret ? 'success' : 'primary'"
               variant="soft"
               size="xs"
-              :icon="copiedSecret ? 'i-lucide-check' : 'i-lucide-copy'"
+              :icon="copiedSecret ? 'i-kubai-check' : 'i-kubai-copy'"
               :label="copiedSecret ? t('profile.personalApiKey.copiedKey') : t('profile.personalApiKey.copyKey')"
               class="shrink-0 transition-transform duration-150 active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100"
               data-test="personal-api-key-reveal-copy"
@@ -603,7 +583,7 @@
                 color="neutral"
                 variant="ghost"
                 size="xs"
-                icon="i-lucide-copy"
+                icon="i-kubai-copy"
                 @click="copySnippet(revealCurlExample(revealedSecret))"
               >
                 {{ t('profile.personalApiKey.copyExample') }}
@@ -623,7 +603,7 @@
           <UButton
             type="button"
             color="primary"
-            icon="i-lucide-check"
+            icon="i-kubai-check"
             :disabled="!canCloseReveal"
             data-test="personal-api-key-reveal-done"
             @click="closeRevealDialog"
@@ -677,6 +657,7 @@ import { useI18n } from 'vue-i18n'
 import { keysAPI, userAPI } from '@/api'
 import AgentSetupPillButton from '@/components/common/AgentSetupPillButton.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import KeyFactorVerification from '@/components/keys/KeyFactorVerification.vue'
 import { useAppStore } from '@/stores/app'
 import type {
@@ -711,6 +692,7 @@ const verificationRef = ref<InstanceType<typeof KeyFactorVerification> | null>(n
 const showRevealDialog = ref(false)
 const revealedSecret = ref('')
 const copiedSecret = ref(false)
+let copiedSecretTimer: ReturnType<typeof setTimeout> | null = null
 const canCloseReveal = ref(false)
 let revealUnlockTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -766,9 +748,11 @@ const verifyDialogTitle = computed(() => {
 const verifyDialogHint = computed(() => {
   switch (dialogMode.value) {
     case 'enableWrite':
-      return requiresFactorVerification.value
-        ? t('profile.personalApiKey.enableWriteHint')
-        : t('profile.personalApiKey.enableWritePlainHint')
+      return `${
+        requiresFactorVerification.value
+          ? t('profile.personalApiKey.enableWriteHint')
+          : t('profile.personalApiKey.enableWritePlainHint')
+      } ${t('profile.personalApiKey.writeRiskNotice')}`
     case 'disableWrite':
       return t('profile.personalApiKey.disableWriteHint')
     case 'regenerate':
@@ -907,6 +891,10 @@ onUnmounted(() => {
     clearTimeout(revealUnlockTimer)
     revealUnlockTimer = null
   }
+  if (copiedSecretTimer) {
+    clearTimeout(copiedSecretTimer)
+    copiedSecretTimer = null
+  }
   revealedSecret.value = ''
 })
 
@@ -997,6 +985,10 @@ function closeRevealDialog() {
   if (revealUnlockTimer) {
     clearTimeout(revealUnlockTimer)
     revealUnlockTimer = null
+  }
+  if (copiedSecretTimer) {
+    clearTimeout(copiedSecretTimer)
+    copiedSecretTimer = null
   }
   showRevealDialog.value = false
   revealedSecret.value = ''
@@ -1140,6 +1132,13 @@ async function copyRevealedSecret() {
   if (ok) {
     copiedSecret.value = true
     canCloseReveal.value = true
+    if (copiedSecretTimer) {
+      clearTimeout(copiedSecretTimer)
+    }
+    copiedSecretTimer = setTimeout(() => {
+      copiedSecret.value = false
+      copiedSecretTimer = null
+    }, 2000)
     appStore.showSuccess(t('profile.personalApiKey.copiedKey'))
   } else {
     appStore.showError(t('profile.personalApiKey.copyFailed'))

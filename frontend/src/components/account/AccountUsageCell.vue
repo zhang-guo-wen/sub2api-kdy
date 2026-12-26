@@ -96,7 +96,7 @@
           >
             {{ t('admin.accounts.usageWindow.passiveSampled') }}
           </span>
-          <UButton color="neutral" variant="ghost" size="xs" icon="i-lucide-refresh-cw" class="px-1.5" :loading="activeQueryLoading" :disabled="activeQueryLoading" :label="t('admin.accounts.usageWindow.activeQuery')" @click="loadActiveUsage" />
+          <UButton color="neutral" variant="ghost" size="xs" icon="i-kubai-rotate-cw" class="px-1.5" :loading="activeQueryLoading" :disabled="activeQueryLoading" :label="t('admin.accounts.usageWindow.activeQuery')" @click="loadActiveUsage" />
         </template>
       </ClaudeResetCreditsCell>
     </template>
@@ -160,7 +160,7 @@
         -->
         <OpenAIQuotaResetCell :account="account" @account-updated="handleQuotaResetAccountUpdated">
           <template #pre-actions>
-            <UButton color="neutral" variant="ghost" size="xs" icon="i-lucide-refresh-cw" class="px-1.5" :loading="activeQueryLoading" :disabled="activeQueryLoading" :label="t('admin.accounts.usageWindow.activeQuery')" @click="loadActiveUsage" />
+            <UButton color="neutral" variant="ghost" size="xs" icon="i-kubai-rotate-cw" class="px-1.5" :loading="activeQueryLoading" :disabled="activeQueryLoading" :label="t('admin.accounts.usageWindow.activeQuery')" @click="loadActiveUsage" />
           </template>
         </OpenAIQuotaResetCell>
       </div>
@@ -194,12 +194,16 @@
       <div v-if="antigravityTierLabel" class="mb-1 flex items-center gap-1">
         <UBadge :color="antigravityTierColor" variant="subtle" size="sm">{{ antigravityTierLabel }}</UBadge>
         <!-- 不合格账户警告图标 -->
-        <UPopover v-if="hasIneligibleTiers" mode="hover" :content="{ side: 'bottom', align: 'start' }">
-          <span tabindex="0" class="inline-flex cursor-help text-error" :aria-label="t('admin.accounts.ineligibleWarning')">
-            <UIcon name="i-lucide-circle-alert" class="size-3.5" />
+        <UPopover v-if="hasIneligibleTiers" mode="hover" :content="{ side: 'bottom', align: 'start', collisionPadding: 8 }" :ui="{ content: 'max-w-[calc(100vw-2rem)]' }">
+          <span
+            tabindex="0"
+            class="relative inline-flex cursor-help text-error [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-3 [@media(pointer:coarse)]:after:content-['']"
+            :aria-label="t('admin.accounts.ineligibleWarning')"
+          >
+            <UIcon name="i-kubai-circle-alert" class="size-3.5" />
           </span>
           <template #content>
-            <p class="w-80 px-3 py-2 text-xs leading-relaxed text-default">{{ t('admin.accounts.ineligibleWarning') }}</p>
+            <p class="w-80 max-w-[calc(100vw-2rem)] px-3 py-2 text-xs leading-relaxed text-default">{{ t('admin.accounts.ineligibleWarning') }}</p>
           </template>
         </UPopover>
       </div>
@@ -284,11 +288,11 @@
         />
 
         <div v-if="aiCreditsDisplay" class="mt-1 text-xs text-muted">
-          <UIcon name="i-lucide-credit-card" class="me-1 inline size-3 align-[-2px] text-dimmed" />{{ t('admin.accounts.aiCreditsBalance') }}: {{ aiCreditsDisplay }}
+          <UIcon name="i-kubai-credit-card" class="me-1 inline size-3 align-[-2px] text-dimmed" />{{ t('admin.accounts.aiCreditsBalance') }}: {{ aiCreditsDisplay }}
         </div>
       </div>
       <div v-else-if="aiCreditsDisplay" class="text-xs text-muted">
-        <UIcon name="i-lucide-credit-card" class="me-1 inline size-3 align-[-2px] text-dimmed" />{{ t('admin.accounts.aiCreditsBalance') }}: {{ aiCreditsDisplay }}
+        <UIcon name="i-kubai-credit-card" class="me-1 inline size-3 align-[-2px] text-dimmed" />{{ t('admin.accounts.aiCreditsBalance') }}: {{ aiCreditsDisplay }}
       </div>
       <div v-else class="text-xs text-dimmed">-</div>
     </template>
@@ -413,12 +417,16 @@
       <div v-if="geminiAuthTypeLabel" class="mb-1 flex items-center gap-1">
         <UBadge :color="geminiTierColor" variant="subtle" size="sm">{{ geminiAuthTypeLabel }}</UBadge>
         <!-- Quota policy on hover / focus -->
-        <UPopover mode="hover" :content="{ side: 'bottom', align: 'start' }">
-          <span tabindex="0" class="inline-flex cursor-help text-dimmed hover:text-muted" :aria-label="t('admin.accounts.gemini.quotaPolicy.title')">
-            <UIcon name="i-lucide-circle-help" class="size-3.5" />
+        <UPopover mode="hover" :content="{ side: 'bottom', align: 'start', collisionPadding: 8 }" :ui="{ content: 'max-w-[calc(100vw-2rem)]' }">
+          <span
+            tabindex="0"
+            class="relative inline-flex cursor-help text-dimmed hover:text-muted [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-3 [@media(pointer:coarse)]:after:content-['']"
+            :aria-label="t('admin.accounts.gemini.quotaPolicy.title')"
+          >
+            <UIcon name="i-kubai-circle-help" class="size-3.5" />
           </span>
           <template #content>
-            <div class="w-80 space-y-1 px-3 py-2 text-xs leading-relaxed text-default">
+            <div class="w-80 max-w-[calc(100vw-2rem)] space-y-1 px-3 py-2 text-xs leading-relaxed text-default">
               <div class="font-medium text-highlighted">{{ t('admin.accounts.gemini.quotaPolicy.title') }}</div>
               <div class="text-muted">{{ t('admin.accounts.gemini.quotaPolicy.note') }}</div>
               <div class="pt-1 font-medium">{{ geminiQuotaPolicyChannel }}:</div>

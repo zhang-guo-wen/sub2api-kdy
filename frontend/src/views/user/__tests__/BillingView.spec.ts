@@ -32,6 +32,7 @@ const {
     } as Record<string, unknown>,
     showError: vi.fn(),
     showSuccess: vi.fn(),
+    showWarning: vi.fn(),
   },
   authState: {
     user: { id: 7, email: 'user@example.test', balance: 0, frozen_balance: 0 } as Record<string, unknown> | null,
@@ -175,8 +176,10 @@ beforeEach(() => {
   authState.user = { id: 7, email: 'user@example.test', balance: 0, frozen_balance: 0 }
   authState.isSimpleMode = false
   authState.isSubsiteUser = false
+  authState.refreshUser.mockReset().mockResolvedValue(undefined)
   appState.showError.mockReset()
   appState.showSuccess.mockReset()
+  appState.showWarning.mockReset()
   if (keyRotationGateMock.requiredRef) keyRotationGateMock.requiredRef.value = false
   if (keyRotationGateMock.statusRef) keyRotationGateMock.statusRef.value = null
   getMyOrdersMock.mockReset().mockResolvedValue({ data: { items: [], total: 0 } })
@@ -250,7 +253,11 @@ describe('BillingView', () => {
       expect(wrapper.find('[data-testid="recharge-apply-order-61001"]').exists()).toBe(false)
       expect(wrapper.text()).not.toContain('invoice.orderEligible')
       expect(wrapper.text()).not.toContain('invoice.ordersSelectionHint')
-      expect(wrapper.text()).toContain('billing.ledger.subtitle')
+      expect(
+        wrapper
+          .findAllComponents({ name: 'HelpTooltip' })
+          .some(c => c.props('content') === 'billing.ledger.subtitle')
+      ).toBe(true)
       expect(apiGetMock).not.toHaveBeenCalledWith('/payment/invoices', expect.anything())
     })
 
@@ -262,7 +269,11 @@ describe('BillingView', () => {
       expect(wrapper.find('[data-testid="recharge-select-order-61001"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="recharge-apply-order-61001"]').exists()).toBe(true)
       expect(wrapper.text()).toContain('invoice.orderEligible')
-      expect(wrapper.text()).toContain('invoice.ordersSelectionHint')
+      expect(
+        wrapper
+          .findAllComponents({ name: 'HelpTooltip' })
+          .some(c => c.props('content') === 'invoice.ordersSelectionHint')
+      ).toBe(true)
       expect(apiGetMock).toHaveBeenCalledWith('/payment/invoices', { params: { page: 1, page_size: 10 } })
     })
   })
@@ -996,5 +1007,330 @@ describe('BillingView', () => {
     expect(second.wrapper.find('[data-testid="billing-recharge-cta"]').exists()).toBe(false)
     expect(second.wrapper.find('[data-testid="billing-crypto-cta"]').exists()).toBe(false)
     expect(second.wrapper.find('[data-testid="billing-redeem-cta"]').exists()).toBe(true)
+  })
+
+  it('wraps recharge, invoice, and ledger lists with their pagination inside elevated rounded-2xl cards', async () => {
+    appState.cachedPublicSettings = {
+      payment_enabled: true,
+      crypto_enabled: false,
+      invoice_enabled: true,
+    }
+    const order = {
+      id: 61001,
+      out_trade_no: 'ORD-CARD-61001',
+      amount: 100,
+      pay_amount: 100,
+      currency: 'CNY',
+      payment_type: 'alipay',
+      status: 'COMPLETED',
+      refund_amount: 0,
+      created_at: '2026-12-10T08:00:00Z',
+    }
+    getMyOrdersMock.mockResolvedValue({ data: { items: [order], total: 1 } })
+    getRedeemHistoryMock.mockResolvedValue({
+      items: [
+        {
+          id: 9201,
+          code: 'CARD-REDEEM-01',
+          type: 'balance',
+          value: 50,
+          used_at: '2026-12-10T09:00:00Z',
+        },
+      ],
+      total: 1,
+    })
+    apiGetMock.mockImplementation((url: string) => {
+      if (url === '/payment/invoices/options') {
+        return Promise.resolve({
+          data: {
+            enabled: true,
+            user_rates: { default_normal: 0 },
+            tax_rates: { default_normal: ['EXEMPT'] },
+            cny_to_balance_rate: 7.2,
+            default_item: '技术服务费',
+          },
+        })
+      }
+      return Promise.resolve({
+        data: {
+          items: [
+            {
+              id: 8101,
+              invoice_no: 'INV-CARD-8101',
+              buyer_name: 'Card Corp',
+              invoice_amount_cny: 100,
+              status: 'ISSUED',
+              created_at: '2026-12-10T10:00:00Z',
+            },
+          ],
+          total: 1,
+        },
+      })
+    })
+
+    const { wrapper } = await mountBilling()
+    for (const testId of ['billing-recharges-card', 'billing-invoices-card', 'billing-ledger-card']) {
+      const card = wrapper.get(`[data-testid="${testId}"]`)
+      expect(card.classes()).toContain('rounded-2xl')
+      expect(card.classes()).toContain('border')
+      expect(card.classes()).toContain('bg-default')
+      expect(card.find('ul').exists()).toBe(true)
+      expect(card.find('ul').classes()).not.toContain('border-y')
+    }
+    // Pagination for Section 2 sits inside the recharge records card
+    expect(wrapper.get('[data-testid="billing-recharges-card"]').findComponent({ name: 'Pagination' }).exists()).toBe(true)
+  })
+
+  describe('refund request balance freeze UX', () => {
+    const refundableBalanceOrder = {
+      id: 72001,
+      out_trade_no: 'ORD-REFUND-72001',
+      order_type: 'balance',
+      amount: 80,
+      pay_amount: 80,
+      currency: 'CNY',
+      payment_type: 'alipay',
+      provider_instance_id: 'inst-refund-1',
+      status: 'COMPLETED',
+      refund_amount: 0,
+      created_at: '2026-12-17T08:00:00Z',
+    }
+
+    it('renders frozen balance indicator and blocks refund submit when available balance is insufficient', async () => {
+      authState.user = { id: 7, email: 'user@example.test', balance: 40, frozen_balance: 35 }
+      getMyOrdersMock.mockResolvedValue({ data: { items: [refundableBalanceOrder], total: 1 } })
+      getRefundEligibleProvidersMock.mockResolvedValue({
+        data: { provider_instance_ids: ['inst-refund-1'] },
+      })
+
+      const { wrapper } = await mountBilling()
+
+      expect(wrapper.get('[data-testid="billing-frozen-balance"]').text()).toContain('$35.00')
+
+      const refundBtn = wrapper
+        .findAll('button')
+        .find((b) => b.text().includes('payment.orders.requestRefund'))
+      expect(refundBtn).toBeDefined()
+      await refundBtn!.trigger('click')
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="user-refund-freeze-notice"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="user-refund-available-balance"]').text()).toContain('$40.00')
+      expect(wrapper.find('[data-testid="user-refund-insufficient-balance-alert"]').exists()).toBe(true)
+
+      const textarea = wrapper.get('[data-testid="user-refund-request-dialog"] textarea')
+      await textarea.setValue('need refund')
+      await flushPromises()
+
+      const submitBtn = wrapper.get('[data-testid="user-refund-submit-btn"]')
+      expect(submitBtn.attributes('disabled')).toBeDefined()
+      await submitBtn.trigger('click')
+      await flushPromises()
+      expect(requestRefundMock).not.toHaveBeenCalled()
+    })
+
+    it('submits refund request and refreshes user balance when available balance covers order amount', async () => {
+      authState.user = { id: 7, email: 'user@example.test', balance: 100, frozen_balance: 0 }
+      getMyOrdersMock.mockResolvedValue({ data: { items: [refundableBalanceOrder], total: 1 } })
+      getRefundEligibleProvidersMock.mockResolvedValue({
+        data: { provider_instance_ids: ['inst-refund-1'] },
+      })
+
+      const { wrapper } = await mountBilling()
+
+      const refundBtn = wrapper
+        .findAll('button')
+        .find((b) => b.text().includes('payment.orders.requestRefund'))
+      expect(refundBtn).toBeDefined()
+      await refundBtn!.trigger('click')
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="user-refund-freeze-notice"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="user-refund-insufficient-balance-alert"]').exists()).toBe(false)
+
+      const textarea = wrapper.get('[data-testid="user-refund-request-dialog"] textarea')
+      await textarea.setValue('duplicate recharge')
+      await flushPromises()
+
+      const submitBtn = wrapper.get('[data-testid="user-refund-submit-btn"]')
+      expect(submitBtn.attributes('disabled')).toBeUndefined()
+      await submitBtn.trigger('click')
+      await flushPromises()
+
+      expect(requestRefundMock).toHaveBeenCalledWith(72001, { reason: 'duplicate recharge' })
+      expect(authState.refreshUser).toHaveBeenCalledWith({ force: true, bypassInflight: true })
+    })
+
+    it('shows auto-refund success toast when backend executes original-route refund immediately', async () => {
+      authState.user = { id: 7, email: 'user@example.test', balance: 100, frozen_balance: 0 }
+      getMyOrdersMock.mockResolvedValue({ data: { items: [refundableBalanceOrder], total: 1 } })
+      getRefundEligibleProvidersMock.mockResolvedValue({
+        data: { provider_instance_ids: ['inst-refund-1'] },
+      })
+      requestRefundMock.mockResolvedValueOnce({
+        data: {
+          message: '已自动发起原路退款',
+          auto_refund_status: 'refunded',
+          order_status: 'REFUNDED',
+          refund_amount: 50,
+          balance_deducted: 50,
+        },
+      })
+
+      const { wrapper } = await mountBilling()
+      const refundBtn = wrapper
+        .findAll('button')
+        .find((b) => b.text().includes('payment.orders.requestRefund'))
+      await refundBtn!.trigger('click')
+      await flushPromises()
+
+      await wrapper.get('[data-testid="user-refund-request-dialog"] textarea').setValue('auto refund test')
+      await wrapper.get('[data-testid="user-refund-submit-btn"]').trigger('click')
+      await flushPromises()
+
+      expect(appState.showSuccess).toHaveBeenCalledWith('billing.rechargeRecords.refundAutoSuccess')
+      expect(appState.showWarning).not.toHaveBeenCalled()
+      expect(appState.showError).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-testid="user-refund-request-dialog"]').exists()).toBe(false)
+      expect(authState.refreshUser).toHaveBeenCalledWith({ force: true, bypassInflight: true })
+    })
+
+    it('renders calm pending-reconciliation warning state without false success or error crash', async () => {
+      authState.user = { id: 7, email: 'user@example.test', balance: 100, frozen_balance: 0 }
+      getMyOrdersMock.mockResolvedValue({ data: { items: [refundableBalanceOrder], total: 1 } })
+      getRefundEligibleProvidersMock.mockResolvedValue({
+        data: { provider_instance_ids: ['inst-refund-1'] },
+      })
+      requestRefundMock.mockResolvedValueOnce({
+        data: {
+          message: '退款发起结果待确认，冻结余额暂保留待核对',
+          auto_refund_status: 'pending_reconciliation',
+          order_status: 'REFUND_PENDING',
+          refund_amount: 50,
+        },
+      })
+
+      const { wrapper } = await mountBilling()
+      const refundBtn = wrapper
+        .findAll('button')
+        .find((b) => b.text().includes('payment.orders.requestRefund'))
+      await refundBtn!.trigger('click')
+      await flushPromises()
+
+      await wrapper.get('[data-testid="user-refund-request-dialog"] textarea').setValue('timeout case')
+      await wrapper.get('[data-testid="user-refund-submit-btn"]').trigger('click')
+      await flushPromises()
+
+      expect(appState.showWarning).toHaveBeenCalledWith(
+        'billing.rechargeRecords.refundPendingReconciliation',
+        6000,
+      )
+      expect(appState.showSuccess).not.toHaveBeenCalled()
+      expect(appState.showError).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-testid="user-refund-pending-reconciliation-alert"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="user-refund-submit-btn"]').exists()).toBe(false)
+      expect(authState.refreshUser).toHaveBeenCalledWith({ force: true, bypassInflight: true })
+
+      await wrapper.get('[data-testid="user-refund-pending-close-btn"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="user-refund-request-dialog"]').exists()).toBe(false)
+    })
+
+    it('shows manual-review limit notice when refund amount exceeds auto-refund cap', async () => {
+      authState.user = { id: 7, email: 'user@example.test', balance: 100, frozen_balance: 0 }
+      getMyOrdersMock.mockResolvedValue({ data: { items: [refundableBalanceOrder], total: 1 } })
+      getRefundEligibleProvidersMock.mockResolvedValue({
+        data: { provider_instance_ids: ['inst-refund-1'] },
+      })
+      requestRefundMock.mockResolvedValueOnce({
+        data: {
+          message: '退款金额超出自动退款限额，已转人工审核',
+          auto_refund_status: 'manual_review',
+          auto_refund_fallback_reason: 'amount_exceeds_limit',
+          order_status: 'REFUND_REQUESTED',
+          refund_amount: 50,
+        },
+      })
+
+      const { wrapper } = await mountBilling()
+      const refundBtn = wrapper
+        .findAll('button')
+        .find((b) => b.text().includes('payment.orders.requestRefund'))
+      await refundBtn!.trigger('click')
+      await flushPromises()
+
+      await wrapper.get('[data-testid="user-refund-request-dialog"] textarea').setValue('large refund')
+      await wrapper.get('[data-testid="user-refund-submit-btn"]').trigger('click')
+      await flushPromises()
+
+      expect(appState.showSuccess).toHaveBeenCalledWith('billing.rechargeRecords.refundManualReviewLimit')
+      expect(wrapper.find('[data-testid="user-refund-request-dialog"]').exists()).toBe(false)
+    })
+
+    it('surfaces confirmed gateway rejection with sanitized reason and refreshes thawed balance', async () => {
+      authState.user = { id: 7, email: 'user@example.test', balance: 100, frozen_balance: 0 }
+      getMyOrdersMock.mockResolvedValue({ data: { items: [refundableBalanceOrder], total: 1 } })
+      getRefundEligibleProvidersMock.mockResolvedValue({
+        data: { provider_instance_ids: ['inst-refund-1'] },
+      })
+      requestRefundMock.mockRejectedValueOnce({
+        status: 400,
+        reason: 'AUTO_REFUND_FAILED',
+        message: '退款发起失败：channel insufficient settlement balance',
+        metadata: {
+          sanitized_reason: 'channel insufficient settlement balance',
+          order_status: 'COMPLETED',
+        },
+      })
+
+      const { wrapper } = await mountBilling()
+      const refundBtn = wrapper
+        .findAll('button')
+        .find((b) => b.text().includes('payment.orders.requestRefund'))
+      await refundBtn!.trigger('click')
+      await flushPromises()
+
+      await wrapper.get('[data-testid="user-refund-request-dialog"] textarea').setValue('gateway reject')
+      await wrapper.get('[data-testid="user-refund-submit-btn"]').trigger('click')
+      await flushPromises()
+
+      const expectedErr = 'payment.errors.AUTO_REFUND_FAILED:{"sanitized_reason":"channel insufficient settlement balance"}'
+      expect(appState.showError).toHaveBeenCalledWith(expectedErr)
+      expect(appState.showSuccess).not.toHaveBeenCalled()
+      expect(wrapper.get('[data-testid="user-refund-error-alert"]').text()).toContain(expectedErr)
+      expect(authState.refreshUser).toHaveBeenCalledWith({ force: true, bypassInflight: true })
+    })
+
+    it('surfaces backend BALANCE_NOT_ENOUGH error inline and refreshes balance', async () => {
+      authState.user = { id: 7, email: 'user@example.test', balance: 100, frozen_balance: 0 }
+      getMyOrdersMock.mockResolvedValue({ data: { items: [refundableBalanceOrder], total: 1 } })
+      getRefundEligibleProvidersMock.mockResolvedValue({
+        data: { provider_instance_ids: ['inst-refund-1'] },
+      })
+      requestRefundMock.mockRejectedValueOnce({
+        status: 400,
+        reason: 'BALANCE_NOT_ENOUGH',
+        message: '余额不足，无法申请退款',
+      })
+
+      const { wrapper } = await mountBilling()
+      const refundBtn = wrapper
+        .findAll('button')
+        .find((b) => b.text().includes('payment.orders.requestRefund'))
+      await refundBtn!.trigger('click')
+      await flushPromises()
+
+      await wrapper.get('[data-testid="user-refund-request-dialog"] textarea').setValue('race balance drop')
+      await wrapper.get('[data-testid="user-refund-submit-btn"]').trigger('click')
+      await flushPromises()
+
+      expect(appState.showError).toHaveBeenCalledWith(
+        expect.stringContaining('payment.errors.BALANCE_NOT_ENOUGH'),
+      )
+      expect(wrapper.get('[data-testid="user-refund-error-alert"]').text()).toContain(
+        'payment.errors.BALANCE_NOT_ENOUGH',
+      )
+      expect(authState.refreshUser).toHaveBeenCalledWith({ force: true, bypassInflight: true })
+    })
   })
 })

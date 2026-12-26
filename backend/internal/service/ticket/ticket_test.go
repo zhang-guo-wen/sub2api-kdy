@@ -12,6 +12,7 @@ import (
 	"image/png"
 	"strings"
 	"testing"
+	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -103,6 +104,12 @@ func (r *ticketRepoStub) GetAttachment(_ context.Context, _ TicketActor, _, _ in
 func (r *ticketRepoStub) DeletePendingAttachment(_ context.Context, _ TicketActor, attachmentID int64) error {
 	r.deletedAttachmentID = attachmentID
 	return nil
+}
+func (r *ticketRepoStub) DeleteAdminMessage(_ context.Context, actor TicketActor, _, _ int64) (bool, error) {
+	if !actor.Admin {
+		return false, ErrTicketNotFound
+	}
+	return true, nil
 }
 func (r *ticketRepoStub) Stats(_ context.Context, _ TicketActor) (*TicketStats, error) {
 	if r.statsErr != nil {
@@ -827,4 +834,285 @@ func TestTicketMinBalanceGate_CreateReplyAttachmentAndStats(t *testing.T) {
 		require.ErrorAs(t, err, &appErr)
 		require.Equal(t, "50", appErr.Metadata["min_balance"])
 	})
+}
+
+func TestTicketSubsiteOverridesAndDailyLimit(t *testing.T) {
+	ctx := context.Background()
+	subA := int64(101)
+	subB := int64(202)
+	validPNG := ticketTestImageBytes(t, "png", 4, 4)
+	validInput := CreateTicketInput{
+		Subject:  "Subsite ticket",
+		Content:  "Need help",
+		Category: "api",
+		Priority: "normal",
+		ClientID: ticketTestUUID,
+	}
+
+	settings := &ticketSettingRepoStub{
+		values: map[string]string{
+			SettingKeyTicketMinBalance:     "20",
+			SettingKeyTicketDailyLimit:     "1",
+			SubsiteTicketSettingsKey(subA): `{"min_balance":0,"daily_limit":3}`,
+			SubsiteTicketSettingsKey(subB): `{"daily_limit":0}`,
+		},
+	}
+
+	t.Run("subsite_A_overrides_min_balance_0_and_daily_limit_3", func(t *testing.T) {
+		repo := &ticketRepoStub{
+			ticket: Ticket{ID: 10, UserID: 7, Status: "open", Priority: "normal"},
+			stats:  &TicketStats{Total: 0, TodayCreated: 2, CanCreate: false},
+		}
+		svc := NewTicketService(repo, &ticketUsersStub{
+			user: &UserAccount{ID: 7, Active: true, Admin: false, Balance: 0, SubsiteID: &subA},
+		})
+		svc.SetSettingRepository(settings)
+
+		stats, err := svc.Stats(ctx, TicketActor{UserID: 7})
+		require.NoError(t, err)
+		require.Equal(t, float64(0), stats.MinCreateBalance)
+		require.Equal(t, 3, stats.DailyLimit)
+		require.Equal(t, 2, stats.TodayCreated)
+		require.False(t, stats.BalanceInsufficient)
+		require.True(t, stats.CanCreate, "2 < 3 must remain creatable")
+		require.Nil(t, stats.NextCreateAt)
+
+		// UploadAttachment for 0-ticket user honors subsite A min_balance=0
+		att, err := svc.UploadAttachment(ctx, TicketActor{UserID: 7}, UploadTicketAttachmentInput{
+			FileName: "shot.png",
+			Data:     validPNG,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, att)
+
+		// Create passes DailyLimit=3 down to repository
+		_, err = svc.Create(ctx, TicketActor{UserID: 7}, validInput)
+		require.NoError(t, err)
+		require.NotNil(t, repo.created)
+		require.NotNil(t, repo.created.DailyLimit)
+		require.Equal(t, 3, *repo.created.DailyLimit)
+
+		// When TodayCreated == 3, Stats marks CanCreate=false
+		nextAt := time.Date(2026, 12, 18, 16, 0, 0, 0, time.UTC)
+		repo.stats = &TicketStats{Total: 3, TodayCreated: 3, CanCreate: false, NextCreateAt: &nextAt}
+		stats, err = svc.Stats(ctx, TicketActor{UserID: 7})
+		require.NoError(t, err)
+		require.False(t, stats.CanCreate)
+		require.NotNil(t, stats.NextCreateAt)
+	})
+
+	t.Run("subsite_B_inherits_global_min_balance_and_disables_daily_limit", func(t *testing.T) {
+		nextAt := time.Date(2026, 12, 18, 16, 0, 0, 0, time.UTC)
+		repo := &ticketRepoStub{
+			ticket: Ticket{ID: 10, UserID: 8, Status: "open", Priority: "normal"},
+			stats:  &TicketStats{Total: 0, TodayCreated: 5, CanCreate: false, NextCreateAt: &nextAt},
+		}
+		// Balance 10 < global 20 -> blocked for Create and 0-ticket UploadAttachment
+		svcLow := NewTicketService(repo, &ticketUsersStub{
+			user: &UserAccount{ID: 8, Active: true, Admin: false, Balance: 10, SubsiteID: &subB},
+		})
+		svcLow.SetSettingRepository(settings)
+
+		_, err := svcLow.Create(ctx, TicketActor{UserID: 8}, validInput)
+		require.Equal(t, 403, infraerrors.Code(err))
+		require.Equal(t, "TICKET_MIN_BALANCE_REQUIRED", infraerrors.Reason(err))
+
+		_, err = svcLow.UploadAttachment(ctx, TicketActor{UserID: 8}, UploadTicketAttachmentInput{
+			FileName: "shot.png",
+			Data:     validPNG,
+		})
+		require.Equal(t, 403, infraerrors.Code(err))
+		require.Equal(t, "TICKET_MIN_BALANCE_REQUIRED", infraerrors.Reason(err))
+
+		// Balance 25 >= global 20 + daily_limit=0 -> Stats CanCreate=true, NextCreateAt=nil, Create passes DailyLimit=0
+		svcOK := NewTicketService(repo, &ticketUsersStub{
+			user: &UserAccount{ID: 8, Active: true, Admin: false, Balance: 25, SubsiteID: &subB},
+		})
+		svcOK.SetSettingRepository(settings)
+		stats, err := svcOK.Stats(ctx, TicketActor{UserID: 8})
+		require.NoError(t, err)
+		require.Equal(t, float64(20), stats.MinCreateBalance)
+		require.Equal(t, 0, stats.DailyLimit)
+		require.True(t, stats.CanCreate)
+		require.Nil(t, stats.NextCreateAt)
+
+		_, err = svcOK.Create(ctx, TicketActor{UserID: 8}, validInput)
+		require.NoError(t, err)
+		require.NotNil(t, repo.created.DailyLimit)
+		require.Equal(t, 0, *repo.created.DailyLimit)
+	})
+
+	t.Run("main_site_user_is_isolated_from_subsite_overrides", func(t *testing.T) {
+		repo := &ticketRepoStub{
+			ticket: Ticket{ID: 10, UserID: 9, Status: "open", Priority: "normal"},
+			stats:  &TicketStats{Total: 0, TodayCreated: 0, CanCreate: true},
+		}
+		svc := NewTicketService(repo, &ticketUsersStub{
+			user: &UserAccount{ID: 9, Active: true, Admin: false, Balance: 5, SubsiteID: nil},
+		})
+		svc.SetSettingRepository(settings)
+
+		_, err := svc.Create(ctx, TicketActor{UserID: 9}, validInput)
+		require.Equal(t, 403, infraerrors.Code(err))
+		require.Equal(t, "TICKET_MIN_BALANCE_REQUIRED", infraerrors.Reason(err))
+	})
+}
+
+type scopedStatsTicketRepoStub struct {
+	*ticketRepoStub
+	lastStatsFilter TicketStatsFilter
+}
+
+func (r *scopedStatsTicketRepoStub) StatsWithFilter(ctx context.Context, actor TicketActor, filter TicketStatsFilter) (*TicketStats, error) {
+	r.lastStatsFilter = filter
+	return r.Stats(ctx, actor)
+}
+
+func TestTicketServiceAdminScopeNormalizationAndValidation(t *testing.T) {
+	ctx := context.Background()
+	subID := int64(42)
+	zeroID := int64(0)
+
+	t.Run("admin_list_and_stats_default_to_main_and_reject_invalid_combinations", func(t *testing.T) {
+		baseRepo := &ticketRepoStub{
+			ticket: Ticket{ID: 10, UserID: 7, Status: "open", Priority: "normal"},
+			stats:  &TicketStats{Total: 3, Open: 2, Unread: 1},
+		}
+		repo := &scopedStatsTicketRepoStub{ticketRepoStub: baseRepo}
+		svc := NewTicketService(repo, &ticketUsersStub{
+			user: &UserAccount{ID: 1, Active: true, Admin: true},
+		})
+		adminActor := TicketActor{UserID: 1, Admin: true}
+
+		// Default List -> scope=main
+		_, _, err := svc.List(ctx, adminActor, TicketFilter{PaginationParams: pagination.PaginationParams{Page: 1, PageSize: 20}})
+		require.NoError(t, err)
+		require.Equal(t, TicketScopeMain, baseRepo.lastFilter.Scope)
+		require.Nil(t, baseRepo.lastFilter.SubsiteID)
+
+		// Default Stats -> scope=main
+		_, err = svc.Stats(ctx, adminActor)
+		require.NoError(t, err)
+		require.Equal(t, TicketScopeMain, repo.lastStatsFilter.Scope)
+		require.Nil(t, repo.lastStatsFilter.SubsiteID)
+
+		// Explicit subsite_id without scope infers scope=subsite
+		_, _, err = svc.List(ctx, adminActor, TicketFilter{PaginationParams: pagination.PaginationParams{Page: 1, PageSize: 20}, SubsiteID: &subID})
+		require.NoError(t, err)
+		require.Equal(t, TicketScopeSubsite, baseRepo.lastFilter.Scope)
+		require.Equal(t, &subID, baseRepo.lastFilter.SubsiteID)
+
+		// Explicit scope=subsite + subsite_id on StatsWithFilter
+		_, err = svc.StatsWithFilter(ctx, adminActor, TicketStatsFilter{Scope: TicketScopeSubsite, SubsiteID: &subID})
+		require.NoError(t, err)
+		require.Equal(t, TicketScopeSubsite, repo.lastStatsFilter.Scope)
+		require.Equal(t, &subID, repo.lastStatsFilter.SubsiteID)
+
+		// Conflicting scope=main + subsite_id -> 400
+		_, _, err = svc.List(ctx, adminActor, TicketFilter{PaginationParams: pagination.PaginationParams{Page: 1, PageSize: 20}, Scope: TicketScopeMain, SubsiteID: &subID})
+		require.Equal(t, 400, infraerrors.Code(err))
+
+		// Invalid scope -> 400
+		_, err = svc.StatsWithFilter(ctx, adminActor, TicketStatsFilter{Scope: "bogus"})
+		require.Equal(t, 400, infraerrors.Code(err))
+
+		// Non-positive subsite_id -> 400
+		_, err = svc.StatsWithFilter(ctx, adminActor, TicketStatsFilter{Scope: TicketScopeSubsite, SubsiteID: &zeroID})
+		require.Equal(t, 400, infraerrors.Code(err))
+	})
+
+	t.Run("non_admin_cannot_pass_scope_or_subsite_id", func(t *testing.T) {
+		svc, _, actor := supportTicketTestService(false)
+		_, _, err := svc.List(ctx, actor, TicketFilter{PaginationParams: pagination.PaginationParams{Page: 1, PageSize: 20}, Scope: TicketScopeSubsite})
+		require.Equal(t, 400, infraerrors.Code(err))
+		_, err = svc.StatsWithFilter(ctx, actor, TicketStatsFilter{SubsiteID: &subID})
+		require.Equal(t, 400, infraerrors.Code(err))
+	})
+
+	t.Run("send_admin_notify_email_skips_subsite_customers_but_notifies_for_subsite_owners", func(t *testing.T) {
+		// Subsite end-customer (requester.SubsiteID > 0): skipped BEFORE resolving admin recipient.
+		repo := &ticketRepoStub{ticket: Ticket{ID: 10, UserID: 7, SubsiteID: &subID, Status: "open"}}
+		sender := &ticketEmailSenderSpy{settings: &ticketSettingRepoStub{values: map[string]string{}}}
+		svc := NewTicketService(repo, &ticketUsersStub{
+			user:  &UserAccount{ID: 7, Active: true, Email: "subuser@example.test", SubsiteID: &subID},
+			admin: nil, // intentionally unset to verify skip precedes admin recipient lookup
+		})
+		svc.SetEmailSender(sender)
+		err := svc.SendAdminNotifyEmail(ctx, &TicketDetail{
+			Ticket:   &Ticket{ID: 10, UserID: 7, SubsiteID: &subID, Subject: "Subsite help"},
+			Messages: []TicketMessage{{ID: 1, AuthorRole: "user", Kind: "reply", Content: "hi"}},
+		}, 1)
+		require.NoError(t, err)
+		require.Equal(t, 0, sender.sendCount)
+
+		// Subsite owner (requester.SubsiteID == nil) submitting a platform ticket: still notifies main-site admin.
+		ownerSender := &ticketEmailSenderSpy{settings: &ticketSettingRepoStub{values: map[string]string{}}}
+		ownerSvc := NewTicketService(repo, &ticketUsersStub{
+			user:  &UserAccount{ID: 8, Active: true, Email: "owner@example.test", SubsiteID: nil},
+			admin: &UserAccount{ID: 1, Active: true, Admin: true, Email: "boss@example.test"},
+		})
+		ownerSvc.SetEmailSender(ownerSender)
+		err = ownerSvc.SendAdminNotifyEmail(ctx, &TicketDetail{
+			Ticket:   &Ticket{ID: 11, UserID: 8, SubsiteID: &subID, Subject: "Platform support"},
+			Messages: []TicketMessage{{ID: 2, AuthorRole: "user", Kind: "reply", Content: "need help"}},
+		}, 2)
+		require.NoError(t, err)
+		require.Equal(t, 1, ownerSender.sendCount)
+	})
+}
+
+type ticketEmailSenderSpy struct {
+	settings  SettingReader
+	sendCount int
+}
+
+func (s *ticketEmailSenderSpy) SettingReader() SettingReader { return s.settings }
+func (s *ticketEmailSenderSpy) ResolveRecipientLocale(context.Context, int64, string) string {
+	return EmailLocaleChinese
+}
+func (s *ticketEmailSenderSpy) HasSubsiteResolver() bool { return false }
+func (s *ticketEmailSenderSpy) ResolveSubsiteOriginByUserID(context.Context, int64) (string, bool) {
+	return "", false
+}
+func (s *ticketEmailSenderSpy) Send(context.Context, EmailSendInput) error {
+	s.sendCount++
+	return nil
+}
+func (s *ticketEmailSenderSpy) IsReceiptError(error) bool { return false }
+
+func TestNormalizeTicketScope_RejectsScopeAllWithSubsiteID(t *testing.T) {
+	admin := TicketActor{UserID: 1, Admin: true}
+	subID := int64(12)
+
+	_, _, err := normalizeTicketScope(admin, TicketScopeAll, &subID)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "scope=all")
+
+	scope, gotSub, err := normalizeTicketScope(admin, TicketScopeAll, nil)
+	require.NoError(t, err)
+	require.Equal(t, TicketScopeAll, scope)
+	require.Nil(t, gotSub)
+
+	scope, gotSub, err = normalizeTicketScope(admin, TicketScopeSubsite, &subID)
+	require.NoError(t, err)
+	require.Equal(t, TicketScopeSubsite, scope)
+	require.NotNil(t, gotSub)
+	require.Equal(t, subID, *gotSub)
+}
+
+func TestDeleteAdminMessage_GuardsAndResult(t *testing.T) {
+	s, _, _ := supportTicketTestService(true)
+	_, err := s.DeleteAdminMessage(context.Background(), TicketActor{UserID: 7, Admin: false}, 10, 22)
+	require.ErrorIs(t, err, ErrTicketNotFound)
+
+	_, err = s.DeleteAdminMessage(context.Background(), TicketActor{UserID: 1, Admin: true}, 0, 22)
+	require.Error(t, err)
+
+	_, err = s.DeleteAdminMessage(context.Background(), TicketActor{UserID: 1, Admin: true}, 10, 0)
+	require.Error(t, err)
+
+	res, err := s.DeleteAdminMessage(context.Background(), TicketActor{UserID: 1, Admin: true}, 10, 22)
+	require.NoError(t, err)
+	require.Equal(t, int64(22), res.DeletedMessageID)
+	require.True(t, res.EmailCancelled)
 }

@@ -28,12 +28,68 @@
           </div>
         </template>
 
+        <template #cell-note="{ row }">
+          <span
+            data-testid="usage-user-note"
+            class="block max-w-[220px] whitespace-normal break-words text-xs text-toned"
+            :title="row.user_note?.trim() || undefined"
+          >
+            {{ row.user_note?.trim() || '-' }}
+          </span>
+        </template>
+
+        <template #cell-user_balance="{ row }">
+          <div
+            v-if="!observer && hasDisplayUserBalance(row)"
+            data-testid="usage-user-balance"
+            class="space-y-0.5 tabular-nums"
+            :title="t('admin.usage.userBalanceTooltip')"
+          >
+            <div
+              class="text-sm font-medium"
+              :class="(displayUserBalance(row) ?? 0) < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-highlighted'"
+            >
+              {{ formatUserBalance(displayUserBalance(row)!) }}
+            </div>
+            <div
+              v-if="displayUserBonusBalance(row) > 0"
+              data-testid="usage-user-bonus-balance"
+              class="text-[11px] text-emerald-600 dark:text-emerald-400"
+            >
+              {{ t('admin.usage.bonusBalanceShort', { amount: formatUserBalance(displayUserBonusBalance(row)) }) }}
+            </div>
+          </div>
+          <span v-else class="text-sm text-dimmed">-</span>
+        </template>
+
         <template #cell-api_key="{ row }">
           <span class="text-sm text-highlighted">{{ displayApiKey(row)?.name || '-' }}</span>
         </template>
 
         <template #cell-account="{ row }">
-          <span v-if="displayAccount(row)?.name || row.account_id" class="text-sm text-highlighted">{{ displayAccount(row)?.name || `#${row.account_id}` }}</span>
+          <div v-if="displayAccount(row)?.name || row.account_id" class="min-w-0 space-y-0.5">
+            <div
+              class="truncate text-sm font-medium text-highlighted"
+              :title="displayAccount(row)?.name || `#${row.account_id}`"
+            >
+              {{ displayAccount(row)?.name || `#${row.account_id}` }}
+            </div>
+            <div
+              v-if="!observer && displayAccount(row)?.upstream_host"
+              data-testid="usage-upstream-host"
+              class="truncate font-mono text-[11px] text-muted"
+              :title="`${t('admin.usage.upstreamHostLabel')}: ${displayAccount(row)!.upstream_host}`"
+            >
+              {{ displayAccount(row)!.upstream_host }}
+            </div>
+          </div>
+          <span
+            v-else-if="row.is_self_operated === false && distributedUpstreamLabel"
+            data-testid="usage-distributed-upstream"
+            class="inline-flex items-center rounded-sm bg-elevated px-1.5 py-0.5 text-xs font-medium text-muted ring-1 ring-inset ring-default"
+          >
+            {{ distributedUpstreamLabel }}
+          </span>
           <span v-else class="text-sm text-dimmed">{{ row.inflight ? t('usage.inflightScheduling') : '-' }}</span>
         </template>
 
@@ -63,7 +119,8 @@
                 <span class="mr-0.5">↳</span>{{ row.response_model }}
               </div>
             </div>
-            <span v-else class="font-medium text-highlighted">{{ row.model }}</span>
+            <span v-else-if="row.model?.trim()" class="font-medium text-highlighted">{{ row.model }}</span>
+            <span v-else class="text-xs text-dimmed" data-testid="usage-model-fallback">{{ row.inflight ? t('usage.inflightReceiving') : '-' }}</span>
             <div
               v-if="row.upstream_model_mismatch === true && row.upstream_response_model"
               class="wrap-anywhere pl-3 text-[11px]"
@@ -99,20 +156,24 @@
 
         <template #cell-endpoint="{ row }">
           <div class="max-w-[320px] space-y-1 text-xs">
-            <div class="wrap-anywhere text-toned">
-              <span class="font-medium text-muted">{{ t('usage.inbound') }}:</span>
-              <span class="ml-1">{{ row.inbound_endpoint?.trim() || '-' }}</span>
+            <div class="flex items-center gap-1 whitespace-nowrap text-toned">
+              <span class="shrink-0 whitespace-nowrap font-medium text-muted">{{ t('usage.inbound') }}:</span>
+              <span class="max-w-[200px] truncate whitespace-nowrap" :title="row.inbound_endpoint?.trim() || undefined">{{ row.inbound_endpoint?.trim() || '-' }}</span>
             </div>
-            <div v-if="showUpstreamEndpoint" class="wrap-anywhere text-toned">
-              <span class="font-medium text-muted">{{ t('usage.upstream') }}:</span>
-              <span class="ml-1">{{ row.upstream_endpoint?.trim() || '-' }}</span>
+            <div v-if="showUpstreamEndpoint" class="flex items-center gap-1 whitespace-nowrap text-toned">
+              <span class="shrink-0 whitespace-nowrap font-medium text-muted">{{ t('usage.upstream') }}:</span>
+              <span class="max-w-[200px] truncate whitespace-nowrap" :title="row.upstream_endpoint?.trim() || undefined">{{ row.upstream_endpoint?.trim() || '-' }}</span>
             </div>
           </div>
         </template>
 
         <template #cell-group="{ row }">
-          <span v-if="displayGroup(row)?.name || row.group_id" class="inline-flex items-center rounded-sm px-2 py-0.5 text-xs font-medium bg-indigo-100 text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200">
-            {{ displayGroup(row)?.name || `#${row.group_id}` }}
+          <span
+            v-if="displayGroup(row)?.name || row.group_id"
+            class="inline-flex max-w-[160px] items-center whitespace-nowrap rounded-sm px-2 py-0.5 text-xs font-medium bg-indigo-100 text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200"
+            :title="displayGroup(row)?.name || `#${row.group_id}`"
+          >
+            <span class="truncate whitespace-nowrap">{{ displayGroup(row)?.name || `#${row.group_id}` }}</span>
           </span>
           <span v-else class="text-sm text-dimmed">{{ row.inflight ? t('usage.inflightGroupPending') : '-' }}</span>
         </template>
@@ -249,12 +310,19 @@
                 </div>
               </div>
             </div>
-            <!-- Token Detail Tooltip -->
+            <!-- Token Detail Popover trigger (shared lazy table-external UPopover anchored via :reference) -->
             <div
               class="group relative shrink-0"
-              @mouseenter="showTokenTooltip($event, row)"
-              @mouseleave="hideTokenTooltip"
-              @click.stop="showTokenTooltip($event, row)"
+              tabindex="0"
+              role="button"
+              :aria-label="t('usage.tokenDetails')"
+              :aria-expanded="tokenTooltipVisible && isSameTooltipRow(tokenTooltipData, row)"
+              @mouseenter="scheduleTokenTooltipOpen(row, $event)"
+              @mouseleave="scheduleTokenTooltipClose(row)"
+              @click.stop="toggleTokenTooltip(row, $event)"
+              @keydown.enter.prevent="toggleTokenTooltip(row, $event)"
+              @keydown.space.prevent="toggleTokenTooltip(row, $event)"
+              @keydown.esc.stop="hideTokenTooltip"
             >
               <div class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-elevated transition-colors group-hover:bg-blue-100 dark:group-hover:bg-blue-900/50">
                 <Icon name="infoCircle" size="xs" class="text-dimmed group-hover:text-blue-500 dark:group-hover:text-blue-400" />
@@ -265,18 +333,49 @@
 
         <template #cell-cost="{ row }">
           <div class="text-sm tabular-nums">
+            <div v-if="shouldShowInlineServiceTier(row) || row.long_context_billing_applied || !row.inflight" class="mb-0.5 flex items-center gap-1">
+              <span
+                v-if="shouldShowInlineServiceTier(row)"
+                data-testid="usage-service-tier-badge"
+                class="inline-flex items-center gap-1 rounded px-1.5 py-px text-[10px] leading-tight font-medium whitespace-nowrap"
+                :class="serviceTierBadgeClass(row.service_tier)"
+                :title="t('usage.serviceTier')"
+              >{{ getUsageServiceTierLabel(row.service_tier, t) }}</span>
+              <span
+                v-if="row.long_context_billing_applied"
+                data-testid="long-context-billing-marker"
+                class="inline-flex items-center rounded px-1 py-px text-[10px] font-semibold leading-tight bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30"
+              >x2</span>
+              <!-- Cost Detail Popover trigger (shared lazy table-external UPopover anchored via :reference) -->
+              <div
+                v-if="!row.inflight"
+                class="group relative shrink-0"
+                tabindex="0"
+                role="button"
+                :aria-label="t('usage.costDetails')"
+                :aria-expanded="tooltipVisible && isSameTooltipRow(tooltipData, row)"
+                @mouseenter="scheduleTooltipOpen(row, $event)"
+                @mouseleave="scheduleTooltipClose(row)"
+                @click.stop="toggleTooltip(row, $event)"
+                @keydown.enter.prevent="toggleTooltip(row, $event)"
+                @keydown.space.prevent="toggleTooltip(row, $event)"
+                @keydown.esc.stop="hideTooltip"
+              >
+                <div class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-elevated transition-colors group-hover:bg-blue-100 dark:group-hover:bg-blue-900/50">
+                  <Icon name="infoCircle" size="xs" class="text-dimmed group-hover:text-blue-500 dark:group-hover:text-blue-400" />
+                </div>
+              </div>
+            </div>
             <div class="flex items-center gap-1.5">
               <span
                 v-if="row.inflight"
                 class="inline-flex items-center rounded-sm px-1.5 py-px text-[11px] font-semibold leading-tight bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30"
                 :title="(row.actual_cost ?? 0) > 0 ? t('usage.inflightReservedHint') : t('usage.inflightRunningHint')"
               >{{ t('usage.inflightRunning') }}</span>
-              <span v-if="!row.inflight || (row.actual_cost ?? 0) > 0" class="font-medium text-green-600 dark:text-green-400">${{ row.actual_cost?.toFixed(8) || '0.00000000' }}</span>
-              <span
-                v-if="row.long_context_billing_applied"
-                data-testid="long-context-billing-marker"
-                class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-semibold leading-tight bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30"
-              >x2</span>
+              <span v-if="!row.inflight || (row.actual_cost ?? 0) > 0" class="inline-flex items-baseline gap-1 whitespace-nowrap">
+                <span class="text-[11px] text-dimmed">{{ t('usage.actualCost') }}</span>
+                <span class="font-semibold text-emerald-600 dark:text-emerald-400">${{ row.actual_cost?.toFixed(8) || '0.00000000' }}</span>
+              </span>
               <div
                 v-if="row.inflight"
                 class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-amber-100 dark:bg-amber-500/20"
@@ -285,18 +384,14 @@
               >
                 <Icon name="infoCircle" size="xs" class="text-amber-600 dark:text-amber-300" />
               </div>
-              <!-- Cost Detail Tooltip -->
-              <div
-                v-else
-                class="group relative"
-                @mouseenter="showTooltip($event, row)"
-                @mouseleave="hideTooltip"
-                @click.stop="showTooltip($event, row)"
-              >
-                <div class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-elevated transition-colors group-hover:bg-blue-100 dark:group-hover:bg-blue-900/50">
-                  <Icon name="infoCircle" size="xs" class="text-dimmed group-hover:text-blue-500 dark:group-hover:text-blue-400" />
-                </div>
-              </div>
+            </div>
+            <div
+              v-if="showOriginalCostSubline(row)"
+              data-testid="usage-inline-original-cost"
+              class="mt-0.5 flex items-baseline gap-1 whitespace-nowrap text-[11px] text-dimmed"
+            >
+              <span>{{ t('usage.standardCost') }}</span>
+              <span>${{ getInlineOriginalCost(row)!.toFixed(8) }}</span>
             </div>
             <div v-if="showAccountBilling && row.account_rate_multiplier != null" class="mt-0.5 text-[11px] text-orange-500 dark:text-orange-400">
               A ${{ accountBilled(row).toFixed(8) }}
@@ -430,319 +525,348 @@
         <template #empty><EmptyState :message="t('usage.noRecords')" /></template>
       </DataTable>
     </div>
-  </div>
 
-  <!-- Token Tooltip Portal -->
-  <Teleport to="body">
-    <div
-      v-if="tokenTooltipVisible"
-      class="usage-token-tooltip fixed z-50 pointer-events-none -translate-y-1/2"
-      :style="{
-        left: tokenTooltipPosition.x + 'px',
-        top: tokenTooltipPosition.y + 'px'
-      }"
+    <!-- Shared table-external lazy Token Detail Popover (O(1) instead of per-row O(N)) -->
+    <UPopover
+      v-if="tokenPopoverMounted"
+      :open="tokenTooltipVisible"
+      :reference="tokenTriggerEl ?? undefined"
+      :content="tokenPopoverContent"
+      :ui="TOKEN_POPOVER_UI"
+      arrow
+      @update:open="onTokenPopoverOpenChange"
     >
-      <div class="whitespace-nowrap rounded-lg border border-default bg-elevated px-3 py-2.5 text-xs tabular-nums text-default shadow-xl">
-        <div class="space-y-1.5">
-          <div>
-            <div class="text-xs font-semibold text-highlighted mb-1">{{ t('usage.tokenDetails') }}</div>
-            <div v-if="tokenTooltipData && tokenTooltipData.input_tokens > 0 && !(hasImageInputCost(tokenTooltipData) && hasImageInputTokens(tokenTooltipData))" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('admin.usage.inputTokens') }}</span>
-              <span class="font-medium text-highlighted">{{ tokenTooltipData.input_tokens.toLocaleString() }}</span>
-            </div>
-            <div v-if="tokenTooltipData && hasImageInputCost(tokenTooltipData) && hasImageInputTokens(tokenTooltipData) && textInputTokens(tokenTooltipData) > 0" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('admin.usage.inputTokens') }}</span>
-              <span class="font-medium text-highlighted">{{ textInputTokens(tokenTooltipData).toLocaleString() }}</span>
-            </div>
-            <div v-if="tokenTooltipData && hasImageInputCost(tokenTooltipData) && hasImageInputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('usage.imageInputTokens') }}</span>
-              <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">{{ tokenTooltipData.image_input_tokens.toLocaleString() }}</span>
-            </div>
-            <div v-if="tokenTooltipData && tokenTooltipData.output_tokens > 0 && !hasImageOutputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('admin.usage.outputTokens') }}</span>
-              <span class="font-medium text-highlighted">{{ tokenTooltipData.output_tokens.toLocaleString() }}</span>
-            </div>
-            <div v-if="tokenTooltipData && hasImageOutputTokens(tokenTooltipData) && textOutputTokens(tokenTooltipData) > 0" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('admin.usage.outputTokens') }}</span>
-              <span class="font-medium text-highlighted">{{ textOutputTokens(tokenTooltipData).toLocaleString() }}</span>
-            </div>
-            <div v-if="tokenTooltipData && hasImageOutputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('usage.imageOutputTokens') }}</span>
-              <span class="font-medium text-pink-600 dark:text-pink-300">{{ tokenTooltipData.image_output_tokens.toLocaleString() }}</span>
-            </div>
-            <div v-if="tokenTooltipData && tokenTooltipData.cache_creation_tokens > 0">
-              <!-- 有 5m/1h 明细时，展开显示 -->
-              <template v-if="tokenTooltipData.cache_creation_5m_tokens > 0 || tokenTooltipData.cache_creation_1h_tokens > 0">
-                <div v-if="tokenTooltipData.cache_creation_5m_tokens > 0" class="flex items-center justify-between gap-4">
-                  <span class="text-muted flex items-center gap-1.5">
-                    {{ t('admin.usage.cacheCreation5mTokens') }}
-                    <span class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-amber-500/20 text-amber-600 dark:text-amber-400 ring-1 ring-inset ring-amber-500/30">5m</span>
-                  </span>
-                  <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_creation_5m_tokens.toLocaleString() }}</span>
+      <template #content>
+        <div
+          v-if="tokenTooltipData"
+          class="usage-token-tooltip max-h-[calc(100dvh-96px)] overflow-y-auto overscroll-contain whitespace-nowrap rounded-lg bg-elevated px-3 py-2.5 text-xs tabular-nums text-default"
+          @mouseenter="cancelTokenTooltipClose"
+          @mouseleave="tokenTooltipData && scheduleTokenTooltipClose(tokenTooltipData)"
+        >
+          <div class="space-y-1.5">
+            <div>
+              <div class="text-xs font-semibold text-highlighted mb-1">{{ t('usage.tokenDetails') }}</div>
+              <div v-if="tokenTooltipData.input_tokens > 0 && !(hasImageInputCost(tokenTooltipData) && hasImageInputTokens(tokenTooltipData))" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('admin.usage.inputTokens') }}</span>
+                <span class="font-medium text-highlighted">{{ tokenTooltipData.input_tokens.toLocaleString() }}</span>
+              </div>
+              <div v-if="hasImageInputCost(tokenTooltipData) && hasImageInputTokens(tokenTooltipData) && textInputTokens(tokenTooltipData) > 0" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('admin.usage.inputTokens') }}</span>
+                <span class="font-medium text-highlighted">{{ textInputTokens(tokenTooltipData).toLocaleString() }}</span>
+              </div>
+              <div v-if="hasImageInputCost(tokenTooltipData) && hasImageInputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageInputTokens') }}</span>
+                <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">{{ tokenTooltipData.image_input_tokens.toLocaleString() }}</span>
+              </div>
+              <div v-if="tokenTooltipData.output_tokens > 0 && !hasImageOutputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('admin.usage.outputTokens') }}</span>
+                <span class="font-medium text-highlighted">{{ tokenTooltipData.output_tokens.toLocaleString() }}</span>
+              </div>
+              <div v-if="hasImageOutputTokens(tokenTooltipData) && textOutputTokens(tokenTooltipData) > 0" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('admin.usage.outputTokens') }}</span>
+                <span class="font-medium text-highlighted">{{ textOutputTokens(tokenTooltipData).toLocaleString() }}</span>
+              </div>
+              <div v-if="hasImageOutputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageOutputTokens') }}</span>
+                <span class="font-medium text-pink-600 dark:text-pink-300">{{ tokenTooltipData.image_output_tokens.toLocaleString() }}</span>
+              </div>
+              <div v-if="tokenTooltipData.cache_creation_tokens > 0">
+                <template v-if="tokenTooltipData.cache_creation_5m_tokens > 0 || tokenTooltipData.cache_creation_1h_tokens > 0">
+                  <div v-if="tokenTooltipData.cache_creation_5m_tokens > 0" class="flex items-center justify-between gap-4">
+                    <span class="text-muted flex items-center gap-1.5">
+                      {{ t('admin.usage.cacheCreation5mTokens') }}
+                      <span class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-amber-500/20 text-amber-600 dark:text-amber-400 ring-1 ring-inset ring-amber-500/30">5m</span>
+                    </span>
+                    <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_creation_5m_tokens.toLocaleString() }}</span>
+                  </div>
+                  <div v-if="tokenTooltipData.cache_creation_1h_tokens > 0" class="flex items-center justify-between gap-4">
+                    <span class="text-muted flex items-center gap-1.5">
+                      {{ t('admin.usage.cacheCreation1hTokens') }}
+                      <span class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-orange-500/20 text-orange-600 dark:text-orange-400 ring-1 ring-inset ring-orange-500/30">1h</span>
+                    </span>
+                    <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_creation_1h_tokens.toLocaleString() }}</span>
+                  </div>
+                </template>
+                <div v-else class="flex items-center justify-between gap-4">
+                  <span class="text-muted">{{ t('admin.usage.cacheCreationTokens') }}</span>
+                  <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_creation_tokens.toLocaleString() }}</span>
                 </div>
-                <div v-if="tokenTooltipData.cache_creation_1h_tokens > 0" class="flex items-center justify-between gap-4">
-                  <span class="text-muted flex items-center gap-1.5">
-                    {{ t('admin.usage.cacheCreation1hTokens') }}
-                    <span class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-orange-500/20 text-orange-600 dark:text-orange-400 ring-1 ring-inset ring-orange-500/30">1h</span>
-                  </span>
-                  <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_creation_1h_tokens.toLocaleString() }}</span>
+              </div>
+              <div v-if="tokenTooltipData.cache_ttl_overridden" class="flex items-center justify-between gap-4">
+                <span class="text-muted flex items-center gap-1.5">
+                  {{ t('usage.cacheTtlOverriddenLabel') }}
+                  <span class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-rose-500/20 text-rose-600 dark:text-rose-400 ring-1 ring-inset ring-rose-500/30">R-{{ tokenTooltipData.cache_creation_1h_tokens > 0 ? '5m' : '1H' }}</span>
+                </span>
+                <span class="font-medium text-rose-600 dark:text-rose-400">{{ tokenTooltipData.cache_creation_1h_tokens > 0 ? t('usage.cacheTtlOverridden1h') : t('usage.cacheTtlOverridden5m') }}</span>
+              </div>
+              <div v-if="tokenTooltipData.cache_read_tokens > 0" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('admin.usage.cacheReadTokens') }}</span>
+                <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_read_tokens.toLocaleString() }}</span>
+              </div>
+              <div v-if="formatCacheHitRateValue(tokenTooltipData)" data-testid="usage-tooltip-cache-hit-rate" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.cacheHitRate') }}</span>
+                <span class="font-medium text-purple-600 dark:text-purple-300">{{ formatCacheHitRateValue(tokenTooltipData) }}%</span>
+              </div>
+            </div>
+            <div class="flex items-center justify-between gap-6 border-t border-default pt-1.5">
+              <span class="text-muted">{{ t('usage.totalTokens') }}</span>
+              <span class="font-semibold text-primary">{{ ((tokenTooltipData.input_tokens || 0) + (tokenTooltipData.output_tokens || 0) + (tokenTooltipData.cache_creation_tokens || 0) + (tokenTooltipData.cache_read_tokens || 0)).toLocaleString() }}</span>
+            </div>
+          </div>
+        </div>
+      </template>
+    </UPopover>
+
+    <!-- Shared table-external lazy Cost Detail Popover (O(1) instead of per-row O(N)) -->
+    <UPopover
+      v-if="costPopoverMounted"
+      :open="tooltipVisible"
+      :reference="costTriggerEl ?? undefined"
+      :content="costPopoverContent"
+      :ui="COST_POPOVER_UI"
+      arrow
+      @update:open="onCostPopoverOpenChange"
+    >
+      <template #content>
+        <div
+          v-if="tooltipData"
+          class="usage-cost-tooltip max-h-[calc(100dvh-96px)] overflow-y-auto overscroll-contain whitespace-nowrap rounded-lg bg-elevated px-3 py-2.5 text-xs tabular-nums text-default"
+          @mouseenter="cancelTooltipClose"
+          @mouseleave="tooltipData && scheduleTooltipClose(tooltipData)"
+        >
+          <div class="space-y-1.5">
+            <!-- Cost Breakdown -->
+            <div class="mb-2 border-b border-default pb-1.5">
+              <div data-testid="usage-cost-details-title" class="text-xs font-semibold text-highlighted mb-1">{{ tooltipStandardCosts ? t('usage.costDetailsStandard') : t('usage.costDetails') }}</div>
+              <div v-if="tooltipCosts.input_cost > 0" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('admin.usage.inputCost') }}</span>
+                <span class="font-medium text-highlighted">${{ tooltipCosts.input_cost.toFixed(8) }}</span>
+              </div>
+              <div v-if="hasImageInputCost(tooltipData)" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageInputCost') }}</span>
+                <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">${{ tooltipData.image_input_cost.toFixed(8) }}</span>
+              </div>
+              <div v-if="tooltipCosts.output_cost > 0" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('admin.usage.outputCost') }}</span>
+                <span class="font-medium text-highlighted">${{ tooltipCosts.output_cost.toFixed(8) }}</span>
+              </div>
+              <div v-if="hasImageOutputCost(tooltipData)" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageOutputCost') }}</span>
+                <span class="font-medium text-pink-600 dark:text-pink-300">${{ tooltipData.image_output_cost.toFixed(8) }}</span>
+              </div>
+              <template v-if="!isImageUsage(tooltipData) && (!tooltipData.billing_mode || tooltipData.billing_mode === BILLING_MODE_TOKEN)">
+                <div v-if="textInputTokens(tooltipData) > 0" class="flex items-center justify-between gap-4">
+                  <span class="text-muted">{{ t('usage.inputTokenPrice') }}</span>
+                  <span class="font-medium text-sky-600 dark:text-sky-300">{{ formatTokenPricePerMillion(tooltipCosts.input_cost, textInputTokens(tooltipData)) }} {{ t('usage.perMillionTokens') }}</span>
+                </div>
+                <div v-if="hasImageInputCost(tooltipData) && hasImageInputTokens(tooltipData)" class="flex items-center justify-between gap-4">
+                  <span class="text-muted">{{ t('usage.imageInputTokenPrice') }}</span>
+                  <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">{{ formatTokenPricePerMillion(tooltipData.image_input_cost ?? 0, Math.min(tooltipData.image_input_tokens, tooltipData.input_tokens || tooltipData.image_input_tokens)) }} {{ t('usage.perMillionTokens') }}</span>
+                </div>
+                <div v-if="tooltipCosts.output_cost > 0 && textOutputTokens(tooltipData) > 0" class="flex items-center justify-between gap-4">
+                  <span class="text-muted">{{ t('usage.outputTokenPrice') }}</span>
+                  <span class="font-medium text-violet-600 dark:text-violet-300">{{ formatTokenPricePerMillion(tooltipCosts.output_cost, textOutputTokens(tooltipData)) }} {{ t('usage.perMillionTokens') }}</span>
+                </div>
+                <div v-if="hasImageOutputTokens(tooltipData)" class="flex items-center justify-between gap-4">
+                  <span class="text-muted">{{ t('usage.imageOutputTokenPrice') }}</span>
+                  <span class="font-medium text-pink-600 dark:text-pink-300">{{ formatTokenPricePerMillion(tooltipData.image_output_cost ?? 0, tooltipData.image_output_tokens) }} {{ t('usage.perMillionTokens') }}</span>
                 </div>
               </template>
-              <!-- 无明细时，只显示聚合值 -->
+              <template v-else-if="isImageUsage(tooltipData)">
+                <div class="flex items-center justify-between gap-4">
+                  <span class="text-muted">{{ t('usage.imageCount') }}</span>
+                  <span class="font-medium text-highlighted">{{ tooltipData.image_count }}{{ t('usage.imageUnit') }}</span>
+                </div>
+                <div class="flex items-center justify-between gap-4">
+                  <span class="text-muted">{{ t('usage.imageBillingSize') }}</span>
+                  <span class="font-medium text-highlighted">{{ formatImageBillingSize(tooltipData, t) }}</span>
+                </div>
+                <div class="flex items-center justify-between gap-4">
+                  <span class="text-muted">{{ t('usage.imageSizeSource') }}</span>
+                  <span class="font-medium text-highlighted">{{ formatImageSizeSource(tooltipData, t) }}</span>
+                </div>
+                <div class="flex items-center justify-between gap-4">
+                  <span class="text-muted">{{ t('usage.imageInputSize') }}</span>
+                  <span class="font-medium text-highlighted">{{ formatImageInputSize(tooltipData, t) }}</span>
+                </div>
+                <div class="flex items-center justify-between gap-4">
+                  <span class="text-muted">{{ t('usage.imageOutputSize') }}</span>
+                  <span class="font-medium text-highlighted">{{ formatImageOutputSize(tooltipData, t) }}</span>
+                </div>
+                <div v-if="formatImageSizeBreakdown(tooltipData)" class="flex items-center justify-between gap-4">
+                  <span class="text-muted">{{ t('usage.imageSizeBreakdown') }}</span>
+                  <span class="font-medium text-highlighted">{{ formatImageSizeBreakdown(tooltipData) }}</span>
+                </div>
+                <div class="flex items-center justify-between gap-4">
+                  <span class="text-muted">{{ t('usage.imageUnitPrice') }}</span>
+                  <span class="font-medium text-sky-600 dark:text-sky-300">${{ imageUnitPrice(tooltipData).toFixed(8) }}</span>
+                </div>
+                <div class="flex items-center justify-between gap-4">
+                  <span class="text-muted">{{ t('usage.imageTotalPrice') }}</span>
+                  <span class="font-medium text-highlighted">${{ tooltipData.total_cost?.toFixed(8) || '0.00000000' }}</span>
+                </div>
+              </template>
               <div v-else class="flex items-center justify-between gap-4">
-                <span class="text-muted">{{ t('admin.usage.cacheCreationTokens') }}</span>
-                <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_creation_tokens.toLocaleString() }}</span>
+                <span class="text-muted">{{ t('usage.unitPrice') }}</span>
+                <span class="font-medium text-sky-600 dark:text-sky-300">${{ tooltipData.total_cost?.toFixed(8) || '0.00000000' }}</span>
+              </div>
+              <div v-if="tooltipCosts.cache_creation_cost > 0" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('admin.usage.cacheCreationCost') }}</span>
+                <span class="font-medium text-highlighted">${{ tooltipCosts.cache_creation_cost.toFixed(8) }}</span>
+              </div>
+              <div v-if="tooltipCosts.cache_read_cost > 0" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('admin.usage.cacheReadCost') }}</span>
+                <span class="font-medium text-highlighted">${{ tooltipCosts.cache_read_cost.toFixed(8) }}</span>
               </div>
             </div>
-            <div v-if="tokenTooltipData && tokenTooltipData.cache_ttl_overridden" class="flex items-center justify-between gap-4">
-              <span class="text-muted flex items-center gap-1.5">
-                {{ t('usage.cacheTtlOverriddenLabel') }}
-                <span class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-rose-500/20 text-rose-600 dark:text-rose-400 ring-1 ring-inset ring-rose-500/30">R-{{ tokenTooltipData.cache_creation_1h_tokens > 0 ? '5m' : '1H' }}</span>
-              </span>
-              <span class="font-medium text-rose-600 dark:text-rose-400">{{ tokenTooltipData.cache_creation_1h_tokens > 0 ? t('usage.cacheTtlOverridden1h') : t('usage.cacheTtlOverridden5m') }}</span>
+            <!-- Rate and Summary -->
+            <div class="flex items-center justify-between gap-6">
+              <span class="text-muted">{{ t('usage.serviceTier') }}</span>
+              <span class="font-semibold text-cyan-700 dark:text-cyan-300">{{ getUsageServiceTierLabel(tooltipData.service_tier, t) }}</span>
             </div>
-            <div v-if="tokenTooltipData && tokenTooltipData.cache_read_tokens > 0" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('admin.usage.cacheReadTokens') }}</span>
-              <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_read_tokens.toLocaleString() }}</span>
+            <div v-if="tooltipTierPricing" data-testid="usage-tier-multiplier" class="flex items-center justify-between gap-6">
+              <span class="text-muted">{{ t('usage.serviceTierMultiplier') }}</span>
+              <span class="font-semibold text-cyan-700 dark:text-cyan-300">{{ tierX(tooltipTierPricing.tierMultiplier) }}</span>
             </div>
-            <div v-if="tokenTooltipData && formatCacheHitRateValue(tokenTooltipData)" data-testid="usage-tooltip-cache-hit-rate" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('usage.cacheHitRate') }}</span>
-              <span class="font-medium text-purple-600 dark:text-purple-300">{{ formatCacheHitRateValue(tokenTooltipData) }}%</span>
+            <div v-if="isIndependentToolUsage(tooltipData)" data-testid="fixed-tool-billing" class="flex items-center justify-between gap-6">
+              <span class="text-muted">{{ t('usage.toolBilling') }}</span>
+              <span class="font-semibold text-primary">{{ t('usage.fixedPerCall') }}</span>
             </div>
-          </div>
-          <div class="flex items-center justify-between gap-6 border-t border-default pt-1.5">
-            <span class="text-muted">{{ t('usage.totalTokens') }}</span>
-            <span class="font-semibold text-primary">{{ ((tokenTooltipData?.input_tokens || 0) + (tokenTooltipData?.output_tokens || 0) + (tokenTooltipData?.cache_creation_tokens || 0) + (tokenTooltipData?.cache_read_tokens || 0)).toLocaleString() }}</span>
-          </div>
-        </div>
-        <button
-          type="button"
-          class="usage-tooltip-close"
-          @click="hideTokenTooltip"
-        >
-          {{ t("common.close") }}
-        </button>
-        <div class="absolute right-full top-1/2 h-0 w-0 -translate-y-1/2 border-b-[6px] border-r-[6px] border-t-[6px] border-b-transparent border-r-(--ui-bg-elevated) border-t-transparent"></div>
-      </div>
-    </div>
-  </Teleport>
-
-  <!-- Cost Tooltip Portal -->
-  <Teleport to="body">
-    <div
-      v-if="tooltipVisible"
-      class="usage-cost-tooltip fixed z-50 pointer-events-none -translate-y-1/2"
-      :style="{
-        left: tooltipPosition.x + 'px',
-        top: tooltipPosition.y + 'px'
-      }"
-    >
-      <div class="whitespace-nowrap rounded-lg border border-default bg-elevated px-3 py-2.5 text-xs tabular-nums text-default shadow-xl">
-        <div class="space-y-1.5">
-          <!-- Cost Breakdown -->
-          <div class="mb-2 border-b border-default pb-1.5">
-            <div data-testid="usage-cost-details-title" class="text-xs font-semibold text-highlighted mb-1">{{ tooltipStandardCosts ? t('usage.costDetailsStandard') : t('usage.costDetails') }}</div>
-            <div v-if="tooltipCosts.input_cost > 0" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('admin.usage.inputCost') }}</span>
-              <span class="font-medium text-highlighted">${{ tooltipCosts.input_cost.toFixed(8) }}</span>
+            <div v-else-if="tooltipTierPricing" class="flex items-center justify-between gap-6">
+              <span class="text-muted">{{ t('usage.groupRate') }}</span>
+              <span class="font-semibold text-primary">{{ tierX(tooltipTierPricing.groupRate) }}</span>
             </div>
-            <div v-if="tooltipData && hasImageInputCost(tooltipData)" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('usage.imageInputCost') }}</span>
-              <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">${{ tooltipData.image_input_cost.toFixed(8) }}</span>
+            <div v-else class="flex items-center justify-between gap-6">
+              <span class="text-muted">{{ t('usage.rate') }}</span>
+              <span class="font-semibold text-primary">{{ formatMultiplier(tooltipData.rate_multiplier || 1) }}x</span>
             </div>
-            <div v-if="tooltipCosts.output_cost > 0" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('admin.usage.outputCost') }}</span>
-              <span class="font-medium text-highlighted">${{ tooltipCosts.output_cost.toFixed(8) }}</span>
+            <div v-if="tooltipTierPricing" data-testid="usage-combined-multiplier" class="flex items-center justify-between gap-6">
+              <span class="text-muted">{{ t('usage.combinedRate') }}</span>
+              <span class="font-semibold text-primary">{{ tierX(tooltipTierPricing.combinedRate) }}</span>
             </div>
-            <div v-if="tooltipData && hasImageOutputCost(tooltipData)" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('usage.imageOutputCost') }}</span>
-              <span class="font-medium text-pink-600 dark:text-pink-300">${{ tooltipData.image_output_cost.toFixed(8) }}</span>
+            <div v-if="tooltipTierPricing" data-testid="usage-standard-price" class="flex items-center justify-between gap-6">
+              <span class="text-muted">{{ t('usage.originalStandard') }}</span>
+              <span class="font-medium text-highlighted">${{ tooltipTierPricing.standardPrice.toFixed(8) }}</span>
             </div>
-            <!-- Token billing: show unit prices per 1M tokens -->
-            <template v-if="tooltipData && !isImageUsage(tooltipData) && (!tooltipData.billing_mode || tooltipData.billing_mode === BILLING_MODE_TOKEN)">
-              <div v-if="tooltipData && textInputTokens(tooltipData) > 0" class="flex items-center justify-between gap-4">
-                <span class="text-muted">{{ t('usage.inputTokenPrice') }}</span>
-                <span class="font-medium text-sky-600 dark:text-sky-300">{{ formatTokenPricePerMillion(tooltipCosts.input_cost, textInputTokens(tooltipData)) }} {{ t('usage.perMillionTokens') }}</span>
-              </div>
-              <div v-if="tooltipData && hasImageInputCost(tooltipData) && hasImageInputTokens(tooltipData)" class="flex items-center justify-between gap-4">
-                <span class="text-muted">{{ t('usage.imageInputTokenPrice') }}</span>
-                <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">{{ formatTokenPricePerMillion(tooltipData.image_input_cost ?? 0, Math.min(tooltipData.image_input_tokens, tooltipData.input_tokens || tooltipData.image_input_tokens)) }} {{ t('usage.perMillionTokens') }}</span>
-              </div>
-              <div v-if="tooltipData && tooltipCosts.output_cost > 0 && textOutputTokens(tooltipData) > 0" class="flex items-center justify-between gap-4">
-                <span class="text-muted">{{ t('usage.outputTokenPrice') }}</span>
-                <span class="font-medium text-violet-600 dark:text-violet-300">{{ formatTokenPricePerMillion(tooltipCosts.output_cost, textOutputTokens(tooltipData)) }} {{ t('usage.perMillionTokens') }}</span>
-              </div>
-              <div v-if="tooltipData && hasImageOutputTokens(tooltipData)" class="flex items-center justify-between gap-4">
-                <span class="text-muted">{{ t('usage.imageOutputTokenPrice') }}</span>
-                <span class="font-medium text-pink-600 dark:text-pink-300">{{ formatTokenPricePerMillion(tooltipData.image_output_cost ?? 0, tooltipData.image_output_tokens) }} {{ t('usage.perMillionTokens') }}</span>
-              </div>
-            </template>
-            <template v-else-if="tooltipData && isImageUsage(tooltipData)">
-              <div class="flex items-center justify-between gap-4">
-                <span class="text-muted">{{ t('usage.imageCount') }}</span>
-                <span class="font-medium text-highlighted">{{ tooltipData.image_count }}{{ t('usage.imageUnit') }}</span>
-              </div>
-              <div class="flex items-center justify-between gap-4">
-                <span class="text-muted">{{ t('usage.imageBillingSize') }}</span>
-                <span class="font-medium text-highlighted">{{ formatImageBillingSize(tooltipData, t) }}</span>
-              </div>
-              <div class="flex items-center justify-between gap-4">
-                <span class="text-muted">{{ t('usage.imageSizeSource') }}</span>
-                <span class="font-medium text-highlighted">{{ formatImageSizeSource(tooltipData, t) }}</span>
-              </div>
-              <div class="flex items-center justify-between gap-4">
-                <span class="text-muted">{{ t('usage.imageInputSize') }}</span>
-                <span class="font-medium text-highlighted">{{ formatImageInputSize(tooltipData, t) }}</span>
-              </div>
-              <div class="flex items-center justify-between gap-4">
-                <span class="text-muted">{{ t('usage.imageOutputSize') }}</span>
-                <span class="font-medium text-highlighted">{{ formatImageOutputSize(tooltipData, t) }}</span>
-              </div>
-              <div v-if="formatImageSizeBreakdown(tooltipData)" class="flex items-center justify-between gap-4">
-                <span class="text-muted">{{ t('usage.imageSizeBreakdown') }}</span>
-                <span class="font-medium text-highlighted">{{ formatImageSizeBreakdown(tooltipData) }}</span>
-              </div>
-              <div class="flex items-center justify-between gap-4">
-                <span class="text-muted">{{ t('usage.imageUnitPrice') }}</span>
-                <span class="font-medium text-sky-600 dark:text-sky-300">${{ imageUnitPrice(tooltipData).toFixed(8) }}</span>
-              </div>
-              <div class="flex items-center justify-between gap-4">
-                <span class="text-muted">{{ t('usage.imageTotalPrice') }}</span>
-                <span class="font-medium text-highlighted">${{ tooltipData.total_cost?.toFixed(8) || '0.00000000' }}</span>
-              </div>
-            </template>
-            <div v-else class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('usage.unitPrice') }}</span>
-              <span class="font-medium text-sky-600 dark:text-sky-300">${{ tooltipData?.total_cost?.toFixed(8) || '0.00000000' }}</span>
-            </div>
-            <div v-if="tooltipCosts.cache_creation_cost > 0" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('admin.usage.cacheCreationCost') }}</span>
-              <span class="font-medium text-highlighted">${{ tooltipCosts.cache_creation_cost.toFixed(8) }}</span>
-            </div>
-            <div v-if="tooltipCosts.cache_read_cost > 0" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('admin.usage.cacheReadCost') }}</span>
-              <span class="font-medium text-highlighted">${{ tooltipCosts.cache_read_cost.toFixed(8) }}</span>
-            </div>
-          </div>
-          <!-- Rate and Summary -->
-          <div class="flex items-center justify-between gap-6">
-            <span class="text-muted">{{ t('usage.serviceTier') }}</span>
-            <span class="font-semibold text-cyan-700 dark:text-cyan-300">{{ getUsageServiceTierLabel(tooltipData?.service_tier, t) }}</span>
-          </div>
-          <!--
-            Fast / UltraFast 且后端记录了档位倍率（tooltipTierPricing 有值）：
-            档位倍率 → 分组倍率 → 综合倍率；「原始」改显示标准价，标准价 × 综合倍率 = 用户扣费。老数据没有这几行、保持原样。
-          -->
-          <div v-if="tooltipTierPricing" data-testid="usage-tier-multiplier" class="flex items-center justify-between gap-6">
-            <span class="text-muted">{{ t('usage.serviceTierMultiplier') }}</span>
-            <span class="font-semibold text-cyan-700 dark:text-cyan-300">{{ tierX(tooltipTierPricing.tierMultiplier) }}</span>
-          </div>
-          <div v-if="isIndependentToolUsage(tooltipData)" data-testid="fixed-tool-billing" class="flex items-center justify-between gap-6">
-            <span class="text-muted">{{ t('usage.toolBilling') }}</span>
-            <span class="font-semibold text-primary">{{ t('usage.fixedPerCall') }}</span>
-          </div>
-          <div v-else-if="tooltipTierPricing" class="flex items-center justify-between gap-6">
-            <span class="text-muted">{{ t('usage.groupRate') }}</span>
-            <span class="font-semibold text-primary">{{ tierX(tooltipTierPricing.groupRate) }}</span>
-          </div>
-          <div v-else class="flex items-center justify-between gap-6">
-            <span class="text-muted">{{ t('usage.rate') }}</span>
-            <span class="font-semibold text-primary">{{ formatMultiplier(tooltipData?.rate_multiplier || 1) }}x</span>
-          </div>
-          <div v-if="tooltipTierPricing" data-testid="usage-combined-multiplier" class="flex items-center justify-between gap-6">
-            <span class="text-muted">{{ t('usage.combinedRate') }}</span>
-            <span class="font-semibold text-primary">{{ tierX(tooltipTierPricing.combinedRate) }}</span>
-          </div>
-          <div v-if="tooltipTierPricing" data-testid="usage-standard-price" class="flex items-center justify-between gap-6">
-            <span class="text-muted">{{ t('usage.originalStandard') }}</span>
-            <span class="font-medium text-highlighted">${{ tooltipTierPricing.standardPrice.toFixed(8) }}</span>
-          </div>
-          <div v-else class="flex items-center justify-between gap-6">
-            <span class="text-muted">{{ t('usage.original') }}</span>
-            <span class="font-medium text-highlighted">${{ tooltipData?.total_cost?.toFixed(8) || '0.00000000' }}</span>
-          </div>
-          <div class="flex items-center justify-between gap-6">
-            <span class="text-muted">{{ t('usage.userBilled') }}</span>
-            <span class="font-semibold text-emerald-600 dark:text-green-400">${{ tooltipData?.actual_cost?.toFixed(8) || '0.00000000' }}</span>
-          </div>
-          <div
-            v-if="ownerCostLabel && typeof tooltipData?.owner_cost === 'number'"
-            class="flex items-center justify-between gap-6 border-t border-default pt-1.5"
-            data-testid="usage-tooltip-owner-cost"
-          >
-            <span class="text-muted">{{ ownerCostLabel }}</span>
-            <span class="font-semibold text-orange-500 dark:text-orange-400">${{ tooltipData.owner_cost.toFixed(8) }}</span>
-          </div>
-          <!-- Account billing (separated from user billing)；上游成本和账号计费一样只给管理端看（用户端传 showAccountBilling=false） -->
-          <template v-if="showAccountBilling">
-            <div v-if="tooltipTierPricing" data-testid="usage-upstream-cost" class="border-t border-default pt-1.5">
-              <div class="flex items-center justify-between gap-6">
-                <span class="text-muted">{{ t('usage.upstreamCost') }}</span>
-                <span class="font-medium text-highlighted">${{ tooltipData?.total_cost?.toFixed(8) || '0.00000000' }}</span>
-              </div>
-              <div class="mt-0.5 text-[10px] leading-tight text-dimmed">{{ t('usage.upstreamCostHint') }}</div>
-            </div>
-            <div class="flex items-center justify-between gap-6" :class="tooltipTierPricing ? '' : 'border-t border-default pt-1.5'">
-              <span class="text-muted">{{ t('usage.accountMultiplier') }}</span>
-              <span class="font-semibold text-primary">{{ formatMultiplier(tooltipData?.account_rate_multiplier ?? 1) }}x</span>
+            <div v-else class="flex items-center justify-between gap-6">
+              <span class="text-muted">{{ t('usage.original') }}</span>
+              <span class="font-medium text-highlighted">${{ tooltipData.total_cost?.toFixed(8) || '0.00000000' }}</span>
             </div>
             <div class="flex items-center justify-between gap-6">
-              <span class="text-muted">{{ t('usage.accountBilled') }}</span>
-              <span class="font-semibold text-emerald-600 dark:text-green-400">
-                ${{ accountBilled({
-                  total_cost: tooltipData?.total_cost,
-                  account_stats_cost: tooltipData?.account_stats_cost,
-                  account_rate_multiplier: tooltipData?.account_rate_multiplier,
-                }).toFixed(8) }}
-              </span>
+              <span class="text-muted">{{ t('usage.userBilled') }}</span>
+              <span class="font-semibold text-emerald-600 dark:text-green-400">${{ tooltipData.actual_cost?.toFixed(8) || '0.00000000' }}</span>
             </div>
-          </template>
-          <div
-            v-if="tooltipData && hasDiagnosticMetadata(tooltipData)"
-            data-testid="usage-tooltip-diag-metadata"
-            class="space-y-1 border-t border-default pt-1.5"
-          >
-            <div class="text-xs font-semibold text-highlighted">{{ t('admin.usage.diagFlags.sectionTitle') }}</div>
-            <div v-if="tooltipData.upstream_status_code != null && tooltipData.upstream_status_code > 0" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('admin.usage.diagFlags.upstreamStatus') }}</span>
-              <span class="font-mono font-medium text-highlighted">HTTP {{ tooltipData.upstream_status_code }}</span>
-            </div>
-            <div v-if="tooltipData.stop_reason" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('admin.usage.diagFlags.stopReason') }}</span>
-              <span class="font-mono font-medium text-highlighted">{{ tooltipData.stop_reason }}</span>
-            </div>
-            <div v-if="tooltipData.failover_attempts != null && tooltipData.failover_attempts > 0" class="flex items-center justify-between gap-4">
-              <span class="text-muted">{{ t('admin.usage.diagFlags.failoverAttempts') }}</span>
-              <span class="font-mono font-medium text-highlighted">{{ tooltipData.failover_attempts }}</span>
-            </div>
-            <div v-if="getUsageDiagFlags(tooltipData).length > 0" class="flex flex-wrap gap-1 pt-0.5">
-              <span
-                v-for="flag in getUsageDiagFlags(tooltipData)"
-                :key="flag.key"
-                class="inline-flex items-center rounded-sm px-1.5 py-0.5 text-[10px] font-medium leading-tight"
-                :class="diagFlagToneClass(flag.tone)"
+            <div
+              v-if="ownerCostLabel && typeof tooltipData.owner_cost === 'number'"
+              class="border-t border-default pt-1.5"
+              data-testid="usage-tooltip-owner-cost"
+            >
+              <div class="flex items-center justify-between gap-6">
+                <span class="text-muted">{{ ownerCostLabel }}</span>
+                <span class="font-semibold text-orange-500 dark:text-orange-400">${{ tooltipData.owner_cost.toFixed(8) }}</span>
+              </div>
+              <div
+                v-if="hasSelfOperatedOwnerCostMismatch(tooltipData)"
+                data-testid="usage-tooltip-owner-cost-hint"
+                class="mt-0.5 text-[10px] leading-tight text-dimmed"
               >
-                {{ t(flag.i18nKey) }}
-              </span>
+                {{ t('usage.ownerCostStatsPricingHint') }}
+              </div>
+            </div>
+            <template v-if="showAccountBilling">
+              <div v-if="tooltipTierPricing" data-testid="usage-upstream-cost" class="border-t border-default pt-1.5">
+                <div class="flex items-center justify-between gap-6">
+                  <span class="text-muted">{{ t('usage.upstreamCost') }}</span>
+                  <span class="font-medium text-highlighted">${{ tooltipData.total_cost?.toFixed(8) || '0.00000000' }}</span>
+                </div>
+                <div class="mt-0.5 text-[10px] leading-tight text-dimmed">{{ t('usage.upstreamCostHint') }}</div>
+              </div>
+              <div
+                v-if="hasDistinctAccountStatsBase(tooltipData)"
+                data-testid="usage-account-stats-base"
+                :class="tooltipTierPricing ? '' : 'border-t border-default pt-1.5'"
+              >
+                <div class="flex items-center justify-between gap-6">
+                  <span class="text-muted">{{ t('usage.accountStatsBase') }}</span>
+                  <span class="font-medium text-highlighted">${{ tooltipData.account_stats_cost!.toFixed(8) }}</span>
+                </div>
+                <div class="mt-0.5 text-[10px] leading-tight text-dimmed">{{ t('usage.accountStatsBaseHint') }}</div>
+              </div>
+              <div class="flex items-center justify-between gap-6" :class="tooltipTierPricing || hasDistinctAccountStatsBase(tooltipData) ? '' : 'border-t border-default pt-1.5'">
+                <span class="text-muted">{{ t('usage.accountMultiplier') }}</span>
+                <span class="font-semibold text-primary">{{ formatMultiplier(tooltipData.account_rate_multiplier ?? 1) }}x</span>
+              </div>
+              <div class="flex items-center justify-between gap-6">
+                <span class="text-muted">{{ t('usage.accountBilled') }}</span>
+                <span class="font-semibold text-emerald-600 dark:text-green-400">
+                  ${{ accountBilled({
+                    total_cost: tooltipData.total_cost,
+                    account_stats_cost: tooltipData.account_stats_cost,
+                    account_rate_multiplier: tooltipData.account_rate_multiplier,
+                  }).toFixed(8) }}
+                </span>
+              </div>
+            </template>
+            <div
+              v-if="hasDiagnosticMetadata(tooltipData)"
+              data-testid="usage-tooltip-diag-metadata"
+              class="space-y-1 border-t border-default pt-1.5"
+            >
+              <div class="text-xs font-semibold text-highlighted">{{ t('admin.usage.diagFlags.sectionTitle') }}</div>
+              <div v-if="tooltipData.upstream_status_code != null && tooltipData.upstream_status_code > 0" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('admin.usage.diagFlags.upstreamStatus') }}</span>
+                <span class="font-mono font-medium text-highlighted">HTTP {{ tooltipData.upstream_status_code }}</span>
+              </div>
+              <div v-if="tooltipData.stop_reason" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('admin.usage.diagFlags.stopReason') }}</span>
+                <span class="font-mono font-medium text-highlighted">{{ tooltipData.stop_reason }}</span>
+              </div>
+              <div v-if="tooltipData.failover_attempts != null && tooltipData.failover_attempts > 0" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('admin.usage.diagFlags.failoverAttempts') }}</span>
+                <span class="font-mono font-medium text-highlighted">{{ tooltipData.failover_attempts }}</span>
+              </div>
+              <div v-if="getUsageDiagFlags(tooltipData).length > 0" class="flex flex-wrap gap-1 pt-0.5">
+                <span
+                  v-for="flag in getUsageDiagFlags(tooltipData)"
+                  :key="flag.key"
+                  class="inline-flex items-center rounded-sm px-1.5 py-0.5 text-[10px] font-medium leading-tight"
+                  :class="diagFlagToneClass(flag.tone)"
+                >
+                  {{ t(flag.i18nKey) }}
+                </span>
+              </div>
             </div>
           </div>
         </div>
-        <button
-          type="button"
-          class="usage-tooltip-close"
-          @click="hideTooltip"
-        >
-          {{ t("common.close") }}
-        </button>
-        <div class="absolute right-full top-1/2 h-0 w-0 -translate-y-1/2 border-b-[6px] border-r-[6px] border-t-[6px] border-b-transparent border-r-(--ui-bg-elevated) border-t-transparent"></div>
-      </div>
-    </div>
-  </Teleport>
+      </template>
+    </UPopover>
+  </div>
+
 </template>
 
+<script lang="ts">
+const TOKEN_POPOVER_UI = { content: 'z-50 p-0 max-w-[min(24rem,calc(100vw-32px))]' } as const
+const COST_POPOVER_UI = { content: 'z-50 p-0 max-w-[min(26rem,calc(100vw-32px))]' } as const
+
+let fineHoverMediaQuery: MediaQueryList | undefined
+
+const isFineHoverDevice = (): boolean => {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true
+  if (fineHoverMediaQuery === undefined) {
+    fineHoverMediaQuery = window.matchMedia('(hover: hover) and (pointer: fine)')
+  }
+  return fineHoverMediaQuery.matches
+}
+</script>
+
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import DataTable from '@/components/common/DataTable.vue'
+import EmptyState from '@/components/common/EmptyState.vue'
+import Icon from '@/components/icons/Icon.vue'
+import type { AdminUsageLog } from '@/types'
+import type { Column } from '@/components/common/types'
 import { useClipboard } from '@/composables/useClipboard'
 import { formatDateTime, formatReasoningEffort, reasoningEffortValuesEqual } from '@/utils/format'
 import { formatCacheHitRateValue, formatCacheTokens, formatMultiplier, formatMultiplierCompact } from '@/utils/formatters'
@@ -751,6 +875,7 @@ import {
   getUsageServiceTierLabel,
   getUsageStandardCostParts,
   getUsageTierPricing,
+  normalizeUsageServiceTier,
   type UsageCostParts,
 } from '@/utils/usageServiceTier'
 import { resolveUsageRequestType } from '@/utils/usageRequestType'
@@ -797,6 +922,30 @@ function accountBilled(row: { total_cost?: number | null; account_stats_cost?: n
   return Number.isNaN(result) ? 0 : result
 }
 
+function isZeroOutputWaivedRow(row: AdminUsageLog | null): boolean {
+  if (!row) return false
+  return ((row.diag_flags ?? 0) & DIAG_FLAG.ZERO_OUTPUT_WAIVED) !== 0
+}
+
+function hasDistinctAccountStatsBase(row: AdminUsageLog | null): boolean {
+  if (!row || row.account_stats_cost == null) return false
+  if ((row.total_cost ?? 0) <= 0 || isZeroOutputWaivedRow(row) || isIndependentToolUsage(row)) {
+    return false
+  }
+  return Math.abs(row.account_stats_cost - (row.total_cost ?? 0)) > 1e-12
+}
+
+function hasSelfOperatedOwnerCostMismatch(row: AdminUsageLog | null): boolean {
+  if (!row || !row.is_self_operated || typeof row.owner_cost !== 'number' || row.account_rate_multiplier == null) {
+    return false
+  }
+  if ((row.total_cost ?? 0) <= 0 || isZeroOutputWaivedRow(row) || isIndependentToolUsage(row)) {
+    return false
+  }
+  const expectedFromTotal = (row.total_cost ?? 0) * row.account_rate_multiplier
+  return Math.abs(row.owner_cost - expectedFromTotal) > 1e-7
+}
+
 function isIndependentToolUsage(row: AdminUsageLog | null): boolean {
   if (!row) return false
   const endpoint = row.inbound_endpoint?.trim() || row.upstream_endpoint?.trim()
@@ -804,6 +953,45 @@ function isIndependentToolUsage(row: AdminUsageLog | null): boolean {
     row.rate_multiplier === 1 &&
     row.input_tokens === 0 && row.output_tokens === 0 &&
     row.cache_creation_tokens === 0 && row.cache_read_tokens === 0
+}
+
+function shouldShowInlineServiceTier(row: AdminUsageLog): boolean {
+  if (isIndependentToolUsage(row)) return false
+  if (row.inflight && !normalizeUsageServiceTier(row.service_tier)) return false
+  if (isImageUsage(row) && !normalizeUsageServiceTier(row.service_tier)) return false
+  return true
+}
+
+function serviceTierBadgeClass(serviceTier?: string | null): string {
+  const tier = normalizeUsageServiceTier(serviceTier)
+  if (tier === 'priority') {
+    return 'bg-sky-50 text-sky-700 ring-1 ring-inset ring-sky-200/80 dark:bg-sky-500/15 dark:text-sky-300 dark:ring-sky-500/30'
+  }
+  if (tier === 'ultrafast') {
+    return 'bg-violet-50 text-violet-700 ring-1 ring-inset ring-violet-200/80 dark:bg-violet-500/15 dark:text-violet-300 dark:ring-violet-500/30'
+  }
+  if (tier === 'flex') {
+    return 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200/80 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-500/30'
+  }
+  return 'bg-elevated text-toned ring-1 ring-inset ring-default'
+}
+
+// Fast / UltraFast rows use standardPrice so user views never leak upstream tier prices.
+function getInlineOriginalCost(row: AdminUsageLog): number | null {
+  if (row.inflight || isIndependentToolUsage(row)) return null
+  const tierPricing = getUsageTierPricing(row)
+  if (tierPricing) return tierPricing.standardPrice
+  if (typeof row.total_cost === 'number' && Number.isFinite(row.total_cost)) {
+    return row.total_cost
+  }
+  return null
+}
+
+function showOriginalCostSubline(row: AdminUsageLog): boolean {
+  const original = getInlineOriginalCost(row)
+  if (original === null) return false
+  const actual = typeof row.actual_cost === 'number' && Number.isFinite(row.actual_cost) ? row.actual_cost : 0
+  return Math.abs(original - actual) >= 1e-8
 }
 
 function isExcludedZeroOutputRow(row: AdminUsageLog): boolean {
@@ -908,13 +1096,6 @@ const handleInspectZeroOutput = (row: AdminUsageLog) => {
   emit('inspectZeroOutput', row)
 }
 
-
-import DataTable from '@/components/common/DataTable.vue'
-import EmptyState from '@/components/common/EmptyState.vue'
-import Icon from '@/components/icons/Icon.vue'
-import type { AdminUsageLog } from '@/types'
-import type { Column } from '@/components/common/types'
-
 interface Props {
   data: AdminUsageLog[]
   loading?: boolean
@@ -929,6 +1110,8 @@ interface Props {
   observer?: boolean
   /** 分站后台：行内 owner_cost 的标签（空=不显示），由调用方传入，共享表格不带分站文案 */
   ownerCostLabel?: string
+  /** 分站后台：分销通道（非自营）上游列中性占位标签，不泄漏主站上游信息 */
+  distributedUpstreamLabel?: string
   /** 仅主站超管用量页开启：允许点击查看 0 输出计费请求的上游原始响应诊断 */
   allowZeroOutputDiagnostic?: boolean
 }
@@ -943,6 +1126,7 @@ const props = withDefaults(defineProps<Props>(), {
   flat: false,
   observer: false,
   ownerCostLabel: '',
+  distributedUpstreamLabel: '',
   allowZeroOutputDiagnostic: false
 })
 const emit = defineEmits<{
@@ -956,12 +1140,27 @@ const displayUser = (row: AdminUsageLog) => row.user ?? row.user_summary
 const displayApiKey = (row: AdminUsageLog) => row.api_key ?? row.api_key_summary
 const displayGroup = (row: AdminUsageLog) => row.group ?? row.group_summary
 const displayAccount = (row: AdminUsageLog) => row.account ?? row.account_summary
+const displayUserBalance = (row: AdminUsageLog): number | null => {
+  const val = displayUser(row)?.balance
+  return typeof val === 'number' && Number.isFinite(val) ? val : null
+}
+const hasDisplayUserBalance = (row: AdminUsageLog): boolean => displayUserBalance(row) !== null
+const displayUserBonusBalance = (row: AdminUsageLog): number => {
+  const val = row.user_summary?.bonus_balance
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : 0
+}
+const formatUserBalance = (value: number): string => {
+  const abs = Math.abs(value)
+  const sign = value < 0 ? '-' : ''
+  if (abs === 0 || abs >= 0.01) return `${sign}$${abs.toFixed(2)}`
+  return `${sign}$${abs.toFixed(4)}`
+}
 const displayDuration = (row: { duration_ms?: number | null }) => row.duration_ms
 const copiedRequestId = ref<string | null>(null)
 const showAccountBilling = props.showAccountBilling
 const showUpstreamEndpoint = props.showUpstreamEndpoint
 
-const wrappingColumns = new Set(['user', 'api_key', 'account', 'model', 'endpoint', 'group'])
+const wrappingColumns = new Set(['user', 'note', 'api_key', 'account', 'model', 'endpoint', 'group'])
 const layoutColumns = computed(() => props.columns.map(column => ({
   ...column,
   class: [column.class, wrappingColumns.has(column.key) ? 'usage-text-column' : '', column.key === 'created_at' ? 'usage-date-column' : ''].filter(Boolean).join(' '),
@@ -1033,10 +1232,37 @@ const requestIdEntries = (row: AdminUsageLog): RequestIdEntry[] => {
   return entries
 }
 
-// Tooltip state - cost
+// Tooltip state - cost & token (shared table-external lazy UPopover anchored via :reference)
+const isInsideTrigger = (container: HTMLElement | null, target: EventTarget | null): boolean =>
+  target instanceof Node && Boolean(container?.contains(target))
+
+const createUsagePopoverContent = (getTriggerEl: () => HTMLElement | null) => ({
+  side: 'right' as const,
+  align: 'center' as const,
+  sideOffset: 8,
+  collisionPadding: { top: 76, right: 16, bottom: 16, left: 16 },
+  onOpenAutoFocus: (event: Event) => event.preventDefault(),
+  onCloseAutoFocus: (event: Event) => event.preventDefault(),
+  onPointerDownOutside: (event: CustomEvent<{ originalEvent: PointerEvent }>) => {
+    if (isInsideTrigger(getTriggerEl(), event.detail?.originalEvent?.target ?? null)) {
+      event.preventDefault()
+    }
+  },
+  onFocusOutside: (event: CustomEvent<{ originalEvent: FocusEvent }>) => {
+    if (isInsideTrigger(getTriggerEl(), event.detail?.originalEvent?.target ?? null)) {
+      event.preventDefault()
+    }
+  },
+})
+
+const USAGE_HOVER_OPEN_DELAY_MS = 250
+const USAGE_HOVER_CLOSE_DELAY_MS = 200
+
+const costPopoverMounted = ref(false)
 const tooltipVisible = ref(false)
-const tooltipPosition = ref({ x: 0, y: 0 })
 const tooltipData = ref<AdminUsageLog | null>(null)
+const costTriggerEl = shallowRef<HTMLElement | null>(null)
+const costPopoverContent = createUsagePopoverContent(() => costTriggerEl.value)
 // Fast / UltraFast 且后端有档位倍率记录、分组倍率×档位倍率 > 0 时才有值（算法和口径见 getUsageTierPricing）；
 // 固定计费的工具调用没有服务档位。null = 老数据，整个气泡保持老样子。
 const tooltipTierPricing = computed(() =>
@@ -1056,9 +1282,11 @@ const NO_COSTS: UsageCostParts = { input_cost: 0, output_cost: 0, cache_creation
 const tooltipCosts = computed<UsageCostParts>(() => tooltipStandardCosts.value ?? tooltipData.value ?? NO_COSTS)
 
 // Tooltip state - token
+const tokenPopoverMounted = ref(false)
 const tokenTooltipVisible = ref(false)
-const tokenTooltipPosition = ref({ x: 0, y: 0 })
 const tokenTooltipData = ref<AdminUsageLog | null>(null)
+const tokenTriggerEl = shallowRef<HTMLElement | null>(null)
+const tokenPopoverContent = createUsagePopoverContent(() => tokenTriggerEl.value)
 
 const getRequestTypeLabel = (row: AdminUsageLog): string => {
   const requestType = resolveUsageRequestType(row)
@@ -1102,7 +1330,8 @@ const formatDuration = (ms: number | null | undefined): string => {
 
 /** Average generated-token throughput after the first token, in output tokens/sec. */
 const MIN_OUTPUT_TOKENS_FOR_RATE = 20
-const MIN_GENERATION_WINDOW_MS_FOR_RATE = 500
+// Keep a 200ms floor to hide buffered-flush spikes (<200ms) without suppressing fast sub-second streaming.
+const MIN_GENERATION_WINDOW_MS_FOR_RATE = 200
 
 const formatOutputRate = (
   outputTokens: number | null | undefined,
@@ -1123,45 +1352,181 @@ const formatOutputRate = (
     || durationsRoundToSameDisplay
   ) return '-'
   const outputRate = tokens * 1000 / generationDuration
-  if (outputRate > tokens) return '-'
   return `${outputRate.toFixed(1)} t/s`
 }
 
-const clampTooltipX = (rect: DOMRect, width: number): number => {
-  const preferred = rect.right + 8
-  const max = window.innerWidth - width - 8
-  return Math.max(8, Math.min(preferred, max))
+let costOpenTimer: ReturnType<typeof setTimeout> | null = null
+let costCloseTimer: ReturnType<typeof setTimeout> | null = null
+let tokenOpenTimer: ReturnType<typeof setTimeout> | null = null
+let tokenCloseTimer: ReturnType<typeof setTimeout> | null = null
+
+const isSameTooltipRow = (active: AdminUsageLog | null, candidate: AdminUsageLog): boolean => {
+  if (!active) return false
+  if (active === candidate) return true
+  if (active.id != null && candidate.id != null) return active.id === candidate.id
+  if (active.request_id && candidate.request_id) return active.request_id === candidate.request_id
+  return false
 }
 
-// Cost tooltip functions
-const showTooltip = (event: MouseEvent, row: AdminUsageLog) => {
-  const target = event.currentTarget as HTMLElement
-  const rect = target.getBoundingClientRect()
+const clearCostTimers = () => {
+  if (costOpenTimer) { clearTimeout(costOpenTimer); costOpenTimer = null }
+  if (costCloseTimer) { clearTimeout(costCloseTimer); costCloseTimer = null }
+}
+
+const clearTokenTimers = () => {
+  if (tokenOpenTimer) { clearTimeout(tokenOpenTimer); tokenOpenTimer = null }
+  if (tokenCloseTimer) { clearTimeout(tokenCloseTimer); tokenCloseTimer = null }
+}
+
+const cancelTooltipClose = () => {
+  if (costCloseTimer) { clearTimeout(costCloseTimer); costCloseTimer = null }
+}
+
+const cancelTokenTooltipClose = () => {
+  if (tokenCloseTimer) { clearTimeout(tokenCloseTimer); tokenCloseTimer = null }
+}
+
+const resolveTriggerEl = (event?: Event): HTMLElement | null => {
+  const el = event?.currentTarget
+  return el && typeof (el as Node).nodeType === 'number' ? (el as HTMLElement) : null
+}
+
+const showTooltip = (row: AdminUsageLog, triggerEl?: HTMLElement | null) => {
+  clearCostTimers()
+  hideTokenTooltip()
+  if (!costPopoverMounted.value) costPopoverMounted.value = true
   tooltipData.value = row
-  tooltipPosition.value.x = clampTooltipX(rect, 380)
-  tooltipPosition.value.y = rect.top + rect.height / 2
+  costTriggerEl.value = triggerEl ?? null
   tooltipVisible.value = true
 }
 
 const hideTooltip = () => {
+  clearCostTimers()
   tooltipVisible.value = false
   tooltipData.value = null
+  costTriggerEl.value = null
 }
 
-// Token tooltip functions
-const showTokenTooltip = (event: MouseEvent, row: AdminUsageLog) => {
-  const target = event.currentTarget as HTMLElement
-  const rect = target.getBoundingClientRect()
+const scheduleTooltipOpen = (row: AdminUsageLog, event?: Event) => {
+  if (!isFineHoverDevice()) return
+  const triggerEl = resolveTriggerEl(event)
+  cancelTooltipClose()
+  if (tooltipVisible.value && isSameTooltipRow(tooltipData.value, row)) {
+    if (triggerEl) costTriggerEl.value = triggerEl
+    return
+  }
+  if (costOpenTimer) clearTimeout(costOpenTimer)
+  const delay = tooltipVisible.value ? 0 : USAGE_HOVER_OPEN_DELAY_MS
+  if (delay === 0) {
+    showTooltip(row, triggerEl)
+    return
+  }
+  costOpenTimer = setTimeout(() => {
+    costOpenTimer = null
+    showTooltip(row, triggerEl)
+  }, delay)
+}
+
+const scheduleTooltipClose = (row: AdminUsageLog) => {
+  if (costOpenTimer) { clearTimeout(costOpenTimer); costOpenTimer = null }
+  if (!tooltipVisible.value || !isSameTooltipRow(tooltipData.value, row)) return
+  cancelTooltipClose()
+  costCloseTimer = setTimeout(() => {
+    costCloseTimer = null
+    if (isSameTooltipRow(tooltipData.value, row)) {
+      hideTooltip()
+    }
+  }, USAGE_HOVER_CLOSE_DELAY_MS)
+}
+
+const toggleTooltip = (row: AdminUsageLog, event?: Event) => {
+  if (tooltipVisible.value && isSameTooltipRow(tooltipData.value, row)) {
+    hideTooltip()
+  } else {
+    showTooltip(row, resolveTriggerEl(event))
+  }
+}
+
+const onCostPopoverOpenChange = (nextOpen: boolean) => {
+  if (!nextOpen) {
+    hideTooltip()
+  }
+}
+
+const showTokenTooltip = (row: AdminUsageLog, triggerEl?: HTMLElement | null) => {
+  clearTokenTimers()
+  hideTooltip()
+  if (!tokenPopoverMounted.value) tokenPopoverMounted.value = true
   tokenTooltipData.value = row
-  tokenTooltipPosition.value.x = clampTooltipX(rect, 320)
-  tokenTooltipPosition.value.y = rect.top + rect.height / 2
+  tokenTriggerEl.value = triggerEl ?? null
   tokenTooltipVisible.value = true
 }
 
 const hideTokenTooltip = () => {
+  clearTokenTimers()
   tokenTooltipVisible.value = false
   tokenTooltipData.value = null
+  tokenTriggerEl.value = null
 }
+
+const scheduleTokenTooltipOpen = (row: AdminUsageLog, event?: Event) => {
+  if (!isFineHoverDevice()) return
+  const triggerEl = resolveTriggerEl(event)
+  cancelTokenTooltipClose()
+  if (tokenTooltipVisible.value && isSameTooltipRow(tokenTooltipData.value, row)) {
+    if (triggerEl) tokenTriggerEl.value = triggerEl
+    return
+  }
+  if (tokenOpenTimer) clearTimeout(tokenOpenTimer)
+  const delay = tokenTooltipVisible.value ? 0 : USAGE_HOVER_OPEN_DELAY_MS
+  if (delay === 0) {
+    showTokenTooltip(row, triggerEl)
+    return
+  }
+  tokenOpenTimer = setTimeout(() => {
+    tokenOpenTimer = null
+    showTokenTooltip(row, triggerEl)
+  }, delay)
+}
+
+const scheduleTokenTooltipClose = (row: AdminUsageLog) => {
+  if (tokenOpenTimer) { clearTimeout(tokenOpenTimer); tokenOpenTimer = null }
+  if (!tokenTooltipVisible.value || !isSameTooltipRow(tokenTooltipData.value, row)) return
+  cancelTokenTooltipClose()
+  tokenCloseTimer = setTimeout(() => {
+    tokenCloseTimer = null
+    if (isSameTooltipRow(tokenTooltipData.value, row)) {
+      hideTokenTooltip()
+    }
+  }, USAGE_HOVER_CLOSE_DELAY_MS)
+}
+
+const toggleTokenTooltip = (row: AdminUsageLog, event?: Event) => {
+  if (tokenTooltipVisible.value && isSameTooltipRow(tokenTooltipData.value, row)) {
+    hideTokenTooltip()
+  } else {
+    showTokenTooltip(row, resolveTriggerEl(event))
+  }
+}
+
+const onTokenPopoverOpenChange = (nextOpen: boolean) => {
+  if (!nextOpen) {
+    hideTokenTooltip()
+  }
+}
+
+watch(
+  () => props.data,
+  () => {
+    hideTooltip()
+    hideTokenTooltip()
+  },
+)
+
+onBeforeUnmount(() => {
+  hideTooltip()
+  hideTokenTooltip()
+})
 </script>
 
 <style scoped>

@@ -110,6 +110,27 @@ const billingSettlementsUserUnsettledV2IndexMigration = "475_billing_settlements
 const billingSettlementsUserUnsettledV2Index = "idx_billing_balance_settlements_user_unsettled_v2"
 const mediaBillingJobsRecoveryIndexMigration = "477_media_billing_jobs_recovery_index_notx.sql"
 const mediaBillingJobsRecoveryIndex = "idx_media_billing_jobs_recovery_available_at"
+const opsErrorLogsUserSubsiteTimeIndexMigration = "479_ops_error_logs_user_subsite_time_index_notx.sql"
+const opsErrorLogsUserSubsiteTimeIndex = "idx_ops_error_logs_user_subsite_time"
+const scheduledTestPlansSubsiteIndexesMigration = "481_scheduled_test_plans_subsite_indexes_notx.sql"
+const scheduledTestPlansSubsiteEnabledNextRunIndex = "idx_stp_subsite_enabled_next_run"
+const scheduledTestPlansSubsiteAccountQualityUniqueIndex = "uq_stp_subsite_account_quality"
+const proxiesSubsiteIDIndexMigration = "483_proxies_subsite_id_index_notx.sql"
+const proxiesSubsiteActiveIndex = "idx_proxies_subsite_active"
+const supportTicketsUserDayIndexMigration = "489_support_tickets_user_day_index_notx.sql"
+const supportTicketsUserDayIndex = "idx_support_tickets_user_creation_day"
+const usageDashboardHourlyUsersUserIDIndexMigration = "495_usage_dashboard_hourly_users_user_id_index_notx.sql"
+const usageDashboardHourlyUsersUserIDIndex = "idx_usage_dashboard_hourly_users_user_id"
+const ualWalletTargetIndexMigration = "505_ual_wallet_target_index_notx.sql"
+const ualAffiliateFrozenThawIndex = "idx_ual_affiliate_frozen_thaw"
+const sclAffiliateFrozenIndexMigration = "506_scl_affiliate_frozen_index_notx.sql"
+const sclSubsiteAffiliateFrozenIndex = "idx_scl_subsite_affiliate_frozen"
+const swrAffiliateIndexesMigration = "507_swr_affiliate_indexes_notx.sql"
+const swrAffiliateIdempotencyIndex = "idx_swr_affiliate_idempotency"
+const swrOwnerSourceCreatedIndex = "idx_swr_owner_source_created"
+const swrSourceStatusCreatedIndex = "idx_swr_source_status_created"
+const usageBillingDedupArchiveCreatedAtBRINIndexMigration = "509_usage_billing_dedup_archive_created_at_brin_notx.sql"
+const usageBillingDedupArchiveCreatedAtBRINIndex = "idx_usage_billing_dedup_archive_created_at_brin"
 
 type migrationChecksumCompatibilityRule struct {
 	fileChecksum       string
@@ -606,6 +627,41 @@ func prepareNonTransactionalMigration(ctx context.Context, db migrationConnectio
 		return dropInvalidIndexIfPresent(ctx, db, billingSettlementsUserUnsettledV2Index)
 	case mediaBillingJobsRecoveryIndexMigration:
 		return dropInvalidIndexIfPresent(ctx, db, mediaBillingJobsRecoveryIndex)
+	case opsErrorLogsUserSubsiteTimeIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, opsErrorLogsUserSubsiteTimeIndex)
+	case scheduledTestPlansSubsiteIndexesMigration:
+		for _, indexName := range []string{
+			scheduledTestPlansSubsiteEnabledNextRunIndex,
+			scheduledTestPlansSubsiteAccountQualityUniqueIndex,
+		} {
+			if err := dropInvalidIndexIfPresent(ctx, db, indexName); err != nil {
+				return err
+			}
+		}
+		return nil
+	case proxiesSubsiteIDIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, proxiesSubsiteActiveIndex)
+	case supportTicketsUserDayIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, supportTicketsUserDayIndex)
+	case usageDashboardHourlyUsersUserIDIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, usageDashboardHourlyUsersUserIDIndex)
+	case ualWalletTargetIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, ualAffiliateFrozenThawIndex)
+	case sclAffiliateFrozenIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, sclSubsiteAffiliateFrozenIndex)
+	case swrAffiliateIndexesMigration:
+		for _, indexName := range []string{
+			swrAffiliateIdempotencyIndex,
+			swrOwnerSourceCreatedIndex,
+			swrSourceStatusCreatedIndex,
+		} {
+			if err := dropInvalidIndexIfPresent(ctx, db, indexName); err != nil {
+				return err
+			}
+		}
+		return nil
+	case usageBillingDedupArchiveCreatedAtBRINIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, usageBillingDedupArchiveCreatedAtBRINIndex)
 	default:
 		return nil
 	}

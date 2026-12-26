@@ -294,4 +294,82 @@ describe('DateRangePicker refreshActivePreset', () => {
     expect(wrapper.get('[data-test="date-range-trigger"]').text()).toContain('Last 24 Hours')
     wrapper.unmount()
   })
+
+  it('recognizes last24Hours across a 1-second wall-clock tick when includeTime is enabled, while keeping older 24h ranges custom', async () => {
+    vi.useFakeTimers()
+    // Parent computed default range at 10:38:14; picker mounted 1s later at 10:38:15.
+    vi.setSystemTime(new Date(2026, 9, 17, 10, 38, 15))
+    const wrapper = mount(DateRangePicker, {
+      props: { startDate: '2026-10-16T10:38:14', endDate: '2026-10-17T10:38:14', includeTime: true },
+      global: { stubs: { Icon: true } },
+    })
+    await wrapper.vm.$nextTick()
+
+    expect((wrapper.vm as any).getActivePreset()).toBe('last24Hours')
+    vi.setSystemTime(new Date(2026, 9, 17, 10, 44, 0))
+    expect((wrapper.vm as any).refreshActivePreset()).toEqual({
+      startDate: '2026-10-16T10:44:00',
+      endDate: '2026-10-17T10:44:00',
+    })
+    wrapper.unmount()
+
+    // An older 24-hour range (5 minutes earlier) must still be treated as custom.
+    vi.setSystemTime(new Date(2026, 9, 17, 10, 44, 0))
+    const custom = mount(DateRangePicker, {
+      props: { startDate: '2026-10-16T10:39:00', endDate: '2026-10-17T10:39:00', includeTime: true },
+      global: { stubs: { Icon: true } },
+    })
+    await custom.vm.$nextTick()
+    expect((custom.vm as any).getActivePreset()).toBeNull()
+    expect((custom.vm as any).refreshActivePreset()).toBeNull()
+    custom.unmount()
+  })
+
+  it('syncCommittedRange aligns preset and dates without emitting change', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 7, 10, 0, 0))
+    const wrapper = mount(DateRangePicker, {
+      props: { startDate: '2026-12-06T10:00:00', endDate: '2026-12-07T10:00:00', includeTime: true },
+      global: { stubs: { Icon: true } },
+    })
+    await wrapper.vm.$nextTick()
+
+    ;(wrapper.vm as any).syncCommittedRange('2026-12-01T00:00:00', '2026-12-07T23:59:59', 'thisMonth')
+    await wrapper.vm.$nextTick()
+
+    expect((wrapper.vm as any).getActivePreset()).toBe('thisMonth')
+    expect(wrapper.get('[data-test="date-range-trigger"]').text()).toContain('This Month')
+    expect(wrapper.emitted('change')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('opens a mobile bottom sheet preserving date-range data-test hooks on <=639px viewports', async () => {
+    const originalMatchMedia = window.matchMedia
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes('max-width: 639px'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })) as unknown as typeof window.matchMedia
+    try {
+      const wrapper = mount(DateRangePicker, {
+        attachTo: document.body,
+        props: { startDate: '2026-05-01', endDate: '2026-05-03' },
+        global: { stubs: { Icon: true } },
+      })
+      await openPicker(wrapper)
+      expect(document.body.querySelector('[data-test="date-range-panel"]')).not.toBeNull()
+      expect(bodyFindAll('[data-test="date-range-preset"]').length).toBeGreaterThan(0)
+      await applyButton().trigger('click')
+      await flushPromises()
+      expect(wrapper.emitted('change')).toHaveLength(1)
+      wrapper.unmount()
+    } finally {
+      window.matchMedia = originalMatchMedia
+    }
+  })
 })

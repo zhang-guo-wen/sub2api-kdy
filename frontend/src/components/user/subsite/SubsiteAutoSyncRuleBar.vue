@@ -11,8 +11,15 @@
     <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
       <div class="flex flex-wrap items-center gap-2">
         <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-highlighted">
-          <UIcon name="i-lucide-refresh-cw" class="h-3.5 w-3.5 text-primary" />
+          <UIcon name="i-kubai-rotate-cw" class="h-3.5 w-3.5 text-primary" />
           {{ t('subsiteAdmin.pricing.autoSync.title') }}
+          <HelpTooltip
+            trigger="auto"
+            side="bottom"
+            :content="t('subsiteAdmin.pricing.autoSync.helperText')"
+            width-class="w-72"
+            data-testid="auto-sync-helper-tooltip"
+          />
         </span>
 
         <UBadge
@@ -58,7 +65,7 @@
           type="button"
           color="primary"
           size="sm"
-          icon="i-lucide-save"
+          icon="i-kubai-save"
           class="justify-center shrink-0"
           :loading="saving"
           :disabled="disabled || saving"
@@ -136,7 +143,7 @@
         type="button"
         color="primary"
         size="sm"
-        icon="i-lucide-save"
+        icon="i-kubai-save"
         class="w-full justify-center sm:w-auto shrink-0"
         :loading="saving"
         :disabled="disabled || saving || Boolean(validationError)"
@@ -167,16 +174,13 @@
     >
       {{ validationError }}
     </p>
-
-    <p class="text-xs leading-relaxed text-muted" data-testid="auto-sync-helper-text">
-      {{ t('subsiteAdmin.pricing.autoSync.helperText') }}
-    </p>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, reactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Select from '@/components/common/Select.vue'
 import type {
   SubsiteGroupAutoSyncPricingMode,

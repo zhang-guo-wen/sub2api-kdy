@@ -267,9 +267,85 @@ func TestAnthropicReasoningEffortPolicyForConcreteAndCompositeTargets(t *testing
 }
 
 func TestAnthropicCompositePolicyClampsUnsupportedMinimalToLow(t *testing.T) {
-	maxEffort, mappings := anthropicCompatibleReasoningEffortPolicy("minimal", []service.ReasoningEffortMapping{{From: "max", To: "minimal"}})
+	maxEffort, mappings := anthropicCompatibleReasoningEffortPolicy("minimal", []service.ReasoningEffortMapping{
+		{From: "max", To: "minimal"},
+		{From: "ultra", To: "max"},
+		{From: "disabled", To: "minimal"},
+		{From: service.ReasoningEffortSourceUnknown, To: service.ReasoningEffortMappingRemove},
+		{From: "off", To: service.ReasoningEffortMappingDeny},
+	})
 	require.Equal(t, "low", maxEffort)
-	require.Equal(t, []service.ReasoningEffortMapping{{From: "max", To: "low"}}, mappings)
+	require.Equal(t, []service.ReasoningEffortMapping{
+		{From: "max", To: "low"},
+		{From: "ultra", To: "max"},
+		{From: "disabled", To: "low"},
+		{From: service.ReasoningEffortSourceUnknown, To: service.ReasoningEffortMappingRemove},
+		{From: "off", To: service.ReasoningEffortMappingDeny},
+	}, mappings)
+}
+
+func TestAnthropicReasoningEffortPolicyPreservesCustomSourceUnknownAndRemove(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	group := &service.Group{
+		Platform: service.PlatformComposite,
+		ReasoningEffortMappings: []service.ReasoningEffortMapping{
+			{From: "ultra", To: "max"},
+			{From: "disabled", To: "minimal"},
+			{From: service.ReasoningEffortSourceUnknown, To: service.ReasoningEffortMappingRemove},
+		},
+	}
+	apiKey := &service.APIKey{Group: group}
+
+	makeCtx := func() *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+		c.Request = c.Request.WithContext(service.WithResolvedTargetPlatform(c.Request.Context(), service.PlatformAnthropic))
+		return c
+	}
+
+	got, changed, err := applyAnthropicReasoningEffortPolicyForRequest(makeCtx(), apiKey, []byte(`{"model":"claude-fable-5-1","output_config":{"effort":"ULTRA"}}`))
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.JSONEq(t, `{"model":"claude-fable-5-1","output_config":{"effort":"max"}}`, string(got))
+
+	got, changed, err = applyAnthropicReasoningEffortPolicyForRequest(makeCtx(), apiKey, []byte(`{"model":"claude-fable-5-1","output_config":{"effort":"disabled"}}`))
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.JSONEq(t, `{"model":"claude-fable-5-1","output_config":{"effort":"low"}}`, string(got))
+
+	got, changed, err = applyAnthropicReasoningEffortPolicyForRequest(makeCtx(), apiKey, []byte(`{"model":"claude-fable-5-1","output_config":{"effort":"mystery"}}`))
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.JSONEq(t, `{"model":"claude-fable-5-1"}`, string(got))
+
+	// Cross-protocol Phase 2: Anthropic thinking.type=disabled rewrites to
+	// adaptive + output_config.effort on claude-fable-5-1 (with minimal -> low).
+	got, changed, err = applyAnthropicReasoningEffortPolicyForRequest(makeCtx(), apiKey, []byte(`{"model":"claude-fable-5-1","max_tokens":4096,"thinking":{"type":"disabled"}}`))
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, "adaptive", gjson.GetBytes(got, "thinking.type").String())
+	require.Equal(t, "low", gjson.GetBytes(got, "output_config.effort").String())
+
+	// Composite group targeting a CN provider (e.g. deepseek) rewrites vendor enable_thinking=false.
+	dsCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	dsCtx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	dsCtx.Request = dsCtx.Request.WithContext(service.WithResolvedTargetPlatform(dsCtx.Request.Context(), service.PlatformDeepseek))
+	got, changed, err = applyOpenAIReasoningEffortPolicyForRequest(dsCtx, apiKey, []byte(`{"model":"deepseek-r1","enable_thinking":false,"messages":[{"role":"user","content":"hi"}]}`))
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.True(t, gjson.GetBytes(got, "enable_thinking").Bool())
+	require.Equal(t, "minimal", gjson.GetBytes(got, "reasoning_effort").String())
+
+	// Messages bridge binds policy when thinking.type=disabled is explicitly sent.
+	msgCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	msgCtx.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+	msgCtx.Request = msgCtx.Request.WithContext(service.WithResolvedTargetPlatform(msgCtx.Request.Context(), service.PlatformOpenAI))
+	bindOpenAIReasoningEffortPolicyForMessagesRequest(msgCtx, apiKey, []byte(`{"model":"gpt-5.4","thinking":{"type":"disabled"}}`))
+	rewritten, changed, err := service.ApplyAnthropicReasoningEffortPolicyFromContext(msgCtx.Request.Context(), []byte(`{"model":"gpt-5.4","max_tokens":2048,"thinking":{"type":"disabled"}}`))
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, "enabled", gjson.GetBytes(rewritten, "thinking.type").String())
+	require.Equal(t, "low", gjson.GetBytes(rewritten, "output_config.effort").String())
 }
 
 func TestClientRequestedModelUsesCompositePublicModel(t *testing.T) {

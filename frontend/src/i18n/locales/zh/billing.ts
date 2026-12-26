@@ -22,6 +22,7 @@ export default {
   },
   todaySpent: '今日已用',
   frozenAmount: '冻结',
+  frozenAmountHint: '包含退款申请中或进行中的异步任务所冻结的余额；若退款被驳回或任务取消，将自动解冻返还。',
   bonusAmount: '赠金',
   balanceExhausted: '你的余额已用完。',
   balanceHealthy: '余额状态正常，可正常调用所有已授权模型。',
@@ -51,6 +52,9 @@ export default {
     verifyPending: '订单仍在等待支付',
     cancelSuccess: '订单已取消',
     refundSuccess: '退款申请已提交',
+    refundAutoSuccess: '已自动发起原路退款',
+    refundManualReviewLimit: '退款金额超出自动退款限额，已转人工审核',
+    refundPendingReconciliation: '退款发起结果待确认，冻结余额暂保留待核对',
   },
   invoices: {
     title: '发票',

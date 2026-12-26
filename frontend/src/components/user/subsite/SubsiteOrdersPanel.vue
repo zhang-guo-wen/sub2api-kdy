@@ -47,7 +47,7 @@
               color="warning"
               variant="ghost"
               size="xs"
-              icon="i-lucide-rotate-ccw"
+              icon="i-kubai-rotate-ccw"
               class="max-sm:min-h-11 pointer-coarse:min-h-11"
               :disabled="readOnly"
               :label="t('subsiteAdmin.finance.ordersRequestRefund')"
@@ -75,7 +75,7 @@
         <UButton
           v-if="detailOrder && canRequestRefund(detailOrder)"
           color="warning"
-          icon="i-lucide-rotate-ccw"
+          icon="i-kubai-rotate-ccw"
           :disabled="readOnly"
           :label="t('subsiteAdmin.finance.ordersRequestRefund')"
           data-testid="detail-request-refund-btn"
@@ -88,6 +88,8 @@
     <BaseDialog
       :show="requestDialogOpen"
       :title="t('subsiteAdmin.finance.ordersRefundRequestTitle')"
+      :help="t('subsiteAdmin.finance.ordersRefundRequestNote')"
+      help-width-class="w-72"
       width="normal"
       @close="closeRefundRequestDialog"
     >
@@ -95,18 +97,10 @@
         v-if="requestTargetOrder"
         id="subsite-refund-request-form"
         :state="requestForm"
-        class="space-y-4"
+        class="space-y-3"
         data-testid="subsite-refund-request-dialog"
         @submit="handleRefundRequestSubmit"
       >
-        <UAlert
-          color="info"
-          variant="subtle"
-          icon="i-lucide-shield-check"
-          :description="t('subsiteAdmin.finance.ordersRefundRequestNote')"
-          data-testid="refund-request-platform-note"
-        />
-
         <dl class="space-y-1.5 rounded-lg border border-default bg-elevated/40 p-3 text-sm">
           <div class="flex justify-between gap-2">
             <dt class="text-muted">{{ t('payment.orders.orderId') }}</dt>
@@ -156,6 +150,20 @@
             <template #leading><span class="text-muted">$</span></template>
           </UInput>
         </UFormField>
+
+        <UAlert
+          v-if="requestBalanceInsufficient"
+          color="error"
+          variant="subtle"
+          icon="i-kubai-ban"
+          :description="
+            t('subsiteAdmin.finance.ordersRefundRequestBalanceInsufficient', {
+              required: formatSubsiteUsd(requestForm.amount),
+              available: formatSubsiteUsd(requestUserBalance ?? 0),
+            })
+          "
+          data-testid="refund-request-insufficient-balance-alert"
+        />
 
         <UFormField :label="t('subsiteAdmin.finance.ordersRefundRequestReason')" required>
           <UTextarea
@@ -282,8 +290,16 @@ function generateIdempotencyKey(): string {
 
 const requestAlreadySettled = computed(() => settledRefundAmount(requestTargetOrder.value))
 const requestMaxRefundable = computed(() => remainingRefundable(requestTargetOrder.value))
+const requestBalanceInsufficient = computed(() => {
+  const order = requestTargetOrder.value
+  if (!order || order.order_type !== 'balance' || requestUserBalance.value == null) return false
+  const amt = Number(requestForm.amount)
+  if (!Number.isFinite(amt) || amt <= 0) return false
+  return amt > requestUserBalance.value + 1e-6
+})
 const requestSubmitDisabled = computed(() => {
   if (props.readOnly || requestSubmitting.value || requestMaxRefundable.value <= 0) return true
+  if (requestBalanceInsufficient.value) return true
   const amt = Number(requestForm.amount)
   if (!Number.isFinite(amt) || amt <= 0 || amt > requestMaxRefundable.value + 1e-6) return true
   return !requestForm.reason.trim()

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -264,7 +265,7 @@ func (r *appTestSubsiteRepo) ListApplications(_ context.Context, filter SubsiteA
 	return out, &pagination.PaginationResult{Total: int64(len(out)), Page: filter.Page, PageSize: filter.PageSize, Pages: 1}, nil
 }
 
-func (r *appTestSubsiteRepo) ApproveApplicationAtomic(_ context.Context, appID, adminUserID int64, note string, _ *AdminCreateSubsiteInput) (*SubsiteApplication, *Subsite, error) {
+func (r *appTestSubsiteRepo) ApproveApplicationAtomic(_ context.Context, appID, adminUserID int64, note string, opts *AdminCreateSubsiteInput) (*SubsiteApplication, *Subsite, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.userRepo.mu.Lock()
@@ -294,16 +295,28 @@ func (r *appTestSubsiteRepo) ApproveApplicationAtomic(_ context.Context, appID, 
 		v := adminUserID
 		approvedBy = &v
 	}
+	rebateMode := SubsiteDefaultRebateMode
+	freezeDays := SubsiteDefaultCommissionFreezeDay
+	if opts != nil {
+		if strings.TrimSpace(opts.RebateMode) != "" {
+			rebateMode = strings.TrimSpace(opts.RebateMode)
+		}
+		if opts.CommissionFreezeDays != nil && *opts.CommissionFreezeDays >= 0 {
+			freezeDays = *opts.CommissionFreezeDays
+		}
+	}
 	r.nextSubID++
 	sub := &Subsite{
-		ID:          r.nextSubID,
-		OwnerUserID: a.UserID,
-		Status:      SubsiteStatusActive,
-		SiteName:    a.SiteName,
-		ApprovedAt:  &now,
-		ApprovedBy:  approvedBy,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		ID:                   r.nextSubID,
+		OwnerUserID:          a.UserID,
+		Status:               SubsiteStatusActive,
+		SiteName:             a.SiteName,
+		RebateMode:           rebateMode,
+		CommissionFreezeDays: freezeDays,
+		ApprovedAt:           &now,
+		ApprovedBy:           approvedBy,
+		CreatedAt:            now,
+		UpdatedAt:            now,
 	}
 	r.subsites[sub.ID] = sub
 	a.Status = SubsiteApplicationStatusApproved
@@ -370,7 +383,7 @@ func TestSubsiteService_SelfApplyConfig_DefaultsAndValidation(t *testing.T) {
 
 	cfg, err := svc.ResolveSelfApplyConfigStrict(ctx)
 	require.NoError(t, err)
-	require.True(t, cfg.SelfApplyEnabled)
+	require.False(t, cfg.SelfApplyEnabled)
 	require.True(t, cfg.AutoApprove)
 	require.InDelta(t, 1000.0, cfg.MinTotalRecharged, 1e-9)
 	require.InDelta(t, 188.0, cfg.BalanceFee, 1e-9)
@@ -388,18 +401,18 @@ func TestSubsiteService_SelfApplyConfig_DefaultsAndValidation(t *testing.T) {
 		require.Error(t, updErr)
 	}
 
-	disabled := false
+	enabled := true
 	autoOff := false
 	minRec := 2500.0
 	fee := 99.5
 	updated, err := svc.UpdateSelfApplyConfig(ctx, SubsiteSelfApplyConfigUpdate{
-		SelfApplyEnabled:  &disabled,
+		SelfApplyEnabled:  &enabled,
 		AutoApprove:       &autoOff,
 		MinTotalRecharged: &minRec,
 		BalanceFee:        &fee,
 	})
 	require.NoError(t, err)
-	require.False(t, updated.SelfApplyEnabled)
+	require.True(t, updated.SelfApplyEnabled)
 	require.False(t, updated.AutoApprove)
 	require.InDelta(t, 2500.0, updated.MinTotalRecharged, 1e-9)
 	require.InDelta(t, 99.5, updated.BalanceFee, 1e-9)
@@ -418,6 +431,8 @@ func TestSubsiteConsole_SelfApplyDualThreshold_ConcurrencyAndRefundIdempotency(t
 	repo := newAppTestSubsiteRepo(userRepo)
 	// Pin manual review mode to verify pending/reject/close/refund/re-apply lifecycle.
 	settingRepo := &stubSubsiteAtomicSettingRepo{values: map[string]string{
+		SettingKeySubsiteEnabled:          "true",
+		SettingKeySubsiteSelfApplyEnabled: "true",
 		SettingKeySubsiteApplyAutoApprove: "false",
 	}}
 	settingSvc := NewSettingService(settingRepo, &config.Config{})
@@ -582,6 +597,8 @@ func TestSubsiteConsole_AdminApproveApplication_EmailNotificationAndDefaults(t *
 	require.NoError(t, settingRepo.SetMultiple(ctx, platSMTP.settings()))
 	require.NoError(t, settingRepo.Set(ctx, SettingKeySiteName, "Kedaya Main"))
 	require.NoError(t, settingRepo.Set(ctx, SettingKeyFrontendURL, "https://main.example.test"))
+	require.NoError(t, settingRepo.Set(ctx, SettingKeySubsiteEnabled, "true"))
+	require.NoError(t, settingRepo.Set(ctx, SettingKeySubsiteSelfApplyEnabled, "true"))
 	require.NoError(t, settingRepo.Set(ctx, SettingKeySubsiteApplyAutoApprove, "false"))
 
 	secRepo := newStubSubsiteSecurityRepo()
@@ -737,8 +754,11 @@ func TestSubsiteConsole_SelfApply_AutoApproveImmediateActivationAndConcurrency(t
 		},
 	}
 	repo := newAppTestSubsiteRepo(userRepo)
-	// Empty setting repo verifies SubsiteDefaultApplyAutoApprove == true by default.
-	settingRepo := &stubSubsiteAtomicSettingRepo{values: map[string]string{}}
+	// Explicitly enable subsite + self-apply while leaving auto-approve unset to verify SubsiteDefaultApplyAutoApprove == true.
+	settingRepo := &stubSubsiteAtomicSettingRepo{values: map[string]string{
+		SettingKeySubsiteEnabled:          "true",
+		SettingKeySubsiteSelfApplyEnabled: "true",
+	}}
 	settingSvc := NewSettingService(settingRepo, &config.Config{})
 	subSvc := NewSubsiteService(repo, &config.Config{}, settingSvc, nil, nil, nil)
 	billingCacheRaw := &appTestBillingCache{}
@@ -807,6 +827,8 @@ func TestSubsiteConsole_SelfApply_AutoApproveImmediateActivationAndConcurrency(t
 	// P1-6: balance=50 with frozen_balance=40 must allow a 45 fee (no double-deduction).
 	userRepo.users[304] = &User{ID: 304, Email: "bal50@example.test", Username: "bal50", Status: StatusActive, Balance: 50, FrozenBalance: 40, TotalRecharged: 100}
 	appSettingSvc := NewSettingService(&stubSubsiteAtomicSettingRepo{values: map[string]string{
+		SettingKeySubsiteEnabled:                "true",
+		SettingKeySubsiteSelfApplyEnabled:       "true",
 		SettingKeySubsiteApplyAutoApprove:       "false",
 		SettingKeySubsiteApplyBalanceFee:        "45",
 		SettingKeySubsiteApplyMinTotalRecharged: "1000",
@@ -822,7 +844,7 @@ func TestSubsiteConsole_SelfApply_AutoApproveImmediateActivationAndConcurrency(t
 	require.InDelta(t, 5.0, userRepo.users[304].Balance, 1e-9)
 }
 
-func TestSubsiteFeatureToggleDefaultsTrueAndBlocksApplicationsWhenDisabled(t *testing.T) {
+func TestSubsiteFeatureToggleDefaultsFalseAndEnablesOnOptIn(t *testing.T) {
 	ctx := context.Background()
 	userRepo := &appTestUserRepo{
 		users: map[int64]*User{
@@ -835,19 +857,37 @@ func TestSubsiteFeatureToggleDefaultsTrueAndBlocksApplicationsWhenDisabled(t *te
 	subSvc := NewSubsiteService(repo, &config.Config{}, settingSvc, nil, nil, nil)
 	consoleSvc := NewSubsiteConsoleService(subSvc, userRepo, nil, nil, nil, nil, nil, nil, nil, settingSvc)
 
-	// Default when unset in DB must be true for production backwards compatibility.
+	// Default when unset in DB must be false (opt-in) and block applications with ErrSubsiteDisabled.
 	enabled, err := settingSvc.IsSubsiteEnabled(ctx)
 	require.NoError(t, err)
-	require.True(t, enabled)
+	require.False(t, enabled)
 	subEnabled, err := subSvc.IsSubsiteEnabled(ctx)
 	require.NoError(t, err)
-	require.True(t, subEnabled)
+	require.False(t, subEnabled)
 
+	_, err = consoleSvc.GetMySubsiteApplicationStatus(ctx, 401)
+	require.ErrorIs(t, err, ErrSubsiteDisabled)
+	_, err = consoleSvc.SubmitSubsiteApplication(ctx, 401, "BlockedSite", "Should fail when unset", appTestPtrFloat64(0))
+	require.ErrorIs(t, err, ErrSubsiteDisabled)
+
+	// Opting in subsite_enabled=true unlocks status, while self-apply stays off until explicitly enabled.
+	settingRepo.values[SettingKeySubsiteEnabled] = "true"
+	enabled, err = settingSvc.IsSubsiteEnabled(ctx)
+	require.NoError(t, err)
+	require.True(t, enabled)
 	status, err := consoleSvc.GetMySubsiteApplicationStatus(ctx, 401)
 	require.NoError(t, err)
+	require.False(t, status.SelfApplyEnabled)
+	require.False(t, status.CanApply)
+
+	// Opting in subsite_self_apply_enabled=true allows application.
+	settingRepo.values[SettingKeySubsiteSelfApplyEnabled] = "true"
+	status, err = consoleSvc.GetMySubsiteApplicationStatus(ctx, 401)
+	require.NoError(t, err)
+	require.True(t, status.SelfApplyEnabled)
 	require.True(t, status.CanApply)
 
-	// Turning subsite_enabled off blocks application status and submission with ErrSubsiteDisabled.
+	// Turning subsite_enabled back off blocks application status and submission with ErrSubsiteDisabled.
 	settingRepo.values[SettingKeySubsiteEnabled] = "false"
 	enabled, err = settingSvc.IsSubsiteEnabled(ctx)
 	require.NoError(t, err)
@@ -858,4 +898,146 @@ func TestSubsiteFeatureToggleDefaultsTrueAndBlocksApplicationsWhenDisabled(t *te
 
 	_, err = consoleSvc.SubmitSubsiteApplication(ctx, 401, "BlockedSite", "Should fail when disabled", appTestPtrFloat64(0))
 	require.ErrorIs(t, err, ErrSubsiteDisabled)
+}
+
+func TestSubsiteService_NewSubsiteDefaults_ConfigAndAllCreationPaths(t *testing.T) {
+	ctx := context.Background()
+	userRepo := &appTestUserRepo{
+		users: map[int64]*User{
+			500: {ID: 500, Email: "existing@example.test", Username: "existing", Status: StatusActive, Balance: 500, TotalRecharged: 2000},
+			501: {ID: 501, Email: "manual@example.test", Username: "manual", Status: StatusActive, Balance: 500, TotalRecharged: 2000},
+			502: {ID: 502, Email: "override@example.test", Username: "override", Status: StatusActive, Balance: 500, TotalRecharged: 2000},
+			503: {ID: 503, Email: "approve@example.test", Username: "approve", Status: StatusActive, Balance: 500, TotalRecharged: 2000},
+			504: {ID: 504, Email: "auto@example.test", Username: "auto", Status: StatusActive, Balance: 500, TotalRecharged: 2000},
+			505: {ID: 505, Email: "zero@example.test", Username: "zero", Status: StatusActive, Balance: 500, TotalRecharged: 2000},
+		},
+	}
+	repo := newAppTestSubsiteRepo(userRepo)
+	settingRepo := &stubSubsiteAtomicSettingRepo{values: map[string]string{}}
+	settingSvc := NewSettingService(settingRepo, &config.Config{})
+	subSvc := NewSubsiteService(repo, &config.Config{}, settingSvc, nil, nil, nil)
+	consoleSvc := NewSubsiteConsoleService(subSvc, userRepo, nil, nil, nil, nil, nil, nil, nil, settingSvc)
+
+	// 1. Unset defaults preserve legacy behavior (hybrid, 7 days).
+	cfg, err := subSvc.ResolveSelfApplyConfigStrict(ctx)
+	require.NoError(t, err)
+	require.Equal(t, SubsiteRebateModeHybrid, cfg.DefaultRebateMode)
+	require.Equal(t, 7, cfg.DefaultCommissionFreezeDays)
+
+	// Create an existing subsite before changing defaults.
+	existingView, err := consoleSvc.AdminCreateSubsite(ctx, 1, AdminCreateSubsiteInput{
+		OwnerUserID: 500,
+		SiteName:    "ExistingSub",
+	})
+	require.NoError(t, err)
+	require.Equal(t, SubsiteRebateModeHybrid, existingView.Subsite.RebateMode)
+	require.Equal(t, 7, existingView.Subsite.CommissionFreezeDays)
+
+	// 2. Reject invalid enum & out-of-range freeze days without mutating settings.
+	emptyMode := ""
+	badMode := "invalid_mode"
+	negDays := -1
+	overDays := 366
+	for _, bad := range []SubsiteSelfApplyConfigUpdate{
+		{DefaultRebateMode: &emptyMode},
+		{DefaultRebateMode: &badMode},
+		{DefaultCommissionFreezeDays: &negDays},
+		{DefaultCommissionFreezeDays: &overDays},
+	} {
+		_, updErr := subSvc.UpdateSelfApplyConfig(ctx, bad)
+		require.Error(t, updErr)
+	}
+	require.Empty(t, settingRepo.values)
+
+	// 3. Persist new defaults (spread_only, 14 days). Partial updates preserve them.
+	spread := SubsiteRebateModeSpreadOnly
+	days14 := 14
+	updated, err := subSvc.UpdateSelfApplyConfig(ctx, SubsiteSelfApplyConfigUpdate{
+		DefaultRebateMode:           &spread,
+		DefaultCommissionFreezeDays: &days14,
+	})
+	require.NoError(t, err)
+	require.Equal(t, SubsiteRebateModeSpreadOnly, updated.DefaultRebateMode)
+	require.Equal(t, 14, updated.DefaultCommissionFreezeDays)
+
+	autoOff := false
+	partial, err := subSvc.UpdateSelfApplyConfig(ctx, SubsiteSelfApplyConfigUpdate{
+		AutoApprove: &autoOff,
+	})
+	require.NoError(t, err)
+	require.False(t, partial.AutoApprove)
+	require.Equal(t, SubsiteRebateModeSpreadOnly, partial.DefaultRebateMode)
+	require.Equal(t, 14, partial.DefaultCommissionFreezeDays)
+
+	// Existing subsite remains untouched.
+	require.Equal(t, SubsiteRebateModeHybrid, repo.subsites[existingView.Subsite.ID].RebateMode)
+	require.Equal(t, 7, repo.subsites[existingView.Subsite.ID].CommissionFreezeDays)
+
+	// 4. Path 1: Manual creation uses defaults when omitted, explicit values override (including 0 days).
+	manualView, err := consoleSvc.AdminCreateSubsite(ctx, 1, AdminCreateSubsiteInput{
+		OwnerUserID: 501,
+		SiteName:    "ManualDefaultSub",
+	})
+	require.NoError(t, err)
+	require.Equal(t, SubsiteRebateModeSpreadOnly, manualView.Subsite.RebateMode)
+	require.Equal(t, 14, manualView.Subsite.CommissionFreezeDays)
+
+	zero := 0
+	overrideView, err := consoleSvc.AdminCreateSubsite(ctx, 1, AdminCreateSubsiteInput{
+		OwnerUserID:          502,
+		SiteName:             "ManualOverrideSub",
+		RebateMode:           SubsiteRebateModeHybrid,
+		CommissionFreezeDays: &zero,
+	})
+	require.NoError(t, err)
+	require.Equal(t, SubsiteRebateModeHybrid, overrideView.Subsite.RebateMode)
+	require.Equal(t, 0, overrideView.Subsite.CommissionFreezeDays)
+
+	// 5. Path 2: Manual approval of pending application uses saved defaults.
+	settingRepo.values[SettingKeySubsiteEnabled] = "true"
+	settingRepo.values[SettingKeySubsiteSelfApplyEnabled] = "true"
+	pendingView, err := consoleSvc.SubmitSubsiteApplication(ctx, 503, "ManualApproveSub", "Apply", appTestPtrFloat64(0))
+	require.NoError(t, err)
+	require.NotNil(t, pendingView.Application)
+	require.Equal(t, SubsiteApplicationStatusPending, pendingView.Application.Status)
+
+	approvedApp, approvedView, err := consoleSvc.AdminApproveSubsiteApplication(ctx, pendingView.Application.ID, 1, "ok")
+	require.NoError(t, err)
+	require.Equal(t, SubsiteApplicationStatusApproved, approvedApp.Status)
+	require.Equal(t, SubsiteRebateModeSpreadOnly, approvedView.Subsite.RebateMode)
+	require.Equal(t, 14, approvedView.Subsite.CommissionFreezeDays)
+
+	// 6. Path 3: Auto-approval uses saved defaults.
+	autoOn := true
+	_, err = subSvc.UpdateSelfApplyConfig(ctx, SubsiteSelfApplyConfigUpdate{
+		AutoApprove: &autoOn,
+	})
+	require.NoError(t, err)
+
+	autoStatus, err := consoleSvc.SubmitSubsiteApplication(ctx, 504, "AutoApproveSub", "Instant", appTestPtrFloat64(0))
+	require.NoError(t, err)
+	require.True(t, autoStatus.OwnsSubsite)
+	require.NotNil(t, autoStatus.OwnedSubsiteID)
+	autoSub := repo.subsites[*autoStatus.OwnedSubsiteID]
+	require.NotNil(t, autoSub)
+	require.Equal(t, SubsiteRebateModeSpreadOnly, autoSub.RebateMode)
+	require.Equal(t, 14, autoSub.CommissionFreezeDays)
+
+	// Boundary value 0 freeze days is honored (not coerced back to 7).
+	_, err = subSvc.UpdateSelfApplyConfig(ctx, SubsiteSelfApplyConfigUpdate{
+		DefaultCommissionFreezeDays: &zero,
+	})
+	require.NoError(t, err)
+	zeroStatus, err := consoleSvc.SubmitSubsiteApplication(ctx, 505, "ZeroDaysSub", "Instant zero", appTestPtrFloat64(0))
+	require.NoError(t, err)
+	require.NotNil(t, zeroStatus.OwnedSubsiteID)
+	require.Equal(t, 0, repo.subsites[*zeroStatus.OwnedSubsiteID].CommissionFreezeDays)
+
+	// Corrupted DB values safely fall back to historical defaults.
+	settingRepo.values[SettingKeySubsiteDefaultRebateMode] = "corrupted"
+	settingRepo.values[SettingKeySubsiteDefaultCommissionFreezeDays] = "999"
+	defMode, defDays, err := subSvc.ResolveNewSubsiteDefaultsStrict(ctx)
+	require.NoError(t, err)
+	require.Equal(t, SubsiteDefaultRebateMode, defMode)
+	require.Equal(t, SubsiteDefaultCommissionFreezeDay, defDays)
 }

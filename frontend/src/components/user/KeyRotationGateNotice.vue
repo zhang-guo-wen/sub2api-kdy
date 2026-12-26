@@ -6,11 +6,20 @@
   >
     <div class="flex items-start gap-4">
       <div class="flex size-11 shrink-0 items-center justify-center rounded-full bg-amber-100 dark:bg-amber-400/20">
-        <UIcon name="i-lucide-shield-alert" class="size-6 text-amber-600 dark:text-amber-300" aria-hidden="true" />
+        <UIcon name="i-kubai-shield-alert" class="size-6 text-amber-600 dark:text-amber-300" aria-hidden="true" />
       </div>
       <div class="min-w-0 space-y-3">
         <div class="space-y-1">
-          <h2 class="text-base font-semibold">{{ t('keyRotationGate.title') }}</h2>
+          <div class="flex items-center gap-1.5">
+            <h2 class="text-base font-semibold">{{ t('keyRotationGate.title') }}</h2>
+            <HelpTooltip
+              trigger="auto"
+              side="bottom"
+              width-class="w-72"
+              :content="t('keyRotationGate.hint')"
+              :aria-label="t('keyRotationGate.title')"
+            />
+          </div>
           <p class="text-sm leading-6">{{ t('keyRotationGate.description') }}</p>
         </div>
 
@@ -25,16 +34,12 @@
           </div>
         </dl>
 
-        <p class="text-xs leading-5 text-amber-800 dark:text-amber-100/80">
-          {{ t('keyRotationGate.hint') }}
-        </p>
-
         <div class="flex flex-wrap items-center gap-2">
           <UButton
             :to="remediationPath"
             size="lg"
             color="warning"
-            icon="i-lucide-key-round"
+            icon="i-kubai-key-round"
             data-testid="key-rotation-gate-action"
           >
             {{ t('keyRotationGate.action') }}
@@ -65,6 +70,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 
 import { keyRotationGateAPI, type KeyRotationGateStatus } from '@/api/keyRotationGate'
 import { KEY_ROTATION_REMEDIATION_PATH } from '@/api/keyRotationGateCodes'

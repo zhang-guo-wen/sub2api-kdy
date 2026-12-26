@@ -4,14 +4,13 @@
   >
     <div class="w-full max-w-2xl">
       <!-- Logo & Title -->
-      <div class="mb-8 text-center">
+      <div class="mb-5 text-center">
         <div
-          class="mb-4 inline-flex h-16 w-16 items-center justify-center rounded-2xl bg-primary text-inverted shadow-(--app-shadow-card)"
+          class="mb-3 inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-primary text-inverted shadow-(--app-shadow-card)"
         >
           <Icon name="cog" size="xl" />
         </div>
-        <h1 class="text-3xl font-bold text-highlighted">{{ t('setup.title') }}</h1>
-        <p class="mt-2 text-muted">{{ t('setup.description') }}</p>
+        <h1 class="text-2xl font-bold text-highlighted sm:text-3xl">{{ t('setup.title') }}</h1>
       </div>
 
       <!-- Progress Steps -->
@@ -60,14 +59,11 @@
       <!-- Step Content -->
       <div class="rounded-2xl border border-default bg-default p-6 shadow-(--app-shadow-card) sm:p-8">
         <!-- Step 1: Database -->
-        <div v-if="currentStep === 0" class="space-y-6">
-          <div class="mb-6 text-center">
+        <div v-if="currentStep === 0" class="space-y-5">
+          <div class="mb-4 text-center">
             <h2 class="text-xl font-semibold text-highlighted">
               {{ t('setup.database.title') }}
             </h2>
-            <p class="mt-1 text-sm text-muted">
-              {{ t('setup.database.description') }}
-            </p>
           </div>
 
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -90,18 +86,6 @@
                 placeholder="5432"
               />
             </div>
-          </div>
-
-          <div class="flex items-center justify-between gap-3 rounded-xl border border-default p-3">
-            <div class="min-w-0">
-              <p class="text-sm font-medium text-highlighted">
-                {{ t("setup.redis.enableTls") }}
-              </p>
-              <p class="text-xs text-muted">
-                {{ t("setup.redis.enableTlsHint") }}
-              </p>
-            </div>
-            <Toggle v-model="formData.redis.enable_tls" />
           </div>
 
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -155,26 +139,7 @@
             :disabled="testingDb"
             class="btn btn-secondary w-full [@media(pointer:coarse)]:min-h-11"
           >
-            <svg
-              v-if="testingDb"
-              class="-ml-1 mr-2 h-4 w-4 animate-spin motion-reduce:animate-none"
-              fill="none"
-              viewBox="0 0 24 24"
-            >
-              <circle
-                class="opacity-25"
-                cx="12"
-                cy="12"
-                r="10"
-                stroke="currentColor"
-                stroke-width="4"
-              ></circle>
-              <path
-                class="opacity-75"
-                fill="currentColor"
-                d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-              ></path>
-            </svg>
+            <LoadingSpinner v-if="testingDb" size="sm" color="current" decorative class="-ml-1 mr-2" />
             <Icon v-else-if="dbConnected" name="check" size="md" class="mr-2 text-success" :stroke-width="2" />
             {{
               testingDb
@@ -187,14 +152,11 @@
         </div>
 
         <!-- Step 2: Redis -->
-        <div v-if="currentStep === 1" class="space-y-6">
-          <div class="mb-6 text-center">
+        <div v-if="currentStep === 1" class="space-y-5">
+          <div class="mb-4 text-center">
             <h2 class="text-xl font-semibold text-highlighted">
               {{ t('setup.redis.title') }}
             </h2>
-            <p class="mt-1 text-sm text-muted">
-              {{ t('setup.redis.description') }}
-            </p>
           </div>
 
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -250,14 +212,16 @@
             </div>
           </div>
 
-          <div class="flex items-center justify-between gap-3 rounded-xl border border-default p-3">
-            <div class="min-w-0">
-              <p class="text-sm font-medium text-highlighted">
+          <div class="flex items-center justify-between gap-3 rounded-xl border border-default px-3.5 py-2.5">
+            <div class="flex min-w-0 items-center">
+              <span class="text-sm font-medium text-highlighted">
                 {{ t("setup.redis.enableTls") }}
-              </p>
-              <p class="text-xs text-muted">
-                {{ t("setup.redis.enableTlsHint") }}
-              </p>
+              </span>
+              <HelpTooltip
+                trigger="auto"
+                :content="t('setup.redis.enableTlsHint')"
+                :aria-label="t('setup.redis.enableTls')"
+              />
             </div>
             <Toggle v-model="formData.redis.enable_tls" />
           </div>
@@ -268,26 +232,7 @@
             :disabled="testingRedis"
             class="btn btn-secondary w-full [@media(pointer:coarse)]:min-h-11"
           >
-            <svg
-              v-if="testingRedis"
-              class="-ml-1 mr-2 h-4 w-4 animate-spin motion-reduce:animate-none"
-              fill="none"
-              viewBox="0 0 24 24"
-            >
-              <circle
-                class="opacity-25"
-                cx="12"
-                cy="12"
-                r="10"
-                stroke="currentColor"
-                stroke-width="4"
-              ></circle>
-              <path
-                class="opacity-75"
-                fill="currentColor"
-                d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-              ></path>
-            </svg>
+            <LoadingSpinner v-if="testingRedis" size="sm" color="current" decorative class="-ml-1 mr-2" />
             <Icon
               v-else-if="redisConnected"
               name="check"
@@ -306,14 +251,11 @@
         </div>
 
         <!-- Step 3: Admin -->
-        <div v-if="currentStep === 2" class="space-y-6">
-          <div class="mb-6 text-center">
+        <div v-if="currentStep === 2" class="space-y-5">
+          <div class="mb-4 text-center">
             <h2 class="text-xl font-semibold text-highlighted">
               {{ t('setup.admin.title') }}
             </h2>
-            <p class="mt-1 text-sm text-muted">
-              {{ t('setup.admin.description') }}
-            </p>
           </div>
 
           <div>
@@ -358,14 +300,11 @@
         </div>
 
         <!-- Step 4: Complete -->
-        <div v-if="currentStep === 3" class="space-y-6">
-          <div class="mb-6 text-center">
+        <div v-if="currentStep === 3" class="space-y-5">
+          <div class="mb-4 text-center">
             <h2 class="text-xl font-semibold text-highlighted">
               {{ t('setup.ready.title') }}
             </h2>
-            <p class="mt-1 text-sm text-muted">
-              {{ t('setup.ready.description') }}
-            </p>
           </div>
 
           <div class="space-y-4">
@@ -415,26 +354,7 @@
           class="mt-6 rounded-xl border border-success/30 bg-success/10 p-4"
         >
           <div class="flex items-start gap-3">
-            <svg
-              v-if="!serviceReady"
-              class="h-5 w-5 shrink-0 animate-spin text-success motion-reduce:animate-none"
-              fill="none"
-              viewBox="0 0 24 24"
-            >
-              <circle
-                class="opacity-25"
-                cx="12"
-                cy="12"
-                r="10"
-                stroke="currentColor"
-                stroke-width="4"
-              ></circle>
-              <path
-                class="opacity-75"
-                fill="currentColor"
-                d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-              ></path>
-            </svg>
+            <LoadingSpinner v-if="!serviceReady" size="base" color="success" decorative />
             <Icon v-else name="checkCircle" size="md" class="shrink-0 text-success" />
             <div>
               <p class="text-sm font-medium text-success">
@@ -482,26 +402,7 @@
             :disabled="installing"
             class="btn btn-primary [@media(pointer:coarse)]:min-h-11"
           >
-            <svg
-              v-if="installing"
-              class="-ml-1 mr-2 h-4 w-4 animate-spin motion-reduce:animate-none"
-              fill="none"
-              viewBox="0 0 24 24"
-            >
-              <circle
-                class="opacity-25"
-                cx="12"
-                cy="12"
-                r="10"
-                stroke="currentColor"
-                stroke-width="4"
-              ></circle>
-              <path
-                class="opacity-75"
-                fill="currentColor"
-                d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-              ></path>
-            </svg>
+            <LoadingSpinner v-if="installing" size="sm" color="current" decorative class="-ml-1 mr-2" />
             {{ installing ? t('setup.status.installing') : t('setup.status.completeInstallation') }}
           </button>
         </div>
@@ -515,6 +416,8 @@ import { ref, reactive, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { testDatabase, testRedis, install, type InstallRequest } from '@/api/setup'
 import { buildGatewayUrl } from '@/api/client'
+import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Select from '@/components/common/Select.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import Icon from '@/components/icons/Icon.vue'

@@ -240,7 +240,7 @@ describe('accountAdapter capabilities, cache & subsite zero-adminAPI invariants'
       capabilities: { ...DEFAULT_SUBSITE_FORM_CAPABILITIES },
     })
     expect(formCaps.allowInteractiveOAuth).toBe(false)
-    expect(formCaps.allowProxy).toBe(false)
+    expect(formCaps.allowProxy).toBe(true)
     expect(formCaps.allowRevealApiKey).toBe(false)
     expect(formCaps.strictGroupPlatformMatch).toBe(true)
     expect(formCaps.showOriginChangeSecretWarning).toBe(true)
@@ -252,7 +252,7 @@ describe('accountAdapter capabilities, cache & subsite zero-adminAPI invariants'
     const subsiteCols = buildAccountTableColumns((k) => k, { mode: 'subsite' }).map((c) => c.key)
     expect(subsiteCols).not.toContain('usage')
     expect(subsiteCols).not.toContain('today_stats')
-    expect(subsiteCols).not.toContain('proxy')
+    expect(subsiteCols).toContain('proxy')
     expect(subsiteCols).not.toContain('scheduler_score')
     expect(subsiteCols).toContain('upstream_billing_rate')
     expect(subsiteCols).toContain('upstream_balance')
@@ -378,7 +378,6 @@ describe('accountAdapter capabilities, cache & subsite zero-adminAPI invariants'
 
     // OAuth cards hidden in subsite mode (allowInteractiveOAuth: false)
     expect(wrapper.text()).not.toContain('admin.accounts.oauthType')
-    expect(wrapper.find('[data-testid="proxy-selector"]').exists()).toBe(false)
 
     // Fill Step 0 name -> advance to Step 1 (Credentials)
     await wrapper.get('form#create-account-form input[type="text"]').setValue('Subsite Channel')
@@ -459,8 +458,8 @@ describe('accountAdapter capabilities, cache & subsite zero-adminAPI invariants'
     })
     await flushPromises()
 
-    // Admin-only widgets absent
-    expect(wrapper.find('[data-testid="proxy-selector"]').exists()).toBe(false)
+    // Admin-only widgets absent; subsite static proxy selector is enabled
+    expect(wrapper.find('[data-testid="proxy-selector"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="reveal-actions"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="auto-sync-panel"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="group-selector-stub"]').attributes('data-strict')).toBe('true')
@@ -759,5 +758,71 @@ describe('accountAdapter capabilities, cache & subsite zero-adminAPI invariants'
       updated_at: '2026-12-11T00:00:00Z',
     })
     expect(defaultGroup.long_context_pricing_enabled).toBe(false)
+  })
+
+  it('CreateAccountModal in subsite mode initializes with #1257 API-key defaults and honors manual opt-out', async () => {
+    const createAccount = vi.fn().mockResolvedValue(
+      makeSubsiteAccount({
+        id: 702,
+        extra: { upstream_billing_rate_sync_enabled: true },
+      })
+    )
+    const updateAccount = vi.fn()
+    const probeUpstreamBilling = vi.fn().mockResolvedValue({})
+    const subsiteAdapter: AccountFormAdapter = {
+      mode: 'subsite',
+      capabilities: { ...DEFAULT_SUBSITE_FORM_CAPABILITIES },
+      createAccount,
+      updateAccount,
+      probeUpstreamBilling,
+    }
+
+    const wrapper = mount(CreateAccountModal, {
+      props: {
+        show: true,
+        groups: [],
+        proxies: [],
+        adapter: subsiteAdapter,
+      },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          GroupSelector: GroupSelectorCaptureStub,
+          ModelWhitelistSelector: ModelWhitelistCaptureStub,
+          Select: { template: '<div />' },
+          ConfirmDialog: true,
+          Icon: true,
+          PlatformIcon: true,
+          ProxySelector: true,
+          QuotaLimitCard: true,
+        },
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Subsite Default Relay')
+    await wrapper.get('[data-testid="wizard-next"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('local-test-val')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(createAccount).toHaveBeenCalledTimes(1)
+    const payload = createAccount.mock.calls[0]?.[0]
+    expect(payload?.type).toBe('apikey')
+    expect(payload?.credentials?.pool_mode).toBe(true)
+    expect(payload?.upstream_billing_probe_enabled).toBe(true)
+    expect(payload?.upstream_billing_rate_sync_enabled).toBe(true)
+    expect(payload?.extra?.upstream_balance_alert).toMatchObject({
+      enabled: true,
+      threshold: 10,
+      auto_pause_enabled: false,
+      auto_resume_enabled: false,
+    })
+    expect(payload?.extra?.upstream_rate_guard).toBeUndefined()
+    expect(updateAccount).not.toHaveBeenCalled()
+    expect(probeUpstreamBilling).toHaveBeenCalledWith(702)
+    expectZeroAdminAPICalls()
+    wrapper.unmount()
   })
 })

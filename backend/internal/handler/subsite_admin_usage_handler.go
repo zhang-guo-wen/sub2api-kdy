@@ -52,6 +52,9 @@ type SubsiteUsageLogDTO struct {
 	// the platform's internal upstream cost of distributed rows. Omitted when the wholesale amount
 	// of a distributed row could not be loaded (never guessed).
 	OwnerCost *float64 `json:"owner_cost,omitempty"`
+	// UserNote is the subsite owner's private note for the row's user, when the user belongs
+	// to this subsite. Empty when no note exists.
+	UserNote string `json:"user_note"`
 }
 
 // SubsiteUsageStatsDTO omits main-site account cost and upstream endpoint breakdowns.
@@ -115,7 +118,14 @@ func subsiteUpstreamReasoningEffort(l *service.UsageLog) *string {
 	return &forwarded
 }
 
-func toSubsiteUsageLogDTO(l *service.UsageLog, subsiteID int64, groupNameMap map[int64]string, ownedChannelIDs map[int64]struct{}, platformCosts map[string]float64) SubsiteUsageLogDTO {
+func toSubsiteUsageLogDTO(
+	l *service.UsageLog,
+	subsiteID int64,
+	groupNameMap map[int64]string,
+	ownedChannelIDs map[int64]struct{},
+	platformCosts map[string]float64,
+	bonusBalances map[int64]float64,
+) SubsiteUsageLogDTO {
 	base := dto.UsageLogFromService(l)
 	if base != nil && len(groupNameMap) > 0 {
 		if base.GroupSummary != nil && base.GroupSummary.ID > 0 {
@@ -126,6 +136,18 @@ func toSubsiteUsageLogDTO(l *service.UsageLog, subsiteID int64, groupNameMap map
 		if base.Group != nil && base.Group.ID > 0 {
 			if name, ok := groupNameMap[base.Group.ID]; ok && name != "" {
 				base.Group.Name = name
+			}
+		}
+	}
+	// Populate current remaining balance on UserSummary only when the user is verified
+	// to belong to this subsite (defense-in-depth tenant isolation).
+	if base != nil && base.UserSummary != nil && l != nil && l.User != nil && l.User.SubsiteID != nil && *l.User.SubsiteID == subsiteID {
+		bal := l.User.Balance
+		base.UserSummary.Balance = &bal
+		if bonusBalances != nil {
+			if bonus, ok := bonusBalances[l.User.ID]; ok && bonus > 0 {
+				b := bonus
+				base.UserSummary.BonusBalance = &b
 			}
 		}
 	}
@@ -161,11 +183,16 @@ func toSubsiteUsageLogDTO(l *service.UsageLog, subsiteID int64, groupNameMap map
 	if base != nil {
 		base.UpstreamEndpoint = l.UpstreamEndpoint
 	}
-	if l.AccountID > 0 {
-		aid := l.AccountID
-		out.AccountID = &aid
+	// Defense-in-depth: never expose an account that does not belong to this subsite
+	// (including accounts reclaimed/moved back to main site with SubsiteID == nil).
+	accountOwnedBySubsite := l.Account == nil || (l.Account.SubsiteID != nil && *l.Account.SubsiteID == subsiteID)
+	if accountOwnedBySubsite {
+		if l.AccountID > 0 {
+			aid := l.AccountID
+			out.AccountID = &aid
+		}
+		out.Account = dto.AccountSummaryFromService(l.Account)
 	}
-	out.Account = dto.AccountSummaryFromService(l.Account)
 	out.AccountRateMultiplier = l.AccountRateMultiplier
 	if l.ChannelID != nil && *l.ChannelID > 0 && ownedChannelIDs != nil {
 		if _, owned := ownedChannelIDs[*l.ChannelID]; owned {
@@ -276,7 +303,7 @@ func validateSubsiteUsageRequestIDSearch(input string, start, end *time.Time) er
 }
 
 func (h *SubsiteAdminHandler) parseSubsiteUsageFilters(c *gin.Context, subsite *service.Subsite, statsMode, exportMode bool) (usagestats.UsageLogFilters, bool) {
-	var userID, apiKeyID, groupID int64
+	var userID, apiKeyID, groupID, accountID int64
 	if raw := strings.TrimSpace(c.Query("user_id")); raw != "" {
 		id, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || id <= 0 {
@@ -301,10 +328,26 @@ func (h *SubsiteAdminHandler) parseSubsiteUsageFilters(c *gin.Context, subsite *
 		}
 		groupID = id
 	}
+	if raw := strings.TrimSpace(c.Query("account_id")); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid account_id", "INVALID_REQUEST", nil)
+			return usagestats.UsageLogFilters{}, false
+		}
+		accountID = id
+	}
 
 	if err := h.consoleSvc.ValidateOwnerUsageScopeFilters(c.Request.Context(), subsite, userID, apiKeyID, groupID); err != nil {
 		response.ErrorFrom(c, err)
 		return usagestats.UsageLogFilters{}, false
+	}
+	// Fail-closed anti-enumeration check: any account_id not owned by this subsite
+	// (including non-existent, main-site, or other-subsite accounts) uniformly returns 404.
+	if accountID > 0 {
+		if err := h.consoleSvc.ValidateOwnerUsageAccountFilter(c.Request.Context(), subsite, accountID); err != nil {
+			response.ErrorWithDetails(c, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND", nil)
+			return usagestats.UsageLogFilters{}, false
+		}
 	}
 
 	var requestType *int16
@@ -429,10 +472,17 @@ func (h *SubsiteAdminHandler) parseSubsiteUsageFilters(c *gin.Context, subsite *
 		statsScope = usagestats.StatsScopeSummary
 	}
 
+	var selfOperatedSubsiteID int64
+	if accountID > 0 {
+		selfOperatedSubsiteID = subsite.ID
+	}
+
 	return usagestats.UsageLogFilters{
 		UserID:                         userID,
 		UserSubsiteID:                  subsite.ID,
+		SelfOperatedSubsiteID:          selfOperatedSubsiteID,
 		APIKeyID:                       apiKeyID,
+		AccountID:                      accountID,
 		GroupID:                        groupID,
 		RequestID:                      requestID,
 		ExcludeUpstreamRequestIDSearch: true,
@@ -511,8 +561,13 @@ func (h *SubsiteAdminHandler) resolveSubsiteUsageChartFilters(
 	}
 
 	// Enforce strict tenant isolation and zero wholesale/account cost leakage.
+	// AccountID was already verified fail-closed to belong to this subsite's self-operated pool.
 	filters.UserSubsiteID = subsite.ID
-	filters.AccountID = 0
+	if filters.AccountID > 0 {
+		filters.SelfOperatedSubsiteID = subsite.ID
+	} else {
+		filters.SelfOperatedSubsiteID = 0
+	}
 	filters.OmitAccountCost = true
 	filters.ModelFilterSource = usagestats.ModelSourceRequested
 	filters.ExcludeUpstreamRequestIDSearch = true
@@ -724,9 +779,27 @@ func (h *SubsiteAdminHandler) ListUsage(c *gin.Context) {
 	groupNameMap := h.consoleSvc.OwnerUsageGroupNameMap(c.Request.Context(), subsite)
 	ownedChannelIDs := h.resolveOwnedUsageChannelIDs(c.Request.Context(), subsite.ID, records)
 	platformCosts := h.loadSubsiteUsagePlatformCosts(c.Request.Context(), subsite.ID, records)
+	var bonusBalances map[int64]float64
+	var userNotes map[int64]string
+	if len(records) > 0 {
+		userIDs := make([]int64, 0, len(records))
+		for i := range records {
+			if records[i].User != nil && records[i].User.SubsiteID != nil && *records[i].User.SubsiteID == subsite.ID {
+				userIDs = append(userIDs, records[i].User.ID)
+			}
+		}
+		if len(userIDs) > 0 {
+			bonusBalances = h.consoleSvc.ListOwnerUserBonusBalances(c.Request.Context(), subsite, userIDs)
+			userNotes = h.consoleSvc.ListOwnerUserNotes(c.Request.Context(), subsite, userIDs)
+		}
+	}
 	out := make([]SubsiteUsageLogDTO, 0, len(records))
 	for i := range records {
-		out = append(out, toSubsiteUsageLogDTO(&records[i], subsite.ID, groupNameMap, ownedChannelIDs, platformCosts))
+		rowDTO := toSubsiteUsageLogDTO(&records[i], subsite.ID, groupNameMap, ownedChannelIDs, platformCosts, bonusBalances)
+		if records[i].User != nil && records[i].User.SubsiteID != nil && *records[i].User.SubsiteID == subsite.ID {
+			rowDTO.UserNote = userNotes[records[i].User.ID]
+		}
+		out = append(out, rowDTO)
 	}
 	var total int64
 	if pageRes != nil {
@@ -838,7 +911,7 @@ func (h *SubsiteAdminHandler) ExportUsage(c *gin.Context) {
 				truncated = true
 				break
 			}
-			rowDTO := toSubsiteUsageLogDTO(&records[i], subsite.ID, groupNameMap, nil, platformCosts)
+			rowDTO := toSubsiteUsageLogDTO(&records[i], subsite.ID, groupNameMap, nil, platformCosts, nil)
 			var userEmail, apiKeyName, groupIDStr, groupName, accountName string
 			if rowDTO.UserSummary != nil {
 				userEmail = rowDTO.UserSummary.Email
@@ -1020,4 +1093,199 @@ func (h *SubsiteAdminHandler) ListUsageGroups(c *gin.Context) {
 		return
 	}
 	response.Success(c, items)
+}
+
+// ListUsageErrors GET /api/v1/subsite-admin/usage/errors
+func (h *SubsiteAdminHandler) ListUsageErrors(c *gin.Context) {
+	subsite, _, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	if scope, hasScope := service.ActorScopeFromContext(c.Request.Context()); hasScope {
+		if !scope.AllowsSubsite(subsite.ID) {
+			response.ErrorWithDetails(c, http.StatusForbidden, "Subsite scope mismatch", "FORBIDDEN", nil)
+			return
+		}
+	}
+	if h.opsSvc == nil {
+		response.ErrorFrom(c, service.ErrServiceUnavailable)
+		return
+	}
+
+	var userID, apiKeyID, groupID int64
+	if raw := strings.TrimSpace(c.Query("user_id")); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid user_id", "INVALID_REQUEST", nil)
+			return
+		}
+		userID = id
+	}
+	if raw := strings.TrimSpace(c.Query("api_key_id")); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid api_key_id", "INVALID_REQUEST", nil)
+			return
+		}
+		apiKeyID = id
+	}
+	if raw := strings.TrimSpace(c.Query("group_id")); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid group_id", "INVALID_REQUEST", nil)
+			return
+		}
+		groupID = id
+	}
+
+	if err := h.consoleSvc.ValidateOwnerUsageScopeFilters(c.Request.Context(), subsite, userID, apiKeyID, groupID); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	userTZ := strings.TrimSpace(c.Query("timezone"))
+	startStr := strings.TrimSpace(c.Query("start_date"))
+	if startStr == "" {
+		startStr = strings.TrimSpace(c.Query("start_time"))
+	}
+	endStr := strings.TrimSpace(c.Query("end_date"))
+	if endStr == "" {
+		endStr = strings.TrimSpace(c.Query("end_time"))
+	}
+
+	var startTime, endTime *time.Time
+	if startStr != "" {
+		t, err := parseSubsiteUsageDateBoundary(startStr, userTZ, false)
+		if err != nil || t.IsZero() {
+			response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid start_date format", "INVALID_DATE_RANGE", nil)
+			return
+		}
+		startTime = &t
+	}
+	if endStr != "" {
+		t, err := parseSubsiteUsageDateBoundary(endStr, userTZ, true)
+		if err != nil || t.IsZero() {
+			response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid end_date format", "INVALID_DATE_RANGE", nil)
+			return
+		}
+		endTime = &t
+	}
+
+	now := timezone.NowInUserLocation(userTZ)
+	if startTime == nil && endTime == nil {
+		st := now.Add(-service.SubsiteUsageErrorsDefaultWindow)
+		et := now
+		startTime = &st
+		endTime = &et
+	} else if startTime == nil {
+		st := endTime.Add(-service.SubsiteUsageErrorsDefaultWindow)
+		startTime = &st
+	} else if endTime == nil {
+		et := now
+		if !startTime.Before(et) {
+			et = startTime.Add(service.SubsiteUsageErrorsDefaultWindow)
+		}
+		endTime = &et
+	}
+	if !startTime.Before(*endTime) {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "start_date must be before end_date", "INVALID_DATE_RANGE", nil)
+		return
+	}
+	if endTime.Sub(*startTime) > service.SubsiteUsageErrorsMaxWindow+time.Second {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "Date range cannot exceed 30 days", "INVALID_DATE_RANGE", nil)
+		return
+	}
+
+	requestID := strings.TrimSpace(c.Query("request_id"))
+	if strings.HasPrefix(requestID, "*") {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "Wildcard substring request_id search is not supported", "INVALID_REQUEST", nil)
+		return
+	}
+	if err := validateSubsiteUsageRequestIDSearch(requestID, startTime, endTime); err != nil {
+		response.ErrorWithDetails(c, http.StatusBadRequest, err.Error(), "INVALID_REQUEST", nil)
+		return
+	}
+
+	page, pageSize := response.ParsePagination(c)
+	if page > service.SubsiteUsageErrorsMaxPage {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "page cannot exceed 500", "INVALID_REQUEST", nil)
+		return
+	}
+	if pageSize > service.SubsiteUsageErrorsMaxPageSize {
+		pageSize = service.SubsiteUsageErrorsMaxPageSize
+	}
+
+	filter := &service.OpsErrorLogFilter{
+		Page:      page,
+		PageSize:  pageSize,
+		StartTime: startTime,
+		EndTime:   endTime,
+		RequestID: requestID,
+		Model:     strings.TrimSpace(c.Query("model")),
+		Platform:  strings.TrimSpace(c.Query("platform")),
+	}
+	if userID > 0 {
+		uid := userID
+		filter.UserID = &uid
+	}
+	if apiKeyID > 0 {
+		kid := apiKeyID
+		filter.APIKeyID = &kid
+	}
+	if groupID > 0 {
+		gid := groupID
+		filter.GroupID = &gid
+	}
+	if sc := strings.TrimSpace(c.Query("status_code")); sc != "" {
+		n, err := strconv.Atoi(sc)
+		if err != nil || n < 0 {
+			response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid status_code", "INVALID_REQUEST", nil)
+			return
+		}
+		filter.StatusCodes = []int{n}
+	}
+	if cat := strings.TrimSpace(c.Query("category")); cat != "" {
+		phases, types := service.CategoryToFilter(cat)
+		filter.ErrorPhasesAny = phases
+		filter.ErrorTypesAny = types
+	}
+	filter.SetSort(c.Query("sort_by"), c.Query("sort_order"))
+
+	groupNameMap := h.consoleSvc.OwnerUsageGroupNameMap(c.Request.Context(), subsite)
+	result, err := h.opsSvc.ListSubsiteErrorLogs(c.Request.Context(), subsite.ID, filter, groupNameMap)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Paginated(c, result.Items, int64(result.Total), result.Page, result.PageSize)
+}
+
+// GetUsageErrorDetail GET /api/v1/subsite-admin/usage/errors/:id
+func (h *SubsiteAdminHandler) GetUsageErrorDetail(c *gin.Context) {
+	subsite, _, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	if scope, hasScope := service.ActorScopeFromContext(c.Request.Context()); hasScope {
+		if !scope.AllowsSubsite(subsite.ID) {
+			response.ErrorWithDetails(c, http.StatusForbidden, "Subsite scope mismatch", "FORBIDDEN", nil)
+			return
+		}
+	}
+	if h.opsSvc == nil {
+		response.ErrorFrom(c, service.ErrServiceUnavailable)
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(c.Param("id")), 10, 64)
+	if err != nil || id <= 0 {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid error id", "INVALID_REQUEST", nil)
+		return
+	}
+	groupNameMap := h.consoleSvc.OwnerUsageGroupNameMap(c.Request.Context(), subsite)
+	detail, err := h.opsSvc.GetSubsiteErrorLogDetail(c.Request.Context(), subsite.ID, id, groupNameMap)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, detail)
 }

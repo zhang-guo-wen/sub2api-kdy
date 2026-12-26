@@ -55,6 +55,7 @@ import type {
   AdminUserAffiliateCodeQuota,
 } from "@/api/admin/affiliates";
 import { extractApiErrorMessage, extractI18nErrorMessage } from "@/utils/apiError";
+import { defaultAPIKeyAccountCreateDefaults } from "@/components/account/upstreamBillingDefaults";
 import { getViewCache, getViewCacheGeneration, invalidateViewCache, isViewCacheGenerationCurrent, setViewCache } from "@/utils/viewCache";
 import { useDelayedLoading } from "@/composables/useDelayedLoading";
 import { parseTableDefaultPageSizeInput, parseTablePageSizeOptionsInput } from "@/utils/tablePreferences";
@@ -152,16 +153,16 @@ export function useSettingsViewState() {
     { immediate: true, flush: "sync" },
   );
   const settingsTabs = [
-    { key: "general" as SettingsTab, icon: "i-lucide-house" },
-    { key: "appearance" as SettingsTab, icon: "i-lucide-palette" },
-    { key: "agreement" as SettingsTab, icon: "i-lucide-file-text" },
-    { key: "features" as SettingsTab, icon: "i-lucide-zap" },
-    { key: "security" as SettingsTab, icon: "i-lucide-shield" },
-    { key: "users" as SettingsTab, icon: "i-lucide-user" },
-    { key: "gateway" as SettingsTab, icon: "i-lucide-server" },
-    { key: "payment" as SettingsTab, icon: "i-lucide-credit-card" },
-    { key: "email" as SettingsTab, icon: "i-lucide-mail" },
-    { key: "backup" as SettingsTab, icon: "i-lucide-database" },
+    { key: "general" as SettingsTab, icon: "i-kubai-home" },
+    { key: "appearance" as SettingsTab, icon: "i-kubai-palette" },
+    { key: "agreement" as SettingsTab, icon: "i-kubai-file-text" },
+    { key: "features" as SettingsTab, icon: "i-kubai-zap" },
+    { key: "security" as SettingsTab, icon: "i-kubai-shield" },
+    { key: "users" as SettingsTab, icon: "i-kubai-user" },
+    { key: "gateway" as SettingsTab, icon: "i-kubai-server" },
+    { key: "payment" as SettingsTab, icon: "i-kubai-credit-card" },
+    { key: "email" as SettingsTab, icon: "i-kubai-mail" },
+    { key: "backup" as SettingsTab, icon: "i-kubai-database" },
   ];
 
   // UTabs (reka Tabs) owns arrow / Home / End keys and activates on mousedown and focus.
@@ -253,6 +254,7 @@ export function useSettingsViewState() {
   const saving = ref(false);
   const loadedSettingsSnapshot = ref<Record<string, unknown>>({});
   const loadedSettingsPayload = ref<Record<string, unknown>>({});
+  const loadedFieldSignatures = ref<Record<string, string>>(Object.create(null) as Record<string, string>);
   const testingSmtp = ref(false);
   const smtpRelayItems = ref<SmtpRelayFormItem[]>([]);
   const smtpRelayStatuses = ref<import("@/api/admin/settings").SmtpRelayStatus[]>([]);
@@ -368,20 +370,28 @@ export function useSettingsViewState() {
   const newAdminApiKey = ref("");
   const subscriptionGroups = ref<AdminGroup[]>([]);
 
+  // Custom / API-key account creation global defaults (#1256)
+  const apiKeyAccountCreateDefaultsLoading = ref(true);
+  const apiKeyAccountCreateDefaultsSaving = ref(false);
+  const apiKeyAccountCreateDefaultsForm = reactive(defaultAPIKeyAccountCreateDefaults());
+
   // Upstream billing probe state
   const upstreamBillingProbeLoading = ref(true);
   const upstreamBillingProbeSaving = ref(false);
+  const upstreamBillingProbeApplying = ref(false);
   const upstreamBillingProbeForm = reactive({
     enabled: true,
     interval_minutes: 30,
     balance_interval_minutes: 30,
   });
 
-  // Model whitelist auto-sync global settings (#872)
+  // Model whitelist auto-sync global settings (#872, #1256)
   const modelWhitelistAutoSyncLoading = ref(true);
   const modelWhitelistAutoSyncSaving = ref(false);
+  const modelWhitelistAutoSyncApplying = ref(false);
   const modelWhitelistAutoSyncForm = reactive({
     enabled: true,
+    default_enabled: true,
     default_interval_hours: 1,
   });
 
@@ -411,6 +421,8 @@ export function useSettingsViewState() {
 
   // Panel API Rate Limit 状态
   const panelRateLimitLoading = ref(true);
+  const panelRateLimitLoaded = ref(false);
+  const panelRateLimitLoadError = ref(false);
   const panelRateLimitSaving = ref(false);
   const panelRateLimitForm = reactive({
     enabled: true,
@@ -909,6 +921,8 @@ export function useSettingsViewState() {
     invoice_cny_to_balance_rate: number;
     invoice_default_item: string;
     invoice_min_amount_cny: number;
+    invoice_auto_approve_enabled: boolean;
+    invoice_auto_approve_max_amount_cny: number;
     invoice_webhook_url: string;
     invoice_webhook_secret_configured: boolean;
     smtp_password: string;
@@ -967,6 +981,12 @@ export function useSettingsViewState() {
     zero_output_cancel_guard_ratio_threshold: number;
     max_output_tokens_cap_enabled: boolean;
     max_output_tokens_global_cap: number;
+    billing_pricing_guard_settings: {
+      mode: 'legacy' | 'allow_warn' | 'reject';
+      fallback_policy: 'default' | 'strict' | 'mapping_chain';
+      free_models: string[];
+      group_overrides: Record<string, { mode?: 'legacy' | 'allow_warn' | 'reject' | ''; fallback_policy?: 'default' | 'strict' | 'mapping_chain' | '' }>;
+    };
   };
 
   const schedulingThresholdPlatforms = SCHEDULING_THRESHOLD_PLATFORMS;
@@ -977,6 +997,9 @@ export function useSettingsViewState() {
     registration_email_suffix_whitelist: [],
     registration_email_domain_quota_enabled: false,
     registration_email_alias_block_enabled: false,
+    registration_ip_limit_enabled: false,
+    registration_ip_limit_count: 3,
+    registration_ip_limit_window_hours: 24,
     promo_code_enabled: true,
     invitation_code_enabled: false,
     password_reset_enabled: false,
@@ -1001,11 +1024,16 @@ export function useSettingsViewState() {
     affiliate_rebate_freeze_hours: 0,
     affiliate_rebate_duration_days: 0,
     affiliate_rebate_per_invitee_cap: 0,
-    affiliate_admin_recharge_enabled: false,
+    affiliate_admin_recharge_enabled: true,
+    affiliate_withdrawal_enabled: false,
+    affiliate_withdrawal_auto_approve: false,
+    affiliate_min_withdrawal_amount: 10,
     default_concurrency: 1,
     default_subscriptions: [],
     force_email_on_third_party_signup: false,
     default_user_rpm_limit: 0,
+    ticket_min_balance: 20,
+    ticket_daily_limit: 1,
     site_name: "Sub2API",
     site_logo: "",
     site_subtitle: "Subscription to API Conversion Platform",
@@ -1043,6 +1071,8 @@ export function useSettingsViewState() {
     payment_cancel_rate_limit_window_mode: "rolling",
     payment_alipay_force_qrcode: false,
     payment_alipay_mobile_precreate_deep_link: false,
+    payment_auto_refund_enabled: false,
+    payment_auto_refund_max_amount: 0,
     invoice_enabled: false,
     invoice_api_base_url: "",
     invoice_api_key: "",
@@ -1050,8 +1080,10 @@ export function useSettingsViewState() {
     invoice_api_key_configured: false,
     invoice_fee_surcharge_percent: 1,
     invoice_cny_to_balance_rate: 0,
-    invoice_default_item: "技术服务费",
+    invoice_default_item: t("admin.settings.invoice.defaultItemDefault"),
     invoice_min_amount_cny: 0.01,
+    invoice_auto_approve_enabled: false,
+    invoice_auto_approve_max_amount_cny: 0,
     invoice_webhook_url: "",
     invoice_webhook_secret_configured: false,
     table_default_page_size: tablePageSizeDefault,
@@ -1241,6 +1273,12 @@ export function useSettingsViewState() {
     // 两套预扣费系统运行时开关，默认都关
     billing_balance_preauthorization_enabled: false,
     billing_inflight_reservation_enabled: false,
+    billing_pricing_guard_settings: {
+      mode: "legacy",
+      fallback_policy: "default",
+      free_models: [],
+      group_overrides: {},
+    },
     // 0 输出客户端撤单全局默认策略与防刷守卫
     zero_output_client_cancel_default_policy: "bill_after_accepted" as ZeroOutputEffectivePolicy,
     zero_output_cancel_guard_enabled: true,
@@ -1271,6 +1309,9 @@ export function useSettingsViewState() {
     balance_low_notify_enabled: false,
     balance_low_notify_threshold: 0,
     balance_low_notify_recharge_url: "",
+    balance_low_notify_cooldown_minutes: 30,
+    balance_low_notify_runway_enabled: true,
+    balance_low_notify_runway_tiers: "60,30,20,10,5",
     subscription_expiry_notify_enabled: true,
     account_quota_notify_enabled: false,
     account_quota_notify_emails: [] as NotifyEmailEntry[],
@@ -1288,8 +1329,8 @@ export function useSettingsViewState() {
     affiliate_enabled: false,
     // Teams collaboration feature switch
     teams_enabled: true,
-    // Subsite feature switch
-    subsite_enabled: true,
+    // Subsite feature switch (opt-in, default false)
+    subsite_enabled: false,
     // AI tools & user profile feature switches
     ai_tools_enabled: true,
     personal_api_key_enabled: true,
@@ -1539,12 +1580,27 @@ export function useSettingsViewState() {
   const webSearchHydrated = ref(false);
 
   function stableSettingsValue(value: unknown): string {
-    if (Array.isArray(value)) return `[${value.map(stableSettingsValue).join(',')}]`;
-    if (value !== null && typeof value === 'object') {
-      const object = value as Record<string, unknown>;
-      return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${stableSettingsValue(object[key])}`).join(',')}}`;
+    if (Array.isArray(value)) {
+      return `[${value
+        .map((item) =>
+          item === undefined || typeof item === "function" || typeof item === "symbol"
+            ? "null"
+            : stableSettingsValue(item),
+        )
+        .join(",")}]`;
     }
-    return JSON.stringify(value) ?? 'undefined';
+    if (value !== null && typeof value === "object") {
+      const object = value as Record<string, unknown>;
+      return `{${Object.keys(object)
+        .filter((key) => {
+          const prop = object[key];
+          return prop !== undefined && typeof prop !== "function" && typeof prop !== "symbol";
+        })
+        .sort()
+        .map((key) => `${JSON.stringify(key)}:${stableSettingsValue(object[key])}`)
+        .join(",")}}`;
+    }
+    return JSON.stringify(value) ?? "undefined";
   }
 
   const expandedProviders = reactive<Record<number, boolean>>({});
@@ -1782,14 +1838,47 @@ export function useSettingsViewState() {
     ];
   }
 
-  function commitRegistrationEmailSuffixWhitelistDraft() {
-    if (!registrationEmailSuffixWhitelistDraft.value) {
-      return;
+  function getEffectiveRegistrationEmailSuffixWhitelistTags(): string[] {
+    const merged = [...registrationEmailSuffixWhitelistTags.value];
+    const draft = registrationEmailSuffixWhitelistDraft.value;
+    if (!draft) {
+      return merged;
     }
-    addRegistrationEmailSuffixWhitelistTag(
-      registrationEmailSuffixWhitelistDraft.value,
-    );
+    const tokens = parseRegistrationEmailSuffixWhitelistInput(draft);
+    const candidates =
+      tokens.length > 0
+        ? tokens
+        : [normalizeRegistrationEmailSuffixDomain(draft)];
+    for (const suffix of candidates) {
+      if (isRegistrationEmailSuffixDomainValid(suffix) && !merged.includes(suffix)) {
+        merged.push(suffix);
+      }
+    }
+    return merged;
+  }
+
+  function commitRegistrationEmailSuffixWhitelistDraft(): boolean {
+    const rawDraft = registrationEmailSuffixWhitelistDraft.value.trim();
+    if (!rawDraft) {
+      registrationEmailSuffixWhitelistDraft.value = "";
+      return true;
+    }
+    const parts = rawDraft.split(/[\s,，]+/).filter(Boolean);
+    const invalidTokens: string[] = [];
+    for (const part of parts) {
+      const parsed = parseRegistrationEmailSuffixWhitelistInput(part);
+      if (parsed.length === 1) {
+        addRegistrationEmailSuffixWhitelistTag(parsed[0]);
+      } else {
+        invalidTokens.push(part);
+      }
+    }
+    if (invalidTokens.length > 0) {
+      registrationEmailSuffixWhitelistDraft.value = invalidTokens.join(", ");
+      return false;
+    }
     registrationEmailSuffixWhitelistDraft.value = "";
+    return true;
   }
 
   function handleRegistrationEmailSuffixWhitelistDraftInput() {
@@ -2419,6 +2508,22 @@ export function useSettingsViewState() {
       settings.account_scheduling_thresholds,
     );
     form.backend_mode_enabled = settings.backend_mode_enabled;
+    form.payment_auto_refund_enabled =
+      settings.payment_auto_refund_enabled === true;
+    form.payment_auto_refund_max_amount =
+      typeof settings.payment_auto_refund_max_amount === "number" &&
+      Number.isFinite(settings.payment_auto_refund_max_amount) &&
+      settings.payment_auto_refund_max_amount >= 0
+        ? settings.payment_auto_refund_max_amount
+        : 0;
+    form.invoice_auto_approve_enabled =
+      settings.invoice_auto_approve_enabled === true;
+    form.invoice_auto_approve_max_amount_cny =
+      typeof settings.invoice_auto_approve_max_amount_cny === "number" &&
+      Number.isFinite(settings.invoice_auto_approve_max_amount_cny) &&
+      settings.invoice_auto_approve_max_amount_cny >= 0
+        ? settings.invoice_auto_approve_max_amount_cny
+        : 0;
     form.zero_output_client_cancel_default_policy = normalizeZeroOutputEffectivePolicy(
       settings.zero_output_client_cancel_default_policy,
       "bill_after_accepted",
@@ -2438,6 +2543,32 @@ export function useSettingsViewState() {
         : 0.6;
     form.max_output_tokens_cap_enabled =
       settings.max_output_tokens_cap_enabled !== false;
+    form.affiliate_withdrawal_enabled = Boolean(settings.affiliate_withdrawal_enabled);
+    form.affiliate_withdrawal_auto_approve = Boolean(settings.affiliate_withdrawal_auto_approve);
+    form.affiliate_min_withdrawal_amount =
+      typeof settings.affiliate_min_withdrawal_amount === "number" &&
+      Number.isFinite(settings.affiliate_min_withdrawal_amount) &&
+      settings.affiliate_min_withdrawal_amount >= 1
+        ? Math.min(100000, settings.affiliate_min_withdrawal_amount)
+        : 10;
+    const rawPricingGuard = settings.billing_pricing_guard_settings;
+    form.billing_pricing_guard_settings = {
+      mode:
+        rawPricingGuard?.mode === "allow_warn" || rawPricingGuard?.mode === "reject"
+          ? rawPricingGuard.mode
+          : "legacy",
+      fallback_policy:
+        rawPricingGuard?.fallback_policy === "strict" || rawPricingGuard?.fallback_policy === "mapping_chain"
+          ? rawPricingGuard.fallback_policy
+          : "default",
+      free_models: Array.isArray(rawPricingGuard?.free_models)
+        ? rawPricingGuard.free_models.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        : [],
+      group_overrides:
+        rawPricingGuard?.group_overrides && typeof rawPricingGuard.group_overrides === "object"
+          ? { ...rawPricingGuard.group_overrides }
+          : {},
+    };
     form.max_output_tokens_global_cap =
       typeof settings.max_output_tokens_global_cap === "number" &&
       Number.isFinite(settings.max_output_tokens_global_cap) &&
@@ -2451,6 +2582,20 @@ export function useSettingsViewState() {
       normalizeRegistrationEmailSuffixDomains(
         settings.registration_email_suffix_whitelist,
       );
+    form.registration_ip_limit_enabled =
+      settings.registration_ip_limit_enabled === true;
+    form.registration_ip_limit_count =
+      typeof settings.registration_ip_limit_count === "number" &&
+      Number.isFinite(settings.registration_ip_limit_count) &&
+      settings.registration_ip_limit_count >= 1
+        ? Math.min(1000, Math.trunc(settings.registration_ip_limit_count))
+        : 3;
+    form.registration_ip_limit_window_hours =
+      typeof settings.registration_ip_limit_window_hours === "number" &&
+      Number.isFinite(settings.registration_ip_limit_window_hours) &&
+      settings.registration_ip_limit_window_hours >= 0
+        ? Math.min(8760, Math.trunc(settings.registration_ip_limit_window_hours))
+        : 24;
     form.forwarded_client_ip_headers = normalizeForwardedClientIpHeaders(
       settings.forwarded_client_ip_headers,
     );
@@ -2566,16 +2711,55 @@ export function useSettingsViewState() {
     }
   }
 
-  function hasUnsavedSettingsEdits(): boolean {
+  function countUnsavedSettingsEdits(): number {
+    if (!hasHydratedSettings.value || loadFailed.value) {
+      return 0;
+    }
+    let count = 0;
     if (tablePageSizeOptionsInput.value !== loadedTablePageSizeOptionsInput.value) {
-      return true;
+      count += 1;
+    }
+    if (registrationEmailSuffixWhitelistDraft.value.trim() !== "") {
+      count += 1;
     }
     const currentPayload = buildSettingsPayload();
-    return Object.entries(currentPayload).some(
-      ([key, value]) =>
+    const baselineSignatures = loadedFieldSignatures.value;
+    for (const [key, value] of Object.entries(currentPayload)) {
+      if (
         stableSettingsValue(value) !==
-        stableSettingsValue(loadedSettingsPayload.value[key]),
-    );
+        (baselineSignatures[key] ?? "undefined")
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function syncLoadedSettingsBaseline(payload: UpdateSettingsRequest): void {
+    const baseline = JSON.parse(JSON.stringify(payload)) as Record<string, unknown>;
+    loadedSettingsPayload.value = baseline;
+    const signatures = Object.create(null) as Record<string, string>;
+    for (const [key, value] of Object.entries(baseline)) {
+      signatures[key] = stableSettingsValue(value);
+    }
+    loadedFieldSignatures.value = signatures;
+  }
+
+  function hasUnsavedSettingsEdits(): boolean {
+    return countUnsavedSettingsEdits() > 0;
+  }
+
+  const unsavedChangesCount = computed(() => countUnsavedSettingsEdits());
+  const hasUnsavedChanges = computed(() => unsavedChangesCount.value > 0);
+
+  function discardSettingsEdits(): void {
+    if (Object.keys(loadedSettingsSnapshot.value).length > 0) {
+      applySettingsToForm(loadedSettingsSnapshot.value as unknown as SystemSettings);
+    }
+    tablePageSizeOptionsInput.value = loadedTablePageSizeOptionsInput.value;
+    registrationEmailSuffixWhitelistDraft.value = "";
+    form.login_agreement_documents = normalizeLoginAgreementDocumentsForSave();
+    syncLoadedSettingsBaseline(buildSettingsPayload());
   }
 
   async function loadSettings(silent = false) {
@@ -2602,7 +2786,7 @@ export function useSettingsViewState() {
       // (before awaiting loadWebSearchConfig), so edits made while loadWebSearchConfig
       // is pending are never absorbed into loadedSettingsPayload or dropped on save.
       form.login_agreement_documents = normalizeLoginAgreementDocumentsForSave();
-      loadedSettingsPayload.value = JSON.parse(JSON.stringify(buildSettingsPayload())) as Record<string, unknown>;
+      syncLoadedSettingsBaseline(buildSettingsPayload());
       hasHydratedSettings.value = true;
 
       // Load web search emulation config separately
@@ -2698,12 +2882,23 @@ export function useSettingsViewState() {
         registration_enabled: form.registration_enabled,
         email_verify_enabled: form.email_verify_enabled,
         registration_email_suffix_whitelist:
-          registrationEmailSuffixWhitelistTags.value.map((suffix) =>
+          getEffectiveRegistrationEmailSuffixWhitelistTags().map((suffix) =>
             suffix.startsWith("*.") ? suffix : `@${suffix}`,
           ),
         registration_email_domain_quota_enabled:
           form.registration_email_domain_quota_enabled,
         registration_email_alias_block_enabled: form.registration_email_alias_block_enabled,
+        registration_ip_limit_enabled: form.registration_ip_limit_enabled,
+        registration_ip_limit_count:
+          typeof form.registration_ip_limit_count === "number" &&
+          Number.isFinite(form.registration_ip_limit_count)
+            ? Math.min(1000, Math.max(1, Math.trunc(form.registration_ip_limit_count)))
+            : 3,
+        registration_ip_limit_window_hours:
+          typeof form.registration_ip_limit_window_hours === "number" &&
+          Number.isFinite(form.registration_ip_limit_window_hours)
+            ? Math.min(8760, Math.max(0, Math.trunc(form.registration_ip_limit_window_hours)))
+            : 24,
         promo_code_enabled: form.promo_code_enabled,
         invitation_code_enabled: form.invitation_code_enabled,
         password_reset_enabled: form.password_reset_enabled,
@@ -2730,10 +2925,26 @@ export function useSettingsViewState() {
         affiliate_rebate_duration_days: Math.max(0, Math.min(3650, Math.floor(Number(form.affiliate_rebate_duration_days) || 0))),
         affiliate_rebate_per_invitee_cap: Math.max(0, Number(form.affiliate_rebate_per_invitee_cap) || 0),
         affiliate_admin_recharge_enabled: form.affiliate_admin_recharge_enabled,
+        affiliate_withdrawal_enabled: Boolean(form.affiliate_withdrawal_enabled),
+        affiliate_withdrawal_auto_approve: Boolean(form.affiliate_withdrawal_auto_approve),
+        affiliate_min_withdrawal_amount: Math.min(
+          100000,
+          Math.max(1, Number(form.affiliate_min_withdrawal_amount) || 10),
+        ),
         default_concurrency: form.default_concurrency,
         default_subscriptions: normalizedDefaultSubscriptions,
         force_email_on_third_party_signup: form.force_email_on_third_party_signup,
         default_user_rpm_limit: form.default_user_rpm_limit,
+        ticket_min_balance:
+          typeof form.ticket_min_balance === "number" &&
+          Number.isFinite(form.ticket_min_balance)
+            ? Math.min(100000, Math.max(0, form.ticket_min_balance))
+            : 20,
+        ticket_daily_limit:
+          typeof form.ticket_daily_limit === "number" &&
+          Number.isFinite(form.ticket_daily_limit)
+            ? Math.min(100, Math.max(0, Math.trunc(form.ticket_daily_limit)))
+            : 1,
         site_name: form.site_name,
         site_logo: form.site_logo,
         site_subtitle: form.site_subtitle,
@@ -2908,6 +3119,12 @@ export function useSettingsViewState() {
           form.billing_balance_preauthorization_enabled,
         billing_inflight_reservation_enabled:
           form.billing_inflight_reservation_enabled,
+        billing_pricing_guard_settings: {
+          mode: form.billing_pricing_guard_settings.mode,
+          fallback_policy: form.billing_pricing_guard_settings.fallback_policy,
+          free_models: [...form.billing_pricing_guard_settings.free_models],
+          group_overrides: { ...form.billing_pricing_guard_settings.group_overrides },
+        },
         zero_output_client_cancel_default_policy: normalizeZeroOutputEffectivePolicy(
           form.zero_output_client_cancel_default_policy,
           "bill_after_accepted",
@@ -2998,6 +3215,12 @@ export function useSettingsViewState() {
         payment_alipay_force_qrcode: form.payment_alipay_force_qrcode,
         payment_alipay_mobile_precreate_deep_link:
           form.payment_alipay_mobile_precreate_deep_link,
+        payment_auto_refund_enabled: Boolean(form.payment_auto_refund_enabled),
+        payment_auto_refund_max_amount:
+          Number.isFinite(Number(form.payment_auto_refund_max_amount)) &&
+          Number(form.payment_auto_refund_max_amount) >= 0
+            ? Number(form.payment_auto_refund_max_amount)
+            : 0,
         // Invoice integration configuration
         invoice_enabled: form.invoice_enabled,
         invoice_api_base_url: form.invoice_api_base_url.trim(),
@@ -3010,11 +3233,17 @@ export function useSettingsViewState() {
           Number(form.invoice_fee_surcharge_percent) || 0,
         invoice_cny_to_balance_rate:
           Number(form.invoice_cny_to_balance_rate) || 0,
-        invoice_default_item: form.invoice_default_item.trim() || "技术服务费",
+        invoice_default_item: form.invoice_default_item.trim() || t("admin.settings.invoice.defaultItemDefault"),
         invoice_min_amount_cny: Math.max(
           0.01,
           Number(form.invoice_min_amount_cny) || 0.01,
         ),
+        invoice_auto_approve_enabled: Boolean(form.invoice_auto_approve_enabled),
+        invoice_auto_approve_max_amount_cny: Number.isFinite(
+          Number(form.invoice_auto_approve_max_amount_cny),
+        )
+          ? Number(form.invoice_auto_approve_max_amount_cny)
+          : -1,
         openai_low_upstream_rate_priority_enabled:
           form.openai_low_upstream_rate_priority_enabled,
         openai_oauth_scheduling_rate_multiplier:
@@ -3055,10 +3284,16 @@ export function useSettingsViewState() {
           form.openai_advanced_scheduler_weight_session_sticky.trim(),
         // 余额、订阅到期与账号限额通知
         balance_low_notify_enabled: form.balance_low_notify_enabled,
-        balance_low_notify_threshold:
-          Number(form.balance_low_notify_threshold) || 0,
-        balance_low_notify_recharge_url: (form.balance_low_notify_recharge_url =
-          form.balance_low_notify_recharge_url || currentOrigin),
+        balance_low_notify_threshold: Math.max(0, Number(form.balance_low_notify_threshold) || 0),
+        balance_low_notify_recharge_url:
+          (form.balance_low_notify_recharge_url || "").trim() || currentOrigin,
+        balance_low_notify_cooldown_minutes: Math.min(
+          1440,
+          Math.max(30, Math.round(Number(form.balance_low_notify_cooldown_minutes) || 30)),
+        ),
+        balance_low_notify_runway_enabled: form.balance_low_notify_runway_enabled !== false,
+        balance_low_notify_runway_tiers:
+          (form.balance_low_notify_runway_tiers || "").trim() || "60,30,20,10,5",
         subscription_expiry_notify_enabled:
           form.subscription_expiry_notify_enabled,
         account_quota_notify_enabled: form.account_quota_notify_enabled,
@@ -3268,11 +3503,60 @@ export function useSettingsViewState() {
       form.claude_oauth_system_prompt_blocks =
         claudeOAuthSystemPromptBlocksJSON;
 
+      if (form.registration_ip_limit_enabled) {
+        const countVal: unknown = form.registration_ip_limit_count;
+        const countEmpty =
+          countVal === null ||
+          countVal === undefined ||
+          (typeof countVal === "string" && countVal.trim() === "");
+        const rawCount = countEmpty ? Number.NaN : Number(countVal);
+        if (!Number.isFinite(rawCount) || !Number.isInteger(rawCount) || rawCount < 1 || rawCount > 1000) {
+          appStore.showError(t("admin.settings.registration.ipLimitCountRangeError"));
+          return;
+        }
+        form.registration_ip_limit_count = rawCount;
+
+        const windowVal: unknown = form.registration_ip_limit_window_hours;
+        const windowEmpty =
+          windowVal === null ||
+          windowVal === undefined ||
+          (typeof windowVal === "string" && windowVal.trim() === "");
+        const rawWindowHours = windowEmpty ? Number.NaN : Number(windowVal);
+        if (!Number.isFinite(rawWindowHours) || !Number.isInteger(rawWindowHours) || rawWindowHours < 0 || rawWindowHours > 8760) {
+          appStore.showError(t("admin.settings.registration.ipLimitWindowRangeError"));
+          return;
+        }
+        form.registration_ip_limit_window_hours = rawWindowHours;
+      }
+      // Auto-commit any uncommitted domain whitelist draft after IP-limit validation
+      // so typing a domain and immediately clicking Save never silently drops it,
+      // while invalid tokens remain in the input with an explicit validation error.
+      if (!commitRegistrationEmailSuffixWhitelistDraft()) {
+        appStore.showError(t("admin.settings.registration.emailSuffixWhitelistInvalidError"));
+        return;
+      }
+      const rawAutoRefundMaxAmount: unknown = form.payment_auto_refund_max_amount;
+      const autoRefundMaxAmountEmpty =
+        rawAutoRefundMaxAmount === null ||
+        rawAutoRefundMaxAmount === undefined ||
+        (typeof rawAutoRefundMaxAmount === "string" && rawAutoRefundMaxAmount.trim() === "");
+      const normalizedAutoRefundMaxAmount = autoRefundMaxAmountEmpty
+        ? 0
+        : Number(rawAutoRefundMaxAmount);
+      if (
+        !Number.isFinite(normalizedAutoRefundMaxAmount) ||
+        normalizedAutoRefundMaxAmount < 0
+      ) {
+        appStore.showError(t("payment.errors.INVALID_AUTO_REFUND_MAX_AMOUNT"));
+        return;
+      }
+      form.payment_auto_refund_max_amount = normalizedAutoRefundMaxAmount;
       const payload = buildSettingsPayload();
+      const baselineSignatures = loadedFieldSignatures.value;
 
       const changedPayload = Object.fromEntries(
         Object.entries(payload).filter(([key, value]) =>
-          stableSettingsValue(value) !== stableSettingsValue(loadedSettingsPayload.value[key]),
+          stableSettingsValue(value) !== (baselineSignatures[key] ?? "undefined"),
         ),
       ) as UpdateSettingsRequest;
       const hasSettingsChanges = Object.keys(changedPayload).length > 0;
@@ -3371,7 +3655,7 @@ export function useSettingsViewState() {
       // failed save can be retried with the same diff instead of sending nothing.
       if (hasSettingsChanges) {
         loadedSettingsSnapshot.value = { ...loadedSettingsSnapshot.value, ...updated };
-        loadedSettingsPayload.value = JSON.parse(JSON.stringify(buildSettingsPayload())) as Record<string, unknown>;
+        syncLoadedSettingsBaseline(buildSettingsPayload());
         invalidateViewCache("admin:settings");
       }
 
@@ -3416,6 +3700,12 @@ export function useSettingsViewState() {
         (error as { reason?: string })?.reason === "STEP_UP_ENABLE_REQUIRES_TOTP"
       ) {
         appStore.showError(t("admin.settings.security.stepUpEnableRequiresTotp"));
+        return;
+      }
+      if (
+        (error as { reason?: string })?.reason === "INVALID_AUTO_REFUND_MAX_AMOUNT"
+      ) {
+        appStore.showError(t("payment.errors.INVALID_AUTO_REFUND_MAX_AMOUNT"));
         return;
       }
       appStore.showError(
@@ -3565,6 +3855,63 @@ export function useSettingsViewState() {
       });
   }
 
+  async function loadAPIKeyAccountCreateDefaults() {
+    apiKeyAccountCreateDefaultsLoading.value = true;
+    try {
+      if (typeof adminAPI.accounts.getAPIKeyAccountCreateDefaults === "function") {
+        const loaded = await adminAPI.accounts.getAPIKeyAccountCreateDefaults();
+        Object.assign(apiKeyAccountCreateDefaultsForm, {
+          ...defaultAPIKeyAccountCreateDefaults(),
+          ...loaded,
+        });
+      }
+    } catch (_error: unknown) {
+      // Keep built-in defaults when optional setting fails to load.
+    } finally {
+      apiKeyAccountCreateDefaultsLoading.value = false;
+    }
+  }
+
+  async function saveAPIKeyAccountCreateDefaults() {
+    apiKeyAccountCreateDefaultsSaving.value = true;
+    try {
+      const payload = {
+        ...apiKeyAccountCreateDefaultsForm,
+        upstream_billing_rate_sync_enabled:
+          apiKeyAccountCreateDefaultsForm.upstream_billing_probe_enabled &&
+          apiKeyAccountCreateDefaultsForm.upstream_billing_rate_sync_enabled,
+        upstream_balance_auto_pause_enabled:
+          apiKeyAccountCreateDefaultsForm.upstream_balance_alert_enabled &&
+          apiKeyAccountCreateDefaultsForm.upstream_balance_auto_pause_enabled,
+        upstream_balance_auto_pause_threshold:
+          apiKeyAccountCreateDefaultsForm.upstream_balance_auto_pause_threshold === null ||
+          (apiKeyAccountCreateDefaultsForm.upstream_balance_auto_pause_threshold as unknown) === ""
+            ? null
+            : Number(apiKeyAccountCreateDefaultsForm.upstream_balance_auto_pause_threshold),
+        upstream_rate_guard_max_rate_multiplier:
+          apiKeyAccountCreateDefaultsForm.upstream_rate_guard_max_rate_multiplier === null ||
+          (apiKeyAccountCreateDefaultsForm.upstream_rate_guard_max_rate_multiplier as unknown) === ""
+            ? null
+            : Number(apiKeyAccountCreateDefaultsForm.upstream_rate_guard_max_rate_multiplier),
+      };
+      const updated = await adminAPI.accounts.updateAPIKeyAccountCreateDefaults(payload);
+      Object.assign(apiKeyAccountCreateDefaultsForm, {
+        ...defaultAPIKeyAccountCreateDefaults(),
+        ...updated,
+      });
+      appStore.showSuccess(t("admin.settings.apiKeyAccountCreateDefaults.saved"));
+    } catch (error: unknown) {
+      appStore.showError(
+        extractApiErrorMessage(
+          error,
+          t("admin.settings.apiKeyAccountCreateDefaults.saveFailed"),
+        ),
+      );
+    } finally {
+      apiKeyAccountCreateDefaultsSaving.value = false;
+    }
+  }
+
   async function loadUpstreamBillingProbeSettings() {
     upstreamBillingProbeLoading.value = true;
     try {
@@ -3605,14 +3952,41 @@ export function useSettingsViewState() {
     }
   }
 
+  async function applyUpstreamBillingProbeDefaultsToExisting() {
+    if (upstreamBillingProbeApplying.value) return;
+    if (!(await confirm(t("admin.settings.upstreamBillingProbe.applyToAllConfirm")))) return;
+    upstreamBillingProbeApplying.value = true;
+    try {
+      const res = await adminAPI.accounts.applyUpstreamBillingProbeDefaults({
+        reset_overrides: true,
+      });
+      appStore.showSuccess(
+        t("admin.settings.upstreamBillingProbe.applyToAllSuccess", {
+          count: res?.affected ?? 0,
+        }),
+      );
+    } catch (error: unknown) {
+      appStore.showError(
+        extractApiErrorMessage(
+          error,
+          t("admin.settings.upstreamBillingProbe.applyToAllFailed"),
+        ),
+      );
+    } finally {
+      upstreamBillingProbeApplying.value = false;
+    }
+  }
+
   async function loadModelWhitelistAutoSyncSettings() {
     modelWhitelistAutoSyncLoading.value = true;
     try {
       if (typeof adminAPI.accounts.getModelWhitelistAutoSyncSettings === "function") {
-        Object.assign(
-          modelWhitelistAutoSyncForm,
-          await adminAPI.accounts.getModelWhitelistAutoSyncSettings(),
-        );
+        const loaded = await adminAPI.accounts.getModelWhitelistAutoSyncSettings();
+        Object.assign(modelWhitelistAutoSyncForm, {
+          enabled: loaded.enabled,
+          default_enabled: loaded.default_enabled !== false,
+          default_interval_hours: loaded.default_interval_hours,
+        });
       }
     } catch (_error: unknown) {
       // Keep defaults when this optional setting cannot be loaded.
@@ -3627,7 +4001,11 @@ export function useSettingsViewState() {
       const updated = await adminAPI.accounts.updateModelWhitelistAutoSyncSettings({
         ...modelWhitelistAutoSyncForm,
       });
-      Object.assign(modelWhitelistAutoSyncForm, updated);
+      Object.assign(modelWhitelistAutoSyncForm, {
+        enabled: updated.enabled,
+        default_enabled: updated.default_enabled !== false,
+        default_interval_hours: updated.default_interval_hours,
+      });
       appStore.showSuccess(t("admin.settings.modelWhitelistAutoSync.saved"));
     } catch (error: unknown) {
       appStore.showError(
@@ -3638,6 +4016,31 @@ export function useSettingsViewState() {
       );
     } finally {
       modelWhitelistAutoSyncSaving.value = false;
+    }
+  }
+
+  async function applyModelWhitelistAutoSyncDefaultsToExisting() {
+    if (modelWhitelistAutoSyncApplying.value) return;
+    if (!(await confirm(t("admin.settings.modelWhitelistAutoSync.applyToAllConfirm")))) return;
+    modelWhitelistAutoSyncApplying.value = true;
+    try {
+      const res = await adminAPI.accounts.applyModelWhitelistAutoSyncDefaults({
+        reset_overrides: true,
+      });
+      appStore.showSuccess(
+        t("admin.settings.modelWhitelistAutoSync.applyToAllSuccess", {
+          count: res?.affected ?? 0,
+        }),
+      );
+    } catch (error: unknown) {
+      appStore.showError(
+        extractApiErrorMessage(
+          error,
+          t("admin.settings.modelWhitelistAutoSync.applyToAllFailed"),
+        ),
+      );
+    } finally {
+      modelWhitelistAutoSyncApplying.value = false;
     }
   }
 
@@ -3709,17 +4112,20 @@ export function useSettingsViewState() {
   // Panel API Rate Limit 方法
   async function loadPanelRateLimitSettings() {
     panelRateLimitLoading.value = true;
+    panelRateLimitLoadError.value = false;
     try {
       const settings = await adminAPI.settings.getPanelRateLimitSettings();
       Object.assign(panelRateLimitForm, settings);
+      panelRateLimitLoaded.value = true;
     } catch (_error: unknown) {
-      // Silent fail - settings will use defaults
+      panelRateLimitLoadError.value = true;
     } finally {
       panelRateLimitLoading.value = false;
     }
   }
 
   async function savePanelRateLimitSettings() {
+    if (!panelRateLimitLoaded.value || panelRateLimitLoading.value) return;
     panelRateLimitSaving.value = true;
     try {
       const updated = await adminAPI.settings.updatePanelRateLimitSettings({
@@ -4118,8 +4524,12 @@ export function useSettingsViewState() {
       invoice_clear_api_key: Boolean(form.invoice_clear_api_key),
       invoice_fee_surcharge_percent: Number(form.invoice_fee_surcharge_percent ?? 1),
       invoice_cny_to_balance_rate: Number(form.invoice_cny_to_balance_rate ?? 0),
-      invoice_default_item: String(form.invoice_default_item || "技术服务费"),
+      invoice_default_item: String(form.invoice_default_item || t("admin.settings.invoice.defaultItemDefault")),
       invoice_min_amount_cny: Number(form.invoice_min_amount_cny ?? 0.01),
+      invoice_auto_approve_enabled: Boolean(form.invoice_auto_approve_enabled),
+      invoice_auto_approve_max_amount_cny: Number(
+        form.invoice_auto_approve_max_amount_cny ?? 0,
+      ),
     }),
     set: (next) => {
       form.invoice_enabled = next.invoice_enabled;
@@ -4130,6 +4540,9 @@ export function useSettingsViewState() {
       form.invoice_cny_to_balance_rate = next.invoice_cny_to_balance_rate;
       form.invoice_default_item = next.invoice_default_item;
       form.invoice_min_amount_cny = next.invoice_min_amount_cny;
+      form.invoice_auto_approve_enabled = next.invoice_auto_approve_enabled;
+      form.invoice_auto_approve_max_amount_cny =
+        next.invoice_auto_approve_max_amount_cny;
     },
   });
 
@@ -4534,7 +4947,7 @@ export function useSettingsViewState() {
   if (cachedInitialSettings) {
     applySettingsToForm(cachedInitialSettings);
     form.login_agreement_documents = normalizeLoginAgreementDocumentsForSave();
-    loadedSettingsPayload.value = JSON.parse(JSON.stringify(buildSettingsPayload())) as Record<string, unknown>;
+    syncLoadedSettingsBaseline(buildSettingsPayload());
     hasHydratedSettings.value = true;
     loading.value = false;
   }
@@ -4546,6 +4959,7 @@ export function useSettingsViewState() {
     }
     loadSubscriptionGroups();
     loadAdminApiKey();
+    loadAPIKeyAccountCreateDefaults();
     loadUpstreamBillingProbeSettings();
     loadModelWhitelistAutoSyncSettings();
     loadOllamaCloudUsageSettings();
@@ -5126,17 +5540,27 @@ export function useSettingsViewState() {
     handleWeChatOpenEnabledChange,
     hasAnyPaymentTypeEnabled,
     hasOpenAIFastPolicyTargetModels,
+    hasUnsavedChanges,
+    unsavedChangesCount,
+    discardSettingsEdits,
     invoiceFormModel,
     isPaymentTypeEnabled,
     isZhLocale,
     linuxdoRedirectUrlSuggestion,
     loadBalanceOptions,
     loadFailed,
+    loadPanelRateLimitSettings,
     loadProviders,
     loading,
     localText,
     loginAgreementRoutePath,
+    apiKeyAccountCreateDefaultsForm,
+    apiKeyAccountCreateDefaultsLoading,
+    apiKeyAccountCreateDefaultsSaving,
+    applyModelWhitelistAutoSyncDefaultsToExisting,
+    applyUpstreamBillingProbeDefaultsToExisting,
     markClaudeOAuthSystemPromptBlockCustom,
+    modelWhitelistAutoSyncApplying,
     modelWhitelistAutoSyncForm,
     modelWhitelistAutoSyncLoading,
     modelWhitelistAutoSyncSaving,
@@ -5165,6 +5589,8 @@ export function useSettingsViewState() {
     overloadCooldownLoading,
     overloadCooldownSaving,
     panelRateLimitForm,
+    panelRateLimitLoadError,
+    panelRateLimitLoaded,
     panelRateLimitLoading,
     panelRateLimitSaving,
     parseSubscribedAt,
@@ -5203,6 +5629,7 @@ export function useSettingsViewState() {
     removeWebSearchProvider,
     resetClaudeOAuthSystemPromptBlocks,
     resetWebSearchUsage,
+    saveAPIKeyAccountCreateDefaults,
     saveAdminAuthProbeSettings,
     saveBetaPolicySettings,
     saveModelWhitelistAutoSyncSettings,
@@ -5253,6 +5680,7 @@ export function useSettingsViewState() {
     toggleClaudeOAuthSystemPromptBlock,
     togglePaymentType,
     toggleProviderExpand,
+    upstreamBillingProbeApplying,
     upstreamBillingProbeForm,
     upstreamBillingProbeLoading,
     upstreamBillingProbeSaving,

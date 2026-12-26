@@ -1,7 +1,7 @@
-import type { Account, AccountListItem, UpstreamKind } from '@/types'
-import { sanitizeUrl } from '@/utils/url'
+import type { Account, AccountListItem, AccountUpstreamHostSummary, UpstreamKind } from '@/types'
+import { sanitizeUrl } from './url'
 
-const DISPLAYABLE_UPSTREAM_KINDS = new Set<UpstreamKind>(['sub2api', 'newapi', 'openai_compatible'])
+const DISPLAYABLE_UPSTREAM_KINDS = new Set<UpstreamKind>(['sub2api', 'standard_relay', 'newapi', 'openai_compatible'])
 
 export const UPSTREAM_DEFAULT_GROUP_KEY = '__default__'
 
@@ -54,6 +54,40 @@ export function normalizeUpstreamHostFromUrl(raw?: string | null): { host: strin
   } catch {
     return null
   }
+}
+
+/**
+ * Returns the strictly allowlisted non-secret upstream URL strings for an
+ * account, matching the backend's account search fields (never api_key or
+ * other credential secrets).
+ */
+export function getAccountSearchableUpstreamUrls(account: Account | AccountListItem): string[] {
+  const credentials = account.credentials as Record<string, unknown> | undefined
+  const extra = account.extra as Record<string, unknown> | undefined
+  const apiBaseUrls = credentials?.api_base_urls as Record<string, unknown> | undefined
+
+  const candidates = [
+    credentials?.base_url,
+    credentials?.custom_base_url,
+    apiBaseUrls?.chat_completions,
+    apiBaseUrls?.responses,
+    apiBaseUrls?.anthropic,
+    apiBaseUrls?.gemini,
+    extra?.custom_base_url,
+    extra?.upstream_billing_site
+  ]
+
+  return candidates.filter((value): value is string => typeof value === 'string' && value.length > 0)
+}
+
+/**
+ * Case-insensitive substring match against an account's allowlisted non-secret
+ * upstream URL fields.
+ */
+export function accountMatchesUpstreamUrlSearch(account: Account | AccountListItem, rawSearch: string): boolean {
+  const needle = rawSearch.trim().toLowerCase()
+  if (!needle) return false
+  return getAccountSearchableUpstreamUrls(account).some((url) => url.toLowerCase().includes(needle))
 }
 
 /**
@@ -172,4 +206,93 @@ export function groupAccountsByUpstream<T extends AccountListItem>(
       }
       return left.host.localeCompare(right.host)
     })
+}
+
+/**
+ * Normalizes user-provided upstream filter input (bare host, host:port, full
+ * HTTP(S) URL, or the __default__ sentinel) into a canonical filter key.
+ */
+export function normalizeUpstreamHostFilterInput(raw?: string | null): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (trimmed.toLowerCase() === UPSTREAM_DEFAULT_GROUP_KEY) {
+    return UPSTREAM_DEFAULT_GROUP_KEY
+  }
+  if (/\s/.test(trimmed)) return ''
+  if (trimmed.includes('://')) {
+    return normalizeUpstreamHostFromUrl(trimmed)?.host ?? ''
+  }
+  if (/[/?#\\@]/.test(trimmed)) return ''
+  return normalizeUpstreamHostFromUrl(`https://${trimmed}`)?.host ?? ''
+}
+
+/**
+ * Builds sorted canonical upstream host summaries from an account array.
+ * Used by local preview mocks and as a client-side fallback when the
+ * cross-page summary endpoint is unavailable.
+ */
+export function buildUpstreamHostSummariesFromAccounts<T extends AccountListItem>(
+  accounts: readonly T[]
+): AccountUpstreamHostSummary[] {
+  const counts = new Map<string, AccountUpstreamHostSummary>()
+  for (const account of accounts) {
+    const resolved = resolveAccountUpstreamGroup(account)
+    const existing = counts.get(resolved.key)
+    if (existing) {
+      existing.account_count += 1
+    } else {
+      counts.set(resolved.key, {
+        key: resolved.key,
+        host: resolved.host,
+        is_default: resolved.isDefault,
+        account_count: 1
+      })
+    }
+  }
+  return Array.from(counts.values()).sort((left, right) => {
+    if (left.is_default !== right.is_default) {
+      return left.is_default ? 1 : -1
+    }
+    if (right.account_count !== left.account_count) {
+      return right.account_count - left.account_count
+    }
+    return left.host.localeCompare(right.host)
+  })
+}
+
+/**
+ * Matches an upstream-locator option against a user search query. Supports
+ * host substrings, ports, localized default labels, and pasted HTTP(S) URLs.
+ */
+export function matchesUpstreamHostOptionQuery(
+  option: { value?: unknown; label?: unknown; host?: unknown; description?: unknown },
+  rawQuery: string
+): boolean {
+  const trimmed = rawQuery.trim()
+  if (!trimmed) return true
+
+  const needle = trimmed.toLowerCase()
+  const label = typeof option.label === 'string' ? option.label.toLowerCase() : ''
+  const host = typeof option.host === 'string' ? option.host.toLowerCase() : ''
+  const value = typeof option.value === 'string' ? option.value.toLowerCase() : ''
+  const description = typeof option.description === 'string' ? option.description.toLowerCase() : ''
+
+  if (label.includes(needle) || host.includes(needle) || value.includes(needle) || description.includes(needle)) {
+    return true
+  }
+
+  const normalizedUrl = normalizeUpstreamHostFromUrl(trimmed)
+  if (normalizedUrl && host) {
+    if (host === normalizedUrl.host || host.includes(normalizedUrl.host)) {
+      return true
+    }
+  }
+
+  const withoutScheme = needle.replace(/^https?:\/\//, '').replace(/[/?#].*$/, '')
+  if (withoutScheme && withoutScheme !== needle && host) {
+    return host.includes(withoutScheme)
+  }
+
+  return false
 }

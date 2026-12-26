@@ -448,6 +448,15 @@ func (h *SettingHandler) GetPublicSettings(c *gin.Context) {
 	middleware2.AppendVaryHeader(c, "Host")
 	middleware2.AppendVaryHeader(c, "Accept-Encoding")
 
+	if c.Query("changelog") == "1" {
+		// Fallback path for edge deployments whose anonymous pre-auth allowlist covers
+		// /api/v1/settings/public before /api/v1/settings/release-changelog is whitelisted.
+		// Prevent shared proxy_cache from caching this variant under the public settings key.
+		c.Header("Cache-Control", "no-store")
+		h.writeReleaseChangelog(c)
+		return
+	}
+
 	ctx := c.Request.Context()
 	ttl := h.effectivePublicCacheTTL()
 	repoVersion, subsiteSecToken, cacheable := h.settingService.PublicSettingsCacheToken(ctx)
@@ -600,6 +609,9 @@ func (h *SettingHandler) buildPublicSettingsSnapshot(ctx context.Context) (*prec
 		AccountQuotaNotifyEnabled:           settings.AccountQuotaNotifyEnabled,
 		BalanceLowNotifyThreshold:           settings.BalanceLowNotifyThreshold,
 		BalanceLowNotifyRechargeURL:         settings.BalanceLowNotifyRechargeURL,
+		BalanceLowNotifyCooldownMinutes:     settings.BalanceLowNotifyCooldownMinutes,
+		BalanceLowNotifyRunwayEnabled:       settings.BalanceLowNotifyRunwayEnabled,
+		BalanceLowNotifyRunwayTiers:         settings.BalanceLowNotifyRunwayTiers,
 
 		ChannelMonitorEnabled:         settings.ChannelMonitorEnabled,
 		ChannelMonitorHideThroughput:  settings.ChannelMonitorHideThroughput,
@@ -610,7 +622,8 @@ func (h *SettingHandler) buildPublicSettingsSnapshot(ctx context.Context) (*prec
 		ModelPlazaEnabled:     settings.ModelPlazaEnabled,
 		ModelPlazaRequireAuth: settings.ModelPlazaRequireAuth,
 
-		AffiliateEnabled: settings.AffiliateEnabled,
+		AffiliateEnabled:           settings.AffiliateEnabled,
+		AffiliateWithdrawalEnabled: settings.AffiliateWithdrawalEnabled,
 
 		RiskControlEnabled: settings.RiskControlEnabled,
 
@@ -651,6 +664,26 @@ func (h *SettingHandler) buildPublicSettingsSnapshot(ctx context.Context) (*prec
 		return nil, degraded, err
 	}
 	return snap, degraded, nil
+}
+
+// GetReleaseChangelog 获取脱敏版版本更新日志（分站域名下严格零痕迹过滤且省略平台版本号）
+// GET /api/v1/settings/release-changelog
+func (h *SettingHandler) GetReleaseChangelog(c *gin.Context) {
+	middleware2.AppendVaryHeader(c, "Host")
+	middleware2.AppendVaryHeader(c, "Accept-Encoding")
+	c.Header("Cache-Control", "public, max-age=30")
+	h.writeReleaseChangelog(c)
+}
+
+func (h *SettingHandler) writeReleaseChangelog(c *gin.Context) {
+	var changelog *service.ReleaseChangelog
+	if h != nil {
+		changelog = h.settingService.GetReleaseChangelog(c.Request.Context(), h.version)
+	} else {
+		var nilSvc *service.SettingService
+		changelog = nilSvc.GetReleaseChangelog(c.Request.Context(), "")
+	}
+	writeDynamicJSONWithETagAndGzip(c, changelog)
 }
 
 // GetCustomEndpoints returns admin-configured extra API endpoints only to users

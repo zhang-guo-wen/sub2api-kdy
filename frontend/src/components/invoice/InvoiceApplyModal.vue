@@ -10,16 +10,26 @@
       <div class="rounded-xl border border-default bg-elevated/60 p-3.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
-            <UIcon name="i-lucide-receipt-text" class="size-4 text-primary" />
+            <UIcon name="i-kubai-receipt" class="size-4 text-primary" />
             <span class="text-sm font-semibold text-highlighted">
               {{ t('invoice.applyModal.selectedSummary', { count: totalSelectedCount }) }}
             </span>
           </div>
-          <div class="text-right">
+          <div class="flex flex-wrap items-center justify-end gap-1.5 text-right">
             <span class="text-xs text-muted">{{ t('invoice.applyModal.mergedAmount') }}</span>
-            <span class="ml-2 text-lg font-semibold tabular-nums text-highlighted">
+            <span class="text-lg font-semibold tabular-nums text-highlighted" data-testid="invoice-merged-amount">
               ¥{{ mergedAmountCNY.toFixed(2) }}
             </span>
+            <UBadge
+              v-if="isFeeIncluded"
+              color="primary"
+              variant="subtle"
+              size="xs"
+              data-testid="invoice-modal-include-fee-badge"
+              class="rounded-full dark:bg-blue-500/15 dark:text-blue-300"
+            >
+              {{ t('invoice.includesFeeTag') }}
+            </UBadge>
           </div>
         </div>
         <div class="mt-2.5 flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
@@ -88,10 +98,10 @@
               :placeholder="t('invoice.placeholders.buyerName')"
             />
           </UFormField>
-          <UFormField
+          <HintFormField
             :label="t('invoice.fields.buyerTaxId')"
             :required="form.category === 'special'"
-            :help="form.category === 'special' ? t('invoice.hints.taxIdSpecialRequired') : t('invoice.hints.taxIdNormalOptional')"
+            :hint="form.category === 'special' ? t('invoice.hints.taxIdSpecialRequired') : t('invoice.hints.taxIdNormalOptional')"
           >
             <UInput
               v-model="form.buyer_tax_id"
@@ -100,7 +110,7 @@
               :maxlength="64"
               :placeholder="t('invoice.placeholders.buyerTaxId')"
             />
-          </UFormField>
+          </HintFormField>
         </div>
 
         <UFormField :label="t('invoice.fields.itemName')" required>
@@ -122,7 +132,7 @@
           >
             <span>{{ t('invoice.applyModal.optionalFieldsToggle') }}</span>
             <UIcon
-              :name="showOptionalFields ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
+              :name="showOptionalFields ? 'i-kubai-chevron-up' : 'i-kubai-chevron-down'"
               class="size-4"
             />
           </button>
@@ -142,9 +152,12 @@
         <!-- Live Server Fee Breakdown Card -->
         <div class="rounded-xl border border-primary/25 bg-primary/[0.04] p-3.5 dark:bg-primary/[0.08]">
           <div class="flex items-center justify-between gap-2">
-            <span class="text-sm font-semibold text-highlighted">{{ t('invoice.applyModal.feeCardTitle') }}</span>
+            <span class="inline-flex items-center text-sm font-semibold text-highlighted">
+              <span>{{ t('invoice.applyModal.feeCardTitle') }}</span>
+              <HelpTooltip trigger="auto" width-class="w-72" :content="t('invoice.applyModal.reviewAndRefundNotice')" :aria-label="t('invoice.applyModal.feeCardTitle')" />
+            </span>
             <span v-if="previewLoading" class="inline-flex items-center gap-1.5 text-xs text-muted">
-              <UIcon name="i-lucide-loader-2" class="size-3.5 animate-spin" />
+              <UIcon name="i-kubai-loader-circle" class="size-3.5 animate-spin" />
               {{ t('common.loading') }}
             </span>
             <span v-else-if="options?.processing_days" class="text-xs text-muted">
@@ -156,7 +169,34 @@
             {{ previewError }}
           </div>
 
-          <div v-else-if="preview" class="mt-2.5 space-y-1.5 text-sm">
+          <div
+            v-if="!previewError && showIncludeFeeOption"
+            class="mt-2.5 rounded-lg border border-default/80 bg-default/80 px-3 py-2.5 dark:border-default/60 dark:bg-default/40"
+          >
+            <UCheckbox
+              v-model="form.include_fee"
+              data-testid="invoice-include-fee-checkbox"
+              :disabled="submitting"
+              :label="t('invoice.applyModal.includeFeeLabel')"
+              :description="includeFeeDescription"
+              :ui="{ label: 'text-sm font-medium text-highlighted', description: 'text-xs text-muted tabular-nums' }"
+            />
+          </div>
+
+          <div v-if="!previewError && preview" class="mt-2.5 space-y-1.5 text-sm">
+            <div data-testid="invoice-amount-preview-row" class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-muted">{{ t('invoice.applyModal.invoiceAmountPreview') }}</span>
+              <span class="font-semibold tabular-nums text-highlighted">
+                <template v-if="isFeeIncluded">
+                  <span class="text-muted">¥{{ baseAmountCNY.toFixed(2) }}</span>
+                  <span class="mx-1 text-muted">→</span>
+                  <span class="text-primary dark:text-blue-300">¥{{ preview.invoice_amount_cny.toFixed(2) }}</span>
+                </template>
+                <template v-else>
+                  ¥{{ preview.invoice_amount_cny.toFixed(2) }}
+                </template>
+              </span>
+            </div>
             <div data-testid="invoice-fee-rate-row" class="flex items-center justify-between gap-2">
               <span class="text-muted">{{ t('invoice.applyModal.feeRateFormula') }}</span>
               <strong class="tabular-nums text-highlighted">{{ preview.user_fee_rate }}%</strong>
@@ -199,10 +239,6 @@
               </UButton>
             </div>
           </div>
-
-          <p class="mt-2.5 text-xs leading-relaxed text-muted">
-            {{ t('invoice.applyModal.reviewAndRefundNotice') }}
-          </p>
         </div>
       </div>
     </div>
@@ -214,7 +250,7 @@
         </UButton>
         <UButton
           color="primary"
-          icon="i-lucide-file-check-2"
+          icon="i-kubai-file-check"
           class="h-10 rounded-xl px-4"
           :loading="submitting"
           :disabled="!canSubmit"
@@ -245,6 +281,8 @@ import type {
   UserInvoiceOptionsResponse,
 } from '@/types/invoice'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import Select from '@/components/common/Select.vue'
 
 const props = withDefaults(
@@ -277,6 +315,13 @@ const previewError = ref('')
 const submitting = ref(false)
 const showOptionalFields = ref(false)
 const idempotencyKey = ref('')
+const lastFeeSnapshot = ref<{
+  feeCNY: number
+  feeBalance: number
+  baseCNY: number
+  userRate: number
+  convRate: number
+} | null>(null)
 
 const form = reactive<{
   category: InvoiceCategory
@@ -288,6 +333,7 @@ const form = reactive<{
   specification: string
   unit: string
   remark: string
+  include_fee: boolean
 }>({
   category: 'normal',
   seller: 'default',
@@ -298,17 +344,72 @@ const form = reactive<{
   specification: '',
   unit: '',
   remark: '',
+  include_fee: false,
 })
 
 const totalSelectedCount = computed(() => props.orders.length + props.redeemItems.length)
+
+const baseAmountCNY = computed(() => {
+  if (preview.value && typeof preview.value.base_amount_cny === 'number' && preview.value.base_amount_cny > 0) {
+    return Number(preview.value.base_amount_cny)
+  }
+  const orderSum = props.orders.reduce((sum, item) => sum + Number(item.pay_amount || 0), 0)
+  const redeemSum = props.redeemItems.reduce((sum, item) => sum + Number(item.invoice_amount_cny || 0), 0)
+  return orderSum + redeemSum
+})
 
 const mergedAmountCNY = computed(() => {
   if (preview.value) {
     return Number(preview.value.invoice_amount_cny || 0)
   }
-  const orderSum = props.orders.reduce((sum, item) => sum + Number(item.pay_amount || 0), 0)
-  const redeemSum = props.redeemItems.reduce((sum, item) => sum + Number(item.invoice_amount_cny || 0), 0)
-  return orderSum + redeemSum
+  return baseAmountCNY.value
+})
+
+const showIncludeFeeOption = computed(() => {
+  if (preview.value) {
+    return Number(preview.value.fee_amount_cny || 0) > 0
+  }
+  return Boolean(lastFeeSnapshot.value && lastFeeSnapshot.value.feeCNY > 0)
+})
+
+const isFeeIncluded = computed(() => {
+  if (!preview.value || Number(preview.value.fee_amount_cny || 0) <= 0) return false
+  if (typeof preview.value.include_fee === 'boolean') {
+    return preview.value.include_fee
+  }
+  return form.include_fee && Number(preview.value.invoice_amount_cny || 0) > baseAmountCNY.value + 0.005
+})
+
+const includeFeeDescription = computed(() => {
+  const baseCNY = preview.value ? baseAmountCNY.value : Number(lastFeeSnapshot.value?.baseCNY || baseAmountCNY.value)
+  let feeCNY = preview.value ? Number(preview.value.fee_amount_cny || 0) : Number(lastFeeSnapshot.value?.feeCNY || 0)
+  let feeBalance = preview.value ? Number(preview.value.fee_balance_amount || 0) : Number(lastFeeSnapshot.value?.feeBalance || 0)
+  let totalWithFee = baseCNY + feeCNY
+
+  if (isFeeIncluded.value && preview.value) {
+    totalWithFee = Number(preview.value.invoice_amount_cny || 0)
+  } else {
+    // Mirror backend tax-inclusive gross-up formula I = B / (1 - userRate/100) before checkbox is toggled.
+    const userRate = preview.value ? Number(preview.value.user_fee_rate || 0) : Number(lastFeeSnapshot.value?.userRate || 0)
+    const convRate = preview.value ? Number(preview.value.cny_to_balance_rate || 0) : Number(lastFeeSnapshot.value?.convRate || 0)
+    if (baseCNY > 0 && userRate > 0 && userRate < 100) {
+      const grossed = Math.round(((baseCNY * 100) / (100 - userRate)) * 100) / 100
+      const grossedFee = Math.round((grossed - baseCNY) * 100) / 100
+      if (grossedFee > 0) {
+        totalWithFee = grossed
+        feeCNY = grossedFee
+        if (convRate > 0) {
+          feeBalance = Math.round(grossedFee * convRate * 1e8) / 1e8
+        }
+      }
+    }
+  }
+  return t('invoice.applyModal.includeFeeDesc', {
+    fee: feeCNY.toFixed(2),
+    base: baseCNY.toFixed(2),
+    total: totalWithFee.toFixed(2),
+    balance: formatBalance(feeBalance),
+  })
 })
 
 const categoryOptions = computed(() => [
@@ -339,6 +440,15 @@ const taxRateOptions = computed(() =>
   }),
 )
 
+function normalizeTaxId(raw: string): string {
+  return raw.replace(/\s+/g, '').toUpperCase()
+}
+
+function isValidTaxId(raw: string): boolean {
+  const normalized = normalizeTaxId(raw)
+  return /^(?:[A-Z0-9]{15}|[A-Z0-9]{18}|[A-Z0-9]{20})$/.test(normalized)
+}
+
 const canSubmit = computed(() => {
   if (submitting.value || optionsLoading.value || previewLoading.value) return false
   if (totalSelectedCount.value === 0 || !options.value || !preview.value) return false
@@ -346,7 +456,9 @@ const canSubmit = computed(() => {
   if (mergedAmountCNY.value + 1e-6 < minAmount) return false
   if (!preview.value.sufficient_balance || !!previewError.value || !!optionsError.value) return false
   if (!form.buyer_name.trim() || !form.item_name.trim() || !form.tax_rate) return false
-  if (form.category === 'special' && form.buyer_tax_id.trim().length < 6) return false
+  const normalizedTaxId = normalizeTaxId(form.buyer_tax_id)
+  if (form.category === 'special' && !isValidTaxId(normalizedTaxId)) return false
+  if (normalizedTaxId !== '' && !isValidTaxId(normalizedTaxId)) return false
   return true
 })
 
@@ -425,10 +537,30 @@ async function fetchPreview() {
       category: form.category,
       seller: form.seller,
       tax_rate: form.tax_rate,
+      ...(form.include_fee ? { include_fee: true } : {}),
     }
     const res = await invoiceAPI.preview(payload)
     if (seq !== previewSeq) return
     preview.value = res.data
+    const feeCNY = Number(res.data.fee_amount_cny || 0)
+    if (feeCNY > 0) {
+      const baseCNY =
+        typeof res.data.base_amount_cny === 'number' && res.data.base_amount_cny > 0
+          ? Number(res.data.base_amount_cny)
+          : baseAmountCNY.value
+      lastFeeSnapshot.value = {
+        feeCNY,
+        feeBalance: Number(res.data.fee_balance_amount || 0),
+        baseCNY,
+        userRate: Number(res.data.user_fee_rate || 0),
+        convRate: Number(res.data.cny_to_balance_rate || 0),
+      }
+    } else {
+      lastFeeSnapshot.value = null
+      if (form.include_fee) {
+        form.include_fee = false
+      }
+    }
   } catch (err: unknown) {
     if (seq !== previewSeq) return
     preview.value = null
@@ -451,7 +583,7 @@ async function handleSubmit() {
       ...(redeemIds.length > 0 ? { redeem_code_ids: redeemIds } : {}),
       idempotency_key: idempotencyKey.value,
       buyer_name: form.buyer_name.trim(),
-      buyer_tax_id: form.buyer_tax_id.trim().toUpperCase() || undefined,
+      buyer_tax_id: normalizeTaxId(form.buyer_tax_id) || undefined,
       category: form.category,
       seller: form.seller,
       tax_rate: form.tax_rate,
@@ -459,8 +591,22 @@ async function handleSubmit() {
       specification: form.specification.trim() || undefined,
       unit: form.unit.trim() || undefined,
       remark: form.remark.trim() || undefined,
+      ...(form.include_fee ? { include_fee: true } : {}),
     })
-    appStore.showSuccess(t('invoice.messages.submitSuccess'))
+    const status = res.data.invoice?.status
+    if (status === 'PENDING_REVIEW') {
+      appStore.showSuccess(t('invoice.messages.submitSuccess'))
+    } else if (status === 'UNKNOWN') {
+      appStore.showSuccess(t('invoice.messages.submitSuccessVerifying'))
+    } else if (status === 'COMPLETED') {
+      appStore.showSuccess(t('invoice.messages.submitSuccessCompleted'))
+    } else if (status === 'REJECTED') {
+      appStore.showError(res.data.invoice?.reject_reason || t('invoice.messages.submitRejected'))
+    } else if (status === 'CANCELLED') {
+      appStore.showError(t('invoice.messages.submitCancelled'))
+    } else {
+      appStore.showSuccess(t('invoice.messages.submitSuccessAutoApproved'))
+    }
     emit('submitted', res.data.invoice)
   } catch (err: unknown) {
     appStore.showError(extractI18nErrorMessage(err, t, 'invoice.errors', t('common.error')))
@@ -487,6 +633,8 @@ watch(
       return
     }
     idempotencyKey.value = generateKey()
+    form.include_fee = false
+    lastFeeSnapshot.value = null
     preview.value = null
     previewError.value = ''
     void fetchOptions()
@@ -499,6 +647,7 @@ watch(
   () => {
     if (!props.show) return
     idempotencyKey.value = generateKey()
+    lastFeeSnapshot.value = null
     schedulePreview()
   },
 )
@@ -506,12 +655,23 @@ watch(
 watch([() => form.category, () => form.seller], () => {
   ensureValidTaxRate()
   idempotencyKey.value = generateKey()
+  lastFeeSnapshot.value = null
   schedulePreview()
 })
 
 watch(
   () => form.tax_rate,
   () => {
+    idempotencyKey.value = generateKey()
+    lastFeeSnapshot.value = null
+    schedulePreview()
+  },
+)
+
+watch(
+  () => form.include_fee,
+  () => {
+    if (!props.show) return
     idempotencyKey.value = generateKey()
     schedulePreview()
   },

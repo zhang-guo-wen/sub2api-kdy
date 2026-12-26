@@ -366,8 +366,16 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			// 流中断时保留已观测到的 usage 与错误一起返回，避免上游已计量的请求
 			// 完全漏记漏计费（issue #5148）。上游没有 usage 上报的部分按已产出内容
 			// 和请求体估算，并按模型与请求 max_tokens 上限钳制防止上游异常狂吐天价计费。
+			if !hasEstimatedInputTokens && len(sentBody) > 0 &&
+				streamResult != nil && streamResult.usage != nil && streamResult.incompleteStream &&
+				!anthropicEstimateSkippedForError(err) &&
+				(streamResult.clientDisconnect || streamResult.progress.producedTokens() > 0) &&
+				streamResult.usage.InputTokens == 0 && streamResult.usage.CacheReadInputTokens == 0 && streamResult.usage.CacheCreationInputTokens == 0 {
+				estimatedInputTokens = estimateRequestInputTokensForProtocol(sentBody, incompleteProtocolAnthropic, input.RequestModel, input.OriginalModel)
+				hasEstimatedInputTokens = true
+			}
 			applyIncompleteAnthropicStreamUsageWithCap(account, streamResult, sentBody, estimatedInputTokens, hasEstimatedInputTokens, incompleteOutputCap, input.OriginalModel, resp.Header.Get("x-request-id"), err)
-			if partial := partialStreamUsageResult(c, resp, streamResult, input.OriginalModel, input.RequestModel, input.StartTime, err); partial != nil {
+			if partial := partialStreamUsageResultForAccount(c, resp, account, streamResult, input.OriginalModel, input.RequestModel, input.StartTime, err); partial != nil {
 				return partial, err
 			}
 			return nil, err
@@ -445,7 +453,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		ClientDisconnect:              clientDisconnect,
 		IncompleteStream:              incompleteStream,
 		NonBillableUpstreamError:      nonBillableUpstreamError,
-		SearchCount:                   usage.WebSearchRequests,
+		SearchCount:                   anthropicNativeSearchCount(account, usage.WebSearchRequests),
 	}, nil
 }
 
@@ -582,7 +590,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	directOutcome := newDirectStreamOutcome(ctx, c, resp)
 	directOutcome.Enable()
 	defer directOutcome.Finish()
-	TriggerRequestBodyRelease(ctx, c, account)
+	clientOutputCommitted := false
 
 	usage := &ClaudeUsage{}
 	ttft := streamengine.NewTTFTTracker(startTime)
@@ -871,6 +879,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 
 			observedBytes := 0
 			completeDataLine := false
+			fastHandled := false
 			if isData {
 				if gluedHeader, glued := detectGluedAnthropicSSEErrorHeader(data); glued {
 					discardOrClosePartialEvent()
@@ -885,6 +894,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				// content_block_start, content_block_stop, ping, message_stop) without
 				// error/model/usage/status keys: skips redundant []byte copies and gjson rescans.
 				if fast, handled := scanAnthropicFastSSEFrame(trimmed, trimmedBytes); handled && validJSON(trimmedBytes) {
+					fastHandled = true
 					completeDataLine = true
 					if pendingTerminalHeader {
 						pendingTerminalHasData = true
@@ -947,6 +957,14 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 						directOutcome.MarkExpectsTerminal()
 					}
 					parseSSEUsagePassthrough(data, usage)
+					// Only mark input usage observed once positive InputTokens is seen:
+					// parseSSEUsagePassthrough guards positive InputTokens from being
+					// overwritten to 0 by a placeholder message_delta (unless positive
+					// cache usage is also restated), whereas cache_read/cache_creation
+					// alone can still be zeroed out by a later message_delta.
+					if usage.InputTokens > 0 {
+						MarkStreamInputUsageObserved(ctx, c)
+					}
 					observedBytes = progress.observeData(trimmed)
 					if observedBytes > 0 && strings.Contains(trimmed, `"text_delta"`) {
 						directOutcome.MarkTextDelta()
@@ -1015,6 +1033,10 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					if writeErr := fb.WriteBlankLine(w); writeErr != nil {
 						markClientGone("client write failed")
 					} else {
+						if !clientOutputCommitted {
+							clientOutputCommitted = true
+							TriggerRequestBodyRelease(ctx, c, account)
+						}
 						if pump.QueueDrained() || !firstEventFlushed || sawTerminalEvent {
 							flusher.Flush()
 							firstEventFlushed = true
@@ -1025,7 +1047,11 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 						lastDataAt = time.Now()
 					}
 				} else {
-					out := restoreToolNamesInBytes(fb.PrepareWriteBuf(line), toolRewrite)
+					outLine := line
+					if isData && !fastHandled && completeDataLine {
+						outLine = sanitizeAnthropicMessagesUsageSSELine(outLine)
+					}
+					out := restoreToolNamesInBytes(fb.PrepareWriteBuf(outLine), toolRewrite)
 					out = append(out, '\n')
 					wrote, writeErr := fb.WriteOrBufferLineWithNewline(w, out, !completeDataLine)
 					fb.RetainWriteBuf(out)
@@ -1034,6 +1060,10 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					} else {
 						if wrote {
 							directOutcome.MarkOutputCommitted()
+							if !clientOutputCommitted {
+								clientOutputCommitted = true
+								TriggerRequestBodyRelease(ctx, c, account)
+							}
 							unflushedOutput = true
 						}
 						if unflushedOutput && !clientDisconnected && pump.QueueDrained() {
@@ -1093,6 +1123,10 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				markClientGone("keepalive write failed")
 				keepalive.Disable()
 				continue
+			}
+			if !clientOutputCommitted {
+				clientOutputCommitted = true
+				TriggerRequestBodyRelease(ctx, c, account)
 			}
 			flusher.Flush()
 			unflushedOutput = false
@@ -1206,6 +1240,7 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 			// issue #8407). A bare placeholder zero - what re-serializing
 			// relays emit - must keep the message_start input, otherwise the
 			// whole uncached-input bucket disappears from billing.
+			hasPositiveInputUsage := anthropicDeltaCarriesPositiveInputUsage(topUsage)
 			if v := topUsage.Get("input_tokens"); v.Exists() && v.Type != gjson.Null {
 				raw := int(v.Int())
 				val := clampNonNegativeInt(raw)
@@ -1217,24 +1252,41 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 				usage.OutputTokens = clampNonNegativeInt(int(v.Int()))
 			}
 			if v := topUsage.Get("cache_creation_input_tokens"); v.Exists() && v.Type != gjson.Null {
-				val := clampNonNegativeInt(int(v.Int()))
-				usage.CacheCreationInputTokens = val
-				if val == 0 && !topUsage.Get("cache_creation").IsObject() {
-					usage.CacheCreation5mTokens = 0
-					usage.CacheCreation1hTokens = 0
+				raw := int(v.Int())
+				val := clampNonNegativeInt(raw)
+				if val != 0 || (raw == 0 && hasPositiveInputUsage) {
+					usage.CacheCreationInputTokens = val
+					if val == 0 && !topUsage.Get("cache_creation").IsObject() {
+						usage.CacheCreation5mTokens = 0
+						usage.CacheCreation1hTokens = 0
+					}
 				}
 			}
 			if v := topUsage.Get("cache_read_input_tokens"); v.Exists() && v.Type != gjson.Null {
-				usage.CacheReadInputTokens = clampNonNegativeInt(int(v.Int()))
+				raw := int(v.Int())
+				val := clampNonNegativeInt(raw)
+				if val != 0 || (raw == 0 && hasPositiveInputUsage) {
+					usage.CacheReadInputTokens = val
+				}
 			}
 
 			cc5m := topUsage.Get("cache_creation.ephemeral_5m_input_tokens")
 			cc1h := topUsage.Get("cache_creation.ephemeral_1h_input_tokens")
-			if cc5m.Exists() {
-				usage.CacheCreation5mTokens = clampNonNegativeInt(int(cc5m.Int()))
+			placeholderZeroTTL := !hasPositiveInputUsage &&
+				(topUsage.Get("input_tokens").Exists() || topUsage.Get("cache_creation_input_tokens").Exists() || topUsage.Get("cache_read_input_tokens").Exists())
+			if cc5m.Exists() && cc5m.Type != gjson.Null {
+				raw := int(cc5m.Int())
+				val := clampNonNegativeInt(raw)
+				if val != 0 || (raw == 0 && !placeholderZeroTTL) {
+					usage.CacheCreation5mTokens = val
+				}
 			}
-			if cc1h.Exists() {
-				usage.CacheCreation1hTokens = clampNonNegativeInt(int(cc1h.Int()))
+			if cc1h.Exists() && cc1h.Type != gjson.Null {
+				raw := int(cc1h.Int())
+				val := clampNonNegativeInt(raw)
+				if val != 0 || (raw == 0 && !placeholderZeroTTL) {
+					usage.CacheCreation1hTokens = val
+				}
 			}
 			mergeAnthropicWebSearchRequests(usage, topUsage)
 		}
@@ -1303,6 +1355,13 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 // a real final value; a relay that merely re-serializes usage with a zero-value
 // input_tokens but no cache counters is not authoritative (see the
 // message_delta branch in parseSSEUsagePassthrough).
+func anthropicDeltaCarriesPositiveInputUsage(deltaUsage gjson.Result) bool {
+	if v := deltaUsage.Get("input_tokens"); v.Exists() && v.Type != gjson.Null && v.Int() > 0 {
+		return true
+	}
+	return anthropicDeltaCarriesPositiveCacheUsage(deltaUsage)
+}
+
 func anthropicDeltaCarriesPositiveCacheUsage(deltaUsage gjson.Result) bool {
 	for _, path := range []string{
 		"cache_read_input_tokens",
@@ -1572,6 +1631,9 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		contentType = "application/json"
 	}
 	body = reverseToolNamesIfPresent(c, body)
+	if !nonBillable {
+		body = sanitizeAnthropicMessagesUsageJSON(body)
+	}
 	if upstreamFinancialFailureEnvelope(body) {
 		defer GuardUpstreamFinancialError(c, 0, body)()
 	}

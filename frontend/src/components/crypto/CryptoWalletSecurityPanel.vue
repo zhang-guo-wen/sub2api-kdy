@@ -1,22 +1,24 @@
 <template>
-  <section class="wallet-security" aria-labelledby="wallet-security-title">
+  <section class="wallet-security space-y-4" aria-labelledby="wallet-security-title">
     <UPageCard variant="subtle" :ui="{ container: 'gap-y-3' }">
       <div class="min-w-0">
-        <h2 id="wallet-security-title" class="text-base font-semibold text-highlighted">{{ t('admin.crypto.walletSecurityTitle') }}</h2>
-        <p class="wallet-security__hint mt-1 text-sm text-muted">{{ t('admin.crypto.walletSecurityScope') }}</p>
+        <h2 id="wallet-security-title" class="inline-flex items-center text-base font-semibold text-highlighted">
+          <span>{{ t('admin.crypto.walletSecurityTitle') }}</span>
+          <HelpTooltip trigger="auto" width-class="w-72" :content="t('admin.crypto.walletSecurityScope')" :aria-label="t('admin.crypto.walletSecurityTitle')" />
+        </h2>
       </div>
       <p v-if="!status && loading" role="status" class="text-sm text-muted">{{ t('common.loading') }}</p>
-      <UAlert v-if="error" role="alert" class="wallet-security__error" color="error" variant="subtle" icon="i-lucide-circle-alert" :title="error" />
+      <UAlert v-if="error" role="alert" class="wallet-security__error" color="error" variant="subtle" icon="i-kubai-circle-alert" :title="error" />
       <template v-if="status">
         <div class="wallet-security__badges flex flex-wrap gap-2">
-          <UBadge v-if="status.locked || status.deposits_paused" color="error" variant="subtle" icon="i-lucide-lock">{{ t('admin.crypto.walletSecurityLocked') }}</UBadge>
-          <UBadge v-else :color="status.enabled ? status.initialized ? 'success' : 'warning' : 'neutral'" variant="subtle" icon="i-lucide-shield-check">
+          <UBadge v-if="status.locked || status.deposits_paused" color="error" variant="subtle" icon="i-kubai-lock">{{ t('admin.crypto.walletSecurityLocked') }}</UBadge>
+          <UBadge v-else :color="status.enabled ? status.initialized ? 'success' : 'warning' : 'neutral'" variant="subtle" icon="i-kubai-shield-check">
             {{ t(status.enabled ? status.initialized ? 'admin.crypto.walletSecurityMonitoring' : 'admin.crypto.walletSecurityInitializing' : 'admin.crypto.walletSecurityDisabled') }}
           </UBadge>
           <UBadge v-if="status.deposits_paused" color="error" variant="subtle">{{ t('admin.crypto.walletSecurityDepositsPaused') }}</UBadge>
-          <UBadge v-if="status.alert_pending" role="status" color="warning" variant="subtle" icon="i-lucide-bell">{{ t('admin.crypto.walletSecurityAlertPending') }}</UBadge>
+          <UBadge v-if="status.alert_pending" role="status" color="warning" variant="subtle" icon="i-kubai-bell">{{ t('admin.crypto.walletSecurityAlertPending') }}</UBadge>
         </div>
-        <UAlert v-if="status.locked || status.deposits_paused" color="error" variant="subtle" icon="i-lucide-triangle-alert">
+        <UAlert v-if="status.locked || status.deposits_paused" color="error" variant="subtle" icon="i-kubai-triangle-alert">
           <template #description>
             <dl class="wallet-security__details grid gap-2 text-sm">
               <div class="grid gap-1 sm:grid-cols-[7rem_minmax(0,1fr)] sm:gap-3"><dt class="text-muted">{{ t('admin.crypto.walletSecurityReason') }}</dt><dd class="wrap-anywhere text-default">{{ reasonText(status.reason) }}</dd></div>
@@ -32,9 +34,15 @@
         </UAlert>
       </template>
     </UPageCard>
-    <BaseDialog :show="confirmOpen" :title="t('admin.crypto.walletSecurityRecoveryTitle')" @close="closeConfirmation">
+    <CryptoForwarderPanel ref="forwarderPanel" :auto-load="false" :enabled-chains="props.enabledChains" />
+    <BaseDialog
+      :show="confirmOpen"
+      :title="t('admin.crypto.walletSecurityRecoveryTitle')"
+      :help="t('admin.crypto.walletSecurityRecoveryWarning')"
+      help-width-class="w-72"
+      @close="closeConfirmation"
+    >
       <form id="wallet-security-recover-form" class="space-y-4 text-sm" @submit.prevent="confirmRecovery">
-        <UAlert color="warning" variant="subtle" icon="i-lucide-triangle-alert" :description="t('admin.crypto.walletSecurityRecoveryWarning')" />
         <UFormField :label="t('admin.crypto.walletSecurityRecoveryConfirmation')">
           <UInput id="wallet-security-confirmation" v-model="confirmation" type="text" autocomplete="off" spellcheck="false" :disabled="recovering" class="w-full" :ui="{ base: 'font-mono' }" />
         </UFormField>
@@ -55,10 +63,16 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import CryptoForwarderPanel from '@/components/crypto/CryptoForwarderPanel.vue'
 import CryptoSecurityDialog from '@/components/crypto/CryptoSecurityDialog.vue'
 import { getWalletSecurity, recoverWalletSecurity, type WalletSecurityStatus } from '@/api/admin/crypto'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage } from '@/utils/apiError'
+
+const props = defineProps<{
+  enabledChains?: string[]
+}>()
 
 const emit = defineEmits<{
   (event: 'change', value: WalletSecurityStatus): void
@@ -73,6 +87,7 @@ const recovering = ref(false)
 const confirmOpen = ref(false)
 const confirmation = ref('')
 const securityDialog = ref<InstanceType<typeof CryptoSecurityDialog> | null>(null)
+const forwarderPanel = ref<InstanceType<typeof CryptoForwarderPanel> | null>(null)
 let pollTimer: ReturnType<typeof setInterval> | undefined
 let disposed = false
 
@@ -100,6 +115,9 @@ async function refresh() {
     if (!disposed) error.value = extractApiErrorMessage(err, t('admin.crypto.walletSecurityLoadFailed'))
   } finally {
     loading.value = false
+  }
+  if (!disposed) {
+    await forwarderPanel.value?.refresh()
   }
 }
 

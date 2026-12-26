@@ -142,6 +142,14 @@ const (
 	ReasonUnknownAddress = "address_unknown"
 )
 
+// IsBelowMinReason reports whether a stored reason code or unmatched alert
+// message represents a sub-minimum dust transfer that should stay silent and
+// hidden from user/admin listings.
+func IsBelowMinReason(reason string) bool {
+	r := strings.TrimSpace(reason)
+	return r == ReasonBelowMin || strings.HasPrefix(r, "below the minimum credit amount")
+}
+
 // ReasonText renders a stored reason code for the user-facing history.
 func ReasonText(code string, minAmount, maxAmount float64) string {
 	switch code {
@@ -272,9 +280,8 @@ func (l *Ledger) process(ctx context.Context, t scanner.Transfer, decimals int, 
 	if err := mode.CheckWritable(); err != nil {
 		return false, err
 	}
-	// EVM hashes are bytes, not case-sensitive text. The DB unique key and
-	// fulfillment identity must use the same canonical representation.
-	t.TxHash = strings.ToLower(t.TxHash)
+	// EVM hashes are case-insensitive hex; Solana signatures are case-sensitive Base58.
+	t.TxHash = normalizeTxHash(t.Chain, t.TxHash)
 	if t.Amount == nil || t.Amount.Sign() <= 0 {
 		return false, nil
 	}
@@ -322,6 +329,19 @@ func (l *Ledger) process(ctx context.Context, t scanner.Transfer, decimals int, 
 		return l.processNative(ctx, t, decimals, state, provisional)
 	}
 
+	// Verify ownership before threshold checks so non-scanner callers cannot
+	// persist orphan ignored/below_min rows (or alert on above_max) for foreign
+	// addresses. Unassigned/disabled owned addresses still flow through the
+	// min/max checks below so dust stays silenced while >= minAmount alerts.
+	userID, isOurs, err := l.resolver.ResolveDeposit(ctx, t.Chain, t.To)
+	if err != nil {
+		return false, fmt.Errorf("resolve deposit: %w", err)
+	}
+	if !isOurs {
+		// Not our address at all: nothing to record.
+		return false, nil
+	}
+
 	// Stablecoin path: a token amount is already a USD/USDT amount.
 	amountDecimal := decimal.NewFromBigInt(t.Amount, -int32(decimals))
 	if amountDecimal.LessThan(decimal.NewFromFloat(l.minAmount)) {
@@ -333,14 +353,6 @@ func (l *Ledger) process(ctx context.Context, t scanner.Transfer, decimals int, 
 		return false, l.ignore(ctx, t, decimals, ReasonAboveMax, reason)
 	}
 
-	userID, isOurs, err := l.resolver.ResolveDeposit(ctx, t.Chain, t.To)
-	if err != nil {
-		return false, fmt.Errorf("resolve deposit: %w", err)
-	}
-	if !isOurs {
-		// Not our address at all: nothing to record.
-		return false, nil
-	}
 	if userID == 0 {
 		// Ours but unassigned (pool) or disabled: record for reconciliation.
 		return false, l.ignore(ctx, t, decimals, ReasonUnassigned, "address is not assigned to a user")
@@ -723,7 +735,7 @@ func (l *Ledger) ProcessPending(ctx context.Context, t scanner.Transfer, decimal
 	if err := mode.CheckWritable(); err != nil {
 		return err
 	}
-	t.TxHash = strings.ToLower(t.TxHash)
+	t.TxHash = normalizeTxHash(t.Chain, t.TxHash)
 	if t.Amount == nil || t.Amount.Sign() <= 0 {
 		return nil
 	}
@@ -823,6 +835,9 @@ func (l *Ledger) record(ctx context.Context, t scanner.Transfer, status string, 
 func (l *Ledger) ignore(ctx context.Context, t scanner.Transfer, decimals int, code, message string) error {
 	if err := l.record(ctx, t, "ignored", decimals, code); err != nil {
 		return err
+	}
+	if IsBelowMinReason(code) {
+		return nil
 	}
 	l.notifyUnmatched(ctx, t, message)
 	return nil

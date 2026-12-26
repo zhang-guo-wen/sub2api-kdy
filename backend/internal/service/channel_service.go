@@ -201,8 +201,9 @@ type channelCache struct {
 	groupPlatform           map[int64]string                                    // groupID → platform
 
 	// 冷路径（CRUD 操作）
-	byID     map[int64]*Channel
-	loadedAt time.Time
+	byID      map[int64]*Channel
+	loadedAt  time.Time
+	populated bool
 }
 
 // ChannelMappingResult 渠道映射查找结果
@@ -284,6 +285,8 @@ type ChannelService struct {
 
 	onInvalidateMu sync.RWMutex
 	onInvalidate   []func()
+
+	cacheVersion atomic.Uint64
 }
 
 // SetAccountRepository attaches AccountRepository for validating account_stats_pricing_rules
@@ -340,6 +343,7 @@ func (s *ChannelService) loadCache(ctx context.Context) (*channelCache, error) {
 		return newEmptyChannelCache(), nil
 	}
 
+	stale, _ := s.cache.Load().(*channelCache)
 	result, err, _ := s.cacheSF.Do("channel_cache", func() (any, error) {
 		// 双重检查
 		if cached, ok := s.cache.Load().(*channelCache); ok && cached != nil {
@@ -350,6 +354,14 @@ func (s *ChannelService) loadCache(ctx context.Context) (*channelCache, error) {
 		return s.buildCache(ctx)
 	})
 	if err != nil {
+		if stale != nil && stale.populated {
+			slog.Warn("channel cache reload failed; serving stale snapshot", "error", err)
+			return stale, nil
+		}
+		if latest, ok := s.cache.Load().(*channelCache); ok && latest != nil && latest.populated {
+			slog.Warn("channel cache reload failed; serving stale snapshot", "error", err)
+			return latest, nil
+		}
 		return nil, err
 	}
 	cache, ok := result.(*channelCache)
@@ -580,6 +592,7 @@ func (s *ChannelService) buildCache(ctx context.Context) (*channelCache, error) 
 	}
 
 	cache := populateChannelCache(channels, groupPlatforms)
+	s.cacheVersion.Add(1)
 	s.cache.Store(cache)
 	return cache, nil
 }
@@ -619,6 +632,7 @@ func populateChannelCache(channels []Channel, groupPlatforms map[int64]string) *
 	cache.groupPlatform = groupPlatforms
 	cache.byID = make(map[int64]*Channel, len(channels))
 	cache.loadedAt = time.Now()
+	cache.populated = true
 
 	for i := range channels {
 		channels[i].normalizeBillingModelSource()
@@ -737,8 +751,18 @@ func (s *ChannelService) NotifyCacheInvalidated() {
 // published again in a loop.
 func (s *ChannelService) clearCache() {
 	s.cache.Store((*channelCache)(nil))
+	s.cacheVersion.Add(1)
 	s.cacheSF.Forget("channel_cache")
 	s.notifyInvalidateListeners()
+}
+
+// CacheVersion returns a monotonically increasing counter bumped whenever the
+// in-process channel cache snapshot is rebuilt or cleared.
+func (s *ChannelService) CacheVersion() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.cacheVersion.Load()
 }
 
 func (s *ChannelService) notifyCacheUpdate() {
@@ -834,6 +858,29 @@ func (s *ChannelService) GetChannelForGroup(ctx context.Context, groupID int64) 
 	}
 
 	return ch.Clone(), nil
+}
+
+// ListActiveChannels returns cloned snapshots of all active channels from the
+// channel cache (read-only, used by pricing integrity diagnostics).
+func (s *ChannelService) ListActiveChannels(ctx context.Context) ([]*Channel, error) {
+	if s == nil {
+		return nil, nil
+	}
+	cache, err := s.loadCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if cache == nil || len(cache.byID) == 0 {
+		return nil, nil
+	}
+	out := make([]*Channel, 0, len(cache.byID))
+	for _, ch := range cache.byID {
+		if ch != nil && ch.IsActive() {
+			out = append(out, ch.Clone())
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
 }
 
 const (
@@ -1029,18 +1076,130 @@ func (s *ChannelService) IsModelRestricted(ctx context.Context, groupID int64, m
 	return checkRestricted(lk, groupID, model)
 }
 
-// ResolveChannelMappingAndRestrict 解析渠道映射。
-// 返回映射结果。模型限制检查已移至调度阶段（GatewayService.checkChannelPricingRestriction），
-// restricted 始终返回 false，保留签名兼容性。
-func (s *ChannelService) ResolveChannelMappingAndRestrict(ctx context.Context, groupID *int64, model string) (ChannelMappingResult, bool) {
-	if groupID == nil {
-		return ChannelMappingResult{MappedModel: model}, false
+// ChannelRestrictsModels reports whether groupID has an active channel with
+// RestrictModels enabled.
+func (s *ChannelService) ChannelRestrictsModels(ctx context.Context, groupID int64) bool {
+	if s == nil || groupID <= 0 {
+		return false
 	}
-	lk, _ := s.lookupGroupChannel(ctx, *groupID)
-	if lk == nil {
-		return ChannelMappingResult{MappedModel: model}, false
+	lk, err := s.lookupGroupChannel(ctx, groupID)
+	if err != nil {
+		slog.Warn("failed to load channel cache for model restriction check", "group_id", groupID, "error", err)
 	}
-	return resolveMapping(lk, *groupID, model), false
+	return lk != nil && lk.channel.RestrictModels
+}
+
+// FilterModelsAllowedByRestriction filters listed model names through the
+// group's active channel restrict_models whitelist using the same channelCache
+// lookup rules as dispatch (resolveMapping + checkRestricted). No active
+// channel or RestrictModels=false returns models unchanged. When every input
+// model is filtered out, nil is returned so callers checking models == nil do
+// not mistake a filtered-empty result for a closed empty catalog.
+func (s *ChannelService) FilterModelsAllowedByRestriction(ctx context.Context, groupID int64, platform string, models []string) []string {
+	if s == nil || groupID <= 0 || len(models) == 0 {
+		return models
+	}
+	cache, err := s.loadCache(ctx)
+	if err != nil {
+		slog.Warn("failed to load channel cache for model list restriction", "group_id", groupID, "error", err)
+		return models
+	}
+	if cache == nil {
+		return models
+	}
+	ch, ok := cache.channelByGroupID[groupID]
+	if !ok || ch == nil || !ch.IsActive() || !ch.RestrictModels {
+		return models
+	}
+	platform = strings.TrimSpace(platform)
+	if platform == "" {
+		platform = cache.groupPlatform[groupID]
+	}
+	lk := &channelLookup{
+		cache:    cache,
+		channel:  ch,
+		platform: platform,
+	}
+	filtered := make([]string, 0, len(models))
+	for _, model := range models {
+		if channelModelAllowedForListingWithLookup(lk, groupID, model) {
+			filtered = append(filtered, model)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	if len(filtered) == len(models) {
+		return models
+	}
+	return filtered
+}
+
+func newChannelRestrictionCache(ch *Channel, groupID int64, groupPlatform string) *channelCache {
+	if ch == nil || !ch.RestrictModels || groupID <= 0 {
+		return nil
+	}
+	cache := newEmptyChannelCache()
+	expandPricingToCache(cache, ch, groupID, groupPlatform)
+	expandMappingToCache(cache, ch, groupID, groupPlatform)
+	return cache
+}
+
+// channelModelAllowedForListingWithCache evaluates restrict_models for a listed
+// user-facing model name using a pre-expanded channelCache built via
+// newChannelRestrictionCache, guaranteeing exact parity with dispatch.
+func channelModelAllowedForListingWithCache(cache *channelCache, ch *Channel, groupID int64, platform, model string) bool {
+	if cache == nil || ch == nil || !ch.RestrictModels {
+		return true
+	}
+	return channelModelAllowedForListingWithLookup(&channelLookup{
+		cache:    cache,
+		channel:  ch,
+		platform: strings.TrimSpace(platform),
+	}, groupID, model)
+}
+
+// channelModelAllowedForListingWithLookup evaluates restrict_models for a listed
+// user-facing model name via resolveMapping + checkRestricted so wildcard
+// ordering, composite cross-platform priority, unicode dash/case collision
+// handling, and pricing whitespace semantics stay identical to dispatch.
+// Empty billing source defaults to channel_mapped, matching
+// normalizeBillingModelSource.
+//
+// BillingModelSourceUpstream mirrors the dispatch pre-check
+// (ResolveBillingModelForRestriction returns ""): the billed model is only
+// known after an account maps the request, so listings keep the public name
+// and leave the per-account check to scheduling instead of hiding aliases whose
+// account-mapped upstream model is priced (upstream Wei-Shaw/sub2api#9561).
+func channelModelAllowedForListingWithLookup(lk *channelLookup, groupID int64, model string) bool {
+	if lk == nil || lk.channel == nil || !lk.channel.RestrictModels {
+		return true
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return true
+	}
+	// Anthropic dispatch strips Claude Code's [1m] context selector before the
+	// restriction check (parseGatewayRequestCurrentBody), so listings match.
+	if lk.platform == PlatformAnthropic {
+		model = normalizeClaudeCodeLongContextModel(model)
+	}
+	source := strings.TrimSpace(lk.channel.BillingModelSource)
+	if source == "" {
+		source = BillingModelSourceChannelMapped
+	}
+	switch source {
+	case BillingModelSourceUpstream:
+		return true
+	case BillingModelSourceRequested:
+		return !checkRestricted(lk, groupID, model)
+	default:
+		res := resolveMapping(lk, groupID, model)
+		if res.Mapped && strings.TrimSpace(res.MappedModel) != "" {
+			return !checkRestricted(lk, groupID, res.MappedModel)
+		}
+		return !checkRestricted(lk, groupID, model)
+	}
 }
 
 // resolveMapping 基于已查找的渠道信息解析模型映射。
@@ -1519,7 +1678,7 @@ func (s *ChannelService) Create(ctx context.Context, input *CreateChannelInput) 
 		ApplyPricingToAccountStats:    input.ApplyPricingToAccountStats,
 		AccountStatsPricingRules:      input.AccountStatsPricingRules,
 		DomesticDefaultPricingEnabled: input.DomesticDefaultPricingEnabled,
-		DomesticCNYExchangeRate:       clonePricingFloat64(input.DomesticCNYExchangeRate),
+		DomesticCNYExchangeRate:       s.resolveNewChannelDomesticCNYExchangeRate(ctx, input),
 		DomesticOfficialPeakEnabled:   input.DomesticOfficialPeakEnabled,
 	}
 	channel.normalizeBillingModelSource()
@@ -1548,6 +1707,64 @@ func (s *ChannelService) Create(ctx context.Context, input *CreateChannelInput) 
 		return nil, err
 	}
 	return created, nil
+}
+
+// resolveNewChannelDomesticCNYExchangeRate resolves the persisted domestic_cny_exchange_rate
+// for newly created channels (main-site and subsite self-operated):
+//   - If the caller explicitly provided a rate (e.g. 1, 7.14), preserve it verbatim.
+//   - Otherwise, if the newly created channel is a domestic channel (domestic default pricing
+//     enabled, domestic official peak enabled, CNY/domestic-platform explicit pricing rules,
+//     or bound to a domestic-platform group), persist 1.0 (1:1 RMB, no USD conversion).
+//   - Non-domestic channels keep nil, and existing DB rows with NULL continue resolving to
+//     DefaultDomesticCNYExchangeRate (7.14) for 100% backward compatibility.
+func (s *ChannelService) resolveNewChannelDomesticCNYExchangeRate(ctx context.Context, input *CreateChannelInput) *float64 {
+	if input == nil {
+		return nil
+	}
+	if input.DomesticCNYExchangeRate != nil {
+		return clonePricingFloat64(input.DomesticCNYExchangeRate)
+	}
+	if s.isNewDomesticChannelInput(ctx, input) {
+		return domesticFloatPtr(NewDomesticChannelCNYExchangeRate)
+	}
+	return nil
+}
+
+func (s *ChannelService) isNewDomesticChannelInput(ctx context.Context, input *CreateChannelInput) bool {
+	if input == nil {
+		return false
+	}
+	if input.DomesticDefaultPricingEnabled || input.DomesticOfficialPeakEnabled {
+		return true
+	}
+	for i := range input.ModelPricing {
+		entry := &input.ModelPricing[i]
+		if strings.EqualFold(strings.TrimSpace(entry.PricingCurrency), PricingCurrencyCNY) ||
+			IsDomesticPlatform(entry.Platform) {
+			return true
+		}
+	}
+	for i := range input.AccountStatsPricingRules {
+		for j := range input.AccountStatsPricingRules[i].Pricing {
+			entry := &input.AccountStatsPricingRules[i].Pricing[j]
+			if strings.EqualFold(strings.TrimSpace(entry.PricingCurrency), PricingCurrencyCNY) ||
+				IsDomesticPlatform(entry.Platform) {
+				return true
+			}
+		}
+	}
+	if s != nil && s.groupRepo != nil {
+		for _, gid := range input.GroupIDs {
+			if gid <= 0 {
+				continue
+			}
+			grp, err := s.groupRepo.GetByIDLite(ctx, gid)
+			if err == nil && grp != nil && IsDomesticPlatform(grp.Platform) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // GetByID 获取渠道详情。返回前统一把空 BillingModelSource 回填为 ChannelMapped，
@@ -2056,7 +2273,7 @@ func (s *ChannelService) CreateForSubsite(ctx context.Context, subsiteID int64, 
 		ApplyPricingToAccountStats:    input.ApplyPricingToAccountStats,
 		AccountStatsPricingRules:      input.AccountStatsPricingRules,
 		DomesticDefaultPricingEnabled: input.DomesticDefaultPricingEnabled,
-		DomesticCNYExchangeRate:       clonePricingFloat64(input.DomesticCNYExchangeRate),
+		DomesticCNYExchangeRate:       s.resolveNewChannelDomesticCNYExchangeRate(ctx, input),
 		DomesticOfficialPeakEnabled:   input.DomesticOfficialPeakEnabled,
 	}
 	channel.normalizeBillingModelSource()

@@ -7,7 +7,7 @@
     @close="$emit('close')"
   >
     <!-- Step 0: Identity Verification -->
-    <div v-if="step === 0" class="space-y-6">
+    <div v-if="step === 0" class="space-y-4">
       <!-- Loading verification method -->
       <div v-if="methodLoading" class="flex items-center justify-center py-8">
         <div class="animate-spin rounded-full h-8 w-8 border-b-2 border-primary-500"></div>
@@ -58,12 +58,12 @@
     </div>
 
     <!-- Step 1: Show QR Code -->
-    <div v-if="step === 1" class="space-y-6">
+    <div v-if="step === 1" class="space-y-4">
       <!-- QR Code and Secret -->
       <template v-if="setupData">
         <div class="flex justify-center">
-          <div class="rounded-lg border border-default p-4 bg-white">
-            <img :src="qrCodeDataUrl" alt="QR Code" class="h-48 w-48" />
+          <div class="rounded-lg border border-default p-3 bg-white sm:p-4">
+            <img :src="qrCodeDataUrl" alt="QR Code" class="h-40 w-40 sm:h-48 sm:w-48" />
           </div>
         </div>
 
@@ -80,7 +80,7 @@
               color="neutral"
               variant="ghost"
               size="sm"
-              icon="i-lucide-copy"
+              icon="i-kubai-copy"
               class="relative min-h-11 min-w-11 sm:min-h-0 sm:min-w-0 justify-center"
               data-testid="totp-setup-copy"
               @click="copySecret"
@@ -91,7 +91,7 @@
     </div>
 
     <!-- Step 2: Verify Code -->
-    <div v-if="step === 2" class="space-y-6">
+    <div v-if="step === 2" class="space-y-4">
       <form id="totp-setup-verify-form" @submit.prevent="handleVerify">
         <div class="mb-2">
           <label class="input-label text-center block mb-3">
@@ -160,6 +160,7 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { totpAPI } from '@/api'
 import { extractApiErrorMessage } from '@/utils/apiError'
+import { writeClipboardText } from '@/utils/clipboard'
 import type { TotpSetupResponse } from '@/types'
 import QRCode from 'qrcode'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -235,13 +236,11 @@ watch(
 )
 
 const copySecret = async () => {
-  if (setupData.value) {
-    try {
-      await navigator.clipboard.writeText(setupData.value.secret)
-      appStore.showSuccess(t('common.copied'))
-    } catch {
-      appStore.showError(t('common.copyFailed'))
-    }
+  if (!setupData.value) return
+  if (await writeClipboardText(setupData.value.secret)) {
+    appStore.showSuccess(t('common.copied'))
+  } else {
+    appStore.showError(t('common.copyFailed'))
   }
 }
 

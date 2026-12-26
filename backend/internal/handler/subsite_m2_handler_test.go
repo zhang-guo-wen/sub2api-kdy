@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -829,11 +830,32 @@ func TestSubsiteHandlerM2_UpdateAccountRateSyncAndBillingProbeAnomalyOverride(t 
 	require.Contains(t, w.Body.String(), `"rate_sync_rejected_reason":"spike_too_high"`)
 	require.Equal(t, 0.25, *accRepo.accounts[11].RateMultiplier)
 
+	// Wire step-up dependencies with a valid subsite owner TOTP grant so the anomaly
+	// confirmation validation/persistence cases below execute past the step-up gate.
+	ownerUser := &service.User{ID: 101, Role: service.RoleUser, Status: service.StatusActive, TotpEnabled: true}
+	ownerUserRepo := &twoFactorGrantUserRepo{user: ownerUser}
+	stepUpCache := &teamHandlerTotpStoreStub{}
+	h.SetStepUpDependencies(
+		service.NewTotpService(ownerUserRepo, nil, stepUpCache, nil, nil, nil),
+		service.NewUserService(ownerUserRepo, nil, nil, nil),
+	)
+	grantStepUp := func(ctx *gin.Context) {
+		ctx.Set(middleware2.ContextKeySessionID, "subsite-owner-session")
+		require.NoError(t, stepUpCache.SetStepUpGrant(
+			context.Background(),
+			101,
+			middleware2.StepUpSessionKey(ctx, 101),
+			service.FactorTOTP,
+			4*time.Minute,
+		))
+	}
+
 	// #17: confirm_rate_anomaly: true WITHOUT expected_rate_multiplier MUST fail 400 BadRequest.
 	c, w = makeSubsiteGinCtx(http.MethodPost, "/subsite-admin/self-operated/accounts/11/upstream-billing-probe", map[string]any{
 		"confirm_rate_anomaly": true,
 	}, subsite, 101)
 	c.Params = gin.Params{{Key: "id", Value: "11"}}
+	grantStepUp(c)
 	h.ProbeSelfOperatedAccountUpstreamBilling(c)
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 	require.Contains(t, w.Body.String(), "EXPECTED_RATE_MULTIPLIER_REQUIRED")
@@ -845,6 +867,7 @@ func TestSubsiteHandlerM2_UpdateAccountRateSyncAndBillingProbeAnomalyOverride(t 
 		"expected_rate_multiplier": 0,
 	}, subsite, 101)
 	c.Params = gin.Params{{Key: "id", Value: "11"}}
+	grantStepUp(c)
 	h.ProbeSelfOperatedAccountUpstreamBilling(c)
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 	require.Contains(t, w.Body.String(), "EXPECTED_RATE_MULTIPLIER_REQUIRED")
@@ -857,6 +880,7 @@ func TestSubsiteHandlerM2_UpdateAccountRateSyncAndBillingProbeAnomalyOverride(t 
 		"expected_rate_multiplier": 0.8,
 	}, subsite, 101)
 	c.Params = gin.Params{{Key: "id", Value: "11"}}
+	grantStepUp(c)
 	h.ProbeSelfOperatedAccountUpstreamBilling(c)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.Contains(t, w.Body.String(), `"rate_sync_rejected_reason":"confirmed_rate_changed"`)
@@ -869,6 +893,7 @@ func TestSubsiteHandlerM2_UpdateAccountRateSyncAndBillingProbeAnomalyOverride(t 
 		"expected_rate_multiplier": 1.5,
 	}, subsite, 101)
 	c.Params = gin.Params{{Key: "id", Value: "11"}}
+	grantStepUp(c)
 	h.ProbeSelfOperatedAccountUpstreamBilling(c)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.NotContains(t, w.Body.String(), `"rate_sync_rejected_reason"`)
@@ -1057,4 +1082,212 @@ func TestSubsiteHandlerM2_SelfOperatedGroupImageAndVideoPricing(t *testing.T) {
 	c.Params = gin.Params{{Key: "id", Value: "301"}}
 	h.UpdateSelfOperatedGroup(c)
 	require.NotEqual(t, http.StatusOK, w.Code)
+}
+
+// M1 分站同口径回归：分站自营 upstream-billing-probe 在 confirm_rate_anomaly=true 时
+// 必须强制执行 fail-closed step-up 2FA（与 SubsiteOwnerStepUpMiddleware 同口径），
+// 常规探测（confirm_rate_anomaly=false/省略）仍免弹码。
+func TestSubsiteHandlerM2_ProbeUpstreamBillingConfirmRateAnomalyRequiresStepUp(t *testing.T) {
+	h, subsite, accRepo, _, _, _, testUpstream := newM2TestHandlerEnv(t)
+	subID := subsite.ID
+	lowRate := 0.25
+	accRepo.accounts[15] = &service.Account{
+		ID:             15,
+		SubsiteID:      &subID,
+		Name:           "SubsiteStepUpProbeAccount",
+		Platform:       service.PlatformOpenAI,
+		Type:           service.AccountTypeAPIKey,
+		Status:         service.StatusActive,
+		Schedulable:    true,
+		Concurrency:    2,
+		RateMultiplier: &lowRate,
+		Credentials:    map[string]any{"api_key": "test-key-must-not-leak", "base_url": "https://93.184.216.34"},
+		Extra: map[string]any{
+			service.UpstreamBillingProbeEnabledExtraKey:    true,
+			service.UpstreamBillingRateSyncEnabledExtraKey: true,
+		},
+	}
+	testUpstream.do = func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/v1/sub2api/billing") {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{
+					"object":"sub2api.key_billing",
+					"schema_version":1,
+					"billing_scope":"token",
+					"group_rate_multiplier":1.5,
+					"resolved_rate_multiplier":1.5,
+					"peak_rate_enabled":false,
+					"effective_rate_multiplier":1.5,
+					"observed_at":"2026-12-15T01:00:00Z"
+				}`)),
+			}, nil
+		}
+		return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+	}
+
+	// 1. Unwired step-up deps: confirm_rate_anomaly=true fails closed with 503 STEP_UP_UNAVAILABLE and makes 0 upstream calls.
+	c, w := makeSubsiteGinCtx(http.MethodPost, "/subsite-admin/self-operated/accounts/15/upstream-billing-probe", map[string]any{
+		"confirm_rate_anomaly":     true,
+		"expected_rate_multiplier": 1.5,
+	}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: "15"}}
+	h.ProbeSelfOperatedAccountUpstreamBilling(c)
+	require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "STEP_UP_UNAVAILABLE")
+	require.Zero(t, testUpstream.calls.Load())
+	require.Equal(t, 0.25, *accRepo.accounts[15].RateMultiplier)
+
+	// 2. Normal probe (confirm_rate_anomaly omitted/false) skips step-up even without a grant.
+	ownerUser := &service.User{ID: 101, Role: service.RoleUser, Status: service.StatusActive, TotpEnabled: true}
+	ownerUserRepo := &twoFactorGrantUserRepo{user: ownerUser}
+	stepUpCache := &teamHandlerTotpStoreStub{}
+	h.SetStepUpDependencies(
+		service.NewTotpService(ownerUserRepo, nil, stepUpCache, nil, nil, nil),
+		service.NewUserService(ownerUserRepo, nil, nil, nil),
+	)
+	c, w = makeSubsiteGinCtx(http.MethodPost, "/subsite-admin/self-operated/accounts/15/upstream-billing-probe", map[string]any{
+		"confirm_rate_anomaly": false,
+	}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: "15"}}
+	h.ProbeSelfOperatedAccountUpstreamBilling(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), `"rate_sync_rejected_reason":"spike_too_high"`)
+	require.Equal(t, 0.25, *accRepo.accounts[15].RateMultiplier)
+
+	// 3. confirm_rate_anomaly=true without step-up grant returns 403 STEP_UP_REQUIRED with zero outbound HTTP calls.
+	callsBefore := testUpstream.calls.Load()
+	c, w = makeSubsiteGinCtx(http.MethodPost, "/subsite-admin/self-operated/accounts/15/upstream-billing-probe", map[string]any{
+		"confirm_rate_anomaly":     true,
+		"expected_rate_multiplier": 1.5,
+	}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: "15"}}
+	c.Set(middleware2.ContextKeySessionID, "subsite-owner-no-grant")
+	h.ProbeSelfOperatedAccountUpstreamBilling(c)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "STEP_UP_REQUIRED")
+	require.Equal(t, callsBefore, testUpstream.calls.Load())
+	require.Equal(t, 0.25, *accRepo.accounts[15].RateMultiplier)
+
+	// 4. confirm_rate_anomaly=true with valid step-up grant passes gate and persists confirmed multiplier.
+	c, w = makeSubsiteGinCtx(http.MethodPost, "/subsite-admin/self-operated/accounts/15/upstream-billing-probe", map[string]any{
+		"confirm_rate_anomaly":     true,
+		"expected_rate_multiplier": 1.5,
+	}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: "15"}}
+	c.Set(middleware2.ContextKeySessionID, "subsite-owner-granted")
+	require.NoError(t, stepUpCache.SetStepUpGrant(
+		context.Background(),
+		101,
+		middleware2.StepUpSessionKey(c, 101),
+		service.FactorTOTP,
+		4*time.Minute,
+	))
+	h.ProbeSelfOperatedAccountUpstreamBilling(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), `"synced_rate_multiplier":1.5`)
+	require.Equal(t, 1.5, *accRepo.accounts[15].RateMultiplier)
+}
+
+func TestSubsiteHandlerM2_AccountUpdateProbeIntervalsAndKeyRotationRefresh(t *testing.T) {
+	h, subsite, accRepo, _, _, _, testUpstream := newM2TestHandlerEnv(t)
+	subID := subsite.ID
+	oldRate := 0.3
+	accRepo.accounts[18] = &service.Account{
+		ID:             18,
+		SubsiteID:      &subID,
+		Name:           "SubsiteKeyRotateAccount",
+		Platform:       service.PlatformOpenAI,
+		Type:           service.AccountTypeAPIKey,
+		Status:         service.StatusActive,
+		Schedulable:    true,
+		Concurrency:    2,
+		RateMultiplier: &oldRate,
+		Credentials:    map[string]any{"api_key": "test-old-key-value", "base_url": "https://93.184.216.34"},
+		Extra: map[string]any{
+			service.UpstreamBillingProbeEnabledExtraKey:    true,
+			service.UpstreamBillingRateSyncEnabledExtraKey: true,
+		},
+	}
+	var billingProbeCalls atomic.Int32
+	testUpstream.do = func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/v1/sub2api/billing") {
+			billingProbeCalls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"object":"sub2api.key_billing","schema_version":1,"billing_scope":"token","group_rate_multiplier":0.4,"resolved_rate_multiplier":0.4,"peak_rate_enabled":false,"effective_rate_multiplier":0.4,"observed_at":"2026-12-16T01:00:00Z"}`)),
+			}, nil
+		}
+		return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+	}
+
+	// 1. Out-of-bounds per-account probe interval is rejected with 400.
+	c, w := makeSubsiteGinCtx(http.MethodPut, "/subsite-admin/self-operated/accounts/18", map[string]any{
+		"probe_interval_minutes": 4,
+	}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: "18"}}
+	h.UpdateSelfOperatedAccount(c)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+
+	// 2. Valid per-account probe intervals persist cleanly and strip any forged rebaseline flag in extra.
+	c, w = makeSubsiteGinCtx(http.MethodPut, "/subsite-admin/self-operated/accounts/18", map[string]any{
+		"probe_interval_minutes":         15,
+		"probe_balance_interval_minutes": 45,
+		"extra": map[string]any{
+			service.UpstreamBillingRateSyncRebaselineExtraKey: true,
+		},
+	}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: "18"}}
+	h.UpdateSelfOperatedAccount(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, 15, accRepo.accounts[18].Extra[service.UpstreamBillingProbeIntervalMinutesExtraKey])
+	require.Equal(t, 45, accRepo.accounts[18].Extra[service.UpstreamBillingProbeBalanceIntervalMinutesExtraKey])
+	require.NotContains(t, accRepo.accounts[18].Extra, service.UpstreamBillingRateSyncRebaselineExtraKey)
+
+	// 3. Clearing interval with 0 removes the per-account override.
+	c, w = makeSubsiteGinCtx(http.MethodPut, "/subsite-admin/self-operated/accounts/18", map[string]any{
+		"probe_interval_minutes": 0,
+	}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: "18"}}
+	h.UpdateSelfOperatedAccount(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NotContains(t, accRepo.accounts[18].Extra, service.UpstreamBillingProbeIntervalMinutesExtraKey)
+	require.Equal(t, 45, accRepo.accounts[18].Extra[service.UpstreamBillingProbeBalanceIntervalMinutesExtraKey])
+
+	// 4. Updating probe config endpoint also supports per-account intervals.
+	c, w = makeSubsiteGinCtx(http.MethodPut, "/subsite-admin/self-operated/accounts/18/upstream-billing-probe", map[string]any{
+		"enabled":                  true,
+		"interval_minutes":         12,
+		"balance_interval_minutes": 20,
+	}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: "18"}}
+	h.SetSelfOperatedAccountUpstreamBillingProbeEnabled(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, 12, accRepo.accounts[18].Extra[service.UpstreamBillingProbeIntervalMinutesExtraKey])
+	require.Equal(t, 20, accRepo.accounts[18].Extra[service.UpstreamBillingProbeBalanceIntervalMinutesExtraKey])
+
+	// 5. Rotating api_key with skip_auto_probe=true suppresses backend background probe (frontend runs single probe).
+	c, w = makeSubsiteGinCtx(http.MethodPut, "/subsite-admin/self-operated/accounts/18", map[string]any{
+		"credentials":     map[string]any{"api_key": "test-skip-probe-key", "base_url": "https://93.184.216.34"},
+		"skip_auto_probe": true,
+	}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: "18"}}
+	h.UpdateSelfOperatedAccount(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	time.Sleep(80 * time.Millisecond)
+	require.Equal(t, int32(0), billingProbeCalls.Load(), "skip_auto_probe=true must suppress backend async probe")
+
+	// 6. Rotating api_key without skip_auto_probe triggers immediate background probe and updates rate multiplier from 0.3 -> 0.4.
+	c, w = makeSubsiteGinCtx(http.MethodPut, "/subsite-admin/self-operated/accounts/18", map[string]any{
+		"credentials": map[string]any{"api_key": "test-new-key-value", "base_url": "https://93.184.216.34"},
+	}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: "18"}}
+	h.UpdateSelfOperatedAccount(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Eventually(t, func() bool {
+		return accRepo.accounts[18].RateMultiplier != nil && math.Abs(*accRepo.accounts[18].RateMultiplier-0.4) < 1e-9
+	}, 2*time.Second, 20*time.Millisecond, "rotating api_key must refresh rate_multiplier from 0.3 to 0.4")
+	require.GreaterOrEqual(t, billingProbeCalls.Load(), int32(1))
 }

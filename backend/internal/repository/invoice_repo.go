@@ -29,7 +29,12 @@ var (
 	_ service.InvoiceConfigTxProvider    = (*invoiceRepository)(nil)
 	_ service.InvoiceActiveSampleReader  = (*invoiceRepository)(nil)
 	_ service.InvoiceSubsiteMetaEnricher = (*invoiceRepository)(nil)
+	_ service.PaymentShadowRedeemFinder  = (*invoiceRepository)(nil)
 )
+
+type invoiceSQLQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
 
 type invoiceConfigTxRepo struct {
 	tx *sql.Tx
@@ -121,7 +126,13 @@ func (r *invoiceRepository) GetOrdersForInvoicePreview(ctx context.Context, user
 			COALESCE(po.refund_amount, 0)::text,
 			po.provider_snapshot,
 			po.subsite_id,
-			COALESCE(iro.invoice_request_id, 0)
+			COALESCE(iro.invoice_request_id, 0),
+			COALESCE((
+				SELECT SUM(oc.amount)
+				FROM subsite_online_order_clawbacks oc
+				WHERE oc.source_type = 'payment_order'
+				  AND oc.source_id = po.id
+			), 0)::text
 		FROM payment_orders AS po
 		LEFT JOIN invoice_request_orders AS iro
 			ON iro.payment_order_id = po.id AND iro.active = TRUE
@@ -137,11 +148,12 @@ func (r *invoiceRepository) GetOrdersForInvoicePreview(ctx context.Context, user
 	out := make([]service.InvoiceEligibleOrder, 0, len(sortedIDs))
 	for rows.Next() {
 		var (
-			item           service.InvoiceEligibleOrder
-			amtStr, payStr string
-			refundStr      string
-			snapshotRaw    []byte
-			subsiteID      sql.NullInt64
+			item              service.InvoiceEligibleOrder
+			amtStr, payStr    string
+			refundStr         string
+			onlineClawbackStr string
+			snapshotRaw       []byte
+			subsiteID         sql.NullInt64
 		)
 		if scanErr := rows.Scan(
 			&item.ID,
@@ -157,13 +169,15 @@ func (r *invoiceRepository) GetOrdersForInvoicePreview(ctx context.Context, user
 			&snapshotRaw,
 			&subsiteID,
 			&item.ActiveInvoiceID,
+			&onlineClawbackStr,
 		); scanErr != nil {
 			return nil, scanErr
 		}
 		item.Amount = parseInvoiceDecimal(amtStr)
 		item.PayAmount = parseInvoiceDecimal(payStr)
 		item.RefundAmount = parseInvoiceDecimal(refundStr)
-		item.Currency = service.InvoiceCurrencyFromSnapshotJSON(snapshotRaw)
+		item.OnlineClawedBack = parseInvoiceDecimal(onlineClawbackStr)
+		item.Currency = service.InvoiceCurrencyFromSnapshotJSONForChannel(snapshotRaw, item.PaymentType, item.ProviderKey)
 		if subsiteID.Valid && subsiteID.Int64 > 0 {
 			item.SubsiteID = subsiteID.Int64
 		}
@@ -171,6 +185,21 @@ func (r *invoiceRepository) GetOrdersForInvoicePreview(ctx context.Context, user
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if len(out) > 0 {
+		fetchedIDs := make([]int64, len(out))
+		for i := range out {
+			fetchedIDs[i] = out[i].ID
+		}
+		blockedAuditIDs, auditErr := queryBlockedOnlineOrderRefundAuditIDs(ctx, r.db, fetchedIDs)
+		if auditErr != nil {
+			return nil, auditErr
+		}
+		for i := range out {
+			if blockedAuditIDs[out[i].ID] {
+				out[i].HasUnresolvedRefundAudit = true
+			}
+		}
 	}
 	return out, nil
 }
@@ -211,6 +240,8 @@ func (r *invoiceRepository) GetRedeemCodesForInvoicePreview(ctx context.Context,
 			ON irrc.redeem_code_id = rc.id AND irrc.active = TRUE
 		WHERE rc.id = ANY($1)
 		  AND rc.used_by = $2
+		  AND (rc.subsite_id IS NULL OR rc.subsite_id <= 0)
+		  AND LOWER(BTRIM(COALESCE(rc.source_ref, ''))) NOT LIKE 'subsite:%'
 		ORDER BY rc.id ASC
 	`, pq.Array(sortedIDs), userID)
 	if err != nil {
@@ -256,6 +287,9 @@ func (r *invoiceRepository) GetRedeemCodesForInvoicePreview(ctx context.Context,
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := markScrubbedPaymentShadows(ctx, r.db, userID, out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -340,22 +374,29 @@ func (r *invoiceRepository) CreateInvoiceRequestAtomic(ctx context.Context, inpu
 				pay_amount::text,
 				COALESCE(refund_amount, 0)::text,
 				provider_snapshot,
-				subsite_id
+				subsite_id,
+				COALESCE((
+					SELECT SUM(oc.amount)
+					FROM subsite_online_order_clawbacks oc
+					WHERE oc.source_type = 'payment_order'
+					  AND oc.source_id = payment_orders.id
+				), 0)::text
 			FROM payment_orders
-			WHERE id = ANY($1)
+			WHERE id = ANY($1) AND user_id = $2
 			ORDER BY id ASC
 			FOR UPDATE
-		`, pq.Array(sortedIDs))
+		`, pq.Array(sortedIDs), input.UserID)
 		if qErr != nil {
 			return nil, 0, false, qErr
 		}
 		for orderRows.Next() {
 			var (
-				o              service.InvoiceEligibleOrder
-				amtStr, payStr string
-				refundStr      string
-				snapshotRaw    []byte
-				oSubsite       sql.NullInt64
+				o                 service.InvoiceEligibleOrder
+				amtStr, payStr    string
+				refundStr         string
+				onlineClawbackStr string
+				snapshotRaw       []byte
+				oSubsite          sql.NullInt64
 			)
 			if scanErr := orderRows.Scan(
 				&o.ID,
@@ -370,6 +411,7 @@ func (r *invoiceRepository) CreateInvoiceRequestAtomic(ctx context.Context, inpu
 				&refundStr,
 				&snapshotRaw,
 				&oSubsite,
+				&onlineClawbackStr,
 			); scanErr != nil {
 				_ = orderRows.Close()
 				return nil, 0, false, scanErr
@@ -377,7 +419,8 @@ func (r *invoiceRepository) CreateInvoiceRequestAtomic(ctx context.Context, inpu
 			o.Amount = parseInvoiceDecimal(amtStr)
 			o.PayAmount = parseInvoiceDecimal(payStr)
 			o.RefundAmount = parseInvoiceDecimal(refundStr)
-			o.Currency = service.InvoiceCurrencyFromSnapshotJSON(snapshotRaw)
+			o.OnlineClawedBack = parseInvoiceDecimal(onlineClawbackStr)
+			o.Currency = service.InvoiceCurrencyFromSnapshotJSONForChannel(snapshotRaw, o.PaymentType, o.ProviderKey)
 			if oSubsite.Valid && oSubsite.Int64 > 0 {
 				o.SubsiteID = oSubsite.Int64
 			}
@@ -405,7 +448,7 @@ func (r *invoiceRepository) CreateInvoiceRequestAtomic(ctx context.Context, inpu
 		if o.Status != service.OrderStatusCompleted {
 			return nil, 0, false, infraerrors.BadRequest("ORDER_NOT_COMPLETED", "only completed orders are eligible for invoicing")
 		}
-		if !o.RefundAmount.IsZero() {
+		if !o.RefundAmount.IsZero() || o.OnlineClawedBack.IsPositive() {
 			return nil, 0, false, infraerrors.BadRequest("ORDER_REFUNDED", "refunded orders are not eligible for invoicing")
 		}
 		if o.OrderType != payment.OrderTypeBalance && o.OrderType != payment.OrderTypeSubscription {
@@ -416,6 +459,20 @@ func (r *invoiceRepository) CreateInvoiceRequestAtomic(ctx context.Context, inpu
 		}
 		if o.PayAmount.Round(2).LessThan(minOneCent) {
 			return nil, 0, false, infraerrors.BadRequest("ORDER_AMOUNT_TOO_SMALL", "order payment amount must be at least 0.01 CNY")
+		}
+	}
+	// Major-2 guardrail: while holding payment_orders FOR UPDATE locks, block orders that have
+	// an unresolved gateway refund timeout (REFUND_ATTEMPT) or unconsumed REFUND_ROLLBACK_FAILED
+	// audit marker even if local status was rolled back to COMPLETED.
+	if len(orders) > 0 {
+		blockedAuditIDs, auditErr := queryBlockedOnlineOrderRefundAuditIDs(ctx, tx, sortedIDs)
+		if auditErr != nil {
+			return nil, 0, false, auditErr
+		}
+		for _, o := range orders {
+			if blockedAuditIDs[o.ID] {
+				return nil, 0, false, infraerrors.Conflict("ORDER_REFUND_PENDING", "order has an unresolved refund and is not eligible for invoicing")
+			}
 		}
 	}
 
@@ -440,9 +497,12 @@ func (r *invoiceRepository) CreateInvoiceRequestAtomic(ctx context.Context, inpu
 				subsite_id
 			FROM redeem_codes
 			WHERE id = ANY($1)
+			  AND used_by = $2
+			  AND (subsite_id IS NULL OR subsite_id <= 0)
+			  AND LOWER(BTRIM(COALESCE(source_ref, ''))) NOT LIKE 'subsite:%'
 			ORDER BY id ASC
 			FOR UPDATE
-		`, pq.Array(sortedRedeemIDs))
+		`, pq.Array(sortedRedeemIDs), input.UserID)
 		if qErr != nil {
 			return nil, 0, false, qErr
 		}
@@ -492,6 +552,9 @@ func (r *invoiceRepository) CreateInvoiceRequestAtomic(ctx context.Context, inpu
 		if len(lockedRedeemCodes) != len(sortedRedeemIDs) {
 			return nil, 0, false, infraerrors.BadRequest("ORDER_NOT_FOUND", "one or more selected recharge records do not exist")
 		}
+		if err := markScrubbedPaymentShadows(ctx, tx, input.UserID, lockedRedeemCodes); err != nil {
+			return nil, 0, false, err
+		}
 
 		rate := service.RedeemInvoiceBalanceRate{
 			BalancePerCNY: input.RedeemBalancePerCNY,
@@ -529,7 +592,7 @@ func (r *invoiceRepository) CreateInvoiceRequestAtomic(ctx context.Context, inpu
 	allFeeItems = append(allFeeItems, orders...)
 	allFeeItems = append(allFeeItems, redeemFeeItems...)
 
-	calc, err := service.ComputeInvoiceFee(allFeeItems, input.UpstreamFeeRate, input.SurchargeFeeRate, input.OverrideCNYRate)
+	calc, err := service.ComputeInvoiceFeeWithOptions(allFeeItems, input.UpstreamFeeRate, input.SurchargeFeeRate, input.OverrideCNYRate, input.IncludeFee)
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -727,6 +790,10 @@ func (r *invoiceRepository) CreateInvoiceRequestAtomic(ctx context.Context, inpu
 			return nil, 0, false, err
 		}
 		negFee := calc.FeeBalanceAmount.Neg()
+		ledgerNote := fmt.Sprintf("发票服务费扣除 (%s，面额 ¥%s，费率 %s%%)", input.InvoiceNo, calc.InvoiceAmountCNY.StringFixed(2), calc.UserFeeRate.StringFixed(2))
+		if calc.IncludeFee {
+			ledgerNote = fmt.Sprintf("发票服务费扣除 (%s，面额 ¥%s 含税费，费率 %s%%)", input.InvoiceNo, calc.InvoiceAmountCNY.StringFixed(2), calc.UserFeeRate.StringFixed(2))
+		}
 		if err := insertInvoiceBalanceLedgerRowTx(
 			ctx,
 			tx,
@@ -734,7 +801,7 @@ func (r *invoiceRepository) CreateInvoiceRequestAtomic(ctx context.Context, inpu
 			service.RedeemTypeInvoiceFee,
 			negFee,
 			"invoice_fee:"+input.InvoiceNo,
-			fmt.Sprintf("发票服务费扣除 (%s，面额 ¥%s，费率 %s%%)", input.InvoiceNo, calc.InvoiceAmountCNY.StringFixed(2), calc.UserFeeRate.StringFixed(2)),
+			ledgerNote,
 		); err != nil {
 			return nil, 0, false, err
 		}
@@ -745,6 +812,7 @@ func (r *invoiceRepository) CreateInvoiceRequestAtomic(ctx context.Context, inpu
 		return nil, 0, false, err
 	}
 
+	baseAmtF, _ := calc.BaseAmountCNY.Float64()
 	invAmtF, _ := calc.InvoiceAmountCNY.Float64()
 	credTotF, _ := calc.CreditedAmountTotal.Float64()
 	upRateF, _ := calc.UpstreamFeeRate.Float64()
@@ -763,8 +831,10 @@ func (r *invoiceRepository) CreateInvoiceRequestAtomic(ctx context.Context, inpu
 		Status:              service.InvoiceStatusPendingReview,
 		RedFlushStatus:      service.InvoiceRedFlushNone,
 		OrderCount:          calc.OrderCount,
+		BaseAmountCNY:       baseAmtF,
 		InvoiceAmountCNY:    invAmtF,
 		CreditedAmountTotal: credTotF,
+		IncludeFee:          calc.IncludeFee,
 		UpstreamFeeRate:     upRateF,
 		SurchargeFeeRate:    surRateF,
 		UserFeeRate:         usrRateF,
@@ -838,7 +908,7 @@ func insertInvoiceBalanceLedgerRowTx(
 }
 
 func sameInvoiceIdempotencyPayload(existing *service.InvoiceRequest, sortedOrderIDs, sortedRedeemIDs []int64, input service.CreateInvoiceRequestAtomicInput) bool {
-	return service.SameInvoiceIdempotencyPayloadItems(
+	return service.SameInvoiceIdempotencyPayloadItemsWithOptions(
 		existing,
 		sortedOrderIDs,
 		sortedRedeemIDs,
@@ -852,6 +922,7 @@ func sameInvoiceIdempotencyPayload(existing *service.InvoiceRequest, sortedOrder
 		input.Specification,
 		input.Unit,
 		input.Remark,
+		input.IncludeFee,
 	)
 }
 
@@ -1095,6 +1166,7 @@ func populateInvoiceRequestItems(ctx context.Context, q subsiteSQLQuerier, items
 			continue
 		}
 		it.RedeemItems = redeemMap[it.ID]
+		it.PopulateDerivedFeeInclusion()
 	}
 	return nil
 }
@@ -1298,6 +1370,7 @@ func claimForApproveSubmitWithTx(ctx context.Context, tx *sql.Tx, id, adminID in
 		return nil, false, infraerrors.Conflict("INVOICE_STATUS_CONFLICT", "invoice request is not in a reviewable state or is already being submitted")
 	}
 
+	reviewedByParam := sql.NullInt64{Int64: adminID, Valid: adminID > 0}
 	req, err := scanInvoiceRequestRow(tx.QueryRowContext(ctx, `
 		UPDATE invoice_requests
 		SET status = 'SUBMITTING',
@@ -1306,7 +1379,7 @@ func claimForApproveSubmitWithTx(ctx context.Context, tx *sql.Tx, id, adminID in
 			last_error = '',
 			updated_at = clock_timestamp()
 		WHERE id = $1
-		RETURNING `+invoiceRequestSelectColumns, id, adminID))
+		RETURNING `+invoiceRequestSelectColumns, id, reviewedByParam))
 	if err != nil {
 		return nil, false, err
 	}
@@ -1324,6 +1397,7 @@ func (r *invoiceRepository) RevertSubmittingToPendingReview(ctx context.Context,
 	req, err := scanInvoiceRequestRow(r.db.QueryRowContext(ctx, `
 		UPDATE invoice_requests
 		SET status = 'PENDING_REVIEW',
+			reviewed_at = CASE WHEN reviewed_by IS NULL THEN NULL ELSE reviewed_at END,
 			last_error = $2,
 			updated_at = NOW()
 		WHERE id = $1 AND status = 'SUBMITTING' AND updated_at = $3
@@ -1609,7 +1683,14 @@ func (r *invoiceRepository) ApplyUpstreamStateAtomic(ctx context.Context, input 
 		regressed = true
 	}
 
-	nextRedFlush := strings.ToUpper(strings.TrimSpace(input.RedFlushStatus))
+	incomingRedFlush := strings.ToUpper(strings.TrimSpace(input.RedFlushStatus))
+	if current.RedFlushStatus == service.InvoiceRedFlushCompleted && incomingRedFlush != service.InvoiceRedFlushCompleted {
+		// Minor-2 monotonic guard: once red-flushed, never let a delayed pre-red-flush
+		// COMPLETED webhook overwrite upstream_snapshot or upstream_status.
+		regressed = true
+	}
+
+	nextRedFlush := incomingRedFlush
 	if nextRedFlush == "" {
 		nextRedFlush = current.RedFlushStatus
 	}
@@ -1651,16 +1732,20 @@ func (r *invoiceRepository) ApplyUpstreamStateAtomic(ctx context.Context, input 
 	}
 	feeBalDec := parseInvoiceDecimal(feeBalStr).Truncate(8)
 
-	isRefundableTerminal := nextStatus == service.InvoiceStatusCancelled ||
-		nextStatus == service.InvoiceStatusRejected ||
-		nextRedFlush == service.InvoiceRedFlushCompleted
-	shouldReleaseOrders := isRefundableTerminal
-	shouldRefund := userActive && isRefundableTerminal && current.FeeDeducted && !current.FeeRefunded && feeBalDec.GreaterThan(decimal.Zero)
+	isCancelledOrRejected := nextStatus == service.InvoiceStatusCancelled || nextStatus == service.InvoiceStatusRejected
+	isRedFlushed := nextRedFlush == service.InvoiceRedFlushCompleted
+	effectiveUpstreamRefunded := current.UpstreamRefunded || input.UpstreamRefunded
+	shouldReleaseOrders := isCancelledOrRejected || isRedFlushed
+	// Major-4 guardrail: on red-flush completion, release linked orders/redeems so the user
+	// may re-apply, but ONLY refund the platform service fee automatically when upstream
+	// actually refunded the merchant charge (UpstreamRefunded == true).
+	shouldRefund := userActive && (isCancelledOrRejected || (isRedFlushed && effectiveUpstreamRefunded)) &&
+		current.FeeDeducted && !current.FeeRefunded && feeBalDec.GreaterThan(decimal.Zero)
 
 	refundReason := strings.TrimSpace(input.RefundReason)
 	if refundReason == "" {
 		switch {
-		case nextRedFlush == service.InvoiceRedFlushCompleted:
+		case isRedFlushed:
 			refundReason = "发票已红冲退费"
 		case nextStatus == service.InvoiceStatusCancelled:
 			refundReason = "发票已取消退费"
@@ -1671,7 +1756,7 @@ func (r *invoiceRepository) ApplyUpstreamStateAtomic(ctx context.Context, input 
 
 	upstreamChargeStr := current.UpstreamChargeCNY
 	chargeParam := decimal.NewFromFloat(upstreamChargeStr).StringFixed(2)
-	if input.UpstreamChargeCNY.GreaterThan(decimal.Zero) {
+	if !regressed && input.UpstreamChargeCNY.GreaterThan(decimal.Zero) {
 		chargeParam = input.UpstreamChargeCNY.Round(2).StringFixed(2)
 	}
 
@@ -2105,6 +2190,7 @@ func (r *invoiceRepository) List(ctx context.Context, params service.InvoiceList
 	for i := range items {
 		items[i].Orders = ordersMap[items[i].ID]
 		items[i].RedeemItems = redeemMap[items[i].ID]
+		items[i].PopulateDerivedFeeInclusion()
 	}
 
 	return &service.InvoiceListResult{
@@ -2205,6 +2291,98 @@ func (r *invoiceRepository) GetActiveRedeemInvoiceMap(ctx context.Context, userI
 			return nil, scanErr
 		}
 		out[redeemID] = summary
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// FindPaymentShadowRedeemCodeIDs identifies legacy scrubbed type='balance'
+// redeem_codes rows whose creation and redemption timestamps are tightly
+// anchored to a completed balance payment_orders fulfillment for the same user
+// and amount, preventing double-invoicing after legacy code scrubbing removed
+// the original PAY-* prefix.
+func (r *invoiceRepository) FindPaymentShadowRedeemCodeIDs(ctx context.Context, userID int64, redeemCodeIDs []int64) (map[int64]bool, error) {
+	if r == nil || r.db == nil || userID <= 0 || len(redeemCodeIDs) == 0 {
+		return map[int64]bool{}, nil
+	}
+	return findPaymentShadowRedeemCodeIDs(ctx, r.db, userID, redeemCodeIDs)
+}
+
+func markScrubbedPaymentShadows(ctx context.Context, q invoiceSQLQueryer, userID int64, items []service.InvoiceEligibleRedeemCode) error {
+	if len(items) == 0 || userID <= 0 {
+		return nil
+	}
+	var candidateIDs []int64
+	for i := range items {
+		if items[i].Type == service.RedeemTypeBalance && service.IsScrubbedPaymentShadowCandidate(items[i].Code, items[i].CodePrefix, items[i].SourceRef) {
+			candidateIDs = append(candidateIDs, items[i].ID)
+		}
+	}
+	if len(candidateIDs) == 0 {
+		return nil
+	}
+	shadows, err := findPaymentShadowRedeemCodeIDs(ctx, q, userID, candidateIDs)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		if shadows[items[i].ID] {
+			items[i].PaymentShadow = true
+		}
+	}
+	return nil
+}
+
+func findPaymentShadowRedeemCodeIDs(ctx context.Context, q invoiceSQLQueryer, userID int64, redeemCodeIDs []int64) (map[int64]bool, error) {
+	out := make(map[int64]bool)
+	if q == nil || userID <= 0 || len(redeemCodeIDs) == 0 {
+		return out, nil
+	}
+	sortedIDs := normalizeSortedOrderIDs(redeemCodeIDs)
+	if len(sortedIDs) == 0 {
+		return out, nil
+	}
+	rows, err := q.QueryContext(ctx, `
+		SELECT DISTINCT rc.id
+		FROM redeem_codes AS rc
+		WHERE rc.id = ANY($1)
+		  AND rc.used_by = $2
+		  AND rc.type = 'balance'
+		  AND rc.status = 'used'
+		  AND LOWER(BTRIM(COALESCE(rc.code, ''))) LIKE 'scrubbed-%'
+		  AND NULLIF(BTRIM(COALESCE(rc.code_prefix, '')), '') IS NULL
+		  AND NULLIF(BTRIM(COALESCE(rc.source_ref, '')), '') IS NULL
+		  AND rc.used_at IS NOT NULL
+		  AND rc.created_at IS NOT NULL
+		  AND rc.used_at >= rc.created_at
+		  AND EXISTS (
+			SELECT 1
+			FROM payment_orders AS po
+			WHERE po.user_id = rc.used_by
+			  AND po.order_type = 'balance'
+			  AND po.status NOT IN ('PENDING', 'CANCELLED', 'EXPIRED', 'FAILED')
+			  AND po.paid_at IS NOT NULL
+			  AND po.completed_at IS NOT NULL
+			  AND po.amount = rc.value
+			  AND rc.created_at >= po.paid_at - INTERVAL '1 second'
+			  AND rc.created_at <= po.paid_at + INTERVAL '15 seconds'
+			  AND rc.used_at <= po.completed_at + INTERVAL '2 seconds'
+			  AND ABS(EXTRACT(EPOCH FROM (po.completed_at - rc.used_at))) <= 10
+		  )
+	`, pq.Array(sortedIDs), userID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, scanErr
+		}
+		out[id] = true
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

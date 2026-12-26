@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/streamengine"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/zerooutputdiag"
 	"github.com/Wei-Shaw/sub2api/internal/util/clientprivacy"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
@@ -32,7 +33,7 @@ type openAIWSRejectedFieldRetryError struct {
 // or billing-tier keys (which would split first-key-wins gjson checks from
 // last-key-wins JSON unmarshal / upstream parsers).
 func validateOpenAIWSFrameConflicts(frame []byte) error {
-	if !gjson.ValidBytes(frame) {
+	if !validJSON(frame) {
 		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", errors.New("invalid json"))
 	}
 	if field, conflict := requestmodel.ConflictingWSBillingField(frame); conflict {
@@ -43,6 +44,11 @@ func validateOpenAIWSFrameConflicts(frame []byte) error {
 			wrapped = ErrDuplicateModelField
 		}
 		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, reason, wrapped)
+	}
+	for _, path := range []string{"model", "response.model", "session.model"} {
+		if m := gjson.GetBytes(frame, path); m.Type == gjson.String && len(m.String()) > MaxGatewayModelNameLength {
+			return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, ErrModelNameTooLong.Error(), ErrModelNameTooLong)
+		}
 	}
 	return nil
 }
@@ -345,7 +351,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			normalized = next
 		}
 		accountIdentitySourceRaw := append([]byte(nil), normalized...)
-		accountScopedPayload, accountScoped, scopeErr := applyCodexAccountIdentityClientMetadataRaw(normalized, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c))
+		var wsClientHeaders http.Header
+		if c != nil && c.Request != nil {
+			wsClientHeaders = c.Request.Header
+		}
+		accountScopedPayload, accountScoped, scopeErr := applyCodexAccountIdentityClientMetadataRaw(
+			normalized,
+			codexAccountIdentitySource(c, account),
+			getAPIKeyIDFromContext(c),
+			s.resolveCodexOutboundOriginatorForRequest(account, wsClientHeaders),
+		)
 		if scopeErr != nil {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket identity metadata", scopeErr)
 		}
@@ -413,7 +428,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				requestModel = mappedModel
 			}
 		}
-		upstreamModel := normalizeOpenAIModelForUpstream(account, account.GetMappedModel(requestModel))
+		mappedRequestModel := requestModel
+		if !account.IsOpenAIPassthroughEnabled() {
+			mappedRequestModel = account.GetMappedModel(requestModel)
+		}
+		upstreamModel := normalizeOpenAIModelForUpstream(account, mappedRequestModel)
 		if modelMissing || upstreamModel != originalModel {
 			next, setErr := applyPayloadMutation(normalized, "model", upstreamModel)
 			if setErr != nil {
@@ -599,6 +618,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// is resolved again for each turn below so an in-connection model switch
 		// cannot reuse another model's upstream cache identity.
 		grokCacheSeedPayload := firstPayload.payloadRaw
+		// The seed is fixed for this socket. Keep only the last model's digest;
+		// never retain a second copy of the first frame or share it across sockets.
+		var cachedSeedModel, cachedSeedIdentity string
 		var bridgeReplayInput []json.RawMessage
 		bridgeReplayInputExists := false
 		var bridgeAccountFailoverInput []json.RawMessage
@@ -688,19 +710,24 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			grokCacheIdentity := ""
 			if account.Platform == PlatformGrok {
-				grokCacheIdentity, err = resolveGrokWSCacheIdentity(
-					c,
-					account,
-					grokCacheSeedPayload,
-					currentBridgePayload.payloadRaw,
-					currentBridgePayload.originalModel,
-				)
-				if err != nil {
-					return fmt.Errorf("resolve Grok websocket cache identity: %w", err)
+				model := resolveGrokWSUpstreamModel(account, currentBridgePayload.payloadRaw, currentBridgePayload.originalModel)
+				if model != cachedSeedModel {
+					cachedSeedIdentity, err = resolveGrokWSCacheIdentity(c, account, grokCacheSeedPayload, currentBridgePayload.payloadRaw, currentBridgePayload.originalModel)
+					if err != nil {
+						return fmt.Errorf("resolve Grok websocket cache identity: %w", err)
+					}
+					cachedSeedModel = model
+				}
+				grokCacheIdentity = cachedSeedIdentity
+			}
+			bridgeTurnCtx := ctx
+			if hooks != nil && hooks.TurnZeroOutputCapture != nil {
+				if turnCap := hooks.TurnZeroOutputCapture(turn); turnCap != nil {
+					bridgeTurnCtx = zerooutputdiag.WithCapture(bridgeTurnCtx, turnCap)
 				}
 			}
 			result, bridgeErr := s.proxyOpenAIWSHTTPBridgeTurn(
-				ctx,
+				bridgeTurnCtx,
 				c,
 				account,
 				token,
@@ -1016,6 +1043,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if lease == nil {
 			return nil, errors.New("upstream websocket lease is nil")
 		}
+		var turnCap *zerooutputdiag.Capture
+		if hooks != nil && hooks.TurnZeroOutputCapture != nil {
+			turnCap = hooks.TurnZeroOutputCapture(turn)
+		} else {
+			turnCap = zerooutputdiag.CaptureFrom(ctx)
+		}
+		if turnCap != nil {
+			turnCap.ResetNonHTTPAttempt(account.ID)
+		}
 		turnStart := time.Now()
 		wroteDownstream := false
 		upstreamPayload := payload
@@ -1037,6 +1073,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				fmt.Errorf("write upstream websocket request: %w", err),
 				false,
 			)
+		}
+		if turnCap != nil {
+			turnCap.MarkNonHTTPRequestWritten()
 		}
 		if debugEnabled {
 			logOpenAIWSModeDebug(
@@ -1076,7 +1115,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if originalModel != "" {
 			mappedModel = strings.TrimSpace(gjson.GetBytes(payload, "model").String())
 			if mappedModel == "" {
-				mappedModel = normalizeOpenAIModelForUpstream(account, account.GetMappedModel(originalModel))
+				mappedFallback := originalModel
+				if !account.IsOpenAIPassthroughEnabled() {
+					mappedFallback = account.GetMappedModel(originalModel)
+				}
+				mappedModel = normalizeOpenAIModelForUpstream(account, mappedFallback)
 			}
 			needModelReplace = mappedModel != "" && mappedModel != originalModel
 			if needModelReplace {
@@ -1144,6 +1187,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			})
 			return result, nil
 		}
+		nativeReasoning := s.newDeepSeekNativeReasoningRecorder(c, account)
 		for {
 			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSReadTimeout())
 			if readErr != nil {
@@ -1176,8 +1220,14 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 
 			eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
+			if nativeReasoning != nil {
+				nativeReasoning.ObserveFrame(parseOpenAISSEDataFrame(upstreamMessage, eventType))
+			}
 			responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
 			turnOutput.ObserveEvent(eventType, upstreamMessage)
+			if turnCap != nil {
+				turnCap.ObserveNonHTTPPayload(eventType, upstreamMessage)
+			}
 			if responseID == "" && eventResponseID != "" {
 				responseID = eventResponseID
 			}
@@ -1203,7 +1253,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(upstreamMessage)
 				statusCode := openAIWSRejectedFieldRetryHTTPStatus(upstreamMessage)
 				if !wroteDownstream && statusCode == http.StatusBadRequest && rejectedFieldRetryState != nil {
-					retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(
+					retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBodyForAccount(
+						account,
 						statusCode,
 						payload,
 						upstreamMessage,
@@ -1228,8 +1279,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				s.persistOpenAIWSRateLimitSignal(ctx, account, lease.HandshakeHeaders(), upstreamMessage, errCodeRaw, errTypeRaw, errMsgRaw, mappedModel)
 				fallbackReason, _ := classifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
 				if fallbackReason == openAIWSFallbackReasonInvalidEncryptedContent {
-					// 记录被上游拒绝的密文摘要；错误照旧透传，下一轮进场时按摘要预剥离。
-					if digests := collectOpenAIEncryptedContentDigestsRaw(payload); len(digests) > 0 {
+					// 记录被上游拒绝的密文摘要（上游点名 cmp_/rs_ 时仅记该项）；错误照旧透传，下一轮进场时按摘要预剥离。
+					if digests := collectOpenAIEncryptedContentDigestsForErrorRaw(payload, errMsgRaw); len(digests) > 0 {
 						s.markOpenAIWSInvalidEncryptedContentLineage(groupID, sessionHash, digests)
 						logOpenAIWSModeInfo(
 							"ingress_ws_invalid_encrypted_lineage_mark account_id=%d turn=%d digests=%d",

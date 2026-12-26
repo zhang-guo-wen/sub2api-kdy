@@ -97,6 +97,9 @@ type SystemSettings struct {
 	RegistrationEmailSuffixWhitelist    []string                 `json:"registration_email_suffix_whitelist"`
 	RegistrationEmailDomainQuotaEnabled bool                     `json:"registration_email_domain_quota_enabled"`
 	RegistrationEmailAliasBlockEnabled  bool                     `json:"registration_email_alias_block_enabled"`
+	RegistrationIPLimitEnabled          bool                     `json:"registration_ip_limit_enabled"`
+	RegistrationIPLimitCount            int                      `json:"registration_ip_limit_count"`
+	RegistrationIPLimitWindowHours      int                      `json:"registration_ip_limit_window_hours"`
 	PromoCodeEnabled                    bool                     `json:"promo_code_enabled"`
 	PasswordResetEnabled                bool                     `json:"password_reset_enabled"`
 	FrontendURL                         string                   `json:"frontend_url"`
@@ -234,6 +237,8 @@ type SystemSettings struct {
 	CustomMenuItems             []CustomMenuItem `json:"custom_menu_items"`
 	CustomEndpoints             []CustomEndpoint `json:"custom_endpoints"`
 	TicketAdminEmail            string           `json:"ticket_admin_email"`
+	TicketMinBalance            float64          `json:"ticket_min_balance"`
+	TicketDailyLimit            int              `json:"ticket_daily_limit"`
 
 	DefaultConcurrency           int                          `json:"default_concurrency"`
 	DefaultBalance               float64                      `json:"default_balance"`
@@ -281,18 +286,19 @@ type SystemSettings struct {
 	ClaudeOAuthSystemPromptBlocks          string `json:"claude_oauth_system_prompt_blocks"`
 	EnableAnthropicCacheTTL1hInjection     bool   `json:"enable_anthropic_cache_ttl_1h_injection"`
 	// 两套预扣费系统的运行时开关（默认都关）。
-	BalancePreauthorizationEnabled          bool   `json:"billing_balance_preauthorization_enabled"`
-	InflightReservationEnabled              bool   `json:"billing_inflight_reservation_enabled"`
-	RewriteMessageCacheControl              bool   `json:"rewrite_message_cache_control"`
-	EnableClientDatelineNormalization       bool   `json:"enable_client_dateline_normalization"`
-	AntigravityUserAgentVersion             string `json:"antigravity_user_agent_version"`
-	OpenAICodexUserAgent                    string `json:"openai_codex_user_agent"`
-	OpenAICodexClientVersion                string `json:"openai_codex_client_version"`
-	OpenAICodexClientVersionSynced          string `json:"openai_codex_client_version_synced"`
-	OpenAICodexVersionAutoSyncEnabled       bool   `json:"openai_codex_version_auto_sync_enabled"`
-	OpenAICodexTicketEnabled                bool   `json:"openai_codex_ticket_enabled"`
-	OpenAICodexTicketHarvestProxyURL        string `json:"openai_codex_ticket_harvest_proxy_url"`
-	OpenAICodexTicketHarvestProxyConfigured bool   `json:"openai_codex_ticket_harvest_proxy_configured"`
+	BalancePreauthorizationEnabled          bool                                `json:"billing_balance_preauthorization_enabled"`
+	InflightReservationEnabled              bool                                `json:"billing_inflight_reservation_enabled"`
+	BillingPricingGuardSettings             service.BillingPricingGuardSettings `json:"billing_pricing_guard_settings"`
+	RewriteMessageCacheControl              bool                                `json:"rewrite_message_cache_control"`
+	EnableClientDatelineNormalization       bool                                `json:"enable_client_dateline_normalization"`
+	AntigravityUserAgentVersion             string                              `json:"antigravity_user_agent_version"`
+	OpenAICodexUserAgent                    string                              `json:"openai_codex_user_agent"`
+	OpenAICodexClientVersion                string                              `json:"openai_codex_client_version"`
+	OpenAICodexClientVersionSynced          string                              `json:"openai_codex_client_version_synced"`
+	OpenAICodexVersionAutoSyncEnabled       bool                                `json:"openai_codex_version_auto_sync_enabled"`
+	OpenAICodexTicketEnabled                bool                                `json:"openai_codex_ticket_enabled"`
+	OpenAICodexTicketHarvestProxyURL        string                              `json:"openai_codex_ticket_harvest_proxy_url"`
+	OpenAICodexTicketHarvestProxyConfigured bool                                `json:"openai_codex_ticket_harvest_proxy_configured"`
 
 	// codex_cli_only 加固
 	MinCodexVersion                      string `json:"min_codex_version"`
@@ -373,6 +379,9 @@ type SystemSettings struct {
 	PaymentAlipayForceQRCode bool `json:"payment_alipay_force_qrcode"`
 	// Use Alipay face-to-face precreate and an app deep link on mobile clients.
 	PaymentAlipayMobilePrecreateDeepLink bool `json:"payment_alipay_mobile_precreate_deep_link"`
+	// Admin-controlled automatic refund switch and optional per-order cap (0 = no cap).
+	PaymentAutoRefundEnabled   bool    `json:"payment_auto_refund_enabled"`
+	PaymentAutoRefundMaxAmount float64 `json:"payment_auto_refund_max_amount"`
 
 	// Invoice integration configuration (default disabled; main-site only).
 	InvoiceEnabled                 bool    `json:"invoice_enabled"`
@@ -382,6 +391,8 @@ type SystemSettings struct {
 	InvoiceCNYToBalanceRate        float64 `json:"invoice_cny_to_balance_rate"`
 	InvoiceDefaultItem             string  `json:"invoice_default_item"`
 	InvoiceMinAmountCNY            float64 `json:"invoice_min_amount_cny"`
+	InvoiceAutoApproveEnabled      bool    `json:"invoice_auto_approve_enabled"`
+	InvoiceAutoApproveMaxAmountCNY float64 `json:"invoice_auto_approve_max_amount_cny"`
 	InvoiceWebhookURL              string  `json:"invoice_webhook_url"`
 	InvoiceWebhookSecretConfigured bool    `json:"invoice_webhook_secret_configured"`
 
@@ -389,6 +400,9 @@ type SystemSettings struct {
 	BalanceLowNotifyEnabled         bool               `json:"balance_low_notify_enabled"`
 	BalanceLowNotifyThreshold       float64            `json:"balance_low_notify_threshold"`
 	BalanceLowNotifyRechargeURL     string             `json:"balance_low_notify_recharge_url"`
+	BalanceLowNotifyCooldownMinutes int                `json:"balance_low_notify_cooldown_minutes"`
+	BalanceLowNotifyRunwayEnabled   bool               `json:"balance_low_notify_runway_enabled"`
+	BalanceLowNotifyRunwayTiers     string             `json:"balance_low_notify_runway_tiers"`
 	SubscriptionExpiryNotifyEnabled bool               `json:"subscription_expiry_notify_enabled"`
 	AccountQuotaNotifyEnabled       bool               `json:"account_quota_notify_enabled"`
 	AccountQuotaNotifyEmails        []NotifyEmailEntry `json:"account_quota_notify_emails"`
@@ -418,8 +432,11 @@ type SystemSettings struct {
 	CyberSessionBlockEnabled    bool `json:"cyber_session_block_enabled"`
 	CyberSessionBlockTTLSeconds int  `json:"cyber_session_block_ttl_seconds"`
 
-	// Affiliate (邀请返利) feature switch
-	AffiliateEnabled bool `json:"affiliate_enabled"`
+	// Affiliate (邀请返利) feature switch & withdrawal config
+	AffiliateEnabled               bool    `json:"affiliate_enabled"`
+	AffiliateWithdrawalEnabled     bool    `json:"affiliate_withdrawal_enabled"`
+	AffiliateWithdrawalAutoApprove bool    `json:"affiliate_withdrawal_auto_approve"`
+	AffiliateMinWithdrawalAmount   float64 `json:"affiliate_min_withdrawal_amount"`
 
 	// OpenAI fast/flex policy
 	OpenAIFastPolicySettings *OpenAIFastPolicySettings `json:"openai_fast_policy_settings,omitempty"`
@@ -469,6 +486,9 @@ type SystemSettings struct {
 	// 出站 max_output_tokens 自动钳制保护
 	MaxOutputTokensCapEnabled bool `json:"max_output_tokens_cap_enabled"`
 	MaxOutputTokensGlobalCap  int  `json:"max_output_tokens_global_cap"`
+
+	// 脱敏版应用内版本更新日志 JSON（可选管理员覆写，空则回退内置摘要）
+	ReleaseChangelog string `json:"release_changelog"`
 }
 
 type DefaultSubscriptionSetting struct {
@@ -535,12 +555,15 @@ type PublicSettings struct {
 	CodexClientVersion                  string                   `json:"codex_client_version"`
 	// 服务器全局时区（IANA 名称与当前 UTC 偏移，如 "Asia/Shanghai" / "+08:00"）。
 	// 高峰时段等按服务器本地时间判定的窗口，前端展示时据此标注，避免用户按浏览器本地时间误读。
-	ServerTimezone              string  `json:"server_timezone"`
-	ServerUTCOffset             string  `json:"server_utc_offset"`
-	BalanceLowNotifyEnabled     bool    `json:"balance_low_notify_enabled"`
-	AccountQuotaNotifyEnabled   bool    `json:"account_quota_notify_enabled"`
-	BalanceLowNotifyThreshold   float64 `json:"balance_low_notify_threshold"`
-	BalanceLowNotifyRechargeURL string  `json:"balance_low_notify_recharge_url"`
+	ServerTimezone                  string  `json:"server_timezone"`
+	ServerUTCOffset                 string  `json:"server_utc_offset"`
+	BalanceLowNotifyEnabled         bool    `json:"balance_low_notify_enabled"`
+	AccountQuotaNotifyEnabled       bool    `json:"account_quota_notify_enabled"`
+	BalanceLowNotifyThreshold       float64 `json:"balance_low_notify_threshold"`
+	BalanceLowNotifyRechargeURL     string  `json:"balance_low_notify_recharge_url"`
+	BalanceLowNotifyCooldownMinutes int     `json:"balance_low_notify_cooldown_minutes"`
+	BalanceLowNotifyRunwayEnabled   bool    `json:"balance_low_notify_runway_enabled"`
+	BalanceLowNotifyRunwayTiers     string  `json:"balance_low_notify_runway_tiers"`
 
 	ChannelMonitorEnabled         bool `json:"channel_monitor_enabled"`
 	ChannelMonitorHideThroughput  bool `json:"channel_monitor_hide_throughput"`
@@ -551,7 +574,8 @@ type PublicSettings struct {
 	ModelPlazaEnabled     bool `json:"model_plaza_enabled"`
 	ModelPlazaRequireAuth bool `json:"model_plaza_require_auth"`
 
-	AffiliateEnabled bool `json:"affiliate_enabled"`
+	AffiliateEnabled           bool `json:"affiliate_enabled"`
+	AffiliateWithdrawalEnabled bool `json:"affiliate_withdrawal_enabled"`
 
 	RiskControlEnabled bool `json:"risk_control_enabled"`
 

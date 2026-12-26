@@ -4,76 +4,170 @@
       <AdminPageHeader :title="t('admin.settings.title')" :description="t('admin.settings.description')" />
       <!-- Loading State -->
       <div v-if="loading" class="flex min-h-48 items-center justify-center py-12">
-        <UIcon v-if="showInitialLoading" name="i-lucide-loader-circle" class="size-8 animate-spin text-muted" />
+        <UIcon v-if="showInitialLoading" name="i-kubai-loader-circle" class="size-8 animate-spin text-muted" />
       </div>
 
       <!-- Settings Form -->
       <UForm v-else :state="form" :disabled="saving" class="space-y-6" novalidate @submit="saveSettings">
-        <!-- Toolbar: sticky translucent tab bar on the left, the form save action on the right -->
-        <div class="settings-toolbar sticky top-0 z-20 flex min-h-12 flex-wrap items-center gap-x-3 gap-y-2 border-b border-default bg-(--ui-bg)/90 px-1 py-1.5 backdrop-blur-md sm:min-h-14 sm:py-1">
-          <UTabs
-            :model-value="activeTab"
-            :items="settingsTabItems"
-            :content="false"
-            variant="link"
-            size="sm"
-            class="settings-toolbar-tabs min-w-0 flex-1 basis-[40rem]"
-            :ui="{
-              list: 'overflow-x-auto overflow-y-hidden border-b-0 p-0 pe-6 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden max-sm:[mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)] sm:pe-0',
-              trigger: 'shrink-0 py-3',
-              indicator: 'bottom-0',
-            }"
-            @update:model-value="selectSettingsTab($event as SettingsTab)"
+        <!-- Toolbar: sticky matte tab bar on the left, desktop save action on the right -->
+        <div class="settings-toolbar sticky top-0 z-20 flex min-h-12 flex-wrap items-center gap-x-3 gap-y-2 border-b border-default bg-(--ui-bg)/98 px-1 py-1.5 sm:min-h-14 sm:py-1">
+          <div
+            ref="tabsScrollWrapRef"
+            v-bind="tabsFadeAttrs"
+            :style="tabsFadeMaskStyle"
+            class="settings-toolbar-tabs min-w-0 flex-1 basis-[40rem] overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
-            <template #default="{ item }">
-              <span :id="`settings-tab-${item.value}`">{{ item.label }}</span>
-            </template>
-          </UTabs>
+            <UTabs
+              :model-value="activeTab"
+              :items="settingsTabItems"
+              :content="false"
+              variant="link"
+              size="sm"
+              class="w-max"
+              :ui="{
+                list: 'border-b-0 p-0 flex-nowrap w-max',
+                trigger: 'shrink-0 py-3 max-sm:min-h-11',
+                indicator: 'bottom-0',
+              }"
+              @update:model-value="selectSettingsTab($event as SettingsTab)"
+            >
+              <template #default="{ item }">
+                <span :id="`settings-tab-${item.value}`">{{ item.label }}</span>
+              </template>
+            </UTabs>
+          </div>
           <UButton
             v-show="activeTab !== 'backup' && activeTab !== 'appearance'"
             type="submit"
             :loading="saving"
             :disabled="saving || loadFailed"
-            class="settings-toolbar-save ml-auto shrink-0 max-sm:w-full max-sm:justify-center"
+            class="settings-toolbar-save ml-auto shrink-0 max-sm:hidden"
           >
             {{ saving ? t("admin.settings.saving") : t("admin.settings.saveSettings") }}
           </UButton>
         </div>
 
-        <div class="settings-tabs-root mx-auto flex w-full max-w-3xl flex-col gap-4 sm:gap-6 lg:gap-12">
-          <!-- Tab: Security -->
-          <SecurityTab v-if="visitedTabs.has('security')" v-show="activeTab === 'security'" />
+        <!-- Persistent unsaved-changes banner: stays visible even when switching to Backup / Appearance tabs -->
+        <div
+          v-if="hasUnsavedChanges"
+          role="status"
+          data-testid="settings-unsaved-bar"
+          class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning/40 bg-warning/10 px-4 py-2.5 text-sm"
+        >
+          <div class="flex min-w-0 items-center gap-2 text-highlighted">
+            <UIcon name="i-kubai-circle-alert" class="size-4 shrink-0 text-warning" aria-hidden="true" />
+            <span class="font-medium">{{ t("admin.settings.unsavedChangesCount", { count: unsavedChangesCount }) }}</span>
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <UButton
+              type="button"
+              color="neutral"
+              variant="outline"
+              size="sm"
+              class="max-sm:min-h-11"
+              :disabled="saving"
+              data-testid="settings-discard-btn"
+              @click="discardSettingsEdits"
+            >
+              {{ t("admin.settings.discardChanges") }}
+            </UButton>
+            <UButton
+              type="submit"
+              color="primary"
+              size="sm"
+              class="max-sm:min-h-11"
+              :loading="saving"
+              :disabled="saving || loadFailed"
+              data-testid="settings-unsaved-save-btn"
+            >
+              {{ saving ? t("admin.settings.saving") : t("admin.settings.saveSettings") }}
+            </UButton>
+          </div>
+        </div>
 
-          <!-- Tab: Gateway -->
-          <GatewayTab v-if="visitedTabs.has('gateway')" v-show="activeTab === 'gateway'" />
+        <div class="settings-tabs-root mx-auto flex w-full max-w-3xl flex-col gap-4 sm:gap-6 lg:gap-12">
+          <!-- Tab: Security (kept mounted once visited for child drafts/API state; skipped by layout/style when hidden) -->
+          <SecurityTab
+            v-if="visitedTabs.has('security')"
+            v-show="activeTab === 'security'"
+            :class="{ 'settings-tab-hidden': activeTab !== 'security' }"
+          />
+
+          <!-- Tab: Gateway (state lives in useSettingsViewState; unmounted when inactive to prevent ~1.7k DOM bloat) -->
+          <GatewayTab v-if="activeTab === 'gateway'" />
 
           <!-- Tab: Users -->
-          <UsersTab v-if="visitedTabs.has('users')" v-show="activeTab === 'users'" />
+          <UsersTab v-if="activeTab === 'users'" />
 
-          <!-- Tab: General -->
-          <GeneralTab v-if="visitedTabs.has('general')" v-show="activeTab === 'general'" />
+          <!-- Tab: General (kept mounted once visited; skipped by layout/style when hidden) -->
+          <GeneralTab
+            v-if="visitedTabs.has('general')"
+            v-show="activeTab === 'general'"
+            :class="{ 'settings-tab-hidden': activeTab !== 'general' }"
+          />
 
           <!-- Tab: Login Agreement -->
-          <AgreementTab v-if="visitedTabs.has('agreement')" v-show="activeTab === 'agreement'" />
+          <AgreementTab v-if="activeTab === 'agreement'" />
 
           <!-- Tab: Features -->
-          <FeaturesTab v-if="visitedTabs.has('features')" v-show="activeTab === 'features'" />
+          <FeaturesTab v-if="activeTab === 'features'" />
 
           <!-- Tab: Payment -->
-          <PaymentTab v-if="visitedTabs.has('payment')" v-show="activeTab === 'payment'" />
+          <PaymentTab v-if="activeTab === 'payment'" />
 
-          <!-- Tab: Email -->
-          <EmailTab v-if="visitedTabs.has('email')" v-show="activeTab === 'email'" />
+          <!-- Tab: Email (kept mounted once visited so EmailTemplateEditor preserves loaded templates & drafts) -->
+          <EmailTab
+            v-if="visitedTabs.has('email')"
+            v-show="activeTab === 'email'"
+            :class="{ 'settings-tab-hidden': activeTab !== 'email' }"
+          />
 
-          <!-- Tab: Backup -->
-          <div v-if="visitedTabs.has('backup')" v-show="activeTab === 'backup'" id="settings-backup">
+          <!-- Tab: Backup (kept mounted once visited so BackupSettings preserves drafts & avoids re-fetching 5 APIs) -->
+          <div
+            v-if="visitedTabs.has('backup')"
+            v-show="activeTab === 'backup'"
+            id="settings-backup"
+            :class="{ 'settings-tab-hidden': activeTab !== 'backup' }"
+          >
             <BackupSettings />
           </div>
 
-          <!-- Tab: Appearance (site theme; the panel loads and saves on its own) -->
-          <div v-if="visitedTabs.has('appearance')" v-show="activeTab === 'appearance'" data-testid="settings-appearance">
+          <!-- Tab: Appearance (kept mounted once visited so ThemeCustomizer preserves live preview & unsaved drafts) -->
+          <div
+            v-if="visitedTabs.has('appearance')"
+            v-show="activeTab === 'appearance'"
+            data-testid="settings-appearance"
+            :class="{ 'settings-tab-hidden': activeTab !== 'appearance' }"
+          >
             <ThemeCustomizer />
           </div>
+        </div>
+
+        <!-- Mobile sticky bottom save bar with safe-area padding -->
+        <div
+          v-if="hasUnsavedChanges || (activeTab !== 'backup' && activeTab !== 'appearance')"
+          data-testid="settings-mobile-save-bar"
+          class="settings-mobile-save-bar sticky bottom-0 z-20 -mx-4 flex items-center gap-2 border-t border-default bg-(--ui-bg)/98 px-4 pt-3 sm:hidden"
+        >
+          <UButton
+            v-if="hasUnsavedChanges"
+            type="button"
+            color="neutral"
+            variant="outline"
+            class="min-h-11 shrink-0 justify-center"
+            :disabled="saving"
+            @click="discardSettingsEdits"
+          >
+            {{ t("admin.settings.discardChanges") }}
+          </UButton>
+          <UButton
+            type="submit"
+            :loading="saving"
+            :disabled="saving || loadFailed"
+            class="min-h-11 flex-1 justify-center"
+          >
+            {{ saving ? t("admin.settings.saving") : t("admin.settings.saveSettings") }}
+          </UButton>
         </div>
       </UForm>
 
@@ -116,14 +210,17 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, provide } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import { onBeforeRouteLeave } from "vue-router";
 import { useI18n } from "vue-i18n";
+import { useScrollFadeMask } from "@/composables/useScrollFadeMask";
 import AppLayout from "@/components/layout/AppLayout.vue";
 import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import BackupSettings from "@/views/admin/BackupView.vue";
 import ThemeCustomizer from "@/components/admin/theme/ThemeCustomizer.vue";
 import AdminPageHeader from "@/components/admin/page/AdminPageHeader.vue";
 import TotpStepUpDialog from "@/components/auth/TotpStepUpDialog.vue";
+import { confirm } from "@/composables/useConfirmation";
 import { defineAsyncModal, useIdleModalPrewarm } from "@/composables/useAsyncModal";
 import { useSettingsViewState, type SettingsTab } from "@/views/admin/settings/useSettingsViewState";
 import { SETTINGS_VIEW_CONTEXT_KEY } from "@/views/admin/settings/tabs/settingsContext";
@@ -154,6 +251,9 @@ const {
   saving,
   loadFailed,
   saveSettings,
+  hasUnsavedChanges,
+  unsavedChangesCount,
+  discardSettingsEdits,
   activeTab,
   visitedTabs,
   settingsTabItems,
@@ -182,8 +282,58 @@ const saveRectifierSettings = _saveRectifierSettings;
 void claudeOAuthSystemPromptBlocks;
 void saveRectifierSettings;
 
+const tabsScrollWrapRef = ref<HTMLElement | null>(null);
+const {
+  fadeAttrs: tabsFadeAttrs,
+  fadeMaskStyle: tabsFadeMaskStyle,
+  scrollActiveIntoView: scrollActiveTabIntoView,
+  update: updateTabsFade,
+} = useScrollFadeMask(tabsScrollWrapRef);
+
+watch(
+  activeTab,
+  () => {
+    void scrollActiveTabIntoView('[role="tab"][data-state="active"], [role="tab"][aria-selected="true"]');
+  },
+  { immediate: true, flush: "post" },
+);
+
+watch(
+  settingsTabItems,
+  () => {
+    void nextTick(updateTabsFade);
+  },
+  { flush: "post" },
+);
+
+function handleBeforeUnload(event: BeforeUnloadEvent): void {
+  if (!hasUnsavedChanges.value) return;
+  event.preventDefault();
+  event.returnValue = "";
+}
+
+try {
+  onBeforeRouteLeave(async () => {
+    if (!hasUnsavedChanges.value || saving.value) return true;
+    return await confirm({
+      title: t("admin.settings.unsavedLeaveTitle"),
+      message: t("admin.settings.unsavedLeaveConfirm"),
+      confirmText: t("admin.settings.unsavedLeaveAction"),
+      cancelText: t("common.cancel"),
+      danger: true,
+    });
+  });
+} catch {
+  // Mounted in an isolated unit test without vue-router context.
+}
+
 onMounted(() => {
   idleSettingsModalsPrewarm.start();
+  window.addEventListener("beforeunload", handleBeforeUnload);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("beforeunload", handleBeforeUnload);
 });
 </script>
 
@@ -283,8 +433,17 @@ onMounted(() => {
   @apply h-[42px];
 }
 
+.settings-tabs-root :deep(.settings-tab-hidden) {
+  content-visibility: hidden;
+  contain: layout style;
+}
+
 .settings-toolbar {
   min-width: 0;
+}
+
+.settings-mobile-save-bar {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
 }
 
 @media (max-width: 767px) {
@@ -294,7 +453,7 @@ onMounted(() => {
   }
 
   .settings-toolbar-save {
-    min-height: 40px;
+    min-height: 44px;
   }
 }
 </style>

@@ -2,7 +2,7 @@
   <div>
     <SettingRow
       :label="t('admin.accounts.tempUnschedulable.title')"
-      :hint="t('admin.accounts.tempUnschedulable.hint')"
+      :hint="[t('admin.accounts.tempUnschedulable.hint'), t('admin.accounts.tempUnschedulable.notice')]"
       :on="enabled"
       :summary="enabled ? rules.map((rule) => rule.error_code).filter(Boolean).join(', ') : ''"
     >
@@ -12,13 +12,6 @@
     </SettingRow>
 
     <div v-if="enabled" class="space-y-3 pb-3 ps-4">
-      <UAlert
-        color="neutral"
-        variant="subtle"
-        icon="i-lucide-info"
-        :description="t('admin.accounts.tempUnschedulable.notice')"
-      />
-
       <div class="flex flex-wrap gap-2">
         <UButton
           v-for="preset in presets"
@@ -49,7 +42,7 @@
                 variant="ghost"
                 square
                 size="xs"
-                icon="i-lucide-chevron-up"
+                icon="i-kubai-chevron-up"
                 type="button"
                 :disabled="index === 0"
                 @click="emit('move-rule', index, -1)"
@@ -59,7 +52,7 @@
                 variant="ghost"
                 square
                 size="xs"
-                icon="i-lucide-chevron-down"
+                icon="i-kubai-chevron-down"
                 type="button"
                 :disabled="index === rules.length - 1"
                 @click="emit('move-rule', index, 1)"
@@ -69,7 +62,7 @@
                 variant="ghost"
                 square
                 size="xs"
-                icon="i-lucide-x"
+                icon="i-kubai-x"
                 :aria-label="t('admin.accounts.formActions.remove')"
                 type="button"
                 @click="emit('remove-rule', index)"
@@ -128,7 +121,7 @@
         color="neutral"
         variant="soft"
         block
-        icon="i-lucide-plus"
+        icon="i-kubai-plus"
         type="button"
         @click="emit('add-rule')"
       >{{ t('admin.accounts.tempUnschedulable.addRule') }}</UButton>

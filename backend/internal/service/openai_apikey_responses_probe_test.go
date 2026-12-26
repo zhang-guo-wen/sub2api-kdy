@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestProbeOpenAIAPIKeyResponsesSupportUsesCodexProbeHeaders(t *testing.T) {
+func TestProbeOpenAIAPIKeyResponsesSupportOmitsCodexProbeHeaders(t *testing.T) {
 	updateCalls := make(chan map[string]any, 1)
 	account := Account{
 		ID:          96,
@@ -44,7 +44,7 @@ func TestProbeOpenAIAPIKeyResponsesSupportUsesCodexProbeHeaders(t *testing.T) {
 
 	require.NotNil(t, upstream.lastReq)
 	require.Equal(t, "https://compat-upstream.example/v1/responses", upstream.lastReq.URL.String())
-	requireOpenAICodexProbeHeaders(t, upstream.lastReq.Header)
+	requireNoOpenAICodexProbeHeaders(t, upstream.lastReq.Header)
 	updates := <-updateCalls
 	require.Equal(t, true, updates[openai_compat.ExtraKeyResponsesSupported])
 }
@@ -102,7 +102,12 @@ func TestDecideResponsesProbeSupport(t *testing.T) {
 	}{
 		// Endpoint clearly absent on third-party OpenAI-compatible upstreams.
 		{"404 endpoint absent", 404, fnCall, false},
+		{"404 plain page not found", 404, []byte("404 page not found"), false},
+		{"404 invalid url", 404, []byte(`{"error":{"message":"Invalid URL (POST /v1/responses)","type":"invalid_request_error"}}`), false},
 		{"405 method not allowed", 405, fnCall, false},
+		// 404 for a missing/unsupported model proves /v1/responses exists -> conservative true.
+		{"404 model_not_found code", 404, []byte(`{"error":{"code":"model_not_found","message":"The model does not exist"}}`), true},
+		{"404 relay configured-account model unsupported", 404, []byte(`{"error":{"message":"Model \"gpt-6.3-astra\" is not supported by any configured account in this group","type":"not_found_error"}}`), true},
 		// 2xx: tool capability is judged by presence of a function_call output item.
 		{"200 with function_call", 200, fnCall, true},
 		// Volcengine Ark coding/v3 × kimi-k2.6: reasoning only, no function_call.

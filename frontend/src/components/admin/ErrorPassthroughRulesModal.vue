@@ -2,24 +2,22 @@
   <BaseDialog
     :show="show"
     :title="t('admin.errorPassthrough.title')"
+    :help="t('admin.errorPassthrough.description')"
+    help-width-class="w-72"
     width="extra-wide"
     @close="$emit('close')"
   >
     <div class="space-y-4">
-      <!-- Toolbar: short description + create -->
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <p class="text-sm text-muted">
-          {{ t('admin.errorPassthrough.description') }}
-        </p>
-        <UButton icon="i-lucide-plus" :label="t('admin.errorPassthrough.createRule')" @click="showCreateModal = true" />
+      <div class="flex justify-end">
+        <UButton icon="i-kubai-plus" :label="t('admin.errorPassthrough.createRule')" @click="showCreateModal = true" />
       </div>
 
       <div v-if="loading" class="flex items-center justify-center py-8">
-        <UIcon name="i-lucide-loader-circle" class="size-6 animate-spin text-dimmed" />
+        <UIcon name="i-kubai-loader-circle" class="size-6 animate-spin text-dimmed" />
       </div>
 
       <div v-else-if="rules.length === 0" class="flex flex-col items-center gap-1 py-10 text-center">
-        <UIcon name="i-lucide-shield" class="mb-2 size-8 text-dimmed" />
+        <UIcon name="i-kubai-shield" class="mb-2 size-8 text-dimmed" />
         <h4 class="text-sm font-medium text-highlighted">
           {{ t('admin.errorPassthrough.noRules') }}
         </h4>
@@ -99,7 +97,7 @@
             <div class="space-y-0.5 text-xs text-muted">
               <div class="flex items-center gap-1">
                 <UIcon
-                  :name="row.original.passthrough_code ? 'i-lucide-circle-check' : 'i-lucide-circle-x'"
+                  :name="row.original.passthrough_code ? 'i-kubai-circle-check' : 'i-kubai-circle-x'"
                   :class="['size-3.5', row.original.passthrough_code ? 'text-success' : 'text-dimmed']"
                 />
                 <span>
@@ -109,7 +107,7 @@
               </div>
               <div class="flex items-center gap-1">
                 <UIcon
-                  :name="row.original.passthrough_body ? 'i-lucide-circle-check' : 'i-lucide-circle-x'"
+                  :name="row.original.passthrough_body ? 'i-kubai-circle-check' : 'i-kubai-circle-x'"
                   :class="['size-3.5', row.original.passthrough_body ? 'text-success' : 'text-dimmed']"
                 />
                 <span>
@@ -118,7 +116,7 @@
                 </span>
               </div>
               <div v-if="row.original.skip_monitoring" class="flex items-center gap-1">
-                <UIcon name="i-lucide-eye-off" class="size-3.5 text-warning" />
+                <UIcon name="i-kubai-eye-off" class="size-3.5 text-warning" />
                 <span>{{ t('admin.errorPassthrough.skipMonitoring') }}</span>
               </div>
             </div>
@@ -137,7 +135,7 @@
                 color="neutral"
                 variant="ghost"
                 size="xs"
-                icon="i-lucide-pencil"
+                icon="i-kubai-pencil"
                 square
                 :aria-label="t('common.edit')"
                 :title="t('common.edit')"
@@ -147,7 +145,7 @@
                 color="neutral"
                 variant="ghost"
                 size="xs"
-                icon="i-lucide-trash-2"
+                icon="i-kubai-trash"
                 square
                 :aria-label="t('common.delete')"
                 :title="t('common.delete')"
@@ -182,9 +180,9 @@
               :placeholder="t('admin.errorPassthrough.form.namePlaceholder')"
             />
           </UFormField>
-          <UFormField :label="t('admin.errorPassthrough.form.priority')" :help="t('admin.errorPassthrough.form.priorityHint')">
+          <HintFormField :label="t('admin.errorPassthrough.form.priority')" :hint="t('admin.errorPassthrough.form.priorityHint')">
             <UInput v-model.number="form.priority" type="number" min="0" class="w-full" />
-          </UFormField>
+          </HintFormField>
         </div>
 
         <UFormField :label="t('admin.errorPassthrough.form.description')">
@@ -199,30 +197,30 @@
         <USeparator :label="t('admin.errorPassthrough.form.matchConditions')" :ui="{ label: 'text-xs font-medium text-muted' }" />
 
         <div class="grid gap-4 sm:grid-cols-2">
-          <UFormField :label="t('admin.errorPassthrough.form.errorCodes')" :help="t('admin.errorPassthrough.form.errorCodesHint')">
+          <HintFormField :label="t('admin.errorPassthrough.form.errorCodes')" :hint="t('admin.errorPassthrough.form.errorCodesHint')">
             <UInput
               v-model="errorCodesInput"
               class="w-full"
               :placeholder="t('admin.errorPassthrough.form.errorCodesPlaceholder')"
             />
-          </UFormField>
-          <UFormField :label="t('admin.errorPassthrough.form.keywords')" :help="t('admin.errorPassthrough.form.keywordsHint')">
+          </HintFormField>
+          <HintFormField :label="t('admin.errorPassthrough.form.keywords')" :hint="t('admin.errorPassthrough.form.keywordsHint')">
             <UTextarea
               v-model="keywordsInput"
               :rows="2"
               class="w-full font-mono"
               :placeholder="t('admin.errorPassthrough.form.keywordsPlaceholder')"
             />
-          </UFormField>
+          </HintFormField>
         </div>
 
         <UFormField :label="t('admin.errorPassthrough.form.matchMode')">
           <URadioGroup v-model="form.match_mode" :items="matchModeOptions" />
         </UFormField>
 
-        <UFormField :label="t('admin.errorPassthrough.form.platforms')" :help="t('admin.errorPassthrough.form.platformsHint')">
+        <HintFormField :label="t('admin.errorPassthrough.form.platforms')" :hint="t('admin.errorPassthrough.form.platformsHint')">
           <UCheckboxGroup v-model="form.platforms" :items="platformItems" orientation="horizontal" :ui="{ fieldset: 'flex-wrap gap-x-4 gap-y-2' }" />
-        </UFormField>
+        </HintFormField>
 
         <USeparator :label="t('admin.errorPassthrough.form.responseBehavior')" :ui="{ label: 'text-xs font-medium text-muted' }" />
 
@@ -248,11 +246,13 @@
 
         <USeparator />
 
-        <UCheckbox
-          v-model="form.skip_monitoring"
-          :label="t('admin.errorPassthrough.form.skipMonitoring')"
-          :description="t('admin.errorPassthrough.form.skipMonitoringHint')"
-        />
+        <div class="flex items-center gap-1">
+          <UCheckbox
+            v-model="form.skip_monitoring"
+            :label="t('admin.errorPassthrough.form.skipMonitoring')"
+          />
+          <HelpTooltip :content="t('admin.errorPassthrough.form.skipMonitoringHint')" />
+        </div>
         <UCheckbox v-model="form.enabled" :label="t('admin.errorPassthrough.form.enabled')" />
       </UForm>
 
@@ -260,7 +260,7 @@
         <div class="flex justify-end gap-2">
           <UButton color="neutral" variant="subtle" :label="t('common.cancel')" @click="closeFormModal" />
           <UButton :disabled="submitting" @click="handleSubmit">
-            <UIcon v-if="submitting" name="i-lucide-loader-circle" class="size-4 animate-spin" />
+            <UIcon v-if="submitting" name="i-kubai-loader-circle" class="size-4 animate-spin" />
             {{ showEditModal ? t('common.update') : t('common.create') }}
           </UButton>
         </div>
@@ -290,6 +290,8 @@ import { adminAPI } from '@/api/admin'
 import type { ErrorPassthroughRule } from '@/api/admin/errorPassthrough'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import type { TableColumn } from '@nuxt/ui'
 
 const props = defineProps<{
@@ -478,7 +480,8 @@ const handleSubmit = async () => {
       passthrough_body: form.passthrough_body,
       custom_message: form.passthrough_body ? null : form.custom_message,
       skip_monitoring: form.skip_monitoring,
-      description: form.description?.trim() || null
+      // On edit, '' clears the description; null keeps the existing value.
+      description: form.description?.trim() || (showEditModal.value && editingRule.value ? '' : null)
     }
 
     if (showEditModal.value && editingRule.value) {

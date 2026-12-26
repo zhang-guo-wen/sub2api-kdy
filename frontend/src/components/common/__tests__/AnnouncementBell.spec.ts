@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
@@ -13,6 +15,7 @@ const api = vi.hoisted(() => ({
   popups: vi.fn(),
   getById: vi.fn(),
   markRead: vi.fn(),
+  markAllRead: vi.fn(),
 }))
 const groupWatchApi = vi.hoisted(() => ({
   getNotificationSummary: vi.fn(),
@@ -130,7 +133,7 @@ describe('AnnouncementBell', () => {
     await rows[0].trigger('click')
     await flushPromises()
 
-    expect(api.getById).toHaveBeenCalledWith(9)
+    expect(api.getById).toHaveBeenCalledWith(9, expect.objectContaining({ signal: expect.any(AbortSignal) }))
     await vi.waitFor(() => {
       expect(document.body.querySelector('.markdown-body strong')?.textContent).toBe('Full')
     })
@@ -273,5 +276,49 @@ describe('AnnouncementBell', () => {
     const headers = Array.from(document.body.querySelectorAll('[data-slot="header"]'))
     expect(headers.length).toBeGreaterThanOrEqual(2)
     expect(headers.every((el) => el.className.includes('pe-14'))).toBe(true)
+  })
+
+  it('renders Nuxt UI UTabs triggers, USkeleton loading placeholders, and UAlert retry states', async () => {
+    let resolveList!: (rows: any[]) => void
+    api.list.mockReturnValueOnce(new Promise((resolve) => { resolveList = resolve }))
+    const store = useAnnouncementStore()
+    store.unreadCount = 1
+    const wrapper = mount(AnnouncementBell, { attachTo: document.body })
+
+    await wrapper.get('button[aria-label="announcements.title"]').trigger('click')
+    await flushPromises()
+    expect(document.body.querySelector('[data-test="bell-tabs"]')).not.toBeNull()
+    expect(document.body.querySelectorAll('[role="tab"]')).toHaveLength(2)
+    expect(document.body.querySelector('[data-test="announcements-skeleton"]')).not.toBeNull()
+
+    resolveList([])
+    await flushPromises()
+    expect(document.body.querySelector('[data-test="announcements-skeleton"]')).toBeNull()
+
+    // Error state renders UAlert with working retry button
+    api.list.mockRejectedValueOnce(new Error('network'))
+    await store.ensureList(true)
+    await flushPromises()
+    const alertEl = document.body.querySelector('[data-test="announcements-error"]')
+    expect(alertEl).not.toBeNull()
+    expect(alertEl?.textContent).toContain('announcements.loadFailed')
+
+    api.list.mockResolvedValueOnce(items())
+    const retryBtn = Array.from(alertEl!.querySelectorAll('button')).find((b) => b.textContent?.includes('common.tryAgain'))
+    expect(retryBtn).toBeTruthy()
+    retryBtn!.click()
+    await flushPromises()
+    expect(bodyFindAll('[data-test="announcement-row"]')).toHaveLength(2)
+  })
+
+  it('uses elevated segmented-control indicator instead of bg-inverted so unread badges retain contrast', async () => {
+    await open()
+    const trigger = document.body.querySelector('[data-test="bell-tabs"] [role="tab"]')
+    expect(trigger).not.toBeNull()
+    expect(trigger!.className).toContain('data-[state=active]:text-highlighted')
+    expect(trigger!.className).not.toContain('data-[state=active]:text-inverted')
+
+    const source = readFileSync(resolve(__dirname, '../AnnouncementBell.vue'), 'utf8')
+    expect(source).toContain("indicator: 'rounded-lg bg-default shadow-xs ring-1 ring-default'")
   })
 })

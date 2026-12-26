@@ -12,6 +12,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/schema/mixins"
+	"github.com/shopspring/decimal"
 )
 
 // ErrUserSQLNotSingular is returned when a singular user query matches more than one row.
@@ -311,7 +312,7 @@ func ListUsersByIDsSQL(ctx context.Context, exec UserSQLExecutor, ids []int64) (
 	return out, nil
 }
 
-// ListUsersByIDsCompactSQL batch-fetches minimal user fields (id, email, username, deleted_at),
+// ListUsersByIDsCompactSQL batch-fetches minimal user fields (id, email, username, balance, subsite_id, deleted_at),
 // honoring mixins.IsSkipSoftDelete(ctx).
 func ListUsersByIDsCompactSQL(ctx context.Context, exec UserSQLExecutor, ids []int64) (out map[int64]*User, err error) {
 	out = make(map[int64]*User)
@@ -327,7 +328,7 @@ func ListUsersByIDsCompactSQL(ctx context.Context, exec UserSQLExecutor, ids []i
 		for i, id := range chunk {
 			args[i] = id
 		}
-		query := `SELECT id, email, username, deleted_at FROM users WHERE id IN (` + userSQLPlaceholders(1, len(chunk)) + `)`
+		query := `SELECT id, email, username, balance, subsite_id, deleted_at FROM users WHERE id IN (` + userSQLPlaceholders(1, len(chunk)) + `)`
 		if sd != "" {
 			query += ` AND ` + sd
 		}
@@ -338,11 +339,16 @@ func ListUsersByIDsCompactSQL(ctx context.Context, exec UserSQLExecutor, ids []i
 		for rows.Next() {
 			var (
 				u         User
+				subsiteID stdsql.NullInt64
 				deletedAt stdsql.NullTime
 			)
-			if scanErr := rows.Scan(&u.ID, &u.Email, &u.Username, &deletedAt); scanErr != nil {
+			if scanErr := rows.Scan(&u.ID, &u.Email, &u.Username, &u.Balance, &subsiteID, &deletedAt); scanErr != nil {
 				_ = rows.Close()
 				return nil, scanErr
+			}
+			if subsiteID.Valid {
+				sid := subsiteID.Int64
+				u.SubsiteID = &sid
 			}
 			if deletedAt.Valid {
 				t := deletedAt.Time
@@ -731,6 +737,36 @@ func AddUserBalanceSQL(ctx context.Context, exec UserSQLExecutor, userID int64, 
 		res, err = exec.ExecContext(ctx,
 			`UPDATE users SET balance = balance + $1, updated_at = $2 WHERE id = $3`,
 			delta, now, userID,
+		)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// AddUserBalanceDecimalSQL atomically adds an exact decimal delta (formatted at
+// 8 fractional digits and cast to SQL numeric) to users.balance (and optionally
+// total_recharged).
+func AddUserBalanceDecimalSQL(ctx context.Context, exec UserSQLExecutor, userID int64, delta decimal.Decimal, addTotalRecharged bool) (int64, error) {
+	if exec == nil {
+		return 0, errors.New("nil user sql executor")
+	}
+	now := time.Now().UTC()
+	deltaStr := delta.StringFixed(8)
+	var (
+		res stdsql.Result
+		err error
+	)
+	if addTotalRecharged {
+		res, err = exec.ExecContext(ctx,
+			`UPDATE users SET balance = balance + CAST($1 AS numeric), total_recharged = total_recharged + CAST($2 AS numeric), updated_at = $3 WHERE id = $4`,
+			deltaStr, deltaStr, now, userID,
+		)
+	} else {
+		res, err = exec.ExecContext(ctx,
+			`UPDATE users SET balance = balance + CAST($1 AS numeric), updated_at = $2 WHERE id = $3`,
+			deltaStr, now, userID,
 		)
 	}
 	if err != nil {

@@ -37,9 +37,11 @@ func RegisterAuthRoutes(
 		if h.Admin != nil && h.Admin.User != nil {
 			h.Admin.User.SetLoginLockoutUnlocker(h.Auth.LoginLockoutUnlocker())
 		}
-		// 将个人接口密钥吊销器同步给 TotpHandler/TotpService，确保关闭/重置 2FA 时同步吊销 uak_。
+		// 将个人接口密钥吊销器与活跃会话列举器同步给 TotpHandler/TotpService，
+		// 确保关闭/恢复码重置/重绑 2FA 时同步吊销 uak_ 与全部活跃会话的 totp:stepup:* 授权。
 		if h.Totp != nil {
 			h.Totp.SetPersonalAPIKeyRevoker(h.Auth.PersonalAPIKeyRevoker())
+			h.Totp.SetSessionFamilyLister(h.Auth.ActiveSessionFamilyIDs)
 		}
 	}
 
@@ -294,6 +296,7 @@ func RegisterAuthRoutes(
 	settings.Use(panelRateLimiter.PublicIP())
 	{
 		settings.GET("/public", h.Setting.GetPublicSettings)
+		settings.GET("/release-changelog", h.Setting.GetReleaseChangelog)
 		settings.GET("/email-unsubscribe", h.Setting.UnsubscribeNotificationEmail)
 	}
 

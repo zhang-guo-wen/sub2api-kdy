@@ -1,20 +1,24 @@
 <template>
-  <BaseDialog :show="show" :title="t('admin.users.groupConfig')" width="wide" @close="$emit('close')">
-    <div v-if="user" class="space-y-6">
+  <BaseDialog
+    :show="show"
+    :title="t('admin.users.groupConfig')"
+    :help="user ? t('admin.users.groupConfigHint', { email: user.email }) : undefined"
+    help-width-class="w-72"
+    width="wide"
+    @close="$emit('close')"
+  >
+    <div v-if="user" class="space-y-5">
       <div class="flex items-center gap-3">
-        <UAvatar :alt="user.email" :text="(user.email).charAt(0).toUpperCase()" size="lg" />
-        <div class="min-w-0 flex-1">
-          <p class="truncate font-semibold text-highlighted">{{ user.email }}</p>
-          <p class="mt-0.5 text-sm text-muted">{{ t('admin.users.groupConfigHint', { email: user.email }) }}</p>
-        </div>
+        <UAvatar :alt="user.email" :text="(user.email).charAt(0).toUpperCase()" size="md" />
+        <p class="min-w-0 flex-1 truncate font-semibold text-highlighted">{{ user.email }}</p>
       </div>
 
       <div v-if="loading" class="flex justify-center py-12">
-        <UIcon name="i-lucide-loader-circle" class="size-8 animate-spin text-dimmed" />
+        <UIcon name="i-kubai-loader-circle" class="size-8 animate-spin text-dimmed" />
       </div>
 
       <div v-else-if="loadFailed" class="flex flex-col items-center justify-center gap-3 py-12 text-center" role="alert">
-        <UIcon name="i-lucide-alert-circle" class="size-10 text-error" />
+        <UIcon name="i-kubai-circle-alert" class="size-10 text-error" />
         <p class="text-sm text-muted">{{ t('admin.users.failedToLoadGroups') }}</p>
         <UButton color="neutral" variant="outline" size="sm" :label="t('common.refresh')" @click="() => load()" />
       </div>
@@ -43,14 +47,14 @@
                   v-if="independentRateHintFor(config)"
                   class="mt-1 flex items-center gap-1 text-xs text-amber-700 dark:text-amber-400"
                 >
-                  <UIcon name="i-lucide-info" class="size-3.5 shrink-0" />
+                  <UIcon name="i-kubai-info" class="size-3.5 shrink-0" />
                   <span>{{ independentRateHintFor(config) }}</span>
                 </p>
               </div>
               <UFormField :label="t('admin.users.customRate')" orientation="horizontal" class="shrink-0 items-center gap-2">
                 <UInput
                   type="number"
-                  step="0.001"
+                  step="0.0001"
                   min="0.001"
                   :model-value="config.customRate == null ? '' : String(config.customRate)"
                   :placeholder="String(config.defaultRate)"
@@ -65,14 +69,20 @@
 
         <!-- Public groups -->
         <section v-if="publicGroups.length > 0">
-          <div class="mb-1 flex flex-wrap items-center gap-2">
+          <div class="mb-2 flex flex-wrap items-center gap-2">
             <p class="text-sm font-medium text-highlighted">
               {{ restrictPublicGroups ? t('admin.users.publicGroupsRestricted') : t('admin.users.publicGroups') }}
               <span class="ml-1 text-xs font-normal text-muted">({{ publicGroupConfigs.length }})</span>
             </p>
-            <USwitch class="ml-auto" :model-value="restrictPublicGroups" :label="t('admin.users.restrictPublicGroups')" @update:model-value="toggleRestrictPublicGroups" />
+            <div class="ml-auto flex items-center gap-1">
+              <HelpTooltip
+                trigger="auto"
+                :content="t('admin.users.restrictPublicGroupsHint')"
+                :aria-label="t('admin.users.restrictPublicGroups')"
+              />
+              <USwitch :model-value="restrictPublicGroups" :label="t('admin.users.restrictPublicGroups')" @update:model-value="toggleRestrictPublicGroups" />
+            </div>
           </div>
-          <p class="mb-2 text-xs text-muted">{{ t('admin.users.restrictPublicGroupsHint') }}</p>
           <ul class="divide-y divide-default border-y border-default">
             <li v-for="config in publicGroupConfigs" :key="config.groupId" class="flex items-center gap-4 py-3">
               <!-- 未开启限制时公开分组恒可用，此处仅作展示；开启后才是真实开关 -->
@@ -93,14 +103,14 @@
                   v-if="independentRateHintFor(config)"
                   class="mt-1 flex items-center gap-1 text-xs text-amber-700 dark:text-amber-400"
                 >
-                  <UIcon name="i-lucide-info" class="size-3.5 shrink-0" />
+                  <UIcon name="i-kubai-info" class="size-3.5 shrink-0" />
                   <span>{{ independentRateHintFor(config) }}</span>
                 </p>
               </div>
               <UFormField :label="t('admin.users.customRate')" orientation="horizontal" class="shrink-0 items-center gap-2">
                 <UInput
                   type="number"
-                  step="0.001"
+                  step="0.0001"
                   min="0.001"
                   :model-value="config.customRate == null ? '' : String(config.customRate)"
                   :placeholder="String(config.defaultRate)"
@@ -114,7 +124,7 @@
         </section>
 
         <div v-if="groups.length === 0" class="flex flex-col items-center justify-center py-12 text-center">
-          <UIcon name="i-lucide-layers" class="mb-3 size-10 text-dimmed" />
+          <UIcon name="i-kubai-layers" class="mb-3 size-10 text-dimmed" />
           <p class="text-muted">{{ t('common.noGroupsAvailable') }}</p>
         </div>
       </div>
@@ -140,6 +150,7 @@ import { adminAPI } from '@/api/admin'
 import { fetchPaginatedItems } from '@/utils/paginatedItems'
 import type { AdminUser, Group, GroupPlatform } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, reactive, ref } from 'vue'
@@ -118,12 +120,27 @@ describe('SIGNAL dashboard accounting and access contracts', () => {
     for (const value of ['$1.2345', '$2.3456']) expect(cost).toContain(value)
     expect(wrapper.get('.signal-metric--balance').text()).toContain('$5.0000')
     expect(wrapper.get('.signal-metric--balance').text()).toContain('$10.0000')
-    expect(wrapper.get('.signal-metric--tokens').text()).toContain('dashboard.cache 50')
-    expect(wrapper.get('.signal-token-split').text()).toContain('330')
+    const split = (key: string) => wrapper.get(key).findAll('dd').map(value => value.text())
+    expect(split('.signal-token-today')).toEqual(['20', '30', '50'])
+    expect(split('.signal-token-split')).toEqual(['80', '90', '330'])
     const readings = wrapper.findAll('.signal-reading')
     expect(readings[0].text()).toContain('7 RPM')
     expect(readings[0].text()).toContain('1.5K TPM')
     expect(readings[1].text()).toContain('1.23s')
+    wrapper.unmount()
+  })
+
+  it('retains complete amounts and the request count on the user summary', () => {
+    const wrapper = mount(Stats, { props: {
+      section: 'summary', isSimple: false, balance: -123456.78,
+      stats: { ...stats, total_actual_cost: 987654.321, today_requests: 123456789 },
+    } })
+    const grid = wrapper.get('.signal-summary-grid')
+    expect(grid.findAll('.signal-metric, .signal-reading')).toHaveLength(8)
+    expect(grid.get('.signal-metric--balance').text()).toContain('$-123,456.78')
+    expect(grid.get('.signal-costs').text()).toContain('$987654.3210')
+    expect(grid.text()).toContain('123456789')
+    expect(wrapper.find('.signal-platforms').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -191,10 +208,10 @@ describe('SIGNAL dashboard accounting and access contracts', () => {
     const wrapper = mount(Actions)
     const destinations = () => wrapper.findAllComponents({ name: 'RouterLink' }).map(link => link.props('to'))
     expect(refreshBatchImageAccess).toHaveBeenCalledOnce()
-    expect(destinations()).toEqual(['/keys', '/connect/magpie', '/infinite-canvas', '/usage', '/redeem'])
+    expect(destinations()).toEqual(['/keys?create=1', '/connect/magpie', '/infinite-canvas', '/usage', '/redeem'])
     canUseBatchImage.value = true
     await flushPromises()
-    expect(destinations()).toEqual(['/keys', '/connect/magpie', '/infinite-canvas', '/usage', '/batch-image', '/redeem'])
+    expect(destinations()).toEqual(['/keys?create=1', '/connect/magpie', '/infinite-canvas', '/usage', '/batch-image', '/redeem'])
     wrapper.unmount()
   })
 
@@ -483,6 +500,21 @@ describe('User dashboard data loading', () => {
     expect(getDashboardStats).toHaveBeenCalledTimes(2)
     expect(getDashboardStats).toHaveBeenNthCalledWith(2, { fresh: true })
     expect(useTodaySpendSummary().todayCost.value).toBe(2.9)
+    wrapper.unmount()
+  })
+
+  it('isolates KPI value sizing to .dashboard-stat-value so UBadge tabular-nums never blows up .signal-active', () => {
+    const wrapper = mount(Stats, { props: { stats, balance: 1234.56, isSimple: false } })
+    const valueNodes = wrapper.findAll('.dashboard-stat-value')
+    expect(valueNodes.length).toBeGreaterThanOrEqual(4)
+    const activeBadge = wrapper.get('.signal-active')
+    expect(activeBadge.classes()).not.toContain('dashboard-stat-value')
+    // UBadge size="md" renders legible 12px (`text-xs`) pill copy without inheriting KPI display size
+    expect(activeBadge.classes()).toContain('text-xs')
+
+    const source = readFileSync(resolve(__dirname, '../UserDashboardStats.vue'), 'utf8')
+    expect(source).toContain(':deep(.dashboard-stat-value)')
+    expect(source).not.toMatch(/:deep\([^)]*span\.tabular-nums/)
     wrapper.unmount()
   })
 })

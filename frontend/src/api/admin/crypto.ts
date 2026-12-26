@@ -1,6 +1,7 @@
 import { apiClient } from '@/api/client'
 import type { CryptoGrant } from '@/composables/cryptoGrant'
 import type { SignerShardStatus } from '@/api/admin/cryptoSigner'
+import { isValidEvmAddress } from '@/utils/cryptoValidation'
 
 // Crypto deposit channel admin API. The channel is additive and gated by
 // the server-side config; the UI simply reflects what the API returns.
@@ -8,6 +9,85 @@ import type { SignerShardStatus } from '@/api/admin/cryptoSigner'
 export type CreditRateMode = 'custom' | 'okx_c2c'
 
 export type CryptoSharedAmountStep = '0.01' | '0.001' | '0.0001'
+
+export const EVM_FORWARDER_CHAINS = [
+  'bsc',
+  'ethereum',
+  'polygon',
+  'plasma',
+  'arbitrum',
+  'base',
+  'xlayer'
+] as const
+
+export type EVMForwarderChain = (typeof EVM_FORWARDER_CHAINS)[number]
+
+export type EVMForwarderMode = 'hd_eoa' | 'create2_forwarder'
+
+export type EVMForwarderChainStatusState =
+  | 'verified'
+  | 'mismatch'
+  | 'paused'
+  | 'unconfigured'
+  | 'rpc_error'
+
+export interface EVMForwarderRetiredHub {
+  treasury: string
+  hub_addresses: Record<string, string>
+  init_code_hash: string
+}
+
+export interface EVMForwarderConfig {
+  enabled: boolean
+  auto_rotate_legacy?: boolean
+  treasury: string
+  init_code_hash: string
+  hub_addresses?: Record<string, string>
+  allowed_tokens?: Record<string, string[]>
+  retired_hubs?: EVMForwarderRetiredHub[]
+  retired_treasuries?: string[]
+}
+
+export interface EVMForwarderChainStatus {
+  chain: string
+  hub_address: string
+  status: EVMForwarderChainStatusState
+  verified: boolean
+  paused: boolean
+  operator_authorized: boolean
+  on_chain_treasury?: string
+  on_chain_init_code_hash?: string
+  error?: string
+  // Mode 3 v2 UUPS & timelock governance metadata (omitted on v1 hubs / older backends).
+  hub_version?: number
+  implementation?: string
+  governance_delay_seconds?: number
+  pending_treasury?: string
+  treasury_effective_at?: number
+  pending_implementation?: string
+  upgrade_effective_at?: number
+  governance_delay_pending?: boolean
+  pending_governance_delay_seconds?: number
+  governance_delay_effective_at?: number
+  pending_owner?: string
+  ownership_effective_at?: number
+  timelock_warning?: string
+}
+
+export interface EVMForwarderStatus {
+  enabled: boolean
+  mode: EVMForwarderMode
+  treasury: string
+  init_code_hash: string
+  operator_configured: boolean
+  operator_address: string
+  legacy_hd_eoa_count: number
+  forwarder_count: number
+  chains: EVMForwarderChainStatus[]
+  env_pinned?: boolean
+  retired_hubs_count?: number
+  is_crypto_worker?: boolean
+}
 
 export interface CryptoSharedChainConfig {
   enabled: boolean
@@ -34,6 +114,10 @@ export interface CryptoCreditRatePreview {
   bonus_percent?: number
   base_rate?: number | null
   effective_rate?: number | null
+  okx_rate?: number | null
+  binance_rate?: number | null
+  okx_sample_count?: number
+  binance_sample_count?: number
   source?: string
   cached: boolean
   cache_ttl_seconds: number
@@ -82,15 +166,30 @@ export interface CryptoConfig {
   credit_multiplier: number
   // Optional percentage bonus added on top of the resolved credit rate (0 = disabled, e.g. 1 => +1%).
   credit_bonus_percent?: number
-  // USDT-to-balance conversion mode: fixed custom multiplier or OKX C2C lowest-10 average (10m cache).
+  // USDT-to-balance conversion mode: fixed custom multiplier or Binance & OKX C2C sell-USDT top-5 trimmed average (10m cache).
   credit_rate_mode?: CreditRateMode
   // Optional override for OKX's public C2C order-book URL; blank keeps the stored URL.
   okx_c2c_price_url?: string
+  // Optional override for Binance's public C2C search URL; blank keeps the stored URL.
+  binance_c2c_price_url?: string
   // Ticker endpoint that settles native-coin (ETH/BNB) credits. Empty uses the
   // server's public default.
   native_price_url: string
   // Embedded shared-address (unique decimal amount) USDT/USDC payment mode.
   shared_address?: CryptoSharedAddressConfig
+  // Optional CREATE2 forwarder auto-sweep mode for EVM deposit addresses.
+  evm_forwarder?: EVMForwarderConfig
+  // Present when signer shards have pinned the sweep destination / forwarder config.
+  sweep_destination_lock?: {
+    evm?: string
+    solana?: string
+    forwarder_enabled?: boolean
+    forwarder_treasury?: string
+    forwarder_hub_addresses?: Record<string, string>
+    forwarder_init_code_hash?: string
+    locked_at?: string
+    locked_by_user_id?: number
+  } | null
 }
 
 export type CryptoConfigPatch = Partial<Omit<CryptoConfig, 'hot_index' | 'rpc_configured'>>
@@ -101,6 +200,9 @@ export interface DepositAddress {
   family: string
   address: string
   status: string
+  has_active_sibling?: boolean
+  address_kind?: EVMForwarderMode | string
+  forwarder_hub?: string
   credited_total: number
   swept_total: number
   deposit_count: number
@@ -208,6 +310,10 @@ export async function getCryptoCreditRate(options?: {
     params
   })
   return data.data
+}
+
+export const adminCryptoAPI = {
+  getCreditRate: getCryptoCreditRate,
 }
 
 export interface CryptoConfigSaveResult {
@@ -705,6 +811,152 @@ export async function getWalletSecurity(): Promise<WalletSecurityStatus> {
   return data
 }
 
+const FORWARDER_CHAIN_STATUSES = new Set<EVMForwarderChainStatusState>([
+  'verified',
+  'mismatch',
+  'paused',
+  'unconfigured',
+  'rpc_error'
+])
+
+function normalizeOptionalNonZeroAddress(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  return isValidEvmAddress(trimmed) ? trimmed : undefined
+}
+
+function normalizeOptionalNonNegInt(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed < 0) return undefined
+  return Math.trunc(parsed)
+}
+
+function normalizeForwarderChainStatus(raw: unknown): EVMForwarderChainStatus | null {
+  if (!raw || typeof raw !== 'object') return null
+  const item = raw as Record<string, unknown>
+  const chain = typeof item.chain === 'string' ? item.chain.trim().toLowerCase() : ''
+  if (!chain || chain === 'solana') return null
+  const rawStatus = typeof item.status === 'string' ? item.status.trim() : 'unconfigured'
+  const status: EVMForwarderChainStatusState = FORWARDER_CHAIN_STATUSES.has(
+    rawStatus as EVMForwarderChainStatusState
+  )
+    ? (rawStatus as EVMForwarderChainStatusState)
+    : 'unconfigured'
+  const rawHubVersion = normalizeOptionalNonNegInt(item.hub_version)
+  const hubVersion = rawHubVersion !== undefined && rawHubVersion >= 1 ? rawHubVersion : undefined
+  const implementation = normalizeOptionalNonZeroAddress(item.implementation)
+  const rawDelay = normalizeOptionalNonNegInt(item.governance_delay_seconds)
+  const governanceDelaySeconds =
+    rawDelay !== undefined ? rawDelay : hubVersion !== undefined && hubVersion >= 2 ? 0 : undefined
+  const pendingTreasury = normalizeOptionalNonZeroAddress(item.pending_treasury)
+  const rawTreasuryEffectiveAt = normalizeOptionalNonNegInt(item.treasury_effective_at)
+  const treasuryEffectiveAt =
+    pendingTreasury && rawTreasuryEffectiveAt !== undefined && rawTreasuryEffectiveAt > 0
+      ? rawTreasuryEffectiveAt
+      : undefined
+  const pendingImplementation = normalizeOptionalNonZeroAddress(item.pending_implementation)
+  const rawUpgradeEffectiveAt = normalizeOptionalNonNegInt(item.upgrade_effective_at)
+  const upgradeEffectiveAt =
+    pendingImplementation && rawUpgradeEffectiveAt !== undefined && rawUpgradeEffectiveAt > 0
+      ? rawUpgradeEffectiveAt
+      : undefined
+  const governanceDelayPending = item.governance_delay_pending === true
+  const rawPendingDelay = normalizeOptionalNonNegInt(item.pending_governance_delay_seconds)
+  const pendingGovernanceDelaySeconds = governanceDelayPending ? (rawPendingDelay ?? 0) : undefined
+  const rawDelayEffectiveAt = normalizeOptionalNonNegInt(item.governance_delay_effective_at)
+  const governanceDelayEffectiveAt =
+    governanceDelayPending && rawDelayEffectiveAt !== undefined && rawDelayEffectiveAt > 0
+      ? rawDelayEffectiveAt
+      : undefined
+  const pendingOwner = normalizeOptionalNonZeroAddress(item.pending_owner)
+  const rawOwnershipEffectiveAt = normalizeOptionalNonNegInt(item.ownership_effective_at)
+  const ownershipEffectiveAt =
+    pendingOwner && rawOwnershipEffectiveAt !== undefined && rawOwnershipEffectiveAt > 0
+      ? rawOwnershipEffectiveAt
+      : undefined
+  const timelockWarning =
+    typeof item.timelock_warning === 'string' && item.timelock_warning.trim()
+      ? item.timelock_warning.trim()
+      : undefined
+
+  return {
+    chain,
+    hub_address: typeof item.hub_address === 'string' ? item.hub_address.trim() : '',
+    status,
+    verified: item.verified === true,
+    paused: item.paused === true,
+    operator_authorized: item.operator_authorized === true,
+    ...(typeof item.on_chain_treasury === 'string' && item.on_chain_treasury.trim()
+      ? { on_chain_treasury: item.on_chain_treasury.trim() }
+      : {}),
+    ...(typeof item.on_chain_init_code_hash === 'string' && item.on_chain_init_code_hash.trim()
+      ? { on_chain_init_code_hash: item.on_chain_init_code_hash.trim() }
+      : {}),
+    ...(typeof item.error === 'string' && item.error.trim()
+      ? { error: item.error.trim() }
+      : {}),
+    ...(hubVersion !== undefined ? { hub_version: hubVersion } : {}),
+    ...(implementation ? { implementation } : {}),
+    ...(governanceDelaySeconds !== undefined ? { governance_delay_seconds: governanceDelaySeconds } : {}),
+    ...(pendingTreasury ? { pending_treasury: pendingTreasury } : {}),
+    ...(treasuryEffectiveAt !== undefined ? { treasury_effective_at: treasuryEffectiveAt } : {}),
+    ...(pendingImplementation ? { pending_implementation: pendingImplementation } : {}),
+    ...(upgradeEffectiveAt !== undefined ? { upgrade_effective_at: upgradeEffectiveAt } : {}),
+    ...(governanceDelayPending ? { governance_delay_pending: true } : {}),
+    ...(pendingGovernanceDelaySeconds !== undefined
+      ? { pending_governance_delay_seconds: pendingGovernanceDelaySeconds }
+      : {}),
+    ...(governanceDelayEffectiveAt !== undefined
+      ? { governance_delay_effective_at: governanceDelayEffectiveAt }
+      : {}),
+    ...(pendingOwner ? { pending_owner: pendingOwner } : {}),
+    ...(ownershipEffectiveAt !== undefined ? { ownership_effective_at: ownershipEffectiveAt } : {}),
+    ...(timelockWarning ? { timelock_warning: timelockWarning } : {})
+  }
+}
+
+// Read-only CREATE2 forwarder status (no TOTP required, zero private keys).
+// Returns null if the backend returns a legacy/incompatible payload.
+export async function getEVMForwarderStatus(signal?: AbortSignal): Promise<EVMForwarderStatus | null> {
+  const { data } = await apiClient.get('/admin/crypto/forwarder/status', {
+    headers: { 'Cache-Control': 'no-store', Pragma: 'no-cache' },
+    signal
+  })
+  const raw =
+    data && typeof data === 'object' && 'data' in data && data.data && typeof data.data === 'object'
+      ? (data.data as Record<string, unknown>)
+      : (data as Record<string, unknown> | null)
+  if (
+    !raw ||
+    typeof raw !== 'object' ||
+    typeof raw.enabled !== 'boolean' ||
+    (raw.mode !== 'hd_eoa' && raw.mode !== 'create2_forwarder') ||
+    !Array.isArray(raw.chains)
+  ) {
+    return null
+  }
+  const chains = raw.chains
+    .map(normalizeForwarderChainStatus)
+    .filter((entry): entry is EVMForwarderChainStatus => entry !== null)
+  return {
+    enabled: raw.enabled,
+    mode: raw.mode,
+    treasury: typeof raw.treasury === 'string' ? raw.treasury.trim() : '',
+    init_code_hash: typeof raw.init_code_hash === 'string' ? raw.init_code_hash.trim() : '',
+    operator_configured: raw.operator_configured === true,
+    operator_address: typeof raw.operator_address === 'string' ? raw.operator_address.trim() : '',
+    legacy_hd_eoa_count: Number.isFinite(Number(raw.legacy_hd_eoa_count)) ? Math.max(0, Math.trunc(Number(raw.legacy_hd_eoa_count))) : 0,
+    forwarder_count: Number.isFinite(Number(raw.forwarder_count)) ? Math.max(0, Math.trunc(Number(raw.forwarder_count))) : 0,
+    chains,
+    ...(typeof raw.env_pinned === 'boolean' ? { env_pinned: raw.env_pinned } : {}),
+    ...(raw.retired_hubs_count !== undefined && Number.isFinite(Number(raw.retired_hubs_count))
+      ? { retired_hubs_count: Math.max(0, Math.trunc(Number(raw.retired_hubs_count))) }
+      : {}),
+    ...(typeof raw.is_crypto_worker === 'boolean' ? { is_crypto_worker: raw.is_crypto_worker } : {})
+  }
+}
+
 // Recovery validates the full trusted snapshot server-side. It never changes
 // the channel's configured enabled flag; payment authorization remains mandatory.
 export async function recoverWalletSecurity(verification: CryptoVerification): Promise<WalletSecurityStatus> {
@@ -928,7 +1180,7 @@ async function checkedDownload(response: { data: Blob; status: number }): Promis
   throw { ...detail, status: response.status }
 }
 
-export type WalletOperationAction = 'sweep' | 'destination_change' | 'shared_address_change' | 'export_mnemonics' | 'export_private_key'
+export type WalletOperationAction = 'sweep' | 'destination_change' | 'shared_address_change' | 'forwarder_config_change' | 'export_mnemonics' | 'export_private_key'
 
 // Intent notification precedes payment verification. The server sends the
 // separate verified notification itself; the client cannot assert verification.

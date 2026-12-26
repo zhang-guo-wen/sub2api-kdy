@@ -200,7 +200,7 @@
                 v-if="openaiFastPolicyForm.rules.length === 0"
                 class="flex flex-col items-center gap-1 rounded-lg border border-dashed border-default px-4 py-6 text-center"
               >
-                <UIcon name="i-lucide-list-filter" class="size-5 text-dimmed" />
+                <UIcon name="i-kubai-filter" class="size-5 text-dimmed" />
                 <p class="text-sm text-muted">{{ t("admin.settings.openaiFastPolicy.empty") }}</p>
               </div>
               <!-- Rule Rows: the row line carries the rule's own summary; tier / action / scope and the rest unfold. -->
@@ -248,7 +248,7 @@
                   </template>
                   <template #control>
                     <UButton
-                      icon="i-lucide-trash-2"
+                      icon="i-kubai-trash"
                       square
                       :aria-label="t('admin.settings.openaiFastPolicy.removeRule')"
                       @click="removeOpenAIFastPolicyRule(ruleIndex)"
@@ -310,10 +310,10 @@
                     </div>
 
                     <!-- Error Message (only when action=block) -->
-                    <UFormField
+                    <HintFormField
                       v-if="rule.action === 'block'"
                       :label="t('admin.settings.openaiFastPolicy.errorMessage')"
-                      :description="t('admin.settings.openaiFastPolicy.errorMessageHint')"
+                      :hint="t('admin.settings.openaiFastPolicy.errorMessageHint')"
                     >
                       <UInput
                         v-model="rule.error_message"
@@ -325,31 +325,36 @@
                         "
                         class="w-full"
                       />
-                    </UFormField>
+                    </HintFormField>
 
                     <!-- User Scope -->
-                    <UFormField
+                    <HintFormField
                       :label="t('admin.settings.openaiFastPolicy.userIds')"
-                      :description="t('admin.settings.openaiFastPolicy.userIdsHint')"
+                      :hint="t('admin.settings.openaiFastPolicy.userIdsHint')"
                     >
                       <OpenAIFastPolicyUserSelector
                         :model-value="rule.user_ids || []"
                         @update:model-value="rule.user_ids = $event"
                       />
-                    </UFormField>
+                    </HintFormField>
 
                     <!-- Target Models -->
                     <UFormField
                       role="group"
                       :aria-labelledby="`openai-fast-policy-models-label-${ruleIndex}`"
-                      :aria-describedby="`openai-fast-policy-models-hint-${ruleIndex}`"
                       :ui="{ container: 'grid gap-1.5 w-full' }"
                     >
                       <template #label>
-                        <span :id="`openai-fast-policy-models-label-${ruleIndex}`">{{ t("admin.settings.openaiFastPolicy.modelWhitelist") }}</span>
-                      </template>
-                      <template #description>
-                        <span :id="`openai-fast-policy-models-hint-${ruleIndex}`">{{ t("admin.settings.openaiFastPolicy.modelWhitelistHint") }}</span>
+                        <span class="inline-flex items-center">
+                          <span :id="`openai-fast-policy-models-label-${ruleIndex}`">{{ t("admin.settings.openaiFastPolicy.modelWhitelist") }}</span>
+                          <HelpTooltip
+                            trigger="auto"
+                            :aria-label="t('admin.settings.openaiFastPolicy.modelWhitelist')"
+                            width-class="w-72"
+                          >
+                            {{ t("admin.settings.openaiFastPolicy.modelWhitelistHint") }}
+                          </HelpTooltip>
+                        </span>
                       </template>
                       <div
                         v-for="(_, patternIdx) in rule.model_whitelist || []"
@@ -368,7 +373,7 @@
                           class="min-w-0 flex-1 font-mono"
                         />
                         <UButton
-                          icon="i-lucide-x"
+                          icon="i-kubai-x"
                           square
                           @click="
                             removeOpenAIFastPolicyModelPattern(rule, patternIdx)
@@ -380,7 +385,7 @@
                         />
                       </div>
                       <UButton
-                        icon="i-lucide-plus"
+                        icon="i-kubai-plus"
                         @click="addOpenAIFastPolicyModelPattern(rule)"
                         color="neutral"
                         variant="outline"
@@ -392,10 +397,10 @@
                     </UFormField>
 
                     <!-- Other Models Action (only when target models are non-empty) -->
-                    <UFormField
+                    <HintFormField
                       v-if="hasOpenAIFastPolicyTargetModels(rule)"
                       :label="t('admin.settings.openaiFastPolicy.fallbackAction')"
-                      :description="t('admin.settings.openaiFastPolicy.fallbackActionHint')"
+                      :hint="t('admin.settings.openaiFastPolicy.fallbackActionHint')"
                     >
                       <Select
                         :modelValue="rule.fallback_action || 'pass'"
@@ -421,14 +426,14 @@
                           class="w-full"
                         />
                       </div>
-                    </UFormField>
+                    </HintFormField>
                   </template>
                 </SettingRow>
               </SettingGroup>
               <!-- Add Rule Button -->
               <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <UButton
-                  icon="i-lucide-plus"
+                  icon="i-kubai-plus"
                   @click="addOpenAIFastPolicyRule"
                   color="neutral"
                   variant="outline"
@@ -436,9 +441,6 @@
                 >
                   {{ t("admin.settings.openaiFastPolicy.addRule") }}
                 </UButton>
-                <p class="text-xs text-dimmed">
-                  {{ t("admin.settings.openaiFastPolicy.saveHint") }}
-                </p>
               </div>
             </SettingPanel>
           </SettingsSection>
@@ -566,6 +568,277 @@
             </SettingPanel>
           </SettingsSection>
 
+          <!-- Custom / API-Key Account Creation Global Defaults (#1256) -->
+          <SettingsSection
+            data-testid="apikey-account-create-defaults-settings"
+            :title="t('admin.settings.apiKeyAccountCreateDefaults.title')"
+            :description="t('admin.settings.apiKeyAccountCreateDefaults.description')"
+            :loading="apiKeyAccountCreateDefaultsLoading"
+          >
+            <template #actions>
+              <UButton
+                :loading="apiKeyAccountCreateDefaultsSaving"
+                :disabled="apiKeyAccountCreateDefaultsSaving"
+                data-testid="apikey-account-create-defaults-save"
+                @click="saveAPIKeyAccountCreateDefaults"
+              >
+                {{ apiKeyAccountCreateDefaultsSaving ? t("common.saving") : t("common.save") }}
+              </UButton>
+            </template>
+            <SettingPanel hide-summary>
+              <SettingGroup flush>
+                <SettingRow
+                  :label="t('admin.settings.apiKeyAccountCreateDefaults.poolModeEnabled')"
+                  :hint="t('admin.settings.apiKeyAccountCreateDefaults.poolModeEnabledHint')"
+                  :on="apiKeyAccountCreateDefaultsForm.pool_mode_enabled"
+                >
+                  <template #control>
+                    <Toggle
+                      v-model="apiKeyAccountCreateDefaultsForm.pool_mode_enabled"
+                      :aria-label="t('admin.settings.apiKeyAccountCreateDefaults.poolModeEnabled')"
+                      data-testid="apikey-create-default-pool-mode"
+                    />
+                  </template>
+                </SettingRow>
+                <SettingRow
+                  v-if="apiKeyAccountCreateDefaultsForm.pool_mode_enabled"
+                  :label="t('admin.settings.apiKeyAccountCreateDefaults.poolModeRetryCount')"
+                  :hint="t('admin.settings.apiKeyAccountCreateDefaults.poolModeRetryCountHint')"
+                  :on="true"
+                  :in-summary="false"
+                >
+                  <template #control>
+                    <UInput
+                      v-model.number="apiKeyAccountCreateDefaultsForm.pool_mode_retry_count"
+                      type="number"
+                      min="0"
+                      max="10"
+                      data-testid="apikey-create-default-pool-retry-count"
+                      class="w-28"
+                    />
+                  </template>
+                </SettingRow>
+                <SettingRow
+                  :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBillingProbeEnabled')"
+                  :hint="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBillingProbeEnabledHint')"
+                  :on="apiKeyAccountCreateDefaultsForm.upstream_billing_probe_enabled"
+                >
+                  <template #control>
+                    <Toggle
+                      :model-value="apiKeyAccountCreateDefaultsForm.upstream_billing_probe_enabled"
+                      :aria-label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBillingProbeEnabled')"
+                      data-testid="apikey-create-default-probe"
+                      @update:model-value="(val: boolean) => { apiKeyAccountCreateDefaultsForm.upstream_billing_probe_enabled = val; if (!val) apiKeyAccountCreateDefaultsForm.upstream_billing_rate_sync_enabled = false; }"
+                    />
+                  </template>
+                </SettingRow>
+                <SettingRow
+                  v-if="apiKeyAccountCreateDefaultsForm.upstream_billing_probe_enabled"
+                  :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBillingRateSyncEnabled')"
+                  :hint="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBillingRateSyncEnabledHint')"
+                  :on="apiKeyAccountCreateDefaultsForm.upstream_billing_rate_sync_enabled"
+                  :in-summary="false"
+                >
+                  <template #control>
+                    <Toggle
+                      v-model="apiKeyAccountCreateDefaultsForm.upstream_billing_rate_sync_enabled"
+                      :aria-label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBillingRateSyncEnabled')"
+                      data-testid="apikey-create-default-rate-sync"
+                    />
+                  </template>
+                </SettingRow>
+                <SettingRow
+                  :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAlertEnabled')"
+                  :hint="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAlertEnabledHint')"
+                  :on="apiKeyAccountCreateDefaultsForm.upstream_balance_alert_enabled"
+                >
+                  <template #control>
+                    <Toggle
+                      v-model="apiKeyAccountCreateDefaultsForm.upstream_balance_alert_enabled"
+                      :aria-label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAlertEnabled')"
+                      data-testid="apikey-create-default-balance-alert"
+                    />
+                  </template>
+                </SettingRow>
+                <template v-if="apiKeyAccountCreateDefaultsForm.upstream_balance_alert_enabled">
+                  <SettingRow
+                    :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAlertThreshold')"
+                    :hint="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAlertThresholdHint')"
+                    :on="true"
+                    :in-summary="false"
+                  >
+                    <template #control>
+                      <UInput
+                        v-model.number="apiKeyAccountCreateDefaultsForm.upstream_balance_alert_threshold"
+                        type="number"
+                        min="0"
+                        max="10000000"
+                        step="any"
+                        data-testid="apikey-create-default-balance-threshold"
+                        class="w-32"
+                      />
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAlertCooldownMinutes')"
+                    :hint="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAlertCooldownMinutesHint')"
+                    :on="true"
+                    :in-summary="false"
+                  >
+                    <template #control>
+                      <UInput
+                        v-model.number="apiKeyAccountCreateDefaultsForm.upstream_balance_alert_cooldown_minutes"
+                        type="number"
+                        min="5"
+                        max="10080"
+                        data-testid="apikey-create-default-balance-cooldown"
+                        class="w-32"
+                      />
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAlertNotifyEmail')"
+                    :on="apiKeyAccountCreateDefaultsForm.upstream_balance_alert_notify_email"
+                    :in-summary="false"
+                  >
+                    <template #control>
+                      <Toggle
+                        v-model="apiKeyAccountCreateDefaultsForm.upstream_balance_alert_notify_email"
+                        data-testid="apikey-create-default-balance-email"
+                      />
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAlertNotifyBark')"
+                    :on="apiKeyAccountCreateDefaultsForm.upstream_balance_alert_notify_bark"
+                    :in-summary="false"
+                  >
+                    <template #control>
+                      <Toggle
+                        v-model="apiKeyAccountCreateDefaultsForm.upstream_balance_alert_notify_bark"
+                        data-testid="apikey-create-default-balance-bark"
+                      />
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAutoPauseEnabled')"
+                    :hint="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAutoPauseEnabledHint')"
+                    :on="apiKeyAccountCreateDefaultsForm.upstream_balance_auto_pause_enabled"
+                    :in-summary="false"
+                  >
+                    <template #control>
+                      <Toggle
+                        v-model="apiKeyAccountCreateDefaultsForm.upstream_balance_auto_pause_enabled"
+                        data-testid="apikey-create-default-balance-auto-pause"
+                      />
+                    </template>
+                  </SettingRow>
+                  <template v-if="apiKeyAccountCreateDefaultsForm.upstream_balance_auto_pause_enabled">
+                    <SettingRow
+                      :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAutoPauseThreshold')"
+                      :on="true"
+                      :in-summary="false"
+                    >
+                      <template #control>
+                        <UInput
+                          v-model.number="apiKeyAccountCreateDefaultsForm.upstream_balance_auto_pause_threshold"
+                          type="number"
+                          min="0"
+                          max="10000000"
+                          step="any"
+                          :placeholder="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAutoPauseThresholdPlaceholder')"
+                          data-testid="apikey-create-default-balance-auto-pause-threshold"
+                          class="w-32"
+                        />
+                      </template>
+                    </SettingRow>
+                    <SettingRow
+                      :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAutoPauseConfirmCount')"
+                      :on="true"
+                      :in-summary="false"
+                    >
+                      <template #control>
+                        <UInput
+                          v-model.number="apiKeyAccountCreateDefaultsForm.upstream_balance_auto_pause_confirm_count"
+                          type="number"
+                          min="1"
+                          max="10"
+                          class="w-28"
+                        />
+                      </template>
+                    </SettingRow>
+                    <SettingRow
+                      :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamBalanceAutoResumeEnabled')"
+                      :on="apiKeyAccountCreateDefaultsForm.upstream_balance_auto_resume_enabled"
+                      :in-summary="false"
+                    >
+                      <template #control>
+                        <Toggle v-model="apiKeyAccountCreateDefaultsForm.upstream_balance_auto_resume_enabled" />
+                      </template>
+                    </SettingRow>
+                  </template>
+                </template>
+                <SettingRow
+                  :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamRateGuardEnabled')"
+                  :hint="t('admin.settings.apiKeyAccountCreateDefaults.upstreamRateGuardEnabledHint')"
+                  :on="apiKeyAccountCreateDefaultsForm.upstream_rate_guard_enabled"
+                >
+                  <template #control>
+                    <Toggle
+                      v-model="apiKeyAccountCreateDefaultsForm.upstream_rate_guard_enabled"
+                      :aria-label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamRateGuardEnabled')"
+                      data-testid="apikey-create-default-rate-guard"
+                    />
+                  </template>
+                </SettingRow>
+                <template v-if="apiKeyAccountCreateDefaultsForm.upstream_rate_guard_enabled">
+                  <SettingRow
+                    :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamRateGuardMode')"
+                    :on="true"
+                    :in-summary="false"
+                  >
+                    <template #control>
+                      <Select
+                        v-model="apiKeyAccountCreateDefaultsForm.upstream_rate_guard_mode"
+                        :options="upstreamRateGuardModeOptions"
+                        data-testid="apikey-create-default-rate-guard-mode"
+                        class="w-56"
+                      />
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    v-if="apiKeyAccountCreateDefaultsForm.upstream_rate_guard_mode === 'custom' || apiKeyAccountCreateDefaultsForm.upstream_rate_guard_mode === 'both'"
+                    :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamRateGuardMaxRate')"
+                    :on="true"
+                    :in-summary="false"
+                  >
+                    <template #control>
+                      <UInput
+                        v-model.number="apiKeyAccountCreateDefaultsForm.upstream_rate_guard_max_rate_multiplier"
+                        type="number"
+                        min="0"
+                        max="1000"
+                        step="any"
+                        :placeholder="t('admin.settings.apiKeyAccountCreateDefaults.upstreamRateGuardMaxRatePlaceholder')"
+                        data-testid="apikey-create-default-rate-guard-max"
+                        class="w-32"
+                      />
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.apiKeyAccountCreateDefaults.upstreamRateGuardAutoResume')"
+                    :on="apiKeyAccountCreateDefaultsForm.upstream_rate_guard_auto_resume"
+                    :in-summary="false"
+                  >
+                    <template #control>
+                      <Toggle v-model="apiKeyAccountCreateDefaultsForm.upstream_rate_guard_auto_resume" />
+                    </template>
+                  </SettingRow>
+                </template>
+              </SettingGroup>
+            </SettingPanel>
+          </SettingsSection>
+
           <!-- Upstream Billing Probe Settings -->
           <SettingsSection
             data-testid="upstream-billing-probe-settings"
@@ -574,13 +847,25 @@
             :loading="upstreamBillingProbeLoading"
           >
             <template #actions>
-              <UButton
-                :disabled="upstreamBillingProbeSaving"
-                data-testid="upstream-billing-probe-save"
-                @click="saveUpstreamBillingProbeSettings"
-              >
-                {{ upstreamBillingProbeSaving ? t("common.saving") : t("common.save") }}
-              </UButton>
+              <div class="flex flex-wrap items-center gap-2">
+                <UButton
+                  color="neutral"
+                  variant="outline"
+                  :loading="upstreamBillingProbeApplying"
+                  :disabled="upstreamBillingProbeApplying || upstreamBillingProbeSaving"
+                  data-testid="upstream-billing-probe-apply-defaults"
+                  @click="applyUpstreamBillingProbeDefaultsToExisting"
+                >
+                  {{ t("admin.settings.upstreamBillingProbe.applyToAll") }}
+                </UButton>
+                <UButton
+                  :disabled="upstreamBillingProbeSaving"
+                  data-testid="upstream-billing-probe-save"
+                  @click="saveUpstreamBillingProbeSettings"
+                >
+                  {{ upstreamBillingProbeSaving ? t("common.saving") : t("common.save") }}
+                </UButton>
+              </div>
             </template>
             <SettingPanel hide-summary>
               <SettingGroup flush>
@@ -638,7 +923,7 @@
             </SettingPanel>
           </SettingsSection>
 
-          <!-- Model Whitelist Auto-Sync Settings (#872) -->
+          <!-- Model Whitelist Auto-Sync Settings (#872, #1256) -->
           <SettingsSection
             data-testid="model-whitelist-auto-sync-settings"
             :title="t('admin.settings.modelWhitelistAutoSync.title')"
@@ -646,13 +931,25 @@
             :loading="modelWhitelistAutoSyncLoading"
           >
             <template #actions>
-              <UButton
-                :disabled="modelWhitelistAutoSyncSaving"
-                data-testid="model-whitelist-auto-sync-save"
-                @click="saveModelWhitelistAutoSyncSettings"
-              >
-                {{ modelWhitelistAutoSyncSaving ? t("common.saving") : t("common.save") }}
-              </UButton>
+              <div class="flex flex-wrap items-center gap-2">
+                <UButton
+                  color="neutral"
+                  variant="outline"
+                  :loading="modelWhitelistAutoSyncApplying"
+                  :disabled="modelWhitelistAutoSyncApplying || modelWhitelistAutoSyncSaving"
+                  data-testid="model-whitelist-auto-sync-apply-defaults"
+                  @click="applyModelWhitelistAutoSyncDefaultsToExisting"
+                >
+                  {{ t("admin.settings.modelWhitelistAutoSync.applyToAll") }}
+                </UButton>
+                <UButton
+                  :disabled="modelWhitelistAutoSyncSaving"
+                  data-testid="model-whitelist-auto-sync-save"
+                  @click="saveModelWhitelistAutoSyncSettings"
+                >
+                  {{ modelWhitelistAutoSyncSaving ? t("common.saving") : t("common.save") }}
+                </UButton>
+              </div>
             </template>
             <SettingPanel hide-summary>
               <SettingGroup flush>
@@ -665,6 +962,20 @@
                       v-model="modelWhitelistAutoSyncForm.enabled"
                       :aria-label="t('admin.settings.modelWhitelistAutoSync.enabled')"
                       data-testid="model-whitelist-auto-sync-enabled"
+                    />
+                  </template>
+                </SettingRow>
+                <SettingRow
+                  v-if="modelWhitelistAutoSyncForm.enabled"
+                  :label="t('admin.settings.modelWhitelistAutoSync.defaultEnabled')"
+                  :hint="t('admin.settings.modelWhitelistAutoSync.defaultEnabledHint')"
+                  :on="modelWhitelistAutoSyncForm.default_enabled"
+                  :in-summary="false">
+                  <template #control>
+                    <Toggle
+                      v-model="modelWhitelistAutoSyncForm.default_enabled"
+                      :aria-label="t('admin.settings.modelWhitelistAutoSync.defaultEnabled')"
+                      data-testid="model-whitelist-auto-sync-default-enabled"
                     />
                   </template>
                 </SettingRow>
@@ -792,6 +1103,12 @@
                     <span class="block mt-1">
                       {{ t( "admin.settings.scheduling.accountSchedulingThresholdsGlobalHint", ) }}
                     </span>
+                    <span class="block mt-1">
+                      {{ t( "admin.settings.scheduling.accountSchedulingThresholdsRangeHint", ) }}
+                    </span>
+                    <span class="block mt-1 text-warning">
+                      {{ t( "admin.settings.scheduling.accountSchedulingThresholdsDisabledHint", ) }}
+                    </span>
                   </template>
                   <template #fields>
                     <div class="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3">
@@ -816,12 +1133,6 @@
                         </span>
                       </label>
                     </div>
-                    <p class="text-xs text-muted">
-                      {{ t( "admin.settings.scheduling.accountSchedulingThresholdsRangeHint", ) }}
-                    </p>
-                    <p class="text-xs text-warning">
-                      {{ t( "admin.settings.scheduling.accountSchedulingThresholdsDisabledHint", ) }}
-                    </p>
                   </template>                </SettingRow>
                 <SettingRow
                   v-if="!form.openai_advanced_scheduler_enabled"
@@ -973,7 +1284,7 @@
                     class="flex items-center justify-between gap-4 border-t border-default py-2"
                     :ui="{ label: 'text-[11px] font-semibold tracking-[0.06em] text-dimmed' }"
                   >
-                    <UButton @click="addWebSearchProvider" icon="i-lucide-plus" color="neutral" variant="outline" size="xs">
+                    <UButton @click="addWebSearchProvider" icon="i-kubai-plus" color="neutral" variant="outline" size="xs">
                       {{ t("admin.settings.webSearchEmulation.addProvider") }}
                     </UButton>
                   </UFormField>
@@ -995,7 +1306,7 @@
                     >
                       <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 py-1.5">
                         <UIcon
-                          name="i-lucide-chevron-right"
+                          name="i-kubai-chevron-right"
                           class="size-3.5 shrink-0 text-dimmed transition-[rotate] duration-150 motion-reduce:transition-none"
                           :class="expandedProviders[pIdx] ? 'rotate-90' : ''"
                         />
@@ -1078,11 +1389,11 @@
                                   color="neutral"
                                   variant="ghost"
                                 >
-                                  <UIcon v-if="!apiKeyVisible[pIdx]" name="i-lucide-eye" class="size-4" />
-                                  <UIcon v-else name="i-lucide-eye-off" class="size-4" />
+                                  <UIcon v-if="!apiKeyVisible[pIdx]" name="i-kubai-eye" class="size-4" />
+                                  <UIcon v-else name="i-kubai-eye-off" class="size-4" />
                                 </UButton>
                                 <UButton
-                                  icon="i-lucide-copy"
+                                  icon="i-kubai-copy"
                                   square
                                   :aria-label="
                                     t('admin.settings.webSearchEmulation.copyApiKey')
@@ -1440,6 +1751,7 @@
                 </SettingRow>
                 <SettingRow
                   :label="t('admin.settings.gatewayForwarding.codexOverdraftBusinessInjection')"
+                  :hint="t('admin.settings.gatewayForwarding.codexOverdraftBusinessInjectionHint')"
                   :on="form.codex_quota_overdraft_business_injection_enabled">
                   <template #control>
                     <Toggle
@@ -1448,13 +1760,161 @@
                       data-testid="codex-quota-overdraft-business-toggle"
                     />
                   </template>
-                  <template #status>
-                    <p class="flex items-start gap-1.5 pb-2.5 text-xs text-warning">
-                      <UIcon name="i-lucide-triangle-alert" class="mt-0.5 size-3.5 shrink-0" />
-                      <span>{{ t("admin.settings.gatewayForwarding.codexOverdraftBusinessInjectionHint") }}</span>
-                    </p>
-                  </template>
                 </SettingRow>
+                </SettingGroup>
+              </SettingPanel>
+            </SettingsSection>
+
+            <!-- 缺失定价守卫与计费回退策略 (#1158 / #1159) -->
+            <SettingsSection
+              id="settings-gateway-pricing-guard"
+              :title="t('admin.settings.gatewayForwarding.pricingGuardTitle')"
+              :description="t('admin.settings.gatewayForwarding.pricingGuardDescription')"
+            >
+              <SettingPanel>
+                <SettingGroup flush>
+                  <SettingRow
+                    :label="t('admin.settings.gatewayForwarding.pricingGuardMode')"
+                    :hint="[
+                      t('admin.settings.gatewayForwarding.pricingGuardModeHint'),
+                      t('admin.settings.gatewayForwarding.pricingGuardRejectWarning'),
+                    ]"
+                    :on="form.billing_pricing_guard_settings.mode !== 'legacy'"
+                    :in-summary="false"
+                  >
+                    <template #control>
+                      <div class="w-full max-w-xs" data-testid="pricing-guard-mode-select">
+                        <Select
+                          v-model="form.billing_pricing_guard_settings.mode"
+                          :options="pricingGuardModeOptions"
+                          :searchable="false"
+                        />
+                      </div>
+                    </template>
+                  </SettingRow>
+
+                  <SettingRow
+                    :label="t('admin.settings.gatewayForwarding.pricingGuardFallbackPolicy')"
+                    :hint="t('admin.settings.gatewayForwarding.pricingGuardFallbackPolicyHint')"
+                    :on="true"
+                    :in-summary="false"
+                  >
+                    <template #control>
+                      <div class="w-full max-w-xs" data-testid="pricing-guard-fallback-policy-select">
+                        <Select
+                          v-model="form.billing_pricing_guard_settings.fallback_policy"
+                          :options="pricingGuardFallbackPolicyOptions"
+                          :searchable="false"
+                        />
+                      </div>
+                    </template>
+                  </SettingRow>
+
+                  <SettingRow
+                    :label="t('admin.settings.gatewayForwarding.pricingGuardFreeModels')"
+                    :hint="t('admin.settings.gatewayForwarding.pricingGuardFreeModelsHint')"
+                    :on="form.billing_pricing_guard_settings.free_models.length > 0"
+                    :in-summary="false"
+                  >
+                    <template #fields>
+                      <div class="flex flex-wrap gap-2">
+                        <UInput
+                          v-model="pricingGuardFreeModelDraft"
+                          type="text"
+                          class="min-w-0 flex-1 font-mono"
+                          :placeholder="t('admin.settings.gatewayForwarding.pricingGuardFreeModelsPlaceholder')"
+                          data-testid="pricing-guard-free-model-input"
+                          @keyup.enter.prevent="addPricingGuardFreeModel"
+                        />
+                        <UButton
+                          color="neutral"
+                          variant="outline"
+                          size="sm"
+                          :label="t('common.add', 'Add')"
+                          @click="addPricingGuardFreeModel"
+                        />
+                      </div>
+                      <div v-if="form.billing_pricing_guard_settings.free_models.length > 0" class="flex flex-wrap gap-1.5 pt-1">
+                        <UBadge
+                          v-for="modelName in form.billing_pricing_guard_settings.free_models"
+                          :key="modelName"
+                          color="info"
+                          variant="subtle"
+                          class="gap-1 font-mono"
+                        >
+                          <span>{{ modelName }}</span>
+                          <button
+                            type="button"
+                            class="ml-0.5 text-muted hover:text-highlighted"
+                            :aria-label="t('common.remove', 'Remove')"
+                            @click="removePricingGuardFreeModel(modelName)"
+                          >
+                            ×
+                          </button>
+                        </UBadge>
+                      </div>
+                    </template>
+                  </SettingRow>
+
+                  <SettingRow
+                    :label="t('admin.settings.gatewayForwarding.pricingGuardGroupOverrides')"
+                    :hint="t('admin.settings.gatewayForwarding.pricingGuardGroupOverridesHint')"
+                    :on="pricingGuardGroupOverrideRows.length > 0"
+                    :in-summary="false"
+                  >
+                    <template #fields>
+                      <div class="space-y-2">
+                        <div
+                          v-for="row in pricingGuardGroupOverrideRows"
+                          :key="row.groupId"
+                          class="flex flex-wrap items-center gap-2 rounded-xl border border-default bg-elevated/40 p-2.5"
+                        >
+                          <span class="min-w-[5rem] font-mono text-xs font-semibold text-highlighted">
+                            #{{ row.groupId }}
+                          </span>
+                          <div class="w-36">
+                            <Select
+                              :model-value="row.mode"
+                              :options="pricingGuardOverrideModeOptions"
+                              :searchable="false"
+                              @update:model-value="updatePricingGuardGroupOverride(row.groupId, 'mode', String($event ?? ''))"
+                            />
+                          </div>
+                          <div class="w-40">
+                            <Select
+                              :model-value="row.fallback_policy"
+                              :options="pricingGuardOverrideFallbackOptions"
+                              :searchable="false"
+                              @update:model-value="updatePricingGuardGroupOverride(row.groupId, 'fallback_policy', String($event ?? ''))"
+                            />
+                          </div>
+                          <UButton
+                            color="error"
+                            variant="soft"
+                            size="xs"
+                            :label="t('common.remove', 'Remove')"
+                            @click="removePricingGuardGroupOverride(row.groupId)"
+                          />
+                        </div>
+                        <div class="flex flex-wrap items-center gap-2">
+                          <UInput
+                            v-model="pricingGuardNewOverrideGroupId"
+                            type="number"
+                            min="1"
+                            class="w-36 font-mono tabular-nums"
+                            :placeholder="t('admin.settings.gatewayForwarding.pricingGuardGroupIdPlaceholder')"
+                          />
+                          <UButton
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            :label="t('admin.settings.gatewayForwarding.pricingGuardAddGroupOverride')"
+                            @click="addPricingGuardGroupOverride"
+                          />
+                        </div>
+                      </div>
+                    </template>
+                  </SettingRow>
                 </SettingGroup>
               </SettingPanel>
             </SettingsSection>
@@ -1655,10 +2115,10 @@
                               variant="outline"
                               size="sm"
                             >
-                              <UIcon :name="block.expanded ? 'i-lucide-eye-off' : 'i-lucide-eye'" class="size-3 shrink-0" />
+                              <UIcon :name="block.expanded ? 'i-kubai-eye-off' : 'i-kubai-eye'" class="size-3 shrink-0" />
                             </UButton>
                             <UButton
-                              icon="i-lucide-arrow-up"
+                              icon="i-kubai-arrow-up"
                               square
                               :disabled="index === 0"
                               @click="moveClaudeOAuthSystemPromptBlock(index, -1)"
@@ -1667,7 +2127,7 @@
                               size="sm"
                             />
                             <UButton
-                              icon="i-lucide-arrow-down"
+                              icon="i-kubai-arrow-down"
                               square
                               :disabled="
                                 index === claudeOAuthSystemPromptBlocks.length - 1
@@ -1679,7 +2139,7 @@
                             />
                             <Toggle v-model="block.enabled" />
                             <UButton
-                              icon="i-lucide-trash-2"
+                              icon="i-kubai-trash"
                               square
                               @click="removeClaudeOAuthSystemPromptBlock(index)"
                               color="error"
@@ -1776,7 +2236,7 @@
                     </div>
                     <div class="mt-3 flex flex-wrap gap-2">
                       <UButton
-                        icon="i-lucide-plus"
+                        icon="i-kubai-plus"
                         @click="addClaudeOAuthSystemPromptBlock"
                         color="neutral"
                         variant="outline"
@@ -1785,7 +2245,7 @@
                         {{ t("admin.settings.gatewayForwarding.addSystemBlock") }}
                       </UButton>
                       <UButton
-                        icon="i-lucide-refresh-cw"
+                        icon="i-kubai-rotate-cw"
                         @click="resetClaudeOAuthSystemPromptBlocks"
                         color="neutral"
                         variant="outline"
@@ -2143,10 +2603,10 @@
                       <Toggle v-model="rectifierForm.apikey_signature_enabled" />
                     </template>
                     <template #fields>
-                      <UFormField
+                      <HintFormField
                         v-if="rectifierForm.apikey_signature_enabled"
                         :label="t('admin.settings.rectifier.apikeyPatterns')"
-                        :description="t('admin.settings.rectifier.apikeyPatternsHint')"
+                        :hint="t('admin.settings.rectifier.apikeyPatternsHint')"
                         :ui="{ container: 'grid gap-2 w-full' }"
                       >
                         <div
@@ -2166,7 +2626,7 @@
                             class="min-w-0 flex-1 font-mono"
                           />
                           <UButton
-                            icon="i-lucide-x"
+                            icon="i-kubai-x"
                             square
                             @click="
                               rectifierForm.apikey_signature_patterns.splice(
@@ -2182,7 +2642,7 @@
                         </div>
                         <UButton
                           @click="rectifierForm.apikey_signature_patterns.push('')"
-                          icon="i-lucide-plus"
+                          icon="i-kubai-plus"
                           color="neutral"
                           variant="outline"
                           size="xs"
@@ -2190,7 +2650,7 @@
                         >
                           {{ t("admin.settings.rectifier.addPattern") }}
                         </UButton>
-                      </UFormField>
+                      </HintFormField>
                     </template>
                   </SettingRow>
                 </template>
@@ -2265,10 +2725,10 @@
                       </UFormField>
 
                       <!-- Error Message (only when action=block) -->
-                      <UFormField
+                      <HintFormField
                         v-if="rule.action === 'block'"
                         :label="t('admin.settings.betaPolicy.errorMessage')"
-                        :description="t('admin.settings.betaPolicy.errorMessageHint')"
+                        :hint="t('admin.settings.betaPolicy.errorMessageHint')"
                       >
                         <UInput
                           v-model="rule.error_message"
@@ -2278,7 +2738,7 @@
                           "
                           class="w-full"
                         />
-                      </UFormField>
+                      </HintFormField>
                     </div>
 
                     <!-- Quick Presets (only for tokens with presets) -->
@@ -2302,9 +2762,9 @@
                     </UFormField>
 
                     <!-- Model Whitelist -->
-                    <UFormField
+                    <HintFormField
                       :label="t('admin.settings.betaPolicy.modelWhitelist')"
-                      :description="t('admin.settings.betaPolicy.modelWhitelistHint')"
+                      :hint="t('admin.settings.betaPolicy.modelWhitelistHint')"
                       :ui="{ container: 'grid gap-1.5 w-full' }"
                     >
                       <div
@@ -2322,7 +2782,7 @@
                           class="min-w-0 flex-1 font-mono"
                         />
                         <UButton
-                          icon="i-lucide-x"
+                          icon="i-kubai-x"
                           square
                           @click="rule.model_whitelist!.splice(index, 1)"
                           color="error"
@@ -2333,7 +2793,7 @@
                       </div>
                       <div class="flex flex-wrap items-center gap-1.5">
                         <UButton
-                          icon="i-lucide-plus"
+                          icon="i-kubai-plus"
                           @click="
                             if (!rule.model_whitelist) rule.model_whitelist = [];
                             rule.model_whitelist.push('');
@@ -2357,15 +2817,15 @@
                           {{ pattern }}
                         </UButton>
                       </div>
-                    </UFormField>
+                    </HintFormField>
 
                     <!-- Fallback Action (only when model_whitelist is non-empty) -->
-                    <UFormField
+                    <HintFormField
                       v-if="
                         rule.model_whitelist && rule.model_whitelist.length > 0
                       "
                       :label="t('admin.settings.betaPolicy.fallbackAction')"
-                      :description="t('admin.settings.betaPolicy.fallbackActionHint')"
+                      :hint="t('admin.settings.betaPolicy.fallbackActionHint')"
                     >
                       <Select
                         :modelValue="rule.fallback_action || 'pass'"
@@ -2384,11 +2844,8 @@
                           "
                           class="w-full"
                         />
-                        <p class="mt-1 text-xs text-dimmed">
-                          {{ t("admin.settings.betaPolicy.errorMessageHint") }}
-                        </p>
                       </div>
-                    </UFormField>
+                    </HintFormField>
                   </template>
                 </SettingRow>
               </SettingGroup>
@@ -2400,9 +2857,12 @@
 </template>
 
 <script setup lang="ts">
+import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import AdvancedEngineeringPanel from "@/views/admin/settings/AdvancedEngineeringPanel.vue";
 import BaseDialog from "@/components/common/BaseDialog.vue";
+import HelpTooltip from "@/components/common/HelpTooltip.vue";
+import HintFormField from "@/components/common/HintFormField.vue";
 import OpenAIFastPolicyUserSelector from "@/views/admin/settings/OpenAIFastPolicyUserSelector.vue";
 import ProxySelector from "@/components/common/ProxySelector.vue";
 import Select from "@/components/common/Select.vue";
@@ -2453,7 +2913,13 @@ const {
   getClaudeOAuthPresetLabel,
   hasOpenAIFastPolicyTargetModels,
   loadFailed,
+  apiKeyAccountCreateDefaultsForm,
+  apiKeyAccountCreateDefaultsLoading,
+  apiKeyAccountCreateDefaultsSaving,
+  applyModelWhitelistAutoSyncDefaultsToExisting,
+  applyUpstreamBillingProbeDefaultsToExisting,
   markClaudeOAuthSystemPromptBlockCustom,
+  modelWhitelistAutoSyncApplying,
   modelWhitelistAutoSyncForm,
   modelWhitelistAutoSyncLoading,
   modelWhitelistAutoSyncSaving,
@@ -2488,6 +2954,7 @@ const {
   removeWebSearchProvider,
   resetClaudeOAuthSystemPromptBlocks,
   resetWebSearchUsage,
+  saveAPIKeyAccountCreateDefaults,
   saveBetaPolicySettings,
   saveModelWhitelistAutoSyncSettings,
   saveOllamaCloudUsageSettings,
@@ -2504,6 +2971,7 @@ const {
   testWebSearchProvider,
   toggleClaudeOAuthSystemPromptBlock,
   toggleProviderExpand,
+  upstreamBillingProbeApplying,
   upstreamBillingProbeForm,
   upstreamBillingProbeLoading,
   upstreamBillingProbeSaving,
@@ -2516,4 +2984,99 @@ const {
   wsTestResult,
   zeroOutputDefaultPolicyOptions,
 } = useSettingsContext();
+
+const pricingGuardFreeModelDraft = ref("");
+const pricingGuardNewOverrideGroupId = ref("");
+
+const pricingGuardModeOptions = computed(() => [
+  { value: "legacy", label: t("admin.settings.gatewayForwarding.pricingGuardModes.legacy") },
+  { value: "allow_warn", label: t("admin.settings.gatewayForwarding.pricingGuardModes.allow_warn") },
+  { value: "reject", label: t("admin.settings.gatewayForwarding.pricingGuardModes.reject") },
+]);
+
+const pricingGuardFallbackPolicyOptions = computed(() => [
+  { value: "default", label: t("admin.settings.gatewayForwarding.pricingGuardFallbacks.default") },
+  { value: "mapping_chain", label: t("admin.settings.gatewayForwarding.pricingGuardFallbacks.mapping_chain") },
+  { value: "strict", label: t("admin.settings.gatewayForwarding.pricingGuardFallbacks.strict") },
+]);
+
+const pricingGuardOverrideModeOptions = computed(() => [
+  { value: "", label: t("admin.settings.gatewayForwarding.pricingGuardInheritGlobal") },
+  ...pricingGuardModeOptions.value,
+]);
+
+const upstreamRateGuardModeOptions = computed(() => [
+  { value: "selling_price", label: t("admin.accounts.upstreamRateGuard.modes.sellingPrice") },
+  { value: "custom", label: t("admin.accounts.upstreamRateGuard.modes.custom") },
+  { value: "both", label: t("admin.accounts.upstreamRateGuard.modes.both") },
+]);
+
+const pricingGuardOverrideFallbackOptions = computed(() => [
+  { value: "", label: t("admin.settings.gatewayForwarding.pricingGuardInheritGlobal") },
+  ...pricingGuardFallbackPolicyOptions.value,
+]);
+
+const pricingGuardGroupOverrideRows = computed(() =>
+  Object.entries(form.billing_pricing_guard_settings.group_overrides || {})
+    .map(([groupId, ov]) => ({
+      groupId,
+      mode: ov?.mode ?? "",
+      fallback_policy: ov?.fallback_policy ?? "",
+    }))
+    .sort((a, b) => Number(a.groupId) - Number(b.groupId)),
+);
+
+function addPricingGuardFreeModel() {
+  const value = pricingGuardFreeModelDraft.value.trim();
+  if (!value) return;
+  const exists = form.billing_pricing_guard_settings.free_models.some(
+    (m) => m.toLowerCase() === value.toLowerCase(),
+  );
+  if (!exists) {
+    form.billing_pricing_guard_settings.free_models.push(value);
+  }
+  pricingGuardFreeModelDraft.value = "";
+}
+
+function removePricingGuardFreeModel(modelName: string) {
+  form.billing_pricing_guard_settings.free_models =
+    form.billing_pricing_guard_settings.free_models.filter((m) => m !== modelName);
+}
+
+function addPricingGuardGroupOverride() {
+  const id = Number(pricingGuardNewOverrideGroupId.value);
+  if (!Number.isInteger(id) || id <= 0) return;
+  const key = String(id);
+  if (!form.billing_pricing_guard_settings.group_overrides[key]) {
+    form.billing_pricing_guard_settings.group_overrides[key] = {
+      mode: "allow_warn",
+      fallback_policy: "",
+    };
+  }
+  pricingGuardNewOverrideGroupId.value = "";
+}
+
+function updatePricingGuardGroupOverride(
+  groupId: string,
+  field: "mode" | "fallback_policy",
+  value: string,
+) {
+  const current = form.billing_pricing_guard_settings.group_overrides[groupId] || {};
+  if (field === "mode") {
+    current.mode = (value === "legacy" || value === "allow_warn" || value === "reject" ? value : "") as
+      | "legacy"
+      | "allow_warn"
+      | "reject"
+      | "";
+  } else {
+    current.fallback_policy = (
+      value === "default" || value === "strict" || value === "mapping_chain" ? value : ""
+    ) as "default" | "strict" | "mapping_chain" | "";
+  }
+  form.billing_pricing_guard_settings.group_overrides[groupId] = { ...current };
+}
+
+function removePricingGuardGroupOverride(groupId: string) {
+  delete form.billing_pricing_guard_settings.group_overrides[groupId];
+}
 </script>

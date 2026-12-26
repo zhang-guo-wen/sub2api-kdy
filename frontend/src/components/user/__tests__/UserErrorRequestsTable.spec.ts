@@ -69,4 +69,102 @@ describe('UserErrorRequestsTable 499 display', () => {
     expect(rows[2]!.text()).toContain('usage.errors.categories.upstream')
     expect(rows[2]!.text()).toContain('upstream overloaded')
   })
+
+  it('shows user column when showUserColumn is true and emits user-click', async () => {
+    const wrapper = mount(UserErrorRequestsTable, {
+      props: {
+        rows: [baseRow({ id: 10, status_code: 502 }) as any].map((r) => ({
+          ...r,
+          user_id: 777,
+          user_email: 'buyer@sub.example',
+        })),
+        total: 1,
+        loading: false,
+        page: 1,
+        pageSize: 20,
+        showUserColumn: true,
+        userColumnLabel: 'Customer',
+      },
+      global: {
+        stubs: {
+          IpGeoBatchToolbar: true,
+          IpGeoCell: true,
+          Pagination: true,
+          UserErrorDetailModal: true,
+        },
+      },
+    })
+    expect(wrapper.text()).toContain('Customer')
+    expect(wrapper.text()).toContain('buyer@sub.example')
+    await wrapper.get('tbody button').trigger('click')
+    expect(wrapper.emitted('user-click')).toEqual([[777]])
+  })
+
+  it('renders expanded retry rows sharing request_id with unique keys, retry badges, duration, and attempt-aware detail opening', async () => {
+    const sharedReqId = 'req_shared_retry_9001'
+    const wrapper = mountTable([
+      baseRow({
+        id: 9001,
+        row_key: '9001:2',
+        request_id: sharedReqId,
+        status_code: 400,
+        category: 'invalid_request',
+        message: 'invalid request',
+        duration_ms: 1000,
+        attempt_index: 2,
+        attempt_total: 2,
+      }),
+      baseRow({
+        id: 9001,
+        row_key: '9001:1',
+        request_id: sharedReqId,
+        status_code: 429,
+        category: 'rate_limit',
+        message: 'Number of request tokens has exceeded your rate limit',
+        duration_ms: 420,
+        attempt_index: 1,
+        attempt_total: 2,
+      }),
+      baseRow({
+        id: 9002,
+        row_key: '9002',
+        request_id: 'req_single_9002',
+        status_code: 502,
+        category: 'upstream',
+        message: 'upstream failed',
+        duration_ms: 680,
+      }),
+    ])
+
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows).toHaveLength(3)
+    expect(rows[0]!.text()).toContain(sharedReqId)
+    expect(rows[0]!.text()).toContain('400')
+    expect(rows[0]!.text()).toContain('1.0s')
+    expect(rows[0]!.find('[data-testid="retry-attempt-badge"]').exists()).toBe(true)
+
+    expect(rows[1]!.text()).toContain(sharedReqId)
+    expect(rows[1]!.text()).toContain('429')
+    expect(rows[1]!.text()).toContain('420ms')
+    expect(rows[1]!.find('[data-testid="retry-attempt-badge"]').exists()).toBe(true)
+
+    // Single-attempt row omits retry badge.
+    expect(rows[2]!.find('[data-testid="retry-attempt-badge"]').exists()).toBe(false)
+    expect(rows[2]!.text()).toContain('680ms')
+
+    // Clicking row passes exact (id, attempt) to UserErrorDetailModal.
+    await rows[1]!.trigger('click')
+    const modal = wrapper.findComponent({ name: 'UserErrorDetailModal' })
+    expect(modal.props('show')).toBe(true)
+    expect(modal.props('errorId')).toBe(9001)
+    expect(modal.props('attempt')).toBe(1)
+
+    await rows[0]!.trigger('click')
+    expect(modal.props('errorId')).toBe(9001)
+    expect(modal.props('attempt')).toBe(2)
+
+    await rows[2]!.trigger('click')
+    expect(modal.props('errorId')).toBe(9002)
+    expect(modal.props('attempt')).toBeUndefined()
+  })
 })

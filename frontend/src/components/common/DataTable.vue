@@ -18,7 +18,7 @@
       <div class="rounded-lg bg-default px-4 py-12 text-center ring ring-default">
         <slot name="empty">
           <div class="flex flex-col items-center gap-2">
-            <UIcon name="i-lucide-inbox" class="size-8 text-dimmed" />
+            <UIcon name="i-kubai-inbox" class="size-8 text-dimmed" />
             <p class="text-sm text-muted">{{ t('empty.noData') }}</p>
           </div>
         </slot>
@@ -32,10 +32,10 @@
         data-test="mobile-list-toolbar"
       >
         <!-- 手机端卡片没有表头，补一个排序条：选字段 + 切升降序，和服务端/本地排序共用同一套状态 -->
-        <div v-if="sortableColumns.length > 0" class="flex min-w-0 items-center gap-1.5" data-test="mobile-sort-bar">
+        <div v-if="sortableColumns.length > 0" class="flex min-w-0 flex-1 items-center gap-2" data-test="mobile-sort-bar">
           <span class="shrink-0 text-xs font-medium text-muted">{{ t('common.sortBy') }}</span>
           <Select
-            class="w-36"
+            class="flex-1 min-w-0 max-w-44"
             :model-value="sortKey || ''"
             :options="mobileSortOptions"
             :placeholder="t('common.sortBy')"
@@ -45,8 +45,8 @@
             color="neutral"
             variant="outline"
             square
-            class="shrink-0 justify-center max-md:h-[38px] max-md:w-[38px]"
-            :icon="sortOrder === 'desc' ? 'i-lucide-arrow-down-wide-narrow' : 'i-lucide-arrow-up-narrow-wide'"
+            class="shrink-0 justify-center max-md:h-11 max-md:w-11"
+            :icon="sortOrder === 'desc' ? 'i-kubai-arrow-down' : 'i-kubai-arrow-up'"
             :disabled="!sortKey"
             :title="sortOrder === 'asc' ? t('common.sortAscending') : t('common.sortDescending')"
             :aria-label="sortOrder === 'asc' ? t('common.sortAscending') : t('common.sortDescending')"
@@ -66,7 +66,9 @@
       <div
         v-for="(row, index) in sortedData"
         :key="resolveRowKey(row, index)"
-        class="rounded-xl bg-default p-3.5 ring ring-default transition-colors sm:rounded-lg sm:p-4"
+        data-mobile-card=""
+        :data-selected="selectable && isRowSelected(row, index) ? 'true' : undefined"
+        class="rounded-xl bg-default p-4 ring ring-default transition-colors sm:rounded-lg"
         :class="{
           'cursor-pointer': clickableRows,
           'bg-elevated/50 ring-accented': selectable && isRowSelected(row, index)
@@ -92,7 +94,7 @@
               />
             </div>
             <div
-              v-for="column in dataColumns"
+              v-for="column in visibleMobileColumns(row, index)"
               :key="column.key"
               :data-field="column.key"
               class="flex min-w-0 items-start justify-between gap-4"
@@ -105,6 +107,21 @@
                   {{ column.formatter ? column.formatter(row[column.key], row) : row[column.key] }}
                 </slot>
               </div>
+            </div>
+            <div v-if="hiddenMobileColumnCount > 0" class="pt-1">
+              <UButton
+                color="neutral"
+                variant="ghost"
+                size="sm"
+                block
+                class="min-h-11 justify-center text-xs text-muted"
+                :trailing-icon="isMobileCardExpanded(row, index) ? 'i-kubai-chevron-up' : 'i-kubai-chevron-down'"
+                :aria-expanded="isMobileCardExpanded(row, index) ? 'true' : 'false'"
+                data-test="mobile-card-toggle-more"
+                @click.stop="toggleMobileCardExpanded(row, index)"
+              >
+                {{ isMobileCardExpanded(row, index) ? t('common.collapse') : `${t('common.expand')} (+${hiddenMobileColumnCount})` }}
+              </UButton>
             </div>
             <div v-if="hasActionsColumn" class="border-t border-default pt-3">
               <slot name="cell-actions" :row="row" :value="row['actions']" :expanded="actionsExpanded"></slot>
@@ -199,7 +216,7 @@
     <template #empty>
       <slot name="empty">
         <div class="flex flex-col items-center gap-2">
-          <UIcon name="i-lucide-inbox" class="size-8 text-dimmed" />
+          <UIcon name="i-kubai-inbox" class="size-8 text-dimmed" />
           <p class="text-sm text-muted">{{ t('empty.noData') }}</p>
         </div>
       </slot>
@@ -245,7 +262,6 @@ const emit = defineEmits<{
 const tableRef = ref<{ $el?: HTMLElement } | null>(null)
 const tableWrapperRef = computed<HTMLElement | null>(() => tableRef.value?.$el ?? null)
 const isScrollable = ref(false)
-const actionsColumnNeedsExpanding = ref(false)
 
 // --- 虚拟滚动「整表空白」根治 ---
 // 根因:本组件根 .table-wrapper 为 flex:1 / min-h-0,高度由父级 flex 链决定。@tanstack 虚拟化器
@@ -268,16 +284,36 @@ const observeElementRectNonZero = (
   if (rect.height > 0) cb(rect)
 })
 
-// 检查是否可滚动
 // Columns hidden under a pinned column (scrolled past at the start, or still ahead at the end)
 // get a hairline on that pinned column's inner edge.
 const hiddenAtStart = ref(false)
 const hiddenAtEnd = ref(false)
+let lastScrollLeft = -1
+let scrollEdgeFrame = 0
+
 const updateScrollEdges = () => {
   const el = tableWrapperRef.value
   if (!el) return
-  hiddenAtStart.value = el.scrollLeft > 0
-  hiddenAtEnd.value = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
+  lastScrollLeft = el.scrollLeft
+  hiddenAtStart.value = lastScrollLeft > 0
+  hiddenAtEnd.value = lastScrollLeft + el.clientWidth < el.scrollWidth - 1
+}
+
+const handleTableScroll = () => {
+  const el = tableWrapperRef.value
+  if (!el) return
+  // Vertical-only scrolling never changes horizontal pinned edges: exit without scheduling rAF
+  // or reading clientWidth/scrollWidth.
+  if (el.scrollLeft === lastScrollLeft) return
+  if (typeof window === 'undefined' || typeof requestAnimationFrame !== 'function') {
+    updateScrollEdges()
+    return
+  }
+  if (scrollEdgeFrame) return
+  scrollEdgeFrame = requestAnimationFrame(() => {
+    scrollEdgeFrame = 0
+    updateScrollEdges()
+  })
 }
 
 const checkScrollable = () => {
@@ -287,58 +323,7 @@ const checkScrollable = () => {
     syncPinOffset()
   }
 }
-// 检查操作列是否需要展开
-const checkActionsColumnWidth = () => {
-  // Without an actions column the last cell belongs to a data column; measuring its
-  // buttons would force a layout read for nothing on every resize.
-  if (!props.expandableActions || !props.columns.some(column => column.key === 'actions')) {
-    if (actionsColumnNeedsExpanding.value) actionsColumnNeedsExpanding.value = false
-    if (actionsExpanded.value) actionsExpanded.value = false
-    return
-  }
-  if (!tableWrapperRef.value) return
 
-  // 查找第一行的操作列单元格
-  const firstActionCell = tableWrapperRef.value.querySelector('tbody tr:first-child td:last-child')
-  if (!firstActionCell) return
-
-  // 查找操作列内容的容器div
-  const actionsContainer = firstActionCell.querySelector('div')
-  if (!actionsContainer) return
-
-  // 临时展开以测量完整宽度
-  const wasExpanded = actionsExpanded.value
-  actionsExpanded.value = true
-
-  // 等待DOM更新
-  nextTick(() => {
-    // 测量所有按钮的总宽度
-    const actionItems = actionsContainer.querySelectorAll('button, a, [role="button"]')
-    if (actionItems.length <= 2) {
-      actionsColumnNeedsExpanding.value = false
-      actionsExpanded.value = wasExpanded
-      return
-    }
-
-    // 计算所有按钮的总宽度（包括gap）
-    let totalWidth = 0
-    actionItems.forEach((item, index) => {
-      totalWidth += (item as HTMLElement).offsetWidth
-      if (index < actionItems.length - 1) {
-        totalWidth += 4 // gap-1 = 4px
-      }
-    })
-
-    // 获取单元格可用宽度（减去padding）
-    const cellWidth = (firstActionCell as HTMLElement).clientWidth - 32 // 减去左右padding
-
-    // 如果总宽度超过可用宽度，需要展开功能
-    actionsColumnNeedsExpanding.value = totalWidth > cellWidth
-
-    // 恢复原来的展开状态
-    actionsExpanded.value = wasExpanded
-  })
-}
 // 监听尺寸变化
 let resizeObserver: ResizeObserver | null = null
 let resizeHandler: (() => void) | null = null
@@ -351,7 +336,6 @@ let scrollTrackedEl: HTMLElement | null = null
 // frame), and both checks read layout. Coalescing them keeps a scroll from turning
 // into a reflow storm on /admin/accounts and /admin/usage.
 let scrollStateFrame = 0
-let actionsCheckTimer: ReturnType<typeof setTimeout> | null = null
 
 const refreshScrollState = () => {
   if (typeof window === 'undefined' || scrollStateFrame) return
@@ -359,15 +343,6 @@ const refreshScrollState = () => {
     scrollStateFrame = 0
     checkScrollable()
   })
-}
-
-const scheduleActionsColumnCheck = (delay = 140) => {
-  if (typeof window === 'undefined') return
-  if (actionsCheckTimer !== null) clearTimeout(actionsCheckTimer)
-  actionsCheckTimer = setTimeout(() => {
-    actionsCheckTimer = null
-    checkActionsColumnWidth()
-  }, delay)
 }
 
 const detachDesktopTableTracking = () => {
@@ -378,35 +353,33 @@ const detachDesktopTableTracking = () => {
     window.removeEventListener('resize', resizeHandler)
     resizeHandler = null
   }
-  scrollTrackedEl?.removeEventListener('scroll', updateScrollEdges)
+  scrollTrackedEl?.removeEventListener('scroll', handleTableScroll)
   scrollTrackedEl = null
+  lastScrollLeft = -1
+  if (scrollEdgeFrame) {
+    cancelAnimationFrame(scrollEdgeFrame)
+    scrollEdgeFrame = 0
+  }
   if (scrollStateFrame) {
     cancelAnimationFrame(scrollStateFrame)
     scrollStateFrame = 0
-  }
-  if (actionsCheckTimer !== null) {
-    clearTimeout(actionsCheckTimer)
-    actionsCheckTimer = null
   }
 }
 
 const attachDesktopTableTracking = () => {
   if (typeof window === 'undefined') return
   checkScrollable()
-  checkActionsColumnWidth()
   scrollTrackedEl = tableWrapperRef.value
-  scrollTrackedEl?.addEventListener('scroll', updateScrollEdges, { passive: true })
+  scrollTrackedEl?.addEventListener('scroll', handleTableScroll, { passive: true })
   if (tableWrapperRef.value && typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => {
       refreshScrollState()
-      scheduleActionsColumnCheck()
     })
     resizeObserver.observe(tableWrapperRef.value)
   } else {
     // 降级方案：不支持 ResizeObserver 时使用 window resize
     resizeHandler = () => {
       refreshScrollState()
-      scheduleActionsColumnCheck()
     }
     window.addEventListener('resize', resizeHandler)
   }
@@ -571,8 +544,8 @@ const getColumnAriaSort = (key: string) => {
 
 // Sortable headers are ghost buttons with one arrow icon, as in the Nuxt UI dashboard table.
 const getSortIcon = (key: string) => {
-  if (sortKey.value !== key) return 'i-lucide-arrow-up-down'
-  return sortOrder.value === 'asc' ? 'i-lucide-arrow-up-narrow-wide' : 'i-lucide-arrow-down-wide-narrow'
+  if (sortKey.value !== key) return 'i-kubai-arrow-up-down'
+  return sortOrder.value === 'asc' ? 'i-kubai-arrow-up' : 'i-kubai-arrow-down'
 }
 
 const getColumnAlignment = (column: Column): 'start' | 'center' | 'end' => {
@@ -658,6 +631,46 @@ const resolveStableRowKey = (row: any): string | number | undefined => {
 const resolveRowKey = (row: any, index: number) => resolveStableRowKey(row) ?? index
 
 const dataColumns = computed(() => props.columns.filter((column) => column.key !== 'actions'))
+const MOBILE_PRIMARY_COLUMN_LIMIT = 5
+type MobileExpandKey = string | number | object
+const expandedMobileCardKeys = ref(new Set<MobileExpandKey>())
+const hiddenMobileColumnCount = computed(() => Math.max(0, dataColumns.value.length - MOBILE_PRIMARY_COLUMN_LIMIT))
+const resolveMobileExpandKey = (row: any, index: number): MobileExpandKey => {
+  const stableKey = resolveStableRowKey(row)
+  if (stableKey !== undefined) return stableKey
+  if (row !== null && typeof row === 'object') return row
+  return `idx:${index}`
+}
+const isMobileCardExpanded = (row: any, index: number) =>
+  expandedMobileCardKeys.value.has(resolveMobileExpandKey(row, index))
+const toggleMobileCardExpanded = (row: any, index: number) => {
+  const key = resolveMobileExpandKey(row, index)
+  const next = new Set(expandedMobileCardKeys.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  expandedMobileCardKeys.value = next
+}
+const visibleMobileColumns = (row: any, index: number) =>
+  hiddenMobileColumnCount.value === 0 || isMobileCardExpanded(row, index)
+    ? dataColumns.value
+    : dataColumns.value.slice(0, MOBILE_PRIMARY_COLUMN_LIMIT)
+
+// Prune stale expanded card keys when rows are replaced (e.g. pagination or filter change).
+watch(
+  () => props.data,
+  (rows) => {
+    if (expandedMobileCardKeys.value.size === 0) return
+    const activeKeys = new Set<MobileExpandKey>(
+      (rows ?? []).map((row, idx) => resolveMobileExpandKey(row, idx))
+    )
+    const next = new Set<MobileExpandKey>()
+    for (const key of expandedMobileCardKeys.value) {
+      if (typeof key === 'string' && key.startsWith('idx:')) continue
+      if (activeKeys.has(key)) next.add(key)
+    }
+    expandedMobileCardKeys.value = next
+  }
+)
 const columnsSignature = computed(() =>
   props.columns.map((column) => `${column.key}:${column.sortable ? '1' : '0'}`).join('|')
 )
@@ -677,13 +690,11 @@ watch(
 )
 
 // 数据/列变化时重新检查滚动状态
-// 注意：不能监听 actionsExpanded，因为 checkActionsColumnWidth 会临时修改它，会导致无限循环
 watch(
   [() => props.data.length, columnsSignature],
   async () => {
     await nextTick()
     refreshScrollState()
-    scheduleActionsColumnCheck()
   },
   { flush: 'post' }
 )
@@ -1126,6 +1137,17 @@ onMounted(() => {
 })
 
 watch(
+  [() => props.defaultSortKey, () => props.defaultSortOrder],
+  ([nextKey, nextOrder]) => {
+    if (!props.serverSideSort || props.sortStorageKey) return
+    const normalized = normalizeSortKey(nextKey || '')
+    if (!normalized) return
+    sortKey.value = normalized
+    sortOrder.value = normalizeSortOrder(nextOrder)
+  }
+)
+
+watch(
   columnsSignature,
   () => {
     // If current sort key is no longer sortable/visible, fall back to default/persisted.
@@ -1208,32 +1230,50 @@ defineExpose({
 }
 
 /* A crisp hairline + restrained directional shadow on a pinned column's inner edge,
-   only while columns scroll underneath it (never muddying adjacent headers or cells). */
-[data-data-table] > table > * > tr > .data-table-pin-start,
-[data-data-table] > table > * > tr > .data-table-pin-end {
-  transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), box-shadow 150ms cubic-bezier(0.23, 1, 0.32, 1);
+   rendered via pseudo-element opacity transitions (composited, zero per-frame box-shadow repaint). */
+[data-data-table] > table > * > tr > .data-table-pin-start::after,
+[data-data-table] > table > * > tr > .data-table-pin-end::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 10px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-[data-data-table][data-hidden-start] > table > * > tr > .data-table-pin-start {
-  box-shadow: 6px 0 10px -8px rgb(0 0 0 / 0.14), inset -1px 0 0 var(--ui-border);
+[data-data-table] > table > * > tr > .data-table-pin-start::after {
+  right: -10px;
+  border-left: 1px solid var(--ui-border);
+  background: linear-gradient(to right, rgb(0 0 0 / 0.08), transparent);
 }
 
-html.dark [data-data-table][data-hidden-start] > table > * > tr > .data-table-pin-start {
-  box-shadow: 8px 0 12px -8px rgb(0 0 0 / 0.42), inset -1px 0 0 var(--ui-border-accented);
+html.dark [data-data-table] > table > * > tr > .data-table-pin-start::after {
+  border-left-color: var(--ui-border-accented);
+  background: linear-gradient(to right, rgb(0 0 0 / 0.32), transparent);
 }
 
-[data-data-table][data-hidden-end] > table > * > tr > .data-table-pin-end {
-  box-shadow: -6px 0 10px -8px rgb(0 0 0 / 0.14), inset 1px 0 0 var(--ui-border);
+[data-data-table] > table > * > tr > .data-table-pin-end::before {
+  left: -10px;
+  border-right: 1px solid var(--ui-border);
+  background: linear-gradient(to left, rgb(0 0 0 / 0.08), transparent);
 }
 
-html.dark [data-data-table][data-hidden-end] > table > * > tr > .data-table-pin-end {
-  box-shadow: -8px 0 12px -8px rgb(0 0 0 / 0.42), inset 1px 0 0 var(--ui-border-accented);
+html.dark [data-data-table] > table > * > tr > .data-table-pin-end::before {
+  border-right-color: var(--ui-border-accented);
+  background: linear-gradient(to left, rgb(0 0 0 / 0.32), transparent);
+}
+
+[data-data-table][data-hidden-start] > table > * > tr > .data-table-pin-start::after,
+[data-data-table][data-hidden-end] > table > * > tr > .data-table-pin-end::before {
+  opacity: 1;
 }
 
 @media (prefers-reduced-motion: reduce) {
   [data-data-table] > table > tbody > tr > td,
-  [data-data-table] > table > * > tr > .data-table-pin-start,
-  [data-data-table] > table > * > tr > .data-table-pin-end {
+  [data-data-table] > table > * > tr > .data-table-pin-start::after,
+  [data-data-table] > table > * > tr > .data-table-pin-end::before {
     transition: none;
   }
 }

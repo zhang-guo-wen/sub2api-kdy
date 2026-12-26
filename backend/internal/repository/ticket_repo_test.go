@@ -34,8 +34,16 @@ func ticketSQLMock(t *testing.T) (*ticketRepository, sqlmock.Sqlmock) {
 }
 
 func ticketSQLRows(status string, last int64) *sqlmock.Rows {
-	return sqlmock.NewRows([]string{"id", "user_id", "subject", "contact", "category", "priority", "status", "assignee_id", "assignee_name", "user_name", "user_email", "created_at", "updated_at", "last_message_at", "last_message_preview", "unread_count", "last_message_id"}).
-		AddRow(10, 7, "help", "contact", "api", "normal", status, nil, "", "", "", ticketSQLTime, ticketSQLTime, ticketSQLTime, "reply", 2, last)
+	return ticketSQLRowsWithSubsite(status, last, nil)
+}
+
+func ticketSQLRowsWithSubsite(status string, last int64, subsiteID *int64) *sqlmock.Rows {
+	var sid any
+	if subsiteID != nil {
+		sid = *subsiteID
+	}
+	return sqlmock.NewRows([]string{"id", "user_id", "subsite_id", "subject", "contact", "category", "priority", "status", "assignee_id", "assignee_name", "user_name", "user_email", "created_at", "updated_at", "last_message_at", "last_message_preview", "unread_count", "last_message_id"}).
+		AddRow(10, 7, sid, "help", "contact", "api", "normal", status, nil, "", "", "", ticketSQLTime, ticketSQLTime, ticketSQLTime, "reply", 2, last)
 }
 
 func ticketMessageRows(ids ...int64) *sqlmock.Rows {
@@ -53,7 +61,7 @@ func ticketExpectOwner(mock sqlmock.Sqlmock) {
 }
 
 func ticketExpectLookup(mock sqlmock.Sqlmock, rows *sqlmock.Rows, lock bool, admin bool) {
-	pattern := `SELECT t.id, t.user_id, t.subject, t.contact,.*FROM support_tickets t.*WHERE t.id = \$1 AND `
+	pattern := `SELECT t.id, t.user_id, (?:u\.subsite_id|NULL::bigint), t.subject, t.contact,.*FROM support_tickets t.*WHERE t.id = \$1 AND `
 	if admin {
 		pattern += "TRUE"
 	} else {
@@ -211,25 +219,70 @@ func TestTicketRepositoryCreateIdempotencyPrecedesDayAndRateLimits(t *testing.T)
 	}
 }
 
-func ticketExpectNewCreate(mock sqlmock.Sqlmock, used bool) {
+func ticketExpectNewCreate(mock sqlmock.Sqlmock, todayCount int) {
 	ticketExpectOwner(mock)
 	mock.ExpectQuery("SELECT id, request_hash FROM support_tickets").WithArgs(int64(7), ticketSQLUUID).WillReturnError(sql.ErrNoRows)
-	mock.ExpectQuery(`SELECT EXISTS .*creation_day = \(clock_timestamp\(\) AT TIME ZONE 'Asia/Shanghai'\)::date`).WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"used"}).AddRow(used))
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM support_tickets WHERE user_id = \$1 AND creation_day = \(clock_timestamp\(\) AT TIME ZONE 'Asia/Shanghai'\)::date`).WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(todayCount))
 }
 
 func TestTicketRepositoryDailyLimitIncludesClosedTickets(t *testing.T) {
 	r, mock := ticketSQLMock(t)
-	ticketExpectNewCreate(mock, true)
+	ticketExpectNewCreate(mock, 1)
 	mock.ExpectRollback()
 	_, err := r.Create(context.Background(), ticketSQLActor, service.CreateTicketInput{ClientID: ticketSQLUUID}, "hash")
 	require.ErrorIs(t, err, service.ErrTicketDailyLimit)
+}
+
+func TestTicketRepositoryConfigurableDailyLimit(t *testing.T) {
+	t.Run("daily_limit=3 allows 3rd and rejects 4th", func(t *testing.T) {
+		limit := 3
+		// 2 existing today -> allowed (3rd ticket)
+		r, mock := ticketSQLMock(t)
+		ticketExpectNewCreate(mock, 2)
+		mock.ExpectQuery("INSERT INTO support_ticket_rate_limits.*RETURNING count").WithArgs(int64(7), "create", 3).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+		mock.ExpectQuery(`INSERT INTO support_tickets \(user_id, subsite_id, subject, contact, category, priority, client_id, request_hash\)`).WithArgs(int64(7), "help", "contact", "api", "normal", ticketSQLUUID, "hash").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(11))
+		mock.ExpectQuery("INSERT INTO support_ticket_messages").WithArgs(int64(11), int64(7), "user", "body", "reply", "", "{}", "", "").WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(21, ticketSQLTime))
+		mock.ExpectExec("INSERT INTO settings").WithArgs("ticket_reply_email:21", `{"ticket_id":11,"message_id":21,"attempts":0}`).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("UPDATE support_tickets SET status").WithArgs(int64(11), "open", "normal", nil, int64(21), "body", ticketSQLTime).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+
+		id, err := r.Create(context.Background(), ticketSQLActor, service.CreateTicketInput{
+			Subject: "help", Contact: "contact", Content: "body", Category: "api", Priority: "normal", ClientID: ticketSQLUUID, DailyLimit: &limit,
+		}, "hash")
+		require.NoError(t, err)
+		require.Equal(t, int64(11), id)
+
+		// 3 existing today -> rejected (4th ticket)
+		r2, mock2 := ticketSQLMock(t)
+		ticketExpectNewCreate(mock2, 3)
+		mock2.ExpectRollback()
+		_, err = r2.Create(context.Background(), ticketSQLActor, service.CreateTicketInput{
+			Subject: "help", Contact: "contact", Content: "body", Category: "api", Priority: "normal", ClientID: ticketSQLUUID, DailyLimit: &limit,
+		}, "hash")
+		require.ErrorIs(t, err, service.ErrTicketDailyLimit)
+	})
+
+	t.Run("daily_limit=0 skips daily count query while preserving per-minute rate limit", func(t *testing.T) {
+		limit := 0
+		r, mock := ticketSQLMock(t)
+		ticketExpectOwner(mock)
+		mock.ExpectQuery("SELECT id, request_hash FROM support_tickets").WithArgs(int64(7), ticketSQLUUID).WillReturnError(sql.ErrNoRows)
+		// No SELECT COUNT(*) query expected when daily_limit == 0; per-minute rate limit still runs
+		mock.ExpectQuery("INSERT INTO support_ticket_rate_limits.*RETURNING count").WithArgs(int64(7), "create", 3).WillReturnError(sql.ErrNoRows)
+		mock.ExpectRollback()
+
+		_, err := r.Create(context.Background(), ticketSQLActor, service.CreateTicketInput{
+			Subject: "help", Contact: "contact", Content: "body", Category: "api", Priority: "normal", ClientID: ticketSQLUUID, DailyLimit: &limit,
+		}, "hash")
+		require.ErrorIs(t, err, service.ErrTicketRateLimit)
+	})
 }
 
 func TestTicketRepositoryCreateAtomicAndUniqueConstraint(t *testing.T) {
 	for _, failure := range []string{"", "unique", "message", "rate"} {
 		t.Run(failure, func(t *testing.T) {
 			r, mock := ticketSQLMock(t)
-			ticketExpectNewCreate(mock, false)
+			ticketExpectNewCreate(mock, 0)
 			rate := mock.ExpectQuery("INSERT INTO support_ticket_rate_limits.*RETURNING count").WithArgs(int64(7), "create", 3)
 			if failure == "rate" {
 				rate.WillReturnError(sql.ErrNoRows)
@@ -302,15 +355,17 @@ func TestTicketRepositoryReplyRollsBackStatusAndEvent(t *testing.T) {
 }
 
 func TestTicketRepositoryStatsUsesShanghaiDayAndUTCReset(t *testing.T) {
-	for _, canCreate := range []bool{false, true} {
+	for _, todayCreated := range []int{1, 0} {
+		canCreate := todayCreated == 0
 		r, mock := ticketSQLMock(t)
 		midnight := time.Date(2026, 9, 25, 0, 0, 0, 0, time.FixedZone("CST", 8*3600))
-		mock.ExpectQuery(`SELECT COUNT\(\*\),.*t\.last_message_id > t\.user_read_id AND EXISTS .*m.author_role = 'admin'.*creation_day = \(statement_timestamp\(\) AT TIME ZONE 'Asia/Shanghai'\)::date.*FROM support_tickets t WHERE t.user_id = \$1`).
+		mock.ExpectQuery(`SELECT COUNT\(\*\),.*GREATEST\(t\.last_message_id, COALESCE\(\(SELECT MAX\(m2\.id\) FROM support_ticket_messages m2 WHERE m2\.ticket_id = t\.id\), 0\)\) > t\.user_read_id AND EXISTS .*m.author_role = 'admin'.*creation_day = \(statement_timestamp\(\) AT TIME ZONE 'Asia/Shanghai'\)::date.*FROM support_tickets t WHERE t.user_id = \$1`).
 			WithArgs(int64(7)).
-			WillReturnRows(sqlmock.NewRows([]string{"total", "open", "progress", "waiting", "resolved", "closed", "unread", "can_create", "next"}).
-				AddRow(2, 0, 0, 0, 1, 1, 1, canCreate, midnight))
+			WillReturnRows(sqlmock.NewRows([]string{"total", "open", "progress", "waiting", "resolved", "closed", "unread", "today_created", "next"}).
+				AddRow(2, 0, 0, 0, 1, 1, 1, todayCreated, midnight))
 		stats, err := r.Stats(context.Background(), ticketSQLActor)
 		require.NoError(t, err)
+		require.Equal(t, todayCreated, stats.TodayCreated)
 		require.Equal(t, canCreate, stats.CanCreate)
 		if canCreate {
 			require.Nil(t, stats.NextCreateAt)
@@ -389,10 +444,11 @@ func TestTicketRepositoryUnreadListFilterMatchesActorRole(t *testing.T) {
 			r, mock := ticketSQLMock(t)
 			actor := service.TicketActor{UserID: 7, Admin: admin}
 			scope := `t.user_id = \$1`
-			unread := `t\.last_message_id > t\.user_read_id AND EXISTS \(SELECT 1 FROM support_ticket_messages m WHERE m.ticket_id = t.id AND m.kind = 'reply' AND m.author_role = 'admin' AND m.id > t.user_read_id\)`
+			effectiveLast := regexp.QuoteMeta(ticketEffectiveLastMessageIDExpr)
+			unread := effectiveLast + ` > t\.user_read_id AND EXISTS \(SELECT 1 FROM support_ticket_messages m WHERE m.ticket_id = t.id AND m.kind = 'reply' AND m.author_role = 'admin' AND m.id > t.user_read_id\)`
 			if admin {
 				scope = "TRUE"
-				unread = `t\.last_message_id > t\.admin_read_id AND EXISTS \(SELECT 1 FROM support_ticket_messages m WHERE m.ticket_id = t.id AND m.kind = 'reply' AND m.author_role = 'user' AND m.id > t.admin_read_id\)`
+				unread = effectiveLast + ` > t\.admin_read_id AND EXISTS \(SELECT 1 FROM support_ticket_messages m WHERE m.ticket_id = t.id AND m.kind = 'reply' AND m.author_role = 'user' AND m.id > t.admin_read_id\)`
 			}
 			count := mock.ExpectQuery(`SELECT COUNT\(\*\).*WHERE ` + scope + ` AND ` + unread)
 			list := mock.ExpectQuery(`SELECT t.id,.*WHERE ` + scope + ` AND ` + unread + `.*ORDER BY t.updated_at DESC, t.id DESC LIMIT .* OFFSET`)
@@ -552,5 +608,132 @@ func TestTicketRepositoryAttachmentsLifecycleAndIsolation(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, int64(10), id)
+	})
+}
+
+func TestTicketRepositoryAdminScopeFilteringAndStats(t *testing.T) {
+	adminActor := service.TicketActor{UserID: 9, Admin: true}
+	subID := int64(42)
+
+	t.Run("list_main_only_adds_user_subsite_id_is_null", func(t *testing.T) {
+		r, mock := ticketSQLMock(t)
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM support_tickets t LEFT JOIN users u ON u\.id = t\.user_id WHERE TRUE AND u\.subsite_id IS NULL`).
+			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+		mock.ExpectQuery(`SELECT t\.id, t\.user_id, u\.subsite_id,.*WHERE TRUE AND u\.subsite_id IS NULL ORDER BY t\.updated_at DESC, t\.id DESC LIMIT \$1 OFFSET \$2`).
+			WithArgs(20, 0).
+			WillReturnRows(ticketSQLRows("open", 20)).RowsWillBeClosed()
+
+		items, total, err := r.List(context.Background(), adminActor, service.TicketFilter{
+			PaginationParams: pagination.PaginationParams{Page: 1, PageSize: 20},
+			Scope:            "main",
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(1), total)
+		require.Len(t, items, 1)
+		require.Nil(t, items[0].SubsiteID)
+	})
+
+	t.Run("list_subsite_all_and_specific_subsite", func(t *testing.T) {
+		r, mock := ticketSQLMock(t)
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM support_tickets t LEFT JOIN users u ON u\.id = t\.user_id WHERE TRUE AND u\.subsite_id IS NOT NULL`).
+			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+		mock.ExpectQuery(`SELECT t\.id, t\.user_id, u\.subsite_id,.*WHERE TRUE AND u\.subsite_id IS NOT NULL ORDER BY t\.updated_at DESC, t\.id DESC LIMIT \$1 OFFSET \$2`).
+			WithArgs(20, 0).
+			WillReturnRows(ticketSQLRowsWithSubsite("open", 20, &subID)).RowsWillBeClosed()
+
+		items, total, err := r.List(context.Background(), adminActor, service.TicketFilter{
+			PaginationParams: pagination.PaginationParams{Page: 1, PageSize: 20},
+			Scope:            "subsite",
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(1), total)
+		require.Len(t, items, 1)
+		require.NotNil(t, items[0].SubsiteID)
+		require.Equal(t, subID, *items[0].SubsiteID)
+
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM support_tickets t LEFT JOIN users u ON u\.id = t\.user_id WHERE TRUE AND u\.subsite_id = \$1`).
+			WithArgs(subID).
+			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+		mock.ExpectQuery(`SELECT t\.id, t\.user_id, u\.subsite_id,.*WHERE TRUE AND u\.subsite_id = \$1 ORDER BY t\.updated_at DESC, t\.id DESC LIMIT \$2 OFFSET \$3`).
+			WithArgs(subID, 20, 0).
+			WillReturnRows(ticketSQLRowsWithSubsite("open", 20, &subID)).RowsWillBeClosed()
+
+		items, total, err = r.List(context.Background(), adminActor, service.TicketFilter{
+			PaginationParams: pagination.PaginationParams{Page: 1, PageSize: 20},
+			Scope:            "subsite",
+			SubsiteID:        &subID,
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(1), total)
+		require.Len(t, items, 1)
+		require.Equal(t, subID, *items[0].SubsiteID)
+	})
+
+	t.Run("stats_with_filter_applies_main_subsite_and_subsite_id", func(t *testing.T) {
+		r, mock := ticketSQLMock(t)
+		mock.ExpectQuery(`SELECT COUNT\(\*\),.*FROM support_tickets t LEFT JOIN users u ON u\.id = t\.user_id WHERE TRUE AND u\.subsite_id IS NULL`).
+			WillReturnRows(sqlmock.NewRows([]string{"total", "open", "progress", "waiting", "resolved", "closed", "unread"}).
+				AddRow(12, 3, 1, 2, 4, 2, 1))
+		st, err := r.StatsWithFilter(context.Background(), adminActor, service.TicketStatsFilter{Scope: "main"})
+		require.NoError(t, err)
+		require.Equal(t, int64(12), st.Total)
+		require.Equal(t, int64(1), st.Unread)
+
+		mock.ExpectQuery(`SELECT COUNT\(\*\),.*FROM support_tickets t LEFT JOIN users u ON u\.id = t\.user_id WHERE TRUE AND u\.subsite_id IS NOT NULL`).
+			WillReturnRows(sqlmock.NewRows([]string{"total", "open", "progress", "waiting", "resolved", "closed", "unread"}).
+				AddRow(5, 2, 0, 1, 1, 1, 2))
+		st, err = r.StatsWithFilter(context.Background(), adminActor, service.TicketStatsFilter{Scope: "subsite"})
+		require.NoError(t, err)
+		require.Equal(t, int64(5), st.Total)
+		require.Equal(t, int64(2), st.Unread)
+
+		mock.ExpectQuery(`SELECT COUNT\(\*\),.*FROM support_tickets t LEFT JOIN users u ON u\.id = t\.user_id WHERE TRUE AND u\.subsite_id = \$1`).
+			WithArgs(subID).
+			WillReturnRows(sqlmock.NewRows([]string{"total", "open", "progress", "waiting", "resolved", "closed", "unread"}).
+				AddRow(2, 1, 0, 0, 1, 0, 1))
+		st, err = r.StatsWithFilter(context.Background(), adminActor, service.TicketStatsFilter{Scope: "subsite", SubsiteID: &subID})
+		require.NoError(t, err)
+		require.Equal(t, int64(2), st.Total)
+	})
+}
+
+func TestTicketRepositoryDeleteAdminMessage(t *testing.T) {
+	adminActor := service.TicketActor{UserID: 9, Admin: true}
+
+	t.Run("non_admin_denied", func(t *testing.T) {
+		r, _ := ticketSQLMock(t)
+		_, err := r.DeleteAdminMessage(context.Background(), ticketSQLActor, 10, 22)
+		require.ErrorIs(t, err, service.ErrTicketNotFound)
+	})
+
+	t.Run("deletes_admin_reply_cancels_email_and_recomputes_cursor", func(t *testing.T) {
+		r, mock := ticketSQLMock(t)
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT t\.created_at FROM support_tickets t LEFT JOIN users u ON u\.id = t\.user_id WHERE t\.id = \$1 AND u\.subsite_id IS NULL FOR UPDATE OF t`).
+			WithArgs(int64(10)).
+			WillReturnRows(sqlmock.NewRows([]string{"created_at"}).AddRow(ticketSQLTime))
+		mock.ExpectExec(`DELETE FROM support_ticket_messages WHERE id = \$1 AND ticket_id = \$2 AND author_role = 'admin' AND kind = 'reply'`).
+			WithArgs(int64(22), int64(10)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`DELETE FROM support_ticket_attachments WHERE ticket_id = \$1 AND message_id = \$2`).
+			WithArgs(int64(10), int64(22)).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(`DELETE FROM settings WHERE key = \$1`).
+			WithArgs("ticket_reply_email:22").
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`SELECT id, content, created_at FROM support_ticket_messages WHERE ticket_id = \$1 ORDER BY id DESC LIMIT 1`).
+			WithArgs(int64(10)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "content", "created_at"}).AddRow(18, "status", ticketSQLTime))
+		mock.ExpectQuery(`SELECT content FROM support_ticket_messages WHERE ticket_id = \$1 AND kind = 'reply' ORDER BY id DESC LIMIT 1`).
+			WithArgs(int64(10)).
+			WillReturnRows(sqlmock.NewRows([]string{"content"}).AddRow("original user question"))
+		mock.ExpectExec(`UPDATE support_tickets SET last_message_id = \$2`).
+			WithArgs(int64(10), int64(18), "original user question", ticketSQLTime).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+
+		cancelled, err := r.DeleteAdminMessage(context.Background(), adminActor, 10, 22)
+		require.NoError(t, err)
+		require.True(t, cancelled)
 	})
 }

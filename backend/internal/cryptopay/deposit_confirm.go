@@ -409,7 +409,7 @@ func depositReasonText(reason string, minAmount, maxAmount float64) string {
 // sweeper use (watchedTokens), with no fallback for unlisted contracts.
 func watchedTokenDecimals(chain, contract string) (int, bool) {
 	for _, token := range watchedTokens[chain] {
-		if strings.EqualFold(token.Contract, contract) {
+		if EqualToken(chain, token.Contract, contract) {
 			return token.Decimals, true
 		}
 	}
@@ -485,6 +485,13 @@ func (s *Service) newDepositConfirmer(adminID int64, cfg CryptoConfig) *depositC
 	// leave them pending instead of booking them at a guessed price.
 	processor.SetNativePricer(s.liveNativePricer())
 	processor.SetCreditRateProvider(s.liveCreditRateProvider(cfg))
+	processor.SetCreditedNotifier(func(_ context.Context, t scanner.Transfer, decimals int, userID int64, _ float64, _ bool) {
+		s.notifyUserCredited(userID)
+		s.mu.RLock()
+		disp := s.autoGas
+		s.mu.RUnlock()
+		disp.Enqueue(t, decimals, userID)
+	})
 	return &depositConfirmer{
 		db:        s.db,
 		processor: processor,

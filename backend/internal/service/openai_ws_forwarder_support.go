@@ -434,8 +434,8 @@ func isOpenAIWSTokenEvent(eventType string) bool {
 }
 
 // isOpenAIWSTokenEventWithPayload refines isOpenAIWSTokenEvent by ignoring
-// whitespace-only text/reasoning delta frames (such as `" "` heartbeat deltas
-// on response.reasoning_summary_text.delta).
+// whitespace-only text/reasoning delta and .done frames (such as `" "` fake-TTFT
+// or heartbeat frames emitted before response.failed).
 func isOpenAIWSTokenEventWithPayload(eventType string, payload []byte) bool {
 	if !isOpenAIWSTokenEvent(eventType) {
 		return false
@@ -444,6 +444,12 @@ func isOpenAIWSTokenEventWithPayload(eventType string, payload []byte) bool {
 	if openAIStreamEventIsTextLikeDelta(trimmedType) && len(payload) > 0 {
 		d := gjson.GetBytes(payload, "delta")
 		if d.Exists() && d.Type == gjson.String && strings.TrimSpace(d.Str) == "" {
+			return false
+		}
+	}
+	if openAIStreamEventIsTextLikeDone(trimmedType) && len(payload) > 0 {
+		frame := parseOpenAISSEDataFrame(payload, trimmedType)
+		if frame.validJSON && !openAIStreamTextLikeDoneHasOutput(frame) {
 			return false
 		}
 	}
@@ -867,7 +873,10 @@ func classifyOpenAIWSErrorEventFromRaw(codeRaw, errTypeRaw, msgRaw string) (stri
 	}
 	if strings.Contains(msg, "invalid_encrypted_content") ||
 		(strings.Contains(msg, "encrypted content") && strings.Contains(msg, "could not be verified")) ||
-		openAIEncryptedContentHydrationFailedMessage(msg) {
+		openAIEncryptedContentHydrationFailedMessage(msg) ||
+		isOpenAIInvalidEncryptedReasoningMessage(msg) ||
+		isOpenAIAccountBoundHistoryMessage(msg) ||
+		isOpenAIEncryptedAgentOwnerConflictError(code, msg) {
 		return "invalid_encrypted_content", true
 	}
 	if strings.Contains(msg, "previous_response_not_found") ||
@@ -898,6 +907,8 @@ func openAIWSErrorHTTPStatusFromFields(codeRaw, errTypeRaw, msgRaw string) int {
 	code := strings.ToLower(strings.TrimSpace(codeRaw))
 	errType := strings.ToLower(strings.TrimSpace(errTypeRaw))
 	switch {
+	case code == "encrypted_agent_recovery_owner_unavailable":
+		return http.StatusConflict
 	case strings.Contains(errType, "invalid_request"),
 		strings.Contains(code, "invalid_request"),
 		strings.Contains(code, "bad_request"),

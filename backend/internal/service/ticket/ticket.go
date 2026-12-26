@@ -26,21 +26,28 @@ const (
 	// for non-admin users to create a new support ticket (anti-bot gate).
 	// Can be overridden via SettingKeyTicketMinBalance ("ticket_min_balance"); <=0 disables.
 	DefaultTicketMinCreateBalance = 20.0
+
+	TicketScopeMain    = "main"
+	TicketScopeSubsite = "subsite"
+	TicketScopeAll     = "all"
 )
 
 var (
-	ErrTicketNotFound       = infraerrors.NotFound("TICKET_NOT_FOUND", "ticket not found")
-	ErrTicketClosed         = infraerrors.Conflict("TICKET_CLOSED", "reopen the ticket before replying")
-	ErrTicketClientConflict = infraerrors.Conflict("TICKET_CLIENT_ID_CONFLICT", "client_id was already used for a different request")
-	ErrTicketDailyLimit     = infraerrors.Conflict("TICKET_DAILY_LIMIT", "今天已提交过工单，请在北京时间明天零点后再新建；已有工单可继续回复")
-	ErrTicketRateLimit      = infraerrors.New(http.StatusTooManyRequests, "TICKET_RATE_LIMIT", "too many ticket changes; retry in one minute")
-	ErrTicketReadCursor     = infraerrors.BadRequest("TICKET_READ_CURSOR_INVALID", "last_message_id must belong to a detail already fetched")
+	ErrTicketNotFound        = infraerrors.NotFound("TICKET_NOT_FOUND", "ticket not found")
+	ErrTicketClosed          = infraerrors.Conflict("TICKET_CLOSED", "reopen the ticket before replying")
+	ErrTicketClientConflict  = infraerrors.Conflict("TICKET_CLIENT_ID_CONFLICT", "client_id was already used for a different request")
+	ErrTicketDailyLimit      = infraerrors.Conflict("TICKET_DAILY_LIMIT", "今天已提交过工单，请在北京时间明天零点后再新建；已有工单可继续回复")
+	ErrTicketRateLimit       = infraerrors.New(http.StatusTooManyRequests, "TICKET_RATE_LIMIT", "too many ticket changes; retry in one minute")
+	ErrTicketReadCursor      = infraerrors.BadRequest("TICKET_READ_CURSOR_INVALID", "last_message_id must belong to a detail already fetched")
+	ErrTicketMessageNotFound = infraerrors.NotFound("TICKET_MESSAGE_NOT_FOUND", "message not found")
 )
 
 type Ticket struct {
 	ID                 int64     `json:"id"`
 	UserID             int64     `json:"user_id"`
 	SubsiteID          *int64    `json:"subsite_id,omitempty"`
+	SubsiteName        string    `json:"subsite_name,omitempty"`
+	SubsiteDomain      string    `json:"subsite_domain,omitempty"`
 	Subject            string    `json:"subject"`
 	Contact            string    `json:"contact"`
 	Category           string    `json:"category"`
@@ -104,6 +111,8 @@ type TicketStats struct {
 	Unread              int64      `json:"unread"`
 	CanCreate           bool       `json:"can_create"`
 	NextCreateAt        *time.Time `json:"next_create_at"`
+	DailyLimit          int        `json:"daily_limit"`
+	TodayCreated        int        `json:"today_created"`
 	MinCreateBalance    float64    `json:"min_create_balance,omitempty"`
 	CurrentBalance      *float64   `json:"current_balance,omitempty"`
 	BalanceInsufficient bool       `json:"balance_insufficient,omitempty"`
@@ -128,6 +137,21 @@ type TicketFilter struct {
 	Priority   string
 	Category   string
 	AssignedTo string
+	// Scope controls tenant isolation on admin routes: "main" (default), "subsite", or "all".
+	// Ignored/rejected on non-admin routes.
+	Scope     string
+	SubsiteID *int64
+}
+
+type TicketStatsFilter struct {
+	Scope     string
+	SubsiteID *int64
+}
+
+// ScopedTicketStatsRepository is an optional extension of TicketRepository that
+// applies admin main-site vs subsite scope filtering to stats queries.
+type ScopedTicketStatsRepository interface {
+	StatsWithFilter(context.Context, TicketActor, TicketStatsFilter) (*TicketStats, error)
 }
 
 type CreateTicketInput struct {
@@ -139,6 +163,7 @@ type CreateTicketInput struct {
 	ClientID      string  `json:"client_id"`
 	AttachmentIDs []int64 `json:"attachment_ids,omitempty"`
 	ImageOnly     bool    `json:"-"`
+	DailyLimit    *int    `json:"-"`
 }
 
 type AdminCreateTicketInput struct {
@@ -169,6 +194,12 @@ type TicketChange struct {
 	Messages []TicketMessage
 }
 
+type TicketRecallResult struct {
+	Detail           *TicketDetail `json:"detail"`
+	DeletedMessageID int64         `json:"deleted_message_id"`
+	EmailCancelled   bool          `json:"email_cancelled"`
+}
+
 type TicketRepository interface {
 	List(context.Context, TicketActor, TicketFilter) ([]Ticket, int64, error)
 	Stats(context.Context, TicketActor) (*TicketStats, error)
@@ -178,6 +209,7 @@ type TicketRepository interface {
 	Create(context.Context, TicketActor, CreateTicketInput, string) (int64, error)
 	CreateForUser(context.Context, TicketActor, AdminCreateTicketInput) (int64, error)
 	Mutate(context.Context, TicketActor, int64, string, string, func(*Ticket) (*TicketChange, error)) error
+	DeleteAdminMessage(context.Context, TicketActor, int64, int64) (bool, error)
 	MarkRead(context.Context, TicketActor, int64, int64) error
 	UploadAttachment(context.Context, TicketActor, TicketAttachmentRecord) (*TicketAttachment, error)
 	GetAttachment(context.Context, TicketActor, int64, int64) (*TicketAttachmentContent, error)
@@ -229,11 +261,42 @@ func (s *TicketService) EnableEmailWake() {
 	}
 }
 
-func (s *TicketService) minCreateBalance(ctx context.Context) float64 {
-	repo := s.settings
-	if repo == nil && s.emailSender != nil {
-		repo = s.emailSender.SettingReader()
+func (s *TicketService) settingReader() SettingReader {
+	if s == nil {
+		return nil
 	}
+	if s.settings != nil {
+		return s.settings
+	}
+	if s.emailSender != nil {
+		return s.emailSender.SettingReader()
+	}
+	return nil
+}
+
+func (s *TicketService) resolveSubsiteTicketSettings(ctx context.Context, subsiteID *int64) SubsiteTicketSettings {
+	if subsiteID == nil || *subsiteID <= 0 {
+		return SubsiteTicketSettings{}
+	}
+	repo := s.settingReader()
+	if repo == nil {
+		return SubsiteTicketSettings{}
+	}
+	raw, err := repo.GetValue(ctx, SubsiteTicketSettingsKey(*subsiteID))
+	if err != nil {
+		return SubsiteTicketSettings{}
+	}
+	return ParseSubsiteTicketSettings(raw)
+}
+
+func (s *TicketService) minCreateBalance(ctx context.Context, subsiteID *int64) float64 {
+	if override := s.resolveSubsiteTicketSettings(ctx, subsiteID); override.MinBalance != nil {
+		if *override.MinBalance <= 0 {
+			return 0
+		}
+		return *override.MinBalance
+	}
+	repo := s.settingReader()
 	if repo == nil {
 		return DefaultTicketMinCreateBalance
 	}
@@ -241,18 +304,42 @@ func (s *TicketService) minCreateBalance(ctx context.Context) float64 {
 	if err != nil {
 		return DefaultTicketMinCreateBalance
 	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return DefaultTicketMinCreateBalance
+	return ParseTicketMinBalance(raw)
+}
+
+func (s *TicketService) dailyCreateLimit(ctx context.Context, subsiteID *int64) int {
+	if override := s.resolveSubsiteTicketSettings(ctx, subsiteID); override.DailyLimit != nil {
+		if *override.DailyLimit <= 0 {
+			return 0
+		}
+		return *override.DailyLimit
 	}
-	parsed, err := strconv.ParseFloat(trimmed, 64)
-	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
-		return DefaultTicketMinCreateBalance
+	repo := s.settingReader()
+	if repo == nil {
+		return DefaultTicketDailyLimit
 	}
-	if parsed <= 0 {
-		return 0
+	raw, err := repo.GetValue(ctx, SettingKeyTicketDailyLimit)
+	if err != nil {
+		return DefaultTicketDailyLimit
 	}
-	return parsed
+	return ParseTicketDailyLimit(raw)
+}
+
+// DailyLimitError builds a TICKET_DAILY_LIMIT 409 error carrying metadata for UI localization.
+func DailyLimitError(dailyLimit, todayCreated int) error {
+	if dailyLimit <= 1 {
+		return ErrTicketDailyLimit.WithMetadata(map[string]string{
+			"daily_limit":   "1",
+			"today_created": strconv.Itoa(max(todayCreated, 1)),
+		})
+	}
+	return infraerrors.Conflict(
+		"TICKET_DAILY_LIMIT",
+		fmt.Sprintf("今日已达工单新建上限（%d 条），请在北京时间明天零点后再新建；已有工单可继续回复", dailyLimit),
+	).WithMetadata(map[string]string{
+		"daily_limit":   strconv.Itoa(dailyLimit),
+		"today_created": strconv.Itoa(todayCreated),
+	})
 }
 
 func ticketBalanceBelowMin(balance, minBal float64) bool {
@@ -341,6 +428,40 @@ func ticketHash(v any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+func normalizeTicketScope(actor TicketActor, rawScope string, subsiteID *int64) (string, *int64, error) {
+	scope := strings.ToLower(strings.TrimSpace(rawScope))
+	if !actor.Admin {
+		if scope != "" || subsiteID != nil {
+			return "", nil, ticketInvalid("scope and subsite_id are only allowed on admin routes")
+		}
+		return "", nil, nil
+	}
+	if subsiteID != nil && *subsiteID <= 0 {
+		return "", nil, ticketInvalid("invalid subsite_id parameter")
+	}
+	switch scope {
+	case "":
+		if subsiteID != nil {
+			return TicketScopeSubsite, subsiteID, nil
+		}
+		return TicketScopeMain, nil, nil
+	case TicketScopeMain:
+		if subsiteID != nil {
+			return "", nil, ticketInvalid("subsite_id cannot be combined with scope=main")
+		}
+		return TicketScopeMain, nil, nil
+	case TicketScopeSubsite:
+		return TicketScopeSubsite, subsiteID, nil
+	case TicketScopeAll:
+		if subsiteID != nil {
+			return "", nil, ticketInvalid("subsite_id cannot be combined with scope=all")
+		}
+		return TicketScopeAll, nil, nil
+	default:
+		return "", nil, ticketInvalid("invalid scope parameter")
+	}
+}
+
 func (s *TicketService) List(ctx context.Context, actor TicketActor, filter TicketFilter) ([]Ticket, int64, error) {
 	if _, err := s.authorize(ctx, actor); err != nil {
 		return nil, 0, err
@@ -353,20 +474,55 @@ func (s *TicketService) List(ctx context.Context, actor TicketActor, filter Tick
 	if filter.AssignedTo != "" && (!actor.Admin || (filter.AssignedTo != "mine" && filter.AssignedTo != "unassigned" && filter.AssignedTo != "all")) {
 		return nil, 0, ticketInvalid("assigned_to must be mine, unassigned or all on admin routes")
 	}
+	scope, subsiteID, err := normalizeTicketScope(actor, filter.Scope, filter.SubsiteID)
+	if err != nil {
+		return nil, 0, err
+	}
+	filter.Scope = scope
+	filter.SubsiteID = subsiteID
 	return s.repo.List(ctx, actor, filter)
 }
 
 func (s *TicketService) Stats(ctx context.Context, actor TicketActor) (*TicketStats, error) {
+	return s.StatsWithFilter(ctx, actor, TicketStatsFilter{})
+}
+
+func (s *TicketService) StatsWithFilter(ctx context.Context, actor TicketActor, filter TicketStatsFilter) (*TicketStats, error) {
 	u, err := s.authorize(ctx, actor)
 	if err != nil {
 		return nil, err
 	}
-	stats, err := s.repo.Stats(ctx, actor)
+	scope, subsiteID, err := normalizeTicketScope(actor, filter.Scope, filter.SubsiteID)
+	if err != nil {
+		return nil, err
+	}
+	filter.Scope = scope
+	filter.SubsiteID = subsiteID
+	var stats *TicketStats
+	if scopedRepo, ok := s.repo.(ScopedTicketStatsRepository); ok {
+		stats, err = scopedRepo.StatsWithFilter(ctx, actor, filter)
+	} else {
+		stats, err = s.repo.Stats(ctx, actor)
+	}
 	if err != nil || stats == nil {
 		return stats, err
 	}
 	if !actor.Admin {
-		minBal := s.minCreateBalance(ctx)
+		dailyLimit := s.dailyCreateLimit(ctx, u.SubsiteID)
+		stats.DailyLimit = dailyLimit
+		// Backward-compatible fallback for repository stubs that only set CanCreate=false without TodayCreated.
+		if stats.TodayCreated == 0 && !stats.CanCreate {
+			stats.TodayCreated = 1
+		}
+		dailyReached := dailyLimit > 0 && stats.TodayCreated >= dailyLimit
+		if dailyReached {
+			stats.CanCreate = false
+		} else {
+			stats.CanCreate = true
+			stats.NextCreateAt = nil
+		}
+
+		minBal := s.minCreateBalance(ctx, u.SubsiteID)
 		stats.MinCreateBalance = minBal
 		bal := u.Balance
 		stats.CurrentBalance = &bal
@@ -397,7 +553,7 @@ func (s *TicketService) Create(ctx context.Context, actor TicketActor, in Create
 		return nil, ticketInvalid("create tickets through the user route")
 	}
 	if !u.Admin {
-		if minBal := s.minCreateBalance(ctx); ticketBalanceBelowMin(u.Balance, minBal) {
+		if minBal := s.minCreateBalance(ctx, u.SubsiteID); ticketBalanceBelowMin(u.Balance, minBal) {
 			return nil, ticketMinBalanceError(minBal, u.Balance)
 		}
 	}
@@ -431,6 +587,8 @@ func (s *TicketService) Create(ctx context.Context, actor TicketActor, in Create
 	if err != nil {
 		return nil, err
 	}
+	dailyLimit := s.dailyCreateLimit(ctx, u.SubsiteID)
+	in.DailyLimit = &dailyLimit
 	id, err := s.repo.Create(ctx, actor, in, hash)
 	if err != nil {
 		return nil, err
@@ -609,6 +767,31 @@ func (s *TicketService) Update(ctx context.Context, actor TicketActor, id int64,
 		return nil, err
 	}
 	return s.repo.Detail(ctx, actor, id, 0)
+}
+
+func (s *TicketService) DeleteAdminMessage(ctx context.Context, actor TicketActor, ticketID, messageID int64) (*TicketRecallResult, error) {
+	if _, err := s.authorize(ctx, actor); err != nil {
+		return nil, err
+	}
+	if !actor.Admin {
+		return nil, ErrTicketNotFound
+	}
+	if ticketID <= 0 || messageID <= 0 {
+		return nil, ticketInvalid("invalid ticket or message id")
+	}
+	emailCancelled, err := s.repo.DeleteAdminMessage(ctx, actor, ticketID, messageID)
+	if err != nil {
+		return nil, err
+	}
+	detail, err := s.repo.Detail(ctx, actor, ticketID, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &TicketRecallResult{
+		Detail:           detail,
+		DeletedMessageID: messageID,
+		EmailCancelled:   emailCancelled,
+	}, nil
 }
 
 func (s *TicketService) MarkRead(ctx context.Context, actor TicketActor, id, lastID int64) error {

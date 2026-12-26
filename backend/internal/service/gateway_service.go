@@ -3,6 +3,8 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +28,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/cespare/xxhash/v2"
+	"github.com/google/uuid"
 	gocache "github.com/patrickmn/go-cache"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -107,17 +110,6 @@ var (
 	modelsListCacheMissTotal  atomic.Int64
 	modelsListCacheStoreTotal atomic.Int64
 
-	// Deprecated: flusher_enabled=true 后不再增长(仅 flag=false 降级直写路径使用);新主路径见 FlusherMetrics。remove after 2026-09。
-	// userPlatformQuotaDBIncrErrorTotal 统计 finalizePostUsageBilling 异步 goroutine
-	// 中 IncrementUsageWithReset 失败次数。Redis 已成功累加 + DB 写失败意味着
-	// Redis cache TTL 过期或被清后该笔 cost 会丢失（与实际消费偏差）。
-	// oncall 通过 GatewayUserPlatformQuotaIncrStats() 暴露给 ops 面板做阈值告警。
-	userPlatformQuotaDBIncrErrorTotal atomic.Int64
-	// Deprecated: flusher_enabled=true 后不再增长(仅 flag=false 降级直写路径使用);新主路径见 FlusherMetrics。remove after 2026-09。
-	// userPlatformQuotaDBIncrLegacyErrorTotal 统计 legacy postUsageBilling
-	// （applyUsageBilling 在 repo==nil 时 fallback）路径下的失败次数；
-	// 与 DB Incr 失败分开计数，便于区分"主路径暂时故障"vs"基础设施长期未配齐"。
-	userPlatformQuotaDBIncrLegacyErrorTotal atomic.Int64
 	// userPlatformQuotaSentinelSetCacheErrorTotal 统计 checkUserPlatformQuotaEligibility
 	// 在 DB 无行时回填 sentinel cache entry 写 Redis 失败的次数（phase A）。
 	userPlatformQuotaSentinelSetCacheErrorTotal atomic.Int64
@@ -141,17 +133,6 @@ func GatewayUserGroupRateCacheStats() (cacheHit, cacheMiss, load, singleflightSh
 
 func GatewayModelsListCacheStats() (cacheHit, cacheMiss, store int64) {
 	return modelsListCacheHitTotal.Load(), modelsListCacheMissTotal.Load(), modelsListCacheStoreTotal.Load()
-}
-
-// GatewayUserPlatformQuotaIncrStats 返回 (mainPathErr, legacyPathErr, sentinelSetErr)。
-// mainPathErr：finalizePostUsageBilling 异步 goroutine 写 DB 失败累计次数；
-// legacyPathErr：postUsageBilling fallback 路径写 DB 失败累计次数；
-// sentinelSetErr：DB 无行时回填 sentinel cache entry 写 Redis 失败累计次数。
-// ops 监控面板可以按"持续上升斜率"做告警阈值。
-func GatewayUserPlatformQuotaIncrStats() (mainPathErr, legacyPathErr, sentinelSetErr int64) {
-	return userPlatformQuotaDBIncrErrorTotal.Load(),
-		userPlatformQuotaDBIncrLegacyErrorTotal.Load(),
-		userPlatformQuotaSentinelSetCacheErrorTotal.Load()
 }
 
 // GatewayUserPlatformQuotaFlusherStats 暴露 flusher 运行指标供 ops/health 面板查询。
@@ -380,14 +361,12 @@ func buildClaudeMimicDebugLine(req *http.Request, body []byte, account *Account,
 	}
 
 	metaUserID := strings.TrimSpace(gjson.GetBytes(body, "metadata.user_id").String())
-	sysPreview := strings.TrimSpace(extractSystemPreviewFromBody(body))
-
-	// Truncate preview to keep logs sane.
-	if len(sysPreview) > 300 {
-		sysPreview = sysPreview[:300] + "..."
+	metaUserIDSummary := "none"
+	if metaUserID != "" {
+		sum := sha256.Sum256([]byte(metaUserID))
+		metaUserIDSummary = "sha256:" + hex.EncodeToString(sum[:4])
 	}
-	sysPreview = strings.ReplaceAll(sysPreview, "\n", "\\n")
-	sysPreview = strings.ReplaceAll(sysPreview, "\r", "\\r")
+	sysLen := utf8.RuneCountInString(strings.TrimSpace(extractSystemPreviewFromBody(body)))
 
 	aid := int64(0)
 	aname := ""
@@ -397,14 +376,14 @@ func buildClaudeMimicDebugLine(req *http.Request, body []byte, account *Account,
 	}
 
 	return fmt.Sprintf(
-		"url=%s account=%d(%s) tokenType=%s mimic=%t meta.user_id=%q system.preview=%q headers={%s}",
-		req.URL.String(),
+		"url=%s account=%d(%s) tokenType=%s mimic=%t meta.user_id=%s system.len=%d headers={%s}",
+		safeUpstreamURL(req.URL.String()),
 		aid,
 		aname,
 		tokenType,
 		mimicClaudeCode,
-		metaUserID,
-		sysPreview,
+		metaUserIDSummary,
+		sysLen,
 		strings.Join(h, " "),
 	)
 }
@@ -996,6 +975,10 @@ type GatewayService struct {
 	// asyncSessionWrites offloads best-effort sticky session bindings/TTL
 	// refreshes and failed-affinity writes in production Wire bootstrap.
 	asyncSessionWrites gatewayAsyncWritePool
+
+	// countTokensRateLimit tracks short per-account cooldowns exclusively for
+	// /v1/messages/count_tokens 429 fallback modes; never affects /v1/messages.
+	countTokensRateLimit countTokensRateLimitGuard
 }
 
 // EnableAsyncSessionWrites starts the bounded background pool for best-effort
@@ -1139,6 +1122,33 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 			"metadata_user_id", parsed.MetadataUserID,
 			"parsed_nil", uid == nil,
 		)
+	}
+
+	// 1.5 次高优先级：标准显式会话请求头（X-Claude-Code-Session-Id / X-Session-Id / session_id / session-id）
+	if parsed.SessionContext != nil {
+		if headerSessionID := sanitizeSessionID(parsed.SessionContext.HeaderSessionID); headerSessionID != "" {
+			if _, err := uuid.Parse(headerSessionID); err == nil {
+				normalized := strings.ToLower(headerSessionID)
+				slog.Debug("sticky.hash_source",
+					"source", "session_header_uuid",
+					"session_id", normalized,
+				)
+				return normalized
+			}
+			var hdrHasher xxhashCountingWriter
+			hdrHasher.h.Reset()
+			hdrHasher.writeString("hdr:")
+			var keyIDBuf [24]byte
+			hdrHasher.writeBytes(strconv.AppendInt(keyIDBuf[:0], parsed.SessionContext.APIKeyID, 10))
+			hdrHasher.writeString(":")
+			hdrHasher.writeString(headerSessionID)
+			hash := strconv.FormatUint(hdrHasher.h.Sum64(), 36)
+			slog.Debug("sticky.hash_source",
+				"source", "session_header",
+				"hash", hash,
+			)
+			return hash
+		}
 	}
 
 	// 2. 提取带 cache_control: {type: "ephemeral"} 的内容（优先 messages，再 system），
@@ -1481,6 +1491,31 @@ func extractTextFromContentRaw(content gjson.Result) string {
 	return ""
 }
 
+func writeSingleMessageTextFromRaw(w *xxhashCountingWriter, msg gjson.Result) {
+	if w == nil || !msg.Exists() {
+		return
+	}
+	if content := msg.Get("content"); content.Exists() {
+		writeTextFromContentRaw(w, content)
+		return
+	}
+	if jsonMayContainText(msg.Raw, "parts") {
+		parts := msg.Get("parts")
+		if parts.IsArray() {
+			parts.ForEach(func(_, part gjson.Result) bool {
+				if text := part.Get("text").String(); text != "" {
+					w.writeString(text)
+				}
+				return true
+			})
+		}
+	}
+}
+
+// writeMessageTextsFromRaw hashes the stable conversation prefix from messages[]
+// (or Gemini contents[]): leading system/developer messages followed by the first
+// user message. Stopping at the first user message prevents multi-turn history
+// growth from churning the sticky session hash every turn.
 func writeMessageTextsFromRaw(w *xxhashCountingWriter, raw []byte) {
 	if w == nil || len(raw) == 0 {
 		return
@@ -1489,24 +1524,35 @@ func writeMessageTextsFromRaw(w *xxhashCountingWriter, raw []byte) {
 	if !messages.IsArray() {
 		return
 	}
+	systemPrefixOpen := true
+	firstUserCaptured := false
+	var firstFallbackMsg gjson.Result
+	hasFallbackMsg := false
+
 	messages.ForEach(func(_, msg gjson.Result) bool {
-		if content := msg.Get("content"); content.Exists() {
-			writeTextFromContentRaw(w, content)
-			return true
-		}
-		if jsonMayContainText(msg.Raw, "parts") {
-			parts := msg.Get("parts")
-			if parts.IsArray() {
-				parts.ForEach(func(_, part gjson.Result) bool {
-					if text := part.Get("text").String(); text != "" {
-						w.writeString(text)
-					}
-					return true
-				})
+		role := strings.TrimSpace(msg.Get("role").String())
+		switch role {
+		case "system", "developer":
+			if systemPrefixOpen {
+				writeSingleMessageTextFromRaw(w, msg)
+			}
+		case "user", "":
+			systemPrefixOpen = false
+			writeSingleMessageTextFromRaw(w, msg)
+			firstUserCaptured = true
+			return false
+		default:
+			systemPrefixOpen = false
+			if !hasFallbackMsg {
+				firstFallbackMsg = msg
+				hasFallbackMsg = true
 			}
 		}
 		return true
 	})
+	if !firstUserCaptured && hasFallbackMsg {
+		writeSingleMessageTextFromRaw(w, firstFallbackMsg)
+	}
 }
 
 func writeResponsesSessionAnchorFromRaw(w *xxhashCountingWriter, raw []byte) {
@@ -1522,6 +1568,7 @@ func writeResponsesSessionAnchorFromRaw(w *xxhashCountingWriter, raw []byte) {
 		return
 	}
 
+	systemPrefixOpen := true
 	input.ForEach(func(_, item gjson.Result) bool {
 		if item.Type == gjson.String {
 			w.writeString(item.String())
@@ -1530,11 +1577,15 @@ func writeResponsesSessionAnchorFromRaw(w *xxhashCountingWriter, raw []byte) {
 
 		switch item.Get("role").String() {
 		case "system", "developer":
-			writeResponsesContentText(w, item.Get("content"))
+			if systemPrefixOpen {
+				writeResponsesContentText(w, item.Get("content"))
+			}
 		case "user":
+			systemPrefixOpen = false
 			writeResponsesContentText(w, item.Get("content"))
 			return false
 		default:
+			systemPrefixOpen = false
 			if item.Get("type").String() == "input_text" {
 				if text := item.Get("text").String(); text != "" {
 					w.writeString(text)
@@ -2170,6 +2221,29 @@ func (s *GatewayService) DoGrokNativeResponsesJSON(ctx context.Context, account 
 }
 
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
+	models, _ := s.GetAvailableModelsForListing(ctx, groupID, platform)
+	return models
+}
+
+// GetAvailableModelsForListing returns the channel-filtered client catalog and
+// whether restrict_models removed every schedulable-account model. Client
+// catalogs use the flag to keep a filtered-empty catalog empty instead of
+// falling back to static platform defaults the group's accounts may not serve
+// (upstream Wei-Shaw/sub2api#9561). Routing keeps using getRawAvailableModels.
+func (s *GatewayService) GetAvailableModelsForListing(ctx context.Context, groupID *int64, platform string) ([]string, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	platform = strings.TrimSpace(platform)
+	raw := s.getRawAvailableModels(ctx, groupID, platform)
+	models := s.filterListedModelsByChannelRestriction(ctx, groupID, platform, raw)
+	return models, len(raw) > 0 && len(models) == 0
+}
+
+// getRawAvailableModels returns the unfiltered schedulable-account model list
+// for internal routing decisions (such as UpstreamPlatformForModel and smart
+// route catalog admission), preserving nil vs empty-slice semantics.
+func (s *GatewayService) getRawAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2195,6 +2269,29 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	s.modelsListCache.Set(cacheKey, storedModelList(models), s.modelsListCacheTTL)
 	modelsListCacheStoreTotal.Add(1)
 	return cloneStringSlice(models)
+}
+
+// FilterListedModelsByChannelRestriction removes models disallowed by the
+// group's active channel restrict_models whitelist. Callers keep any fallback
+// static defaults out of the list when the group's channel restricts models.
+func (s *GatewayService) FilterListedModelsByChannelRestriction(ctx context.Context, groupID *int64, platform string, models []string) []string {
+	return s.filterListedModelsByChannelRestriction(ctx, groupID, platform, models)
+}
+
+func (s *GatewayService) filterListedModelsByChannelRestriction(ctx context.Context, groupID *int64, platform string, models []string) []string {
+	if s == nil || s.channelService == nil || groupID == nil || *groupID <= 0 || len(models) == 0 {
+		return models
+	}
+	return s.channelService.FilterModelsAllowedByRestriction(ctx, *groupID, platform, models)
+}
+
+// ChannelRestrictsModels reports whether the group's active channel enforces
+// restrict_models.
+func (s *GatewayService) ChannelRestrictsModels(ctx context.Context, groupID *int64) bool {
+	if s == nil || s.channelService == nil || groupID == nil || *groupID <= 0 {
+		return false
+	}
+	return s.channelService.ChannelRestrictsModels(ctx, *groupID)
 }
 
 // loadAvailableModels computes a model whitelist from the scheduler snapshot

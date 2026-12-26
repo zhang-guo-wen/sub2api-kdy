@@ -39,7 +39,7 @@
                 type="number"
                 min="0"
                 max="1000"
-                step="0.01"
+                step="0.0001"
                 placeholder="1.0"
                 data-testid="upstream-rate-guard-max-rate"
                 class="w-full"
@@ -63,14 +63,10 @@
           </p>
 
           <div class="flex items-center justify-between gap-3 rounded-lg border border-default px-3 py-2">
-            <div class="min-w-0">
-              <p class="text-xs font-medium text-default">
-                {{ t('admin.accounts.upstreamRateGuard.autoResumeLabel') }}
-              </p>
-              <p class="text-xs text-muted">
-                {{ t('admin.accounts.upstreamRateGuard.autoResumeHint') }}
-              </p>
-            </div>
+            <p class="inline-flex min-w-0 items-center text-xs font-medium text-default">
+              <span>{{ t('admin.accounts.upstreamRateGuard.autoResumeLabel') }}</span>
+              <HelpTooltip trigger="auto" :content="t('admin.accounts.upstreamRateGuard.autoResumeHint')" :aria-label="t('admin.accounts.upstreamRateGuard.autoResumeLabel')" />
+            </p>
             <Toggle
               :model-value="config.auto_resume !== false"
               data-testid="upstream-rate-guard-auto-resume"
@@ -86,7 +82,7 @@
       v-if="pause"
       color="error"
       variant="subtle"
-      icon="i-lucide-shield-alert"
+      icon="i-kubai-shield-alert"
       class="mt-2"
       data-testid="upstream-rate-guard-pause-alert"
       :title="t('admin.accounts.upstreamRateGuard.pausedBannerTitle')"
@@ -99,6 +95,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import SettingRow from '@/components/common/SettingRow.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import Select from '@/components/common/Select.vue'
 import { formatMultiplier } from '@/utils/formatters'

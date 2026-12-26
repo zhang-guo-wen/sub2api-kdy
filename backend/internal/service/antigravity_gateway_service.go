@@ -64,7 +64,9 @@ const (
 	antigravitySingleAccountSmartRetryTotalMaxWait = 30 * time.Second
 
 	// MODEL_CAPACITY_EXHAUSTED 全局去重：重试全部失败后的 cooldown 时间
-	antigravityModelCapacityCooldown = 10 * time.Second
+	antigravityModelCapacityCooldown   = 10 * time.Second
+	antigravityModelCapacityMaxEntries = 256
+	antigravityModelCapacityMaxKeyLen  = 128
 )
 
 // antigravityPassthroughErrorMessages 透传给客户端的错误消息白名单（小写）
@@ -78,6 +80,35 @@ var (
 	modelCapacityExhaustedMu    sync.RWMutex
 	modelCapacityExhaustedUntil = make(map[string]time.Time) // modelName -> cooldown until
 )
+
+func recordModelCapacityExhausted(modelName string, now time.Time) {
+	if modelName == "" || len(modelName) > antigravityModelCapacityMaxKeyLen {
+		return
+	}
+	modelCapacityExhaustedMu.Lock()
+	defer modelCapacityExhaustedMu.Unlock()
+	for k, until := range modelCapacityExhaustedUntil {
+		if !now.Before(until) {
+			delete(modelCapacityExhaustedUntil, k)
+		}
+	}
+	if _, exists := modelCapacityExhaustedUntil[modelName]; !exists && len(modelCapacityExhaustedUntil) >= antigravityModelCapacityMaxEntries {
+		var oldestKey string
+		var oldestUntil time.Time
+		first := true
+		for k, until := range modelCapacityExhaustedUntil {
+			if first || until.Before(oldestUntil) {
+				oldestKey = k
+				oldestUntil = until
+				first = false
+			}
+		}
+		if !first {
+			delete(modelCapacityExhaustedUntil, oldestKey)
+		}
+	}
+	modelCapacityExhaustedUntil[modelName] = now.Add(antigravityModelCapacityCooldown)
+}
 
 const (
 	antigravityForwardBaseURLEnv  = "GATEWAY_ANTIGRAVITY_FORWARD_BASE_URL"
@@ -659,20 +690,46 @@ func injectIdentityPatchToGeminiRequest(body []byte) ([]byte, error) {
 		return nil, fmt.Errorf("解析 Gemini 请求失败: %w", err)
 	}
 
-	// 检查现有 systemInstruction 是否已包含身份提示词
+	// 检查现有 systemInstruction 是否已包含身份提示词，并中和第三方 CLI 开场白
+	hasAntigravityIdentity := false
+	modified := false
 	if sysInst, ok := request["systemInstruction"].(map[string]any); ok {
 		if parts, ok := sysInst["parts"].([]any); ok {
+			filtered := make([]any, 0, len(parts))
 			for _, part := range parts {
-				if partMap, ok := part.(map[string]any); ok {
-					if text, ok := partMap["text"].(string); ok {
-						if strings.Contains(text, "You are Antigravity") {
-							// 已包含身份提示词，直接返回原始请求
-							return body, nil
-						}
-					}
+				partMap, ok := part.(map[string]any)
+				if !ok {
+					filtered = append(filtered, part)
+					continue
 				}
+				text, hasText := partMap["text"].(string)
+				if !hasText {
+					filtered = append(filtered, part)
+					continue
+				}
+				if strings.Contains(text, "You are Antigravity") {
+					hasAntigravityIdentity = true
+				}
+				neutralized := antigravity.NeutralizeSystemIdentity(text)
+				if neutralized != text {
+					modified = true
+					if strings.TrimSpace(neutralized) == "" {
+						continue
+					}
+					partMap["text"] = neutralized
+				}
+				filtered = append(filtered, partMap)
+			}
+			if modified {
+				sysInst["parts"] = filtered
 			}
 		}
+	}
+	if hasAntigravityIdentity {
+		if !modified {
+			return body, nil
+		}
+		return json.Marshal(request)
 	}
 
 	// 获取默认身份提示词

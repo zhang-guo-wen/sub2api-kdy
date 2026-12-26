@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
 	"github.com/Wei-Shaw/sub2api/internal/service/email"
+	"github.com/Wei-Shaw/sub2api/internal/service/ticket"
 )
 
 func parseForwardedClientIPHeadersSetting(value string) ([]string, error) {
@@ -71,6 +72,9 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 		RegistrationEmailSuffixWhitelist:       ParseRegistrationEmailSuffixWhitelist(settings[SettingKeyRegistrationEmailSuffixWhitelist]),
 		RegistrationEmailDomainQuotaEnabled:    settings[SettingKeyRegistrationEmailDomainQuotaEnabled] == "true",
 		RegistrationEmailAliasBlockEnabled:     settings[SettingKeyRegistrationEmailAliasBlockEnabled] == "true",
+		RegistrationIPLimitEnabled:             settings[SettingKeyRegistrationIPLimitEnabled] == "true",
+		RegistrationIPLimitCount:               parseRegistrationIPLimitCount(settings[SettingKeyRegistrationIPLimitCount]),
+		RegistrationIPLimitWindowHours:         parseRegistrationIPLimitWindowHours(settings[SettingKeyRegistrationIPLimitWindowHours]),
 		PromoCodeEnabled:                       settings[SettingKeyPromoCodeEnabled] != "false", // 默认启用
 		PasswordResetEnabled:                   emailVerifyEnabled && settings[SettingKeyPasswordResetEnabled] == "true",
 		FrontendURL:                            settings[SettingKeyFrontendURL],
@@ -124,6 +128,8 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 		CustomMenuItems:                        settings[SettingKeyCustomMenuItems],
 		CustomEndpoints:                        settings[SettingKeyCustomEndpoints],
 		TicketAdminEmail:                       strings.TrimSpace(settings[SettingKeyTicketAdminEmail]),
+		TicketMinBalance:                       ticket.ParseTicketMinBalance(settings[SettingKeyTicketMinBalance]),
+		TicketDailyLimit:                       ticket.ParseTicketDailyLimit(settings[SettingKeyTicketDailyLimit]),
 		BackendModeEnabled:                     settings[SettingKeyBackendModeEnabled] == "true",
 	}
 	result.TableDefaultPageSize, result.TablePageSizeOptions = parseTablePreferences(
@@ -174,7 +180,11 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 	if perInviteeCap, err := strconv.ParseFloat(settings[SettingKeyAffiliateRebatePerInviteeCap], 64); err == nil && perInviteeCap >= 0 {
 		result.AffiliateRebatePerInviteeCap = perInviteeCap
 	}
-	result.AdminRechargeRebateEnabled = settings[SettingKeyAffiliateAdminRechargeEnabled] == "true"
+	if strings.TrimSpace(settings[SettingKeyAffiliateAdminRechargeEnabled]) == "" {
+		result.AdminRechargeRebateEnabled = AdminRechargeRebateEnabledDefault
+	} else {
+		result.AdminRechargeRebateEnabled = !isFalseSettingValue(settings[SettingKeyAffiliateAdminRechargeEnabled])
+	}
 	result.DefaultSubscriptions = parseDefaultSubscriptions(settings[SettingKeyDefaultSubscriptions])
 
 	// 敏感信息直接返回，方便测试连接时使用
@@ -579,6 +589,20 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 
 	// Affiliate (邀请返利) feature (default: disabled; strict true)
 	result.AffiliateEnabled = settings[SettingKeyAffiliateEnabled] == "true"
+	result.AffiliateWithdrawalEnabled = settings[SettingKeyAffiliateWithdrawalEnabled] == "true" || settings[SettingKeyAffiliateWithdrawalEnabled] == "1"
+	result.AffiliateWithdrawalAutoApprove = settings[SettingKeyAffiliateWithdrawalAutoApprove] == "true" || settings[SettingKeyAffiliateWithdrawalAutoApprove] == "1"
+	result.AffiliateMinWithdrawalAmount = AffiliateMinWithdrawalAmountDefault
+	if rawMin := strings.TrimSpace(settings[SettingKeyAffiliateMinWithdrawalAmount]); rawMin != "" {
+		if parsedMin, err := strconv.ParseFloat(rawMin, 64); err == nil && !math.IsNaN(parsedMin) && !math.IsInf(parsedMin, 0) {
+			if parsedMin < AffiliateMinWithdrawalAmountMin {
+				parsedMin = AffiliateMinWithdrawalAmountMin
+			}
+			if parsedMin > AffiliateMinWithdrawalAmountMax {
+				parsedMin = AffiliateMinWithdrawalAmountMax
+			}
+			result.AffiliateMinWithdrawalAmount = parsedMin
+		}
+	}
 
 	// 风控中心功能（默认关闭，严格 true 才启用）
 	result.RiskControlEnabled = settings[SettingKeyRiskControlEnabled] == "true"
@@ -622,6 +646,7 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 	if v, ok := settings[SettingKeyBillingInflightReservationEnabled]; ok && v != "" {
 		result.InflightReservationEnabled = v == "true"
 	}
+	result.BillingPricingGuardSettings = ParseBillingPricingGuardSettings(settings[SettingKeyBillingPricingGuardSettings])
 	if v, ok := settings[SettingKeyRewriteMessageCacheControl]; ok && v != "" {
 		result.RewriteMessageCacheControl = v == "true"
 	} else {
@@ -732,10 +757,19 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 
 	// 余额、订阅到期与账号限额通知
 	result.BalanceLowNotifyEnabled = settings[SettingKeyBalanceLowNotifyEnabled] == "true"
-	if v, err := strconv.ParseFloat(settings[SettingKeyBalanceLowNotifyThreshold], 64); err == nil && v >= 0 {
+	if v, err := strconv.ParseFloat(settings[SettingKeyBalanceLowNotifyThreshold], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
 		result.BalanceLowNotifyThreshold = v
 	}
 	result.BalanceLowNotifyRechargeURL = settings[SettingKeyBalanceLowNotifyRechargeURL]
+	cooldownMin := DefaultBalanceLowCooldownMinutes
+	if rawCooldown := strings.TrimSpace(settings[SettingKeyBalanceLowNotifyCooldownMinutes]); rawCooldown != "" {
+		if parsed, err := strconv.Atoi(rawCooldown); err == nil {
+			cooldownMin = ClampBalanceLowCooldownMinutes(parsed)
+		}
+	}
+	result.BalanceLowNotifyCooldownMinutes = cooldownMin
+	result.BalanceLowNotifyRunwayEnabled = !isFalseSettingValue(settings[SettingKeyBalanceLowNotifyRunwayEnabled])
+	result.BalanceLowNotifyRunwayTiers = FormatRunwayTiersCSV(ParseRunwayTiersCSV(settings[SettingKeyBalanceLowNotifyRunwayTiers]))
 	result.SubscriptionExpiryNotifyEnabled = !isFalseSettingValue(settings[SettingKeySubscriptionExpiryNotifyEnabled])
 
 	// 账号限额通知
@@ -768,7 +802,7 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 	result.AllowUserViewErrorRequests = settings[SettingKeyAllowUserViewErrorRequests] == "true"                       // default false
 	result.UsageUserRankingEnabled = settings[SettingKeyUsageUserRankingEnabled] == "true"                             // default false
 	result.TeamsEnabled = !isFalseSettingValue(settings[SettingKeyTeamsEnabled])                                       // default true
-	result.SubsiteEnabled = !isFalseSettingValue(settings[SettingKeySubsiteEnabled])                                   // default true
+	result.SubsiteEnabled = isTrueSettingValue(settings[SettingKeySubsiteEnabled])                                     // default false (opt-in)
 	result.AIToolsEnabled = !isFalseSettingValue(settings[SettingKeyAIToolsEnabled])                                   // default true
 	result.PersonalAPIKeyEnabled = !isFalseSettingValue(settings[SettingKeyPersonalAPIKeyEnabled])                     // default true
 	result.APIKeyCreateVerificationEnabled = !isFalseSettingValue(settings[SettingKeyAPIKeyCreateVerificationEnabled]) // default true
@@ -785,6 +819,7 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 	maxOutCap := parseMaxOutputTokensCapSettings(settings)
 	result.MaxOutputTokensCapEnabled = maxOutCap.Enabled
 	result.MaxOutputTokensGlobalCap = maxOutCap.GlobalCap
+	result.ReleaseChangelog = strings.TrimSpace(settings[SettingKeyReleaseChangelog])
 
 	// Publish Grok default model_mapping options for accounts with empty mapping.
 	xai.SetRuntimeModelMappingOptions(xai.ModelMappingOptions{

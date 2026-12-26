@@ -10,9 +10,11 @@ import {
   type SubsiteSelfOperatedAccount,
   type SubsiteSelfOperatedAccountQuery,
   type SubsiteSelfOperatedGroup,
+  type SubsiteSelfOperatedProxy,
   type UpdateSubsiteSelfOperatedAccountRequest,
 } from '@/api/subsiteAdmin'
-import type { Account, CreateAccountRequest, Group, GroupPlatform } from '@/types'
+import type { Account, CreateAccountRequest, Group, GroupPlatform, Proxy } from '@/types'
+import { normalizeAccountLoadFactor } from '@/components/account/accountLoadFactor'
 import { extractSubsiteErrorMessage, toGroupPlatform } from '@/utils/subsiteFormat'
 
 export const SUBSITE_ADMIN_ONLY_EXTRA_KEYS: ReadonlySet<string> = new Set([
@@ -31,8 +33,15 @@ export const SUBSITE_ADMIN_ONLY_EXTRA_KEYS: ReadonlySet<string> = new Set([
   'upstream_billing_probe',
   'upstream_billing_probe_enabled',
   'upstream_billing_rate_sync_enabled',
+  'upstream_billing_rate_sync_rebaseline',
+  'upstream_billing_probe_interval_minutes',
+  'upstream_billing_probe_balance_interval_minutes',
   'upstream_balance_alert_state',
   'upstream_balance_pause',
+  'upstream_rate_guard_pause',
+  'quality_pauses',
+  'chanshui_quality_pauses',
+  'schedulable_manual_off',
 ])
 
 const SUBSITE_FORBIDDEN_EXTRA_PREFIXES = [
@@ -134,6 +143,36 @@ export function normalizeSubsiteGroupToGroup(
   }
 }
 
+export function normalizeSubsiteProxyToProxy(raw: SubsiteSelfOperatedProxy): Proxy {
+  const protocol: Proxy['protocol'] =
+    raw.protocol === 'https' || raw.protocol === 'socks5' || raw.protocol === 'socks5h'
+      ? raw.protocol
+      : 'http'
+  const status: Proxy['status'] =
+    raw.status === 'active'
+      ? 'active'
+      : raw.status === 'expired'
+        ? 'expired'
+        : 'inactive'
+  return {
+    id: raw.id,
+    name: raw.name,
+    protocol,
+    host: raw.host,
+    port: raw.port,
+    username: raw.username || null,
+    status,
+    account_count: raw.account_count ?? 0,
+    expires_at: raw.expires_at ?? null,
+    fallback_mode:
+      raw.fallback_mode === 'proxy' || raw.fallback_mode === 'direct' ? raw.fallback_mode : 'none',
+    backup_proxy_id: raw.backup_proxy_id ?? null,
+    expiry_warn_days: raw.expiry_warn_days ?? 7,
+    created_at: raw.created_at,
+    updated_at: raw.updated_at,
+  }
+}
+
 export function normalizeSubsiteAccountToAccount(raw: SubsiteSelfOperatedAccount): Account {
   const rawRecord = raw as SubsiteSelfOperatedAccount & Record<string, unknown>
   const status: Account['status'] =
@@ -152,6 +191,11 @@ export function normalizeSubsiteAccountToAccount(raw: SubsiteSelfOperatedAccount
     }
   }
 
+  const credentials: Record<string, unknown> = { ...(raw.credentials ?? {}) }
+  if (raw.pool_mode === true && credentials.pool_mode === undefined) {
+    credentials.pool_mode = true
+  }
+
   return {
     ...(rawRecord as unknown as Partial<Account>),
     id: raw.id,
@@ -159,15 +203,42 @@ export function normalizeSubsiteAccountToAccount(raw: SubsiteSelfOperatedAccount
     notes: raw.notes ?? null,
     platform: toAccountPlatform(raw.platform),
     type: raw.type as Account['type'],
-    credentials: raw.credentials ?? {},
+    credentials,
     credentials_status: credentialsStatus,
     extra: (raw.extra ?? {}) as Account['extra'],
-    proxy_id: null,
-    concurrency: raw.concurrency ?? 0,
-    load_factor:
-      typeof raw.load_factor === 'number' && Number.isFinite(raw.load_factor)
-        ? raw.load_factor
+    proxy_id:
+      typeof raw.proxy_id === 'number' && Number.isInteger(raw.proxy_id) && raw.proxy_id > 0
+        ? raw.proxy_id
         : null,
+    proxy:
+      raw.proxy && typeof raw.proxy === 'object'
+        ? {
+            id: raw.proxy.id,
+            name: raw.proxy.name,
+            protocol:
+              raw.proxy.protocol === 'https' ||
+              raw.proxy.protocol === 'socks5' ||
+              raw.proxy.protocol === 'socks5h'
+                ? raw.proxy.protocol
+                : 'http',
+            host: raw.proxy.host,
+            port: raw.proxy.port,
+            username: raw.proxy.username ?? null,
+            status:
+              raw.proxy.status === 'active'
+                ? 'active'
+                : raw.proxy.status === 'expired'
+                  ? 'expired'
+                  : 'inactive',
+            expires_at: null,
+            fallback_mode: 'none',
+            expiry_warn_days: 7,
+            created_at: '',
+            updated_at: '',
+          }
+        : undefined,
+    concurrency: raw.concurrency ?? 0,
+    load_factor: normalizeAccountLoadFactor(raw.load_factor),
     current_concurrency:
       typeof raw.current_concurrency === 'number' && Number.isFinite(raw.current_concurrency)
         ? raw.current_concurrency
@@ -205,6 +276,13 @@ function readOptionalBoolean(value: unknown): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined
 }
 
+function readOptionalNonNegInt(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
+    return value
+  }
+  return undefined
+}
+
 function normalizeCreatePayload(payload: CreateAccountRequest): CreateSubsiteSelfOperatedAccountRequest {
   const raw = payload as CreateAccountRequest & Record<string, unknown>
   const rawExtra =
@@ -219,6 +297,14 @@ function normalizeCreatePayload(payload: CreateAccountRequest): CreateSubsiteSel
     readOptionalBoolean(raw.rate_sync_enabled) ??
     readOptionalBoolean(raw.upstream_billing_rate_sync_enabled) ??
     readOptionalBoolean(rawExtra?.upstream_billing_rate_sync_enabled)
+  const probeIntervalMinutes =
+    readOptionalNonNegInt(raw.probe_interval_minutes) ??
+    readOptionalNonNegInt(payload.upstream_billing_probe_interval_minutes) ??
+    readOptionalNonNegInt(rawExtra?.upstream_billing_probe_interval_minutes)
+  const probeBalanceIntervalMinutes =
+    readOptionalNonNegInt(raw.probe_balance_interval_minutes) ??
+    readOptionalNonNegInt(payload.upstream_billing_probe_balance_interval_minutes) ??
+    readOptionalNonNegInt(rawExtra?.upstream_billing_probe_balance_interval_minutes)
   const sanitizedExtra = sanitizeSubsiteAccountExtra(rawExtra)
 
   const out: CreateSubsiteSelfOperatedAccountRequest = {
@@ -232,7 +318,15 @@ function normalizeCreatePayload(payload: CreateAccountRequest): CreateSubsiteSel
   if (payload.concurrency !== undefined) out.concurrency = payload.concurrency
   if (payload.priority !== undefined) out.priority = payload.priority
   if (payload.rate_multiplier !== undefined) out.rate_multiplier = payload.rate_multiplier
-  if (payload.load_factor !== undefined) out.load_factor = payload.load_factor
+  const normalizedLoadFactor = normalizeAccountLoadFactor(payload.load_factor)
+  if (normalizedLoadFactor !== null) out.load_factor = normalizedLoadFactor
+  if (
+    typeof payload.proxy_id === 'number' &&
+    Number.isInteger(payload.proxy_id) &&
+    payload.proxy_id > 0
+  ) {
+    out.proxy_id = payload.proxy_id
+  }
   if (Array.isArray(payload.group_ids)) out.group_ids = sanitizePositiveGroupIDs(payload.group_ids)
   if (payload.expires_at !== undefined) out.expires_at = payload.expires_at
   if (payload.auto_pause_on_expired !== undefined) {
@@ -240,6 +334,10 @@ function normalizeCreatePayload(payload: CreateAccountRequest): CreateSubsiteSel
   }
   if (probeEnabled !== undefined) out.probe_enabled = probeEnabled
   if (rateSyncEnabled !== undefined) out.rate_sync_enabled = rateSyncEnabled
+  if (probeIntervalMinutes !== undefined) out.probe_interval_minutes = probeIntervalMinutes
+  if (probeBalanceIntervalMinutes !== undefined) {
+    out.probe_balance_interval_minutes = probeBalanceIntervalMinutes
+  }
   return out
 }
 
@@ -256,6 +354,14 @@ function normalizeUpdatePayload(payload: Record<string, unknown>): UpdateSubsite
     readOptionalBoolean(payload.rate_sync_enabled) ??
     readOptionalBoolean(payload.upstream_billing_rate_sync_enabled) ??
     readOptionalBoolean(rawExtra?.upstream_billing_rate_sync_enabled)
+  const probeIntervalMinutes =
+    readOptionalNonNegInt(payload.probe_interval_minutes) ??
+    readOptionalNonNegInt(payload.upstream_billing_probe_interval_minutes) ??
+    readOptionalNonNegInt(rawExtra?.upstream_billing_probe_interval_minutes)
+  const probeBalanceIntervalMinutes =
+    readOptionalNonNegInt(payload.probe_balance_interval_minutes) ??
+    readOptionalNonNegInt(payload.upstream_billing_probe_balance_interval_minutes) ??
+    readOptionalNonNegInt(rawExtra?.upstream_billing_probe_balance_interval_minutes)
   const sanitizedExtra = sanitizeSubsiteAccountExtra(rawExtra)
 
   const out: UpdateSubsiteSelfOperatedAccountRequest = {}
@@ -287,6 +393,16 @@ function normalizeUpdatePayload(payload: Record<string, unknown>): UpdateSubsite
     }
   }
   if (typeof payload.schedulable === 'boolean') out.schedulable = payload.schedulable
+  if (payload.clear_proxy === true || payload.proxy_id === null || payload.proxy_id === 0) {
+    out.proxy_id = null
+    out.clear_proxy = true
+  } else if (
+    typeof payload.proxy_id === 'number' &&
+    Number.isInteger(payload.proxy_id) &&
+    payload.proxy_id > 0
+  ) {
+    out.proxy_id = payload.proxy_id
+  }
   if (Array.isArray(payload.group_ids)) {
     out.group_ids = sanitizePositiveGroupIDs(payload.group_ids)
   }
@@ -298,6 +414,13 @@ function normalizeUpdatePayload(payload: Record<string, unknown>): UpdateSubsite
   }
   if (probeEnabled !== undefined) out.probe_enabled = probeEnabled
   if (rateSyncEnabled !== undefined) out.rate_sync_enabled = rateSyncEnabled
+  if (probeIntervalMinutes !== undefined) out.probe_interval_minutes = probeIntervalMinutes
+  if (probeBalanceIntervalMinutes !== undefined) {
+    out.probe_balance_interval_minutes = probeBalanceIntervalMinutes
+  }
+  if (typeof payload.skip_auto_probe === 'boolean') {
+    out.skip_auto_probe = payload.skip_auto_probe
+  }
   return out
 }
 
@@ -367,6 +490,7 @@ export function createSubsiteAccountsAdapter(
     detectUpstreamRequestIdHeader: (accountId) => subsiteAdminAPI.detectSelfOperatedAccountUpstreamRequestIdHeader(accountId),
     detectUpstreamRequestIdHeaderPreview: (params) => subsiteAdminAPI.detectSelfOperatedAccountUpstreamRequestIdHeaderPreview(params),
     probeUpstreamBilling: (accountId) => subsiteAdminAPI.probeSelfOperatedUpstreamBilling(accountId),
+    testProxy: (proxyId) => subsiteAdminAPI.testSelfOperatedProxy(proxyId),
     extractError: (error, fallback) => extractSubsiteErrorMessage(error, fallback, t),
     hiddenColumnsStorageKey: 'subsite-self-operated-account-hidden-columns',
     sortStorageKey: 'subsite-self-operated-account-table-sort',

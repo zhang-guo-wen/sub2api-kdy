@@ -3,7 +3,7 @@
     <!-- Title + shield: the card answers "which account is being verified" first. -->
     <div class="text-center">
       <div class="icon-orb-primary mx-auto mb-3 flex size-12 items-center justify-center" aria-hidden="true">
-        <UIcon name="i-lucide-shield-check" class="size-6" />
+        <UIcon name="i-kubai-shield-check" class="size-6" />
       </div>
       <h2 class="auth-heading">
         {{ t('auth.verifyYourEmail') }}
@@ -17,13 +17,13 @@
     <!-- No Data Warning -->
     <div
       v-if="!hasRegisterData"
-      class="rounded-xl border border-amber-200 bg-amber-50 p-4 dark:border-amber-800/50 dark:bg-amber-900/20"
+      class="rounded-xl border border-warning/25 bg-warning/10 p-4"
     >
       <div class="flex items-start gap-3">
-        <div class="flex-shrink-0">
-          <Icon name="exclamationCircle" size="md" class="text-amber-500" />
+        <div class="shrink-0">
+          <UIcon name="i-kubai-circle-alert" class="size-5 text-warning" aria-hidden="true" />
         </div>
-        <div class="text-sm text-amber-700 dark:text-amber-400">
+        <div class="text-sm text-warning">
           <p class="font-medium">{{ t('auth.sessionExpired') }}</p>
           <p class="mt-1">{{ t('auth.sessionExpiredDesc') }}</p>
         </div>
@@ -45,7 +45,6 @@
         :disabled="isLoading"
         :invalid="Boolean(errors.code)"
         :label="t('auth.verificationCode')"
-        :hint="t('auth.verificationCodeHint')"
         :auto-submit="canAutoSubmitCode"
         autocomplete="one-time-code"
         @complete="onCodeComplete"
@@ -79,19 +78,14 @@
       </VerificationCodeInput>
 
       <!-- Code Status -->
-      <div
+      <p
         v-if="codeSent"
-        class="rounded-xl border border-green-200 bg-green-50 p-4 dark:border-green-800/50 dark:bg-green-900/20"
+        role="status"
+        class="flex items-center justify-center gap-1.5 text-xs text-success"
       >
-        <div class="flex items-start gap-3">
-          <div class="flex-shrink-0">
-            <Icon name="checkCircle" size="md" class="text-green-500" />
-          </div>
-          <p class="text-sm text-green-700 dark:text-green-400">
-            {{ t('auth.codeSentSuccess') }}
-          </p>
-        </div>
-      </div>
+        <UIcon name="i-kubai-circle-check" class="size-3.5 shrink-0" aria-hidden="true" />
+        <span>{{ t('auth.codeSentSuccess') }}</span>
+      </p>
 
       <!-- Turnstile Widget for Resend -->
       <div v-if="actionCaptchaEnabled || (turnstileEnabled && showResendTurnstile)">
@@ -137,7 +131,7 @@
         type="submit"
         block
         size="lg"
-        icon="i-lucide-check-circle"
+        icon="i-kubai-circle-check"
         :loading="isLoading"
         :disabled="isLoading || !verifyCode || (pendingOAuthCreateTurnstileRequired && !createAccountTurnstileToken)"
         :label="isLoading ? t('auth.verifying') : t('auth.verifyAndCreate')"
@@ -151,7 +145,6 @@
 import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import Icon from '@/components/icons/Icon.vue'
 import TurnstileWidget from '@/components/CaptchaChallenge.vue'
 import VerificationCodeInput from '@/components/auth/VerificationCodeInput.vue'
 import { useAuthStore, useAppStore } from '@/stores'
@@ -895,13 +888,20 @@ function buildEmailSuffixNotAllowedMessage(): string {
 }
 
 function buildRegistrationErrorMessage(error: unknown, fallback: string): string {
-  if (extractApiErrorCode(error) === 'EMAIL_FORMAT_INVALID') {
+  const code = extractApiErrorCode(error)
+  if (code === 'EMAIL_FORMAT_INVALID') {
     return t('auth.emailFormatInvalid')
   }
-  if (extractApiErrorCode(error) === 'EMAIL_DOMAIN_REGISTRATION_LIMIT') {
+  if (code === 'EMAIL_SUFFIX_NOT_ALLOWED') {
+    return buildEmailSuffixNotAllowedMessage()
+  }
+  if (code === 'EMAIL_DOMAIN_REGISTRATION_LIMIT') {
     return t('auth.emailDomainRegistrationLimit')
   }
-  if (extractApiErrorCode(error) === 'EMAIL_BLOCKED') {
+  if (code === 'REGISTRATION_IP_LIMIT_EXCEEDED') {
+    return t('auth.registrationIpLimitExceeded')
+  }
+  if (code === 'EMAIL_BLOCKED') {
     return t('auth.errors.EMAIL_BLOCKED')
   }
   return buildAuthErrorMessage(error, { fallback })

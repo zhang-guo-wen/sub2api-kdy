@@ -37,7 +37,7 @@ const props = withDefaults(defineProps<{
 }>(), {
   mode: 'admin',
 })
-const emit = defineEmits(['custom-usage', 'close', 'test', 'view-models', 'stats', 'schedule', 'duplicate', 'reauth', 'refresh-token', 'recover-state', 'reset-quota', 'set-privacy', 'create-spark-shadow', 'delete'])
+const emit = defineEmits(['custom-usage', 'close', 'test', 'view-models', 'stats', 'schedule', 'duplicate', 'reauth', 'refresh-token', 'recover-state', 'reset-quota', 'set-privacy', 'create-spark-shadow', 'probe-upstream-billing', 'toggle-rate-sync', 'toggle-auto-probe', 'delete'])
 const { t } = useI18n()
 const caps = computed(() => resolveAccountTableCapabilities(props.capabilities, props.mode))
 
@@ -101,7 +101,7 @@ const hasQuotaLimit = computed(() => {
   )
 })
 
-type MenuEvent = 'custom-usage' | 'test' | 'view-models' | 'stats' | 'schedule' | 'duplicate' | 'reauth' | 'refresh-token' | 'recover-state' | 'reset-quota' | 'set-privacy' | 'create-spark-shadow' | 'delete'
+type MenuEvent = 'custom-usage' | 'test' | 'view-models' | 'stats' | 'schedule' | 'duplicate' | 'reauth' | 'refresh-token' | 'recover-state' | 'reset-quota' | 'set-privacy' | 'create-spark-shadow' | 'probe-upstream-billing' | 'toggle-rate-sync' | 'toggle-auto-probe' | 'delete'
 const fire = (event: MenuEvent) => () => {
   if (props.account) emit(event, props.account)
 }
@@ -111,51 +111,82 @@ const items = computed<DropdownMenuItem[][]>(() => {
   if (!account) return []
   const c = caps.value
   const general: DropdownMenuItem[] = [
-    { label: t('admin.accounts.testConnection'), icon: 'i-lucide-play', onSelect: fire('test') }
+    { label: t('admin.accounts.testConnection'), icon: 'i-kubai-play', onSelect: fire('test') }
   ]
   if (c.allowViewModels) {
-    general.push({ label: t('admin.accounts.viewModels'), icon: 'i-lucide-cpu', onSelect: fire('view-models') })
+    general.push({ label: t('admin.accounts.viewModels'), icon: 'i-kubai-cpu', onSelect: fire('view-models') })
   }
   if (c.allowCustomUsage && supportsCustomUsage(account)) {
-    general.push({ label: t('admin.accounts.customUsage.title'), icon: 'i-lucide-gauge', onSelect: fire('custom-usage') })
+    general.push({ label: t('admin.accounts.customUsage.title'), icon: 'i-kubai-gauge', onSelect: fire('custom-usage') })
   }
   if (c.allowStats) {
-    general.push({ label: t('admin.accounts.viewStats'), icon: 'i-lucide-chart-column', onSelect: fire('stats') })
+    general.push({ label: t('admin.accounts.viewStats'), icon: 'i-kubai-chart-column-increasing', onSelect: fire('stats') })
   }
-  if (c.allowSchedule) {
-    general.push({ label: t('admin.scheduledTests.schedule'), icon: 'i-lucide-calendar-clock', onSelect: fire('schedule') })
+  if (c.allowSchedule && (props.mode !== 'subsite' || (account.type === 'apikey' && !isShadow.value))) {
+    general.push({
+      label: t(props.mode === 'subsite' ? 'subsiteAdmin.selfOperated.scheduledTests.schedule' : 'admin.scheduledTests.schedule'),
+      icon: 'i-kubai-calendar-clock',
+      onSelect: fire('schedule'),
+    })
   }
   if (canDuplicate.value) {
-    general.push({ label: t('admin.accounts.duplicateAccount'), icon: 'i-lucide-copy', onSelect: fire('duplicate') })
+    general.push({ label: t('admin.accounts.duplicateAccount'), icon: 'i-kubai-copy', onSelect: fire('duplicate') })
+  }
+
+  const billing: DropdownMenuItem[] = []
+  if (props.mode === 'subsite' && account.type === 'apikey' && !isShadow.value) {
+    const rateSyncOn = account.extra?.upstream_billing_rate_sync_enabled === true
+    const probeOn = account.extra?.upstream_billing_probe_enabled === true
+    billing.push(
+      {
+        label: t('subsiteAdmin.selfOperated.accounts.probeBilling'),
+        icon: 'i-kubai-radar',
+        onSelect: fire('probe-upstream-billing'),
+      },
+      {
+        label: rateSyncOn
+          ? t('subsiteAdmin.selfOperated.accounts.actionsMenu.disableRateSync')
+          : t('subsiteAdmin.selfOperated.accounts.actionsMenu.enableRateSync'),
+        icon: 'i-kubai-rotate-cw',
+        onSelect: fire('toggle-rate-sync'),
+      },
+      {
+        label: probeOn
+          ? t('subsiteAdmin.selfOperated.accounts.actionsMenu.disableAutoProbe')
+          : t('subsiteAdmin.selfOperated.accounts.actionsMenu.enableAutoProbe'),
+        icon: 'i-kubai-activity',
+        onSelect: fire('toggle-auto-probe'),
+      },
+    )
   }
 
   const credentials: DropdownMenuItem[] = []
   // 影子账号不持凭据:重授权/刷新 token 对其无效(后端拒绝),故隐藏(外审 G4)。
   if (c.allowOAuthCredActions && (account.type === 'oauth' || account.type === 'setup-token') && !isShadow.value) {
     credentials.push(
-      { label: t('admin.accounts.reAuthorize'), icon: 'i-lucide-link', onSelect: fire('reauth') },
-      { label: t('admin.accounts.refreshToken'), icon: 'i-lucide-refresh-cw', onSelect: fire('refresh-token') }
+      { label: t('admin.accounts.reAuthorize'), icon: 'i-kubai-link', onSelect: fire('reauth') },
+      { label: t('admin.accounts.refreshToken'), icon: 'i-kubai-rotate-cw', onSelect: fire('refresh-token') }
     )
   }
   if (c.allowSparkShadow && isOpenAIOAuthParent.value) {
-    credentials.push({ label: t('admin.accounts.createSparkShadow'), icon: 'i-lucide-sparkles', onSelect: fire('create-spark-shadow') })
+    credentials.push({ label: t('admin.accounts.createSparkShadow'), icon: 'i-kubai-sparkles', onSelect: fire('create-spark-shadow') })
   }
   if (c.allowPrivacyAction && supportsPrivacy.value) {
-    credentials.push({ label: t('admin.accounts.setPrivacy'), icon: 'i-lucide-shield', onSelect: fire('set-privacy') })
+    credentials.push({ label: t('admin.accounts.setPrivacy'), icon: 'i-kubai-shield', onSelect: fire('set-privacy') })
   }
 
   const recovery: DropdownMenuItem[] = []
   if (c.allowRecoverState && hasRecoverableState.value) {
-    recovery.push({ label: t('admin.accounts.recoverState'), icon: 'i-lucide-heart-pulse', onSelect: fire('recover-state') })
+    recovery.push({ label: t('admin.accounts.recoverState'), icon: 'i-kubai-heart-pulse', onSelect: fire('recover-state') })
   }
   if (c.allowResetQuota && hasQuotaLimit.value) {
-    recovery.push({ label: t('admin.accounts.resetQuota'), icon: 'i-lucide-rotate-ccw', onSelect: fire('reset-quota') })
+    recovery.push({ label: t('admin.accounts.resetQuota'), icon: 'i-kubai-rotate-ccw', onSelect: fire('reset-quota') })
   }
 
   const danger: DropdownMenuItem[] = [
-    { label: t('common.delete'), icon: 'i-lucide-trash-2', color: 'error', onSelect: fire('delete') }
+    { label: t('common.delete'), icon: 'i-kubai-trash', color: 'error', onSelect: fire('delete') }
   ]
 
-  return [general, credentials, recovery, danger].filter(group => group.length > 0)
+  return [general, billing, credentials, recovery, danger].filter(group => group.length > 0)
 })
 </script>

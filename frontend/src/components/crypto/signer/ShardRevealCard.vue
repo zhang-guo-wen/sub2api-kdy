@@ -1,11 +1,11 @@
 <template>
-  <section class="shard-reveal rounded-lg p-4 ring ring-default" :class="`shard-reveal--${shardSlot.toLowerCase()}`">
+  <section class="shard-reveal rounded-lg p-3.5 ring ring-default" :class="`shard-reveal--${shardSlot.toLowerCase()}`">
     <div class="flex items-start justify-between gap-3 max-sm:flex-col">
       <div class="flex min-w-0 items-start gap-3">
         <UBadge color="warning" variant="outline" class="mt-0.5 h-6 shrink-0 font-mono">{{ shardSlot }}</UBadge>
         <div class="min-w-0">
           <h4 class="font-semibold text-highlighted">{{ title }}</h4>
-          <p class="mt-1 text-xs leading-relaxed text-muted">{{ description }}</p>
+          <p v-if="description" class="mt-1 text-xs leading-relaxed text-muted">{{ description }}</p>
         </div>
       </div>
       <UBadge color="error" variant="subtle" class="shrink-0">{{ t('admin.crypto.signer.wizard.revealOnce') }}</UBadge>
@@ -16,7 +16,7 @@
         color="neutral"
         variant="outline"
         size="sm"
-        icon="i-lucide-eye"
+        icon="i-kubai-eye"
         data-testid="shard-reveal-toggle"
         @click="reveal"
       >{{ t('admin.crypto.signer.wizard.revealShow') }}</UButton>
@@ -27,10 +27,10 @@
       <p class="shard-reveal__text rounded-md bg-elevated/60 p-3 font-mono text-sm leading-relaxed wrap-anywhere text-highlighted">{{ shareText }}</p>
 
       <div class="flex flex-wrap items-center gap-2">
-        <UButton color="neutral" variant="outline" size="sm" icon="i-lucide-copy" data-testid="shard-copy" @click="copy">{{ t('admin.crypto.signer.wizard.revealCopy') }}</UButton>
-        <UButton color="neutral" variant="outline" size="sm" icon="i-lucide-download" data-testid="shard-download" @click="download">{{ t('admin.crypto.signer.wizard.revealDownload') }}</UButton>
-        <UButton color="neutral" variant="outline" size="sm" icon="i-lucide-printer" data-testid="shard-print" @click="print">{{ t('admin.crypto.signer.wizard.revealPrint') }}</UButton>
-        <UButton color="neutral" variant="ghost" size="sm" icon="i-lucide-eye-off" data-testid="shard-hide" @click="hide">{{ t('admin.crypto.signer.wizard.revealHide') }}</UButton>
+        <UButton color="neutral" variant="outline" size="sm" icon="i-kubai-copy" data-testid="shard-copy" @click="copy">{{ t('admin.crypto.signer.wizard.revealCopy') }}</UButton>
+        <UButton color="neutral" variant="outline" size="sm" icon="i-kubai-download" data-testid="shard-download" @click="download">{{ t('admin.crypto.signer.wizard.revealDownload') }}</UButton>
+        <UButton color="neutral" variant="outline" size="sm" icon="i-kubai-printer" data-testid="shard-print" @click="print">{{ t('admin.crypto.signer.wizard.revealPrint') }}</UButton>
+        <UButton color="neutral" variant="ghost" size="sm" icon="i-kubai-eye-off" data-testid="shard-hide" @click="hide">{{ t('admin.crypto.signer.wizard.revealHide') }}</UButton>
       </div>
 
       <div class="shard-reveal__qr flex flex-col items-center gap-2 rounded-md bg-white p-3">
@@ -54,7 +54,7 @@ const props = defineProps<{
   shareText: string
   shardSlot: 'B' | 'C'
   title: string
-  description: string
+  description?: string
   createdAt: string
 }>()
 

@@ -27,20 +27,39 @@ import (
 
 type fakeConsoleSubsiteRepo struct {
 	service.SubsiteRepository
-	mu           sync.Mutex
-	subsites     map[int64]*service.Subsite
-	domains      map[int64]*service.SubsiteDomain
-	distGroups   []service.SubsiteDistributableGroup
-	groupConfigs map[int64]service.SubsiteGroupConfig
-	subUsers     map[int64]*service.SubsiteUserSummary
-	wallets      map[int64]*service.SubsiteWallet
-	redeemCodes  []service.SubsiteRedeemCodeSummary
-	auditLogs    []service.SubsiteAuditLog
-	issuedCodes  []service.RedeemCode
-	summary      *service.SubsiteDashboardSummary
-	dailyTrend   []service.SubsiteUsageDaily
-	openTickets  int64
-	ownerRates   map[int64]map[int64]float64
+	mu                     sync.Mutex
+	subsites               map[int64]*service.Subsite
+	domains                map[int64]*service.SubsiteDomain
+	distGroups             []service.SubsiteDistributableGroup
+	groupConfigs           map[int64]service.SubsiteGroupConfig
+	subUsers               map[int64]*service.SubsiteUserSummary
+	wallets                map[int64]*service.SubsiteWallet
+	redeemCodes            []service.SubsiteRedeemCodeSummary
+	auditLogs              []service.SubsiteAuditLog
+	issuedCodes            []service.RedeemCode
+	summary                *service.SubsiteDashboardSummary
+	dailyTrend             []service.SubsiteUsageDaily
+	openTickets            int64
+	ownerRates             map[int64]map[int64]float64
+	toggleHistory          []service.SubsiteGroupToggleHistoryEntry
+	toggleHistorySubsiteID int64
+	toggleHistoryFilter    service.SubsiteGroupToggleHistoryFilter
+}
+
+func (r *fakeConsoleSubsiteRepo) ListSubsiteGroupToggleHistory(
+	_ context.Context,
+	subsiteID int64,
+	filter service.SubsiteGroupToggleHistoryFilter,
+) ([]service.SubsiteGroupToggleHistoryEntry, *pagination.PaginationResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.toggleHistorySubsiteID = subsiteID
+	r.toggleHistoryFilter = filter
+	return append([]service.SubsiteGroupToggleHistoryEntry(nil), r.toggleHistory...), &pagination.PaginationResult{
+		Total:    int64(len(r.toggleHistory)),
+		Page:     filter.Page,
+		PageSize: filter.PageSize,
+	}, nil
 }
 
 func (r *fakeConsoleSubsiteRepo) GetUserGroupRateMultipliers(_ context.Context, userID int64) (map[int64]float64, error) {
@@ -128,6 +147,31 @@ func (r *fakeConsoleSubsiteRepo) GetDomainByID(_ context.Context, id int64) (*se
 		return &cp, nil
 	}
 	return nil, service.ErrSubsiteDomainNotFound
+}
+
+func (r *fakeConsoleSubsiteRepo) CreateDomain(_ context.Context, dom *service.SubsiteDomain) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.domains == nil {
+		r.domains = map[int64]*service.SubsiteDomain{}
+	}
+	for _, existing := range r.domains {
+		if existing.Domain == dom.Domain {
+			return service.ErrSubsiteDomainExists
+		}
+	}
+	if dom.ID == 0 {
+		var maxID int64
+		for id := range r.domains {
+			if id > maxID {
+				maxID = id
+			}
+		}
+		dom.ID = maxID + 1
+	}
+	cp := *dom
+	r.domains[dom.ID] = &cp
+	return nil
 }
 
 func (r *fakeConsoleSubsiteRepo) GetPrimaryActiveDomain(_ context.Context, subsiteID int64) (string, error) {
@@ -231,6 +275,9 @@ func (r *fakeConsoleSubsiteRepo) UpsertGroupDisplay(_ context.Context, subsiteID
 		if patch.HideDescription != nil {
 			existing.HideDescription = *patch.HideDescription
 		}
+		if patch.CCSPreferredModel != nil {
+			existing.CCSPreferredModel = *patch.CCSPreferredModel
+		}
 		existing.UpdatedAt = now
 		r.groupConfigs[groupID] = existing
 		cp := existing
@@ -253,6 +300,9 @@ func (r *fakeConsoleSubsiteRepo) UpsertGroupDisplay(_ context.Context, subsiteID
 	}
 	if patch.HideDescription != nil {
 		created.HideDescription = *patch.HideDescription
+	}
+	if patch.CCSPreferredModel != nil {
+		created.CCSPreferredModel = *patch.CCSPreferredModel
 	}
 	r.groupConfigs[groupID] = created
 	cp := created
@@ -318,6 +368,20 @@ func (r *fakeConsoleSubsiteRepo) CreateAuditLog(_ context.Context, entry *servic
 	defer r.mu.Unlock()
 	r.auditLogs = append(r.auditLogs, *entry)
 	return nil
+}
+
+func (r *fakeConsoleSubsiteRepo) UpdateSubsiteBranding(_ context.Context, id int64, input service.SubsiteBrandUpdateInput) (*service.Subsite, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s, ok := r.subsites[id]
+	if !ok {
+		return nil, service.ErrSubsiteNotFound
+	}
+	if input.SiteName != nil {
+		s.SiteName = *input.SiteName
+	}
+	cp := *s
+	return &cp, nil
 }
 
 func (r *fakeConsoleSubsiteRepo) IssueSubsiteRedeemCodesAtomic(_ context.Context, input service.SubsiteIssueRedeemCodesInput) error {
@@ -437,18 +501,26 @@ func mountSubsiteAdminTestRouter(h *SubsiteAdminHandler, subsite *service.Subsit
 		c.Next()
 	})
 	g.GET("/overview", h.GetOverview)
+	g.PUT("/brand", h.UpdateBrand)
 	g.GET("/domains", h.ListDomains)
+	g.POST("/domains", h.AddDomain)
+	g.POST("/domains/wildcard", h.ClaimWildcardDomain)
+	g.POST("/domains/:id/primary", h.SetPrimaryDomain)
 	g.POST("/domains/:id/verify-dns", h.VerifyDomainDNS)
 	g.POST("/domains/:id/check-cname", h.CheckDomainCNAME)
 	g.POST("/domains/:id/check-https", h.CheckDomainHTTPS)
 	g.GET("/groups", h.ListGroups)
+	g.GET("/groups/toggle-history", h.ListGroupToggleHistory)
 	g.PUT("/groups/batch", h.BatchUpdateGroups)
 	g.PUT("/groups/:group_id", h.UpdateGroup)
 	g.GET("/users/:id/api-keys", h.ListUserAPIKeys)
 	g.POST("/users/:id/reset-password", h.ResetUserPassword)
+	g.POST("/users/:id/disable-and-reclaim", h.DisableUserAndReclaim)
 	g.GET("/redeem-codes", h.ListRedeemCodes)
 	g.POST("/redeem-codes", h.CreateRedeemCodes)
 	g.DELETE("/announcements/:id", h.DeleteAnnouncement)
+	g.GET("/tickets/settings", h.GetTicketSettings)
+	g.PUT("/tickets/settings", h.UpdateTicketSettings)
 	return r
 }
 
@@ -1278,4 +1350,297 @@ func TestSubsiteAdminHandler_OwnerWholesaleDiscountDTOAndValidation(t *testing.T
 	putLow.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(w, putLow)
 	require.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+func TestSubsiteAdminHandler_WildcardClaimAndSetPrimary(t *testing.T) {
+	subID := int64(30)
+	sub := &service.Subsite{
+		ID:          subID,
+		OwnerUserID: 300,
+		Status:      service.SubsiteStatusActive,
+		SiteName:    "Nebula AI",
+	}
+	now := time.Now().UTC()
+	repo := &fakeConsoleSubsiteRepo{
+		subsites: map[int64]*service.Subsite{subID: sub},
+		domains: map[int64]*service.SubsiteDomain{
+			1: {
+				ID:            1,
+				SubsiteID:     subID,
+				Domain:        "custom.nebula.org",
+				DomainType:    service.SubsiteDomainTypeCustom,
+				VerifyToken:   "kv-1",
+				DNSVerifiedAt: &now,
+				Status:        service.SubsiteDomainStatusActive,
+				CertStatus:    service.SubsiteCertStatusActive,
+				IsPrimary:     false,
+			},
+		},
+		wallets: map[int64]*service.SubsiteWallet{subID: {SubsiteID: subID}},
+	}
+	settingRepo := &oauthPendingFlowSettingRepoStub{
+		values: map[string]string{
+			service.SettingKeyFrontendURL:                  "https://main.example.com",
+			service.SettingKeySubsiteWildcardBaseDomains:   `["sites.neutral-wild.net"]`,
+			service.SettingKeySubsiteWildcardMaxPerSubsite: "1",
+		},
+	}
+	cfg := &config.Config{}
+	cfg.Server.FrontendURL = "https://main.example.com"
+	settingSvc := service.NewSettingService(settingRepo, cfg)
+	subsiteSvc := service.NewSubsiteService(repo, cfg, settingSvc, nil, nil, nil)
+	consoleSvc := service.NewSubsiteConsoleService(subsiteSvc, nil, nil, nil, nil, nil, nil, nil, nil, settingSvc)
+	h := NewSubsiteAdminHandler(consoleSvc)
+	r := mountSubsiteAdminTestRouter(h, sub)
+
+	// 1. GET /domains returns wildcard config & usage count.
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/subsite-admin/domains", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"wildcard_base_domains":["sites.neutral-wild.net"]`)
+	require.Contains(t, w.Body.String(), `"wildcard_max_per_subsite":1`)
+	require.Contains(t, w.Body.String(), `"wildcard_used_count":0`)
+
+	// 2. Reserved prefix is rejected.
+	w = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/subsite-admin/domains/wildcard", bytes.NewBufferString(`{"prefix":"admin","base_domain":"sites.neutral-wild.net"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Contains(t, w.Body.String(), "SUBSITE_WILDCARD_PREFIX_RESERVED")
+
+	// 3. Valid prefix is claimed and activated immediately.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/subsite-admin/domains/wildcard", bytes.NewBufferString(`{"prefix":"nebula-01","base_domain":"sites.neutral-wild.net","is_primary":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"domain":"nebula-01.sites.neutral-wild.net"`)
+	require.Contains(t, w.Body.String(), `"domain_type":"wildcard"`)
+	require.Contains(t, w.Body.String(), `"status":"active"`)
+	require.Contains(t, w.Body.String(), `"is_primary":true`)
+
+	// 4. Owner can switch primary smoothly to verified custom CNAME domain #1.
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/subsite-admin/domains/1/primary", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"domain":"custom.nebula.org"`)
+	require.Contains(t, w.Body.String(), `"is_primary":true`)
+}
+
+func TestSubsiteAdminHandler_TicketSettingsGetUpdateAndReset(t *testing.T) {
+	subID := int64(31)
+	sub := &service.Subsite{
+		ID:          subID,
+		OwnerUserID: 301,
+		Status:      service.SubsiteStatusActive,
+		SiteName:    "Ticket Site",
+	}
+	repo := &fakeConsoleSubsiteRepo{
+		subsites: map[int64]*service.Subsite{subID: sub},
+		wallets:  map[int64]*service.SubsiteWallet{subID: {SubsiteID: subID}},
+	}
+	settingRepo := &oauthPendingFlowSettingRepoStub{
+		values: map[string]string{
+			service.SettingKeyTicketMinBalance: "25",
+			service.SettingKeyTicketDailyLimit: "2",
+		},
+	}
+	cfg := &config.Config{}
+	settingSvc := service.NewSettingService(settingRepo, cfg)
+	subsiteSvc := service.NewSubsiteService(repo, cfg, settingSvc, nil, nil, nil)
+	consoleSvc := service.NewSubsiteConsoleService(subsiteSvc, nil, nil, nil, nil, nil, nil, nil, nil, settingSvc)
+	h := NewSubsiteAdminHandler(consoleSvc)
+	r := mountSubsiteAdminTestRouter(h, sub)
+
+	// 1. Default GET inherits platform values (25 / 2) with nil overrides.
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/subsite-admin/tickets/settings", nil))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp struct {
+		Data service.SubsiteTicketSettingsView `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Nil(t, resp.Data.MinBalance)
+	require.Nil(t, resp.Data.DailyLimit)
+	require.Equal(t, float64(25), resp.Data.EffectiveMinBalance)
+	require.Equal(t, 2, resp.Data.EffectiveDailyLimit)
+	require.Equal(t, float64(25), resp.Data.GlobalMinBalance)
+	require.Equal(t, 2, resp.Data.GlobalDailyLimit)
+
+	// 2. PUT sets subsite-specific min_balance=0 and daily_limit=4.
+	w = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/tickets/settings", bytes.NewBufferString(`{"min_balance":0,"daily_limit":4}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.NotNil(t, resp.Data.MinBalance)
+	require.Equal(t, float64(0), *resp.Data.MinBalance)
+	require.NotNil(t, resp.Data.DailyLimit)
+	require.Equal(t, 4, *resp.Data.DailyLimit)
+	require.Equal(t, float64(0), resp.Data.EffectiveMinBalance)
+	require.Equal(t, 4, resp.Data.EffectiveDailyLimit)
+
+	// 3. PUT with out-of-range values fails with 400.
+	for _, body := range []string{
+		`{"min_balance":-1}`,
+		`{"min_balance":100001}`,
+		`{"daily_limit":-1}`,
+		`{"daily_limit":101}`,
+	} {
+		w = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/tickets/settings", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		require.Equal(t, http.StatusBadRequest, w.Code, "body=%s resp=%s", body, w.Body.String())
+	}
+
+	// 4. PUT with explicit nulls resets both overrides back to platform default.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/tickets/settings", bytes.NewBufferString(`{"min_balance":null,"daily_limit":null}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Nil(t, resp.Data.MinBalance)
+	require.Nil(t, resp.Data.DailyLimit)
+	require.Equal(t, float64(25), resp.Data.EffectiveMinBalance)
+	require.Equal(t, 2, resp.Data.EffectiveDailyLimit)
+}
+
+func TestSubsiteAdminHandler_AllowOnlineBalanceClawbackIsReadOnlyForOwner(t *testing.T) {
+	subID := int64(32)
+	sub := &service.Subsite{
+		ID:                         subID,
+		OwnerUserID:                302,
+		Status:                     service.SubsiteStatusActive,
+		SiteName:                   "Owner ReadOnly Site",
+		AllowOnlineBalanceClawback: false,
+	}
+	repo := &fakeConsoleSubsiteRepo{
+		subsites: map[int64]*service.Subsite{subID: sub},
+		wallets:  map[int64]*service.SubsiteWallet{subID: {SubsiteID: subID}},
+	}
+	subsiteSvc := service.NewSubsiteService(repo, &config.Config{}, nil, nil, nil, nil)
+	consoleSvc := service.NewSubsiteConsoleService(subsiteSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := NewSubsiteAdminHandler(consoleSvc)
+	r := mountSubsiteAdminTestRouter(h, sub)
+
+	// 1. Subsite owner attempting to self-enable via PUT /brand MUST have allow_online_balance_clawback ignored.
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/brand", bytes.NewBufferString(`{"site_name":"Renamed Site","allow_online_balance_clawback":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.False(t, repo.subsites[subID].AllowOnlineBalanceClawback, "subsite owner must NEVER be able to enable allow_online_balance_clawback")
+
+	// 2. GET /overview exposes allow_online_balance_clawback read-only.
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/subsite-admin/overview", nil))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), `"allow_online_balance_clawback":false`)
+
+	repo.subsites[subID].AllowOnlineBalanceClawback = true
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/subsite-admin/overview", nil))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), `"allow_online_balance_clawback":true`)
+}
+
+type fakeConsoleDisableReclaimRepo struct {
+	*fakeConsoleSubsiteRepo
+	disableResult *service.SubsiteDisableAndReclaimResult
+}
+
+func (f *fakeConsoleDisableReclaimRepo) UpdateSubsiteUserBalanceDisabled(context.Context, int64, int64, bool) error {
+	return nil
+}
+
+func (f *fakeConsoleDisableReclaimRepo) DisableSubsiteUserAndReclaimAtomic(context.Context, service.SubsiteDisableAndReclaimAtomicInput) (*service.SubsiteDisableAndReclaimResult, error) {
+	return f.disableResult, nil
+}
+
+func TestSubsiteAdminHandler_DisableUserAndReclaim_ReturnsOnlineClawedBackAndRebateReversed(t *testing.T) {
+	subID := int64(33)
+	ownerID := int64(303)
+	memberID := int64(304)
+	sub := &service.Subsite{
+		ID:                         subID,
+		OwnerUserID:                ownerID,
+		Status:                     service.SubsiteStatusActive,
+		SiteName:                   "Disable Online Site",
+		AllowOnlineBalanceClawback: true,
+	}
+	baseRepo := &fakeConsoleSubsiteRepo{
+		subsites: map[int64]*service.Subsite{subID: sub},
+		subUsers: map[int64]*service.SubsiteUserSummary{
+			memberID: {ID: memberID, Email: "member304@example.test", SubsiteID: subID, Status: service.StatusDisabled},
+		},
+	}
+	repo := &fakeConsoleDisableReclaimRepo{
+		fakeConsoleSubsiteRepo: baseRepo,
+		disableResult: &service.SubsiteDisableAndReclaimResult{
+			UserID:           memberID,
+			Status:           service.StatusDisabled,
+			ReclaimMode:      service.SubsiteDisableReclaimModeAllAvailable,
+			BalanceDeducted:  50,
+			BeforeBalance:    50,
+			AfterBalance:     0,
+			DebtOffset:       0,
+			OwnerRefunded:    35,
+			OnlineClawedBack: 25,
+			ForfeitedAmount:  15,
+			RebateReversed:   2.5,
+		},
+	}
+	userRepo := &fakeConsoleUserRepo{
+		users: map[int64]*service.User{
+			ownerID:  {ID: ownerID, Email: "owner303@example.test", Role: service.RoleUser, Status: service.StatusActive},
+			memberID: {ID: memberID, Email: "member304@example.test", SubsiteID: &subID, Role: service.RoleUser, Status: service.StatusActive},
+		},
+	}
+	subsiteSvc := service.NewSubsiteService(repo, &config.Config{}, nil, nil, nil, nil)
+	consoleSvc := service.NewSubsiteConsoleService(subsiteSvc, userRepo, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := NewSubsiteAdminHandler(consoleSvc)
+	r := mountSubsiteAdminTestRouter(h, sub)
+
+	body := `{"reclaim_mode":"all_available","reason":"abuse","idempotency_key":"dr-handler-1"}`
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/subsite-admin/users/304/disable-and-reclaim", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	var resp struct {
+		Code int `json:"code"`
+		Data struct {
+			OnlineClawedBack float64 `json:"online_clawed_back"`
+			RebateReversed   float64 `json:"rebate_reversed"`
+			OwnerRefunded    float64 `json:"owner_refunded"`
+			ForfeitedAmount  float64 `json:"forfeited_amount"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, 0, resp.Code)
+	require.InDelta(t, 25.0, resp.Data.OnlineClawedBack, 1e-9)
+	require.InDelta(t, 2.5, resp.Data.RebateReversed, 1e-9)
+	require.InDelta(t, 35.0, resp.Data.OwnerRefunded, 1e-9)
+	require.InDelta(t, 15.0, resp.Data.ForfeitedAmount, 1e-9)
+
+	// When zero, both optional fields are omitted cleanly.
+	repo.disableResult = &service.SubsiteDisableAndReclaimResult{
+		UserID:          memberID,
+		Status:          service.StatusDisabled,
+		ReclaimMode:     service.SubsiteDisableReclaimModeOwnerFunded,
+		BalanceDeducted: 10,
+		OwnerRefunded:   10,
+	}
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/subsite-admin/users/304/disable-and-reclaim", bytes.NewBufferString(`{"reclaim_mode":"owner_funded","reason":"off","idempotency_key":"dr-handler-2"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NotContains(t, w.Body.String(), `"online_clawed_back"`)
+	require.NotContains(t, w.Body.String(), `"rebate_reversed"`)
 }

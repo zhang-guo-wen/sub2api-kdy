@@ -7,8 +7,11 @@
     @close="handleClose"
   >
     <form id="bulk-edit-account-form" class="space-y-5" @submit.prevent="() => handleSubmit()">
-      <!-- Mixed platform warning -->
-      <UAlert v-if="isMixedPlatform" color="warning" variant="subtle" icon="i-lucide-triangle-alert" :description="t('admin.accounts.bulkEdit.mixedPlatformWarning', { platforms: targetSelectedPlatforms.join(', ') })" />
+      <!-- Mixed platform note -->
+      <p v-if="isMixedPlatform" class="flex items-start gap-1.5 text-xs text-muted">
+        <UIcon name="i-kubai-triangle-alert" class="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
+        <span>{{ t('admin.accounts.bulkEdit.mixedPlatformWarning', { platforms: targetSelectedPlatforms.join(', ') }) }}</span>
+      </p>
 
       <SettingPanel summary-count-key="common.settingsSummary.willChange" summary-empty-key="common.settingsSummary.noneSelected">
       <SettingGroup :title="t('admin.accounts.formSections.network')">
@@ -61,6 +64,7 @@
       <!-- Model restriction -->
       <SettingRow
         :label="t('admin.accounts.modelRestriction')"
+        :hint="modelRestrictionMode === 'whitelist' ? t('admin.accounts.selectAllowedModels') : t('admin.accounts.mapRequestModels')"
         :summary="modelRestrictionMode === 'whitelist' ? t('admin.accounts.selectedModels', { count: allowedModels.length }) : t('admin.accounts.modelMapping')"
         :on="enableModelRestriction"
         test-id="bulk-edit-row-model-restriction"
@@ -76,7 +80,9 @@
           role="group"
           aria-labelledby="bulk-edit-model-restriction-label"
         >
-          <UAlert v-if="isOpenAIModelRestrictionDisabled" color="warning" variant="subtle" icon="i-lucide-triangle-alert" :description="t('admin.accounts.openai.modelRestrictionDisabledByPassthrough')" />
+          <p v-if="isOpenAIModelRestrictionDisabled" class="text-xs text-muted">
+            {{ t('admin.accounts.openai.modelRestrictionDisabledByPassthrough') }}
+          </p>
 
           <template v-else>
             <!-- Mode Toggle -->
@@ -85,7 +91,7 @@
                 :color="modelRestrictionMode === 'whitelist' ? 'primary' : 'neutral'"
                 :variant="modelRestrictionMode === 'whitelist' ? 'solid' : 'ghost'"
                 size="sm"
-                icon="i-lucide-circle-check"
+                icon="i-kubai-circle-check"
                 block
                 class="flex-1"
                 type="button"
@@ -95,7 +101,7 @@
                 :color="modelRestrictionMode === 'mapping' ? 'primary' : 'neutral'"
                 :variant="modelRestrictionMode === 'mapping' ? 'solid' : 'ghost'"
                 size="sm"
-                icon="i-lucide-arrow-left-right"
+                icon="i-kubai-arrow-left-right"
                 block
                 class="flex-1"
                 type="button"
@@ -105,8 +111,6 @@
 
             <!-- Whitelist Mode -->
             <div v-if="modelRestrictionMode === 'whitelist'">
-              <UAlert color="neutral" variant="subtle" icon="i-lucide-info" :description="t('admin.accounts.selectAllowedModels')" class="mb-3" />
-
               <ModelWhitelistSelector
                 v-model="allowedModels"
                 :platforms="targetSelectedPlatforms"
@@ -122,8 +126,6 @@
 
             <!-- Mapping Mode -->
             <div v-else>
-              <UAlert color="neutral" variant="subtle" icon="i-lucide-info" :description="t('admin.accounts.mapRequestModels')" class="mb-3" />
-
               <!-- Model Mapping List -->
               <div v-if="modelMappings.length > 0" class="mb-3 space-y-2">
                 <div
@@ -137,7 +139,7 @@
                     :placeholder="t('admin.accounts.requestModel')"
                     class="flex-1"
                   />
-                  <UIcon name="i-lucide-arrow-right" class="size-4 flex-shrink-0 text-muted" />
+                  <UIcon name="i-kubai-arrow-right" class="size-4 flex-shrink-0 text-muted" />
                   <UInput
                     v-model="mapping.to"
                     type="text"
@@ -149,7 +151,7 @@
                     variant="ghost"
                     square
                     size="sm"
-                    icon="i-lucide-trash-2"
+                    icon="i-kubai-trash"
                     :aria-label="t('admin.accounts.formActions.remove')"
                     type="button"
                     @click="removeModelMapping(index)"
@@ -157,7 +159,7 @@
                 </div>
               </div>
 
-              <UButton color="neutral" variant="soft" block icon="i-lucide-plus" class="mb-3" type="button" @click="addModelMapping">{{ t('admin.accounts.addMapping') }}</UButton>
+              <UButton color="neutral" variant="soft" block icon="i-kubai-plus" class="mb-3" type="button" @click="addModelMapping">{{ t('admin.accounts.addMapping') }}</UButton>
 
               <!-- Quick Add Buttons -->
               <div class="flex flex-wrap gap-2">
@@ -182,6 +184,7 @@
       <!-- Upstream model auto-sync -->
       <SettingRow
         :label="t('admin.accounts.bulkEdit.autoSyncTitle')"
+        :hint="t('admin.accounts.bulkEdit.autoSyncHint')"
         :summary="modelAutoSyncEnabled ? autoSyncIntervalOptions.find((o) => o.value === modelAutoSyncInterval)?.label : undefined"
         :on="enableModelAutoSync"
         test-id="bulk-edit-row-auto-sync"
@@ -197,7 +200,6 @@
           role="group"
           aria-labelledby="bulk-edit-auto-sync-label"
         >
-          <UAlert color="neutral" variant="subtle" icon="i-lucide-info" :description="t('admin.accounts.bulkEdit.autoSyncHint')" class="mb-3" />
           <p v-if="targetMode === 'filtered'" class="mb-3 text-xs text-muted">{{ t('admin.accounts.bulkEdit.autoSyncSelectOnly') }}</p>
 
           <div class="mb-3 flex items-center justify-between gap-3 rounded-lg border border-default px-3 py-2">
@@ -210,9 +212,23 @@
             <Select
               v-model="modelAutoSyncInterval"
               id="bulk-edit-auto-sync-interval"
-              class="w-36"
+              class="w-48"
               :options="autoSyncIntervalOptions"
             />
+            <div v-if="modelAutoSyncInterval === 'custom'" class="flex items-center gap-1">
+              <UInput
+                v-model="modelAutoSyncCustomIntervalInput"
+                type="number"
+                min="1"
+                max="720"
+                step="1"
+                size="sm"
+                class="w-24"
+                :placeholder="t('admin.accounts.bulkEdit.autoSyncIntervalCustomPlaceholder')"
+                data-testid="bulk-edit-auto-sync-custom-interval"
+              />
+              <span class="text-xs text-muted">{{ t('admin.accounts.modelAutoSync.intervalUnitHours') }}</span>
+            </div>
           </div>
 
           <div class="rounded-lg border border-default p-3">
@@ -224,7 +240,7 @@
                 size="sm"
                 color="neutral"
                 variant="outline"
-                icon="i-lucide-refresh-cw"
+                icon="i-kubai-rotate-cw"
                 :loading="modelSyncState.running"
                 :disabled="modelSyncState.running || targetMode === 'filtered' || accountIds.length === 0"
                 @click="runSerialModelSync"
@@ -271,7 +287,17 @@
         </template>
         <template #title><span id="bulk-edit-load-factor-label" class="setting-row__label-text">{{ t('admin.accounts.loadFactor') }}</span></template>
         <template #control>
-          <UInput v-model.number="loadFactor" id="bulk-edit-load-factor" type="number" min="1" :disabled="!enableLoadFactor" aria-labelledby="bulk-edit-load-factor-label" @input="loadFactor = (loadFactor &amp;&amp; loadFactor >= 1) ? loadFactor : null" class="w-28" />
+          <UInput
+            ref="loadFactorInputEl"
+            :model-value="loadFactor"
+            id="bulk-edit-load-factor"
+            type="number"
+            min="1"
+            :disabled="!enableLoadFactor"
+            aria-labelledby="bulk-edit-load-factor-label"
+            class="w-28"
+            @update:model-value="handleLoadFactorUpdate"
+          />
         </template>
       </SettingRow>
       <SettingRow :label="t('admin.accounts.priority')" :on="enablePriority" test-id="bulk-edit-row-priority">
@@ -289,7 +315,7 @@
         </template>
         <template #title><span id="bulk-edit-rate-multiplier-label" class="setting-row__label-text">{{ t('admin.accounts.billingRateMultiplier') }}</span></template>
         <template #control>
-          <UInput v-model.number="rateMultiplier" id="bulk-edit-rate-multiplier" type="number" min="0" step="0.01" :disabled="!enableRateMultiplier" aria-labelledby="bulk-edit-rate-multiplier-label" class="w-28" />
+          <UInput v-model.number="rateMultiplier" id="bulk-edit-rate-multiplier" type="number" min="0" step="0.0001" :disabled="!enableRateMultiplier" aria-labelledby="bulk-edit-rate-multiplier-label" class="w-28" />
         </template>
         <template #status>
           <p
@@ -327,7 +353,7 @@
       </SettingGroup>
 
       <UCollapsible>
-        <UButton type="button" color="neutral" variant="ghost" :label="t('admin.accounts.advancedOptions')" trailing-icon="i-lucide-chevron-down" class="group -ms-2.5 font-semibold text-highlighted" :ui="{ trailingIcon: 'transition-transform duration-200 group-data-[state=open]:rotate-180' }" data-testid="bulk-edit-advanced-options-toggle" />
+        <UButton type="button" color="neutral" variant="ghost" :label="t('admin.accounts.advancedOptions')" trailing-icon="i-kubai-chevron-down" class="group -ms-2.5 font-semibold text-highlighted" :ui="{ trailingIcon: 'transition-transform duration-200 group-data-[state=open]:rotate-180' }" data-testid="bulk-edit-advanced-options-toggle" />
         <template #content>
           <div class="space-y-6 pt-4">
       <SettingGroup :title="t('admin.accounts.formSections.forwarding')">
@@ -399,7 +425,7 @@
       <SettingRow
         v-if="allHeaderOverrideCapable"
         :label="t('admin.accounts.headerOverride.title')"
-        :hint="t('admin.accounts.headerOverride.hint')"
+        :hint="[t('admin.accounts.headerOverride.hint'), t('admin.accounts.headerOverride.info')]"
         :on="enableHeaderOverride"
         test-id="bulk-edit-row-header-override"
       >
@@ -413,8 +439,6 @@
         <template #fields>
         <div v-if="enableHeaderOverride" id="bulk-edit-header-override-body" class="space-y-3">
           <div v-if="headerOverrideEnabled" class="space-y-3">
-            <UAlert color="neutral" variant="subtle" icon="i-lucide-info" :description="t('admin.accounts.headerOverride.info')" />
-
             <p class="text-xs text-warning">
               {{ t('admin.accounts.headerOverride.bulkReplaceHint') }}
             </p>
@@ -582,7 +606,7 @@
               type="number"
               min="0"
               max="1000"
-              step="0.01"
+              step="0.0001"
               :placeholder="t('admin.accounts.upstreamRateGuard.maxRateLabel')"
               data-testid="bulk-edit-upstream-rate-guard-max-rate"
             />
@@ -623,6 +647,65 @@
             aria-labelledby="bulk-edit-upstream-billing-auto-probe-label"
           />
         </div>
+        </template>
+      </SettingRow>
+
+      <!-- Upstream billing per-account probe interval (any API-key platform) -->
+      <SettingRow
+        v-if="allBillingProbeCapable"
+        :label="t('admin.accounts.upstreamBilling.customIntervalSection')"
+        :hint="t('admin.accounts.upstreamBilling.bulkIntervalHint')"
+        :on="enableUpstreamBillingProbeIntervals"
+        test-id="bulk-edit-row-upstream-billing-probe-intervals"
+      >
+        <template #leading>
+          <UCheckbox
+            v-model="enableUpstreamBillingProbeIntervals"
+            id="bulk-edit-upstream-billing-probe-intervals-enabled"
+            aria-controls="bulk-edit-upstream-billing-probe-intervals"
+            aria-labelledby="bulk-edit-upstream-billing-probe-intervals-label"
+          />
+        </template>
+        <template #title>
+          <span id="bulk-edit-upstream-billing-probe-intervals-label" class="setting-row__label-text">
+            {{ t('admin.accounts.upstreamBilling.customIntervalSection') }}
+          </span>
+        </template>
+        <template #fields>
+          <div
+            id="bulk-edit-upstream-billing-probe-intervals"
+            :class="!enableUpstreamBillingProbeIntervals && 'pointer-events-none opacity-50'"
+            class="grid grid-cols-1 gap-3 sm:grid-cols-2"
+            role="group"
+            aria-labelledby="bulk-edit-upstream-billing-probe-intervals-label"
+          >
+            <UFormField :label="t('admin.accounts.upstreamBilling.customRateInterval')">
+              <UInput
+                v-model="bulkProbeIntervalInput"
+                type="number"
+                min="0"
+                max="1440"
+                step="1"
+                :disabled="!enableUpstreamBillingProbeIntervals"
+                :placeholder="t('admin.accounts.upstreamBilling.bulkIntervalPlaceholder')"
+                data-testid="bulk-edit-probe-interval-input"
+                class="w-full"
+              />
+            </UFormField>
+            <UFormField :label="t('admin.accounts.upstreamBilling.customBalanceInterval')">
+              <UInput
+                v-model="bulkProbeBalanceIntervalInput"
+                type="number"
+                min="0"
+                max="1440"
+                step="1"
+                :disabled="!enableUpstreamBillingProbeIntervals"
+                :placeholder="t('admin.accounts.upstreamBilling.bulkIntervalPlaceholder')"
+                data-testid="bulk-edit-probe-balance-interval-input"
+                class="w-full"
+              />
+            </UFormField>
+          </div>
         </template>
       </SettingRow>
 
@@ -690,7 +773,7 @@
           />
           <p
             v-if="enableOpenAIEndpointCapabilities && !openAITextGenerationCapabilityEnabled"
-            class="mt-2 rounded-lg bg-warning/10 px-3 py-2 text-xs text-warning"
+            class="mt-1.5 text-xs text-muted"
             data-testid="bulk-edit-openai-responses-mode-not-applicable"
           >
             {{ t('admin.accounts.openai.responsesModeTextDisabledHint') }}
@@ -799,7 +882,7 @@
                 variant="ghost"
                 square
                 size="sm"
-                icon="i-lucide-trash-2"
+                icon="i-kubai-trash"
                 :aria-label="t('admin.accounts.formActions.remove')"
                 type="button"
                 @click="removeOpenAICompactModelMapping(index)"
@@ -810,7 +893,7 @@
             color="neutral"
             variant="soft"
             block
-            icon="i-lucide-plus"
+            icon="i-kubai-plus"
             class="mb-3"
             type="button"
             data-testid="bulk-edit-openai-compact-model-mapping-add"
@@ -848,7 +931,7 @@
         </template>
         <template #fields>
         <p
-          class="rounded-lg bg-warning/10 px-3 py-2 text-xs text-warning"
+          class="text-xs text-muted"
           data-testid="bulk-edit-openai-long-context-shadow-hint"
         >
           {{ t('admin.accounts.bulkEdit.longContextShadowHint') }}
@@ -930,7 +1013,7 @@
       <!-- Custom error codes -->
       <SettingRow
         :label="t('admin.accounts.customErrorCodes')"
-        :hint="t('admin.accounts.customErrorCodesHint')"
+        :hint="[t('admin.accounts.customErrorCodesHint'), t('admin.accounts.customErrorCodesWarning')]"
         :summary="selectedErrorCodes.length ? [...selectedErrorCodes].sort((a, b) => a - b).join(', ') : undefined"
         :on="enableCustomErrorCodes"
         test-id="bulk-edit-row-custom-error-codes"
@@ -941,8 +1024,6 @@
         <template #title><span id="bulk-edit-custom-error-codes-label" class="setting-row__label-text">{{ t('admin.accounts.customErrorCodes') }}</span></template>
         <template #fields>
         <div v-if="enableCustomErrorCodes" id="bulk-edit-custom-error-codes-body" class="space-y-3">
-          <UAlert color="warning" variant="subtle" icon="i-lucide-triangle-alert" :description="t('admin.accounts.customErrorCodesWarning')" />
-
           <!-- Error Code Buttons -->
           <div class="flex flex-wrap gap-2">
             <UButton
@@ -970,7 +1051,7 @@
               class="flex-1"
             />
             <UButton color="neutral" variant="outline" type="button" @click="addCustomErrorCode" class="px-3">
-              <UIcon name="i-lucide-plus" class="size-4" />
+              <UIcon name="i-kubai-plus" class="size-4" />
             </UButton>
           </div>
 
@@ -987,7 +1068,7 @@
                 variant="link"
                 square
                 size="xs"
-                icon="i-lucide-x"
+                icon="i-kubai-x"
                 :aria-label="t('admin.accounts.formActions.remove')"
                 class="-me-1 p-0"
                 type="button"
@@ -1175,6 +1256,7 @@
 import '@/components/admin/page/admin-page.css'
 import { ref, watch, computed } from 'vue'
 import { ensureSubmittableAccountConcurrency, type ConcurrencyInputLike } from '@/components/account/accountConcurrency'
+import { applyAccountLoadFactorInputUpdate } from '@/components/account/accountLoadFactor'
 import { OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY } from '@/components/account/openaiServiceTierBilling'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -1389,6 +1471,9 @@ const enableOpenAIResponsesMode = ref(false)
 const enableOpenAIWSMode = ref(false)
 const enableOpenAIAPIKeyWSMode = ref(false)
 const enableUpstreamBillingAutoProbe = ref(false)
+const enableUpstreamBillingProbeIntervals = ref(false)
+const bulkProbeIntervalInput = ref('')
+const bulkProbeBalanceIntervalInput = ref('')
 const enableUpstreamRateGuard = ref(false)
 const upstreamRateGuardEnabled = ref(false)
 const upstreamRateGuardMode = ref<'selling_price' | 'custom' | 'both'>('selling_price')
@@ -1425,6 +1510,10 @@ const proxyId = ref<number | null>(null)
 const concurrency = ref(1)
 const concurrencyInputEl = ref<ConcurrencyInputLike>(null)
 const loadFactor = ref<number | null>(null)
+const loadFactorInputEl = ref<ConcurrencyInputLike>(null)
+function handleLoadFactorUpdate(value: unknown) {
+  loadFactor.value = applyAccountLoadFactorInputUpdate(value, loadFactorInputEl.value)
+}
 const priority = ref(1)
 const rateMultiplier = ref(1)
 const status = ref<'active' | 'inactive'>('active')
@@ -1460,12 +1549,39 @@ const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAICompactModelMappings = ref<ModelMapping[]>([])
 const rpmLimitEnabled = ref(false)
 const modelAutoSyncEnabled = ref(true)
-const modelAutoSyncInterval = ref('24')
+const modelAutoSyncInterval = ref('default')
+const modelAutoSyncCustomIntervalInput = ref('')
+const bulkGlobalAutoSyncDefaultEnabled = ref(true)
+const bulkGlobalAutoSyncDefaultHours = ref(1)
 const { state: modelSyncState, start: startSerialModelSync, reset: resetSerialModelSync } = useSerialModelWhitelistSync()
-const autoSyncIntervalOptions = computed(() => [1, 6, 12, 24, 72].map(hours => ({
-  value: String(hours),
-  label: t('admin.accounts.bulkEdit.autoSyncIntervalHours', { hours }),
-})))
+const autoSyncIntervalOptions = computed(() => [
+  {
+    value: 'default',
+    label: t('admin.accounts.bulkEdit.autoSyncIntervalDefault', { hours: bulkGlobalAutoSyncDefaultHours.value }),
+  },
+  ...[1, 6, 12, 24, 72].map(hours => ({
+    value: String(hours),
+    label: t('admin.accounts.bulkEdit.autoSyncIntervalHours', { hours }),
+  })),
+  {
+    value: 'custom',
+    label: t('admin.accounts.bulkEdit.autoSyncIntervalCustom'),
+  },
+])
+
+const hydrateBulkGlobalAutoSyncSettings = async () => {
+  if (typeof adminAPI.accounts.getModelWhitelistAutoSyncSettings !== 'function') return
+  try {
+    const settings = await adminAPI.accounts.getModelWhitelistAutoSyncSettings()
+    if (!settings) return
+    bulkGlobalAutoSyncDefaultEnabled.value = settings.default_enabled !== false
+    if (typeof settings.default_interval_hours === 'number' && settings.default_interval_hours >= 1) {
+      bulkGlobalAutoSyncDefaultHours.value = settings.default_interval_hours
+    }
+  } catch {
+    // Non-blocking global default hydration.
+  }
+}
 const modelSyncPercent = computed(() => {
   const total = modelSyncState.value.total
   return total > 0 ? Math.round((modelSyncState.value.completed / total) * 100) : 0
@@ -1800,10 +1916,27 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     // Persisted as an account-level policy; the sync itself stays a serial read-then-write
     // job so an upstream outage can never wipe a working whitelist.
     const extra = ensureExtra()
-    extra.model_whitelist_auto_sync = {
-      enabled: modelAutoSyncEnabled.value,
-      interval_hours: Number(modelAutoSyncInterval.value) || 24,
-      mode: 'whitelist',
+    if (modelAutoSyncInterval.value === 'default') {
+      if (modelAutoSyncEnabled.value === bulkGlobalAutoSyncDefaultEnabled.value) {
+        // Matches global defaults: clear per-account override so accounts follow global defaults dynamically.
+        extra.model_whitelist_auto_sync = null
+      } else {
+        extra.model_whitelist_auto_sync = {
+          enabled: modelAutoSyncEnabled.value,
+          use_global_default_interval: true,
+          mode: 'whitelist',
+        }
+      }
+    } else {
+      const parsedHours =
+        modelAutoSyncInterval.value === 'custom'
+          ? Math.max(1, Math.min(720, Math.trunc(Number(modelAutoSyncCustomIntervalInput.value) || bulkGlobalAutoSyncDefaultHours.value)))
+          : Number(modelAutoSyncInterval.value) || bulkGlobalAutoSyncDefaultHours.value
+      extra.model_whitelist_auto_sync = {
+        enabled: modelAutoSyncEnabled.value,
+        interval_hours: parsedHours,
+        mode: 'whitelist',
+      }
     }
   }
 
@@ -1845,6 +1978,26 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
 
   if (enableUpstreamBillingAutoProbe.value) {
     updates.upstream_billing_probe_enabled = upstreamBillingAutoProbeMode.value === 'enabled'
+  }
+
+  if (enableUpstreamBillingProbeIntervals.value) {
+    const parseBulkInterval = (raw: string | number | null | undefined): number | null => {
+      const s = String(raw ?? '').trim()
+      if (s === '') return null
+      const n = Number(s)
+      if (!Number.isFinite(n) || !Number.isInteger(n) || (n !== 0 && (n < 5 || n > 1440))) {
+        return -1
+      }
+      return n
+    }
+    const rInt = parseBulkInterval(bulkProbeIntervalInput.value)
+    const bInt = parseBulkInterval(bulkProbeBalanceIntervalInput.value)
+    if (rInt !== null && rInt >= 0) {
+      updates.upstream_billing_probe_interval_minutes = rInt
+    }
+    if (bInt !== null && bInt >= 0) {
+      updates.upstream_billing_probe_balance_interval_minutes = bInt
+    }
   }
 
   if (enableUpstreamRateGuard.value) {
@@ -2020,6 +2173,7 @@ const handleSubmit = async () => {
     enableOpenAIWSMode.value ||
     enableOpenAIAPIKeyWSMode.value ||
     enableUpstreamBillingAutoProbe.value ||
+    enableUpstreamBillingProbeIntervals.value ||
     enableUpstreamRateGuard.value ||
     enableCodexCLIOnly.value ||
     enableCodexCLIOnlyAppServer.value ||
@@ -2033,6 +2187,24 @@ const handleSubmit = async () => {
   if (!hasAnyFieldEnabled) {
     appStore.showError(t('admin.accounts.bulkEdit.noFieldsSelected'))
     return
+  }
+
+  if (enableUpstreamBillingProbeIntervals.value) {
+    const validateBulkInterval = (raw: string | number | null | undefined): 'empty' | 'ok' | 'invalid' => {
+      const s = String(raw ?? '').trim()
+      if (s === '') return 'empty'
+      const n = Number(s)
+      if (!Number.isFinite(n) || !Number.isInteger(n) || (n !== 0 && (n < 5 || n > 1440))) {
+        return 'invalid'
+      }
+      return 'ok'
+    }
+    const rStatus = validateBulkInterval(bulkProbeIntervalInput.value)
+    const bStatus = validateBulkInterval(bulkProbeBalanceIntervalInput.value)
+    if (rStatus === 'invalid' || bStatus === 'invalid' || (rStatus === 'empty' && bStatus === 'empty')) {
+      appStore.showError(t('admin.accounts.upstreamBilling.bulkIntervalInvalid'))
+      return
+    }
   }
 
   // base_url 现在也会作用于 Grok OAuth 订阅账号的转发端点；坏值会让请求期
@@ -2210,6 +2382,9 @@ watch(
       enableOpenAIWSMode.value = false
       enableOpenAIAPIKeyWSMode.value = false
       enableUpstreamBillingAutoProbe.value = false
+      enableUpstreamBillingProbeIntervals.value = false
+      bulkProbeIntervalInput.value = ''
+      bulkProbeBalanceIntervalInput.value = ''
       enableUpstreamRateGuard.value = false
       upstreamRateGuardEnabled.value = false
       upstreamRateGuardMode.value = 'selling_price'
@@ -2225,8 +2400,10 @@ watch(
       enableRpmLimit.value = false
       enableModelAutoSync.value = false
       modelAutoSyncEnabled.value = true
-      modelAutoSyncInterval.value = '24'
+      modelAutoSyncInterval.value = 'default'
+      modelAutoSyncCustomIntervalInput.value = ''
       resetSerialModelSync()
+      void hydrateBulkGlobalAutoSyncSettings()
 
       // Reset all values
       baseUrl.value = ''

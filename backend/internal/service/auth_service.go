@@ -140,6 +140,11 @@ type AuthService struct {
 	loginTwoFactorPolicy  LoginTwoFactorPolicy
 	subsiteService        *SubsiteService
 	loginLockout          LoginLockoutStore
+	passwordLimiter       APIKeyPasswordAttemptLimiter
+
+	// passwordTimingEqualizer 仅供单测注入，用来断言「账号不存在」等分支确实做了
+	// 等成本比对；为 nil 时走默认的占位哈希 bcrypt 比对。
+	passwordTimingEqualizer func(password string)
 
 	// stats 是登录会话的进程内计数（refresh 结果、会话绑定、登录发令牌兜底），按需创建。
 	statsOnce sync.Once
@@ -528,6 +533,9 @@ func (s *AuthService) RegisterWithVerification(ctx context.Context, email, passw
 	if err := s.validateRegistrationEmailQuota(ctx, email); err != nil {
 		return "", nil, err
 	}
+	if err := s.validateRegistrationIPLimit(ctx); err != nil {
+		return "", nil, err
+	}
 
 	// 密码哈希
 	hashedPassword, err := s.HashPassword(password)
@@ -560,8 +568,12 @@ func (s *AuthService) RegisterWithVerification(ctx context.Context, email, passw
 		switch {
 		case errors.Is(err, ErrEmailExists):
 			return "", nil, ErrEmailExists
+		case errors.Is(err, ErrEmailSuffixNotAllowed):
+			return "", nil, err
 		case errors.Is(err, ErrEmailDomainRegistrationLimit):
 			return "", nil, ErrEmailDomainRegistrationLimit
+		case errors.Is(err, ErrRegistrationIPLimitExceeded):
+			return "", nil, ErrRegistrationIPLimitExceeded
 		case errors.Is(err, ErrInvitationCodeInvalid):
 			return "", nil, ErrInvitationCodeInvalid
 		default:
@@ -591,8 +603,8 @@ func (s *AuthService) RegisterWithVerification(ctx context.Context, email, passw
 
 	// 邀请码占用已由 createUserAndClaimInvitation 在“用户创建 + 邀请码占用”的
 	// 同一个数据库事务内原子完成（一次性约束，见函数注释），此处不再单独标记。
-	// 应用优惠码（如果提供且功能已启用）
-	if promoCode != "" && s.promoService != nil && s.settingService != nil && s.settingService.IsPromoCodeEnabled(ctx) {
+	// 应用优惠码（如果提供且功能已启用；活跃分站注册或已归属分站含 auto_bind_subsite 严禁使用主站优惠码）
+	if strings.TrimSpace(promoCode) != "" && autoBoundSubsite == nil && !isSignupPromoCodeBlockedForUser(ctx, user) && s.promoService != nil && s.settingService != nil && s.settingService.IsPromoCodeEnabled(ctx) {
 		if err := s.promoService.ApplyPromoCode(ctx, user.ID, promoCode); err != nil {
 			// 优惠码应用失败不影响注册，只记录日志
 			logger.LegacyPrintf("service.auth", "[Auth] Failed to apply promo code for user %d: %v", user.ID, err)
@@ -883,9 +895,36 @@ func (s *AuthService) IsEmailVerifyEnabled(ctx context.Context) bool {
 	return s.settingService.IsEmailVerifyEnabled(ctx)
 }
 
-// loginTimingDummyHash 是「账号不存在」时用来做等成本 bcrypt 比对的占位哈希。
-// 它对应一个随机口令，不属于任何账号，只用于抹平登录响应时间差（防账号枚举）。
-const loginTimingDummyHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+// passwordHashCost 是 HashPassword 与登录防枚举占位哈希共用的 bcrypt cost。
+// 二者必须一致，否则「账号不存在」与「密码错误」的响应耗时会重新拉开差距。
+const passwordHashCost = bcrypt.DefaultCost
+
+// loginTimingFallbackHash 仅在进程内生成占位哈希失败时兜底（cost 与
+// passwordHashCost 一致，由单测校验）。它不属于任何账号，比对结果总被丢弃。
+const loginTimingFallbackHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+
+var (
+	loginTimingDummyHashOnce  sync.Once
+	loginTimingDummyHashValue []byte
+)
+
+// loginTimingDummyHash 返回进程级占位 bcrypt 哈希：首次调用时用随机口令按
+// passwordHashCost 生成一次并缓存，之后每次请求只做比对、绝不重新生成。
+func loginTimingDummyHash() []byte {
+	loginTimingDummyHashOnce.Do(func() {
+		loginTimingDummyHashValue = []byte(loginTimingFallbackHash)
+		secret := make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			return
+		}
+		hashed, err := bcrypt.GenerateFromPassword(secret, passwordHashCost)
+		if err != nil {
+			return
+		}
+		loginTimingDummyHashValue = hashed
+	})
+	return loginTimingDummyHashValue
+}
 
 // Login 用户登录，返回JWT token
 func (s *AuthService) Login(ctx context.Context, email, password string) (string, *User, error) {
@@ -904,7 +943,7 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (string
 	}
 
 	// 验证密码
-	if !s.CheckPassword(password, user.PasswordHash) {
+	if !s.checkPasswordWithTimingEqualization(password, user.PasswordHash) {
 		return "", nil, ErrInvalidCredentials
 	}
 
@@ -995,6 +1034,9 @@ func (s *AuthService) loginOrRegisterOAuthWithTokenPair(ctx context.Context, ema
 					return nil, nil, false, err
 				}
 			}
+			if err := s.validateRegistrationIPLimit(ctx); err != nil {
+				return nil, nil, false, err
+			}
 
 			// 检查是否需要邀请码
 			var invitationRedeemCode *RedeemCode
@@ -1056,13 +1098,20 @@ func (s *AuthService) loginOrRegisterOAuthWithTokenPair(ctx context.Context, ema
 				txCtx := dbent.NewTxContext(ctx, tx)
 
 				if err := s.createOAuthRegisteredUser(txCtx, newUser); err != nil {
-					if errors.Is(err, ErrEmailExists) {
+					switch {
+					case errors.Is(err, ErrEmailExists):
 						user, err = s.userRepo.GetByEmail(ctx, email)
 						if err != nil {
 							logger.LegacyPrintf("service.auth", "[Auth] Database error getting user after conflict: %v", err)
 							return nil, nil, false, ErrServiceUnavailable
 						}
-					} else {
+					case errors.Is(err, ErrRegistrationIPLimitExceeded):
+						return nil, nil, false, ErrRegistrationIPLimitExceeded
+					case errors.Is(err, ErrEmailDomainRegistrationLimit):
+						return nil, nil, false, ErrEmailDomainRegistrationLimit
+					case errors.Is(err, ErrEmailSuffixNotAllowed):
+						return nil, nil, false, err
+					default:
 						logger.LegacyPrintf("service.auth", "[Auth] Database error creating oauth user: %v", err)
 						return nil, nil, false, ErrServiceUnavailable
 					}
@@ -1086,13 +1135,20 @@ func (s *AuthService) loginOrRegisterOAuthWithTokenPair(ctx context.Context, ema
 				}
 			} else {
 				if err := s.createOAuthRegisteredUser(ctx, newUser); err != nil {
-					if errors.Is(err, ErrEmailExists) {
+					switch {
+					case errors.Is(err, ErrEmailExists):
 						user, err = s.userRepo.GetByEmail(ctx, email)
 						if err != nil {
 							logger.LegacyPrintf("service.auth", "[Auth] Database error getting user after conflict: %v", err)
 							return nil, nil, false, ErrServiceUnavailable
 						}
-					} else {
+					case errors.Is(err, ErrRegistrationIPLimitExceeded):
+						return nil, nil, false, ErrRegistrationIPLimitExceeded
+					case errors.Is(err, ErrEmailDomainRegistrationLimit):
+						return nil, nil, false, ErrEmailDomainRegistrationLimit
+					case errors.Is(err, ErrEmailSuffixNotAllowed):
+						return nil, nil, false, err
+					default:
 						logger.LegacyPrintf("service.auth", "[Auth] Database error creating oauth user: %v", err)
 						return nil, nil, false, ErrServiceUnavailable
 					}
@@ -1151,16 +1207,38 @@ func (s *AuthService) loginOrRegisterOAuthWithTokenPair(ctx context.Context, ema
 	return tokenPair, user, created, nil
 }
 
+// isSignupPromoCodeBlockedForUser reports whether main-site signup promo codes must
+// be blocked for this registration: either the request is in an active subsite context
+// or the user is already bound to a subsite (including main-host auto_bind_subsite).
+func isSignupPromoCodeBlockedForUser(ctx context.Context, user *User) bool {
+	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+		return true
+	}
+	if user != nil && user.SubsiteID != nil {
+		return true
+	}
+	return false
+}
+
 func (s *AuthService) ApplyOAuthSignupPromoCode(ctx context.Context, userID int64, promoCode string) {
-	if userID <= 0 {
+	promoCode = strings.TrimSpace(promoCode)
+	if s == nil || userID <= 0 || promoCode == "" || s.userRepo == nil || s.promoService == nil || s.settingService == nil || !s.settingService.IsPromoCodeEnabled(ctx) {
 		return
 	}
-	s.applyOAuthSignupPromoCode(ctx, &User{ID: userID}, promoCode)
+	if isSignupPromoCodeBlockedForUser(ctx, nil) {
+		return
+	}
+	user, err := s.userRepo.GetByID(ctx, userID)
+	if err != nil || user == nil {
+		logger.LegacyPrintf("service.auth", "[Auth] Skip oauth signup promo code for user %d: failed to inspect user subsite attribution: %v", userID, err)
+		return
+	}
+	s.applyOAuthSignupPromoCode(ctx, user, promoCode)
 }
 
 func (s *AuthService) applyOAuthSignupPromoCode(ctx context.Context, user *User, promoCode string) *User {
 	promoCode = strings.TrimSpace(promoCode)
-	if user == nil || user.ID <= 0 || promoCode == "" || s.promoService == nil || s.settingService == nil || !s.settingService.IsPromoCodeEnabled(ctx) {
+	if user == nil || user.ID <= 0 || promoCode == "" || isSignupPromoCodeBlockedForUser(ctx, user) || s.promoService == nil || s.settingService == nil || !s.settingService.IsPromoCodeEnabled(ctx) {
 		return user
 	}
 	if err := s.promoService.ApplyPromoCode(ctx, user.ID, promoCode); err != nil {
@@ -1492,7 +1570,15 @@ func (s *AuthService) validateRegistrationEmailQuota(ctx context.Context, email 
 	if !IsRegistrationEmailSuffixLimited(email, whitelist) {
 		return nil
 	}
-	if !s.settingService.IsRegistrationEmailDomainQuotaEnabled(ctx) || !s.settingService.IsEmailVerifyEnabled(ctx) {
+	if !s.settingService.IsRegistrationEmailDomainQuotaEnabled(ctx) {
+		return buildEmailSuffixNotAllowedError(whitelist)
+	}
+	emailVerifyEnabled, verifyErr := s.settingService.IsEmailVerifyEnabledChecked(ctx)
+	if verifyErr != nil {
+		logger.LegacyPrintf("service.auth", "[Auth] Failed to check email verification policy for domain quota: %v", verifyErr)
+		return ErrServiceUnavailable
+	}
+	if !emailVerifyEnabled {
 		return buildEmailSuffixNotAllowedError(whitelist)
 	}
 
@@ -1521,15 +1607,15 @@ func (s *AuthService) validateRegistrationEmailQuota(ctx context.Context, email 
 }
 
 // createOAuthRegisteredUser 创建第三方登录/注册产生的新账号。
-// 真实邮箱必须走与邮箱注册相同的原子守卫（别名去重 + 域名限量），
-// 渠道合成邮箱是内部占位，不参与真实邮箱策略。
+// 真实邮箱必须走与邮箱注册相同的原子守卫（别名去重 + 域名限量 + 同 IP 限制），
+// 渠道合成邮箱是内部占位，不参与真实邮箱策略，但仍受同 IP 注册数量限制约束。
 func (s *AuthService) createOAuthRegisteredUser(ctx context.Context, user *User) error {
 	if user == nil {
 		return ErrServiceUnavailable
 	}
 	applySubsiteAttributionOnNewUser(ctx, user)
 	if isReservedEmail(user.Email) {
-		return s.userRepo.Create(ctx, user)
+		return s.createUserWithRegistrationGuards(ctx, user, false, "")
 	}
 	return s.createUserWithRegistrationEmailGuard(ctx, user)
 }
@@ -1545,23 +1631,61 @@ func (s *AuthService) createUserWithRegistrationEmailGuard(ctx context.Context, 
 	}
 	domain := RegistrationEmailDomain(user.Email)
 	if !IsRegistrationEmailSuffixLimited(user.Email, whitelist) {
-		return s.userRepo.CreateWithEmailAliasGuard(ctx, user)
+		return s.createUserWithRegistrationGuards(ctx, user, true, "")
 	}
 	// 开关关闭或邮箱验证关闭时非白名单域名在校验阶段已被拒绝；此处兜底防御设置竞态变更。
-	if s.settingService == nil || !s.settingService.IsRegistrationEmailDomainQuotaEnabled(ctx) || !s.settingService.IsEmailVerifyEnabled(ctx) {
+	if s.settingService == nil || !s.settingService.IsRegistrationEmailDomainQuotaEnabled(ctx) {
+		return buildEmailSuffixNotAllowedError(whitelist)
+	}
+	emailVerifyEnabled, verifyErr := s.settingService.IsEmailVerifyEnabledChecked(ctx)
+	if verifyErr != nil {
+		logger.LegacyPrintf("service.auth", "[Auth] Failed to check email verification policy during user creation: %v", verifyErr)
+		return ErrServiceUnavailable
+	}
+	if !emailVerifyEnabled {
 		return buildEmailSuffixNotAllowedError(whitelist)
 	}
 	if domain == "" {
 		return buildEmailSuffixNotAllowedError(whitelist)
 	}
-	quotaRepo, ok := s.userRepo.(RegistrationEmailDomainRepository)
-	if !ok {
+	return s.createUserWithRegistrationGuards(ctx, user, true, domain)
+}
+
+func (s *AuthService) createUserWithRegistrationGuards(ctx context.Context, user *User, guardEmailAlias bool, domain string) error {
+	if s == nil || s.userRepo == nil {
+		return ErrServiceUnavailable
+	}
+	ipGuard, err := s.resolveRegistrationIPGuard(ctx)
+	if err != nil {
+		return err
+	}
+	if ipGuard != nil {
+		ipRepo, ok := s.userRepo.(RegistrationIPRepository)
+		if ok {
+			return ipRepo.CreateWithRegistrationGuards(ctx, user, RegistrationGuardOptions{
+				GuardEmailAlias: guardEmailAlias,
+				DomainLimit:     domain,
+				IPLimit:         ipGuard,
+			})
+		}
 		if s.entClient != nil {
 			return ErrServiceUnavailable
 		}
+	}
+	if domain != "" {
+		quotaRepo, ok := s.userRepo.(RegistrationEmailDomainRepository)
+		if !ok {
+			if s.entClient != nil {
+				return ErrServiceUnavailable
+			}
+			return s.userRepo.CreateWithEmailAliasGuard(ctx, user)
+		}
+		return quotaRepo.CreateWithEmailAliasGuardAndDomainLimit(ctx, user, domain)
+	}
+	if guardEmailAlias {
 		return s.userRepo.CreateWithEmailAliasGuard(ctx, user)
 	}
-	return quotaRepo.CreateWithEmailAliasGuardAndDomainLimit(ctx, user, domain)
+	return s.userRepo.Create(ctx, user)
 }
 
 // createUserAndClaimInvitation 原子化完成“用户创建 + 邀请码占用”。
@@ -1856,7 +1980,7 @@ func (s *AuthService) GetAccessTokenExpiresIn() int {
 
 // HashPassword 使用bcrypt加密密码
 func (s *AuthService) HashPassword(password string) (string, error) {
-	hashedBytes, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hashedBytes, err := bcrypt.GenerateFromPassword([]byte(password), passwordHashCost)
 	if err != nil {
 		return "", err
 	}
@@ -1869,57 +1993,27 @@ func (s *AuthService) CheckPassword(password, hashedPassword string) bool {
 	return err == nil
 }
 
+// checkPasswordWithTimingEqualization 校验密码；失败时若库里哈希缺失/损坏（bcrypt
+// 会立即返回）或 cost 低于现行值（比对明显更快），补一次等成本比对，避免据此
+// 区分账号是否存在。
+func (s *AuthService) checkPasswordWithTimingEqualization(password, hashedPassword string) bool {
+	if s.CheckPassword(password, hashedPassword) {
+		return true
+	}
+	if cost, costErr := bcrypt.Cost([]byte(hashedPassword)); costErr != nil || cost < passwordHashCost {
+		s.EqualizePasswordTiming(password)
+	}
+	return false
+}
+
 // EqualizePasswordTiming 执行一次等成本的 bcrypt 比对，用于「账号不存在」分支
 // 抹平响应时间差。结果固定为 false，不参与任何判断。
 func (s *AuthService) EqualizePasswordTiming(password string) {
-	_ = bcrypt.CompareHashAndPassword([]byte(loginTimingDummyHash), []byte(password))
-}
-
-// RefreshToken 刷新token
-func (s *AuthService) RefreshToken(ctx context.Context, oldTokenString string) (string, error) {
-	// 验证旧token（即使过期也允许，用于刷新）
-	claims, err := s.ValidateToken(oldTokenString)
-	if err != nil && !errors.Is(err, ErrTokenExpired) {
-		return "", err
+	if s != nil && s.passwordTimingEqualizer != nil {
+		s.passwordTimingEqualizer(password)
+		return
 	}
-
-	// 获取最新的用户信息
-	user, err := s.userRepo.GetByID(ctx, claims.UserID)
-	if err != nil {
-		if errors.Is(err, ErrUserNotFound) {
-			return "", ErrInvalidToken
-		}
-		logger.LegacyPrintf("service.auth", "[Auth] Database error refreshing token: %v", err)
-		return "", ErrServiceUnavailable
-	}
-
-	// 检查用户状态
-	if !user.IsActive() {
-		return "", ErrUserNotActive
-	}
-
-	// Security: Check TokenVersion to prevent refreshing revoked tokens
-	// This ensures tokens issued before a password change cannot be refreshed
-	if claims.TokenVersion != resolvedTokenVersion(user) {
-		return "", ErrTokenRevoked
-	}
-
-	// 会话绑定检查：指纹变化的旧 token 的处置由 security.session_binding_on_mismatch 决定：
-	// rebind（默认）只放行「浏览器家族 + 系统家族没变、只是 IP 变了」，下面签发的新 token 带当前指纹，
-	// 即「重绑」；家族变了、或 revoke 模式，撤销整个会话家族。
-	// refresh 路径始终校验绑定（不再受后台 session_binding_enabled 开关控制），
-	// 只有 security.session_binding_mode=off 才整体关闭。
-	if s.cfg != nil && !s.cfg.SessionBindingDisabled() && claims.BindingHash != "" {
-		binding := SessionBindingFromContext(ctx)
-		if !binding.Matches(s.cfg.Security.SessionBindingMode, claims.BindingHash, claims.BindingCoarse) &&
-			(s.cfg.SessionBindingRevokeOnMismatch() || !binding.ClientFamilyMatches(claims.BindingCoarse)) {
-			_ = s.RevokeSessionFamily(ctx, claims.SessionID)
-			return "", ErrSessionBindingMismatch
-		}
-	}
-
-	// 生成新token
-	return s.GenerateToken(ctx, user)
+	_ = bcrypt.CompareHashAndPassword(loginTimingDummyHash(), []byte(password))
 }
 
 // IsPasswordResetEnabled 检查是否启用密码重置功能
@@ -2054,39 +2148,74 @@ func (s *AuthService) ResetPassword(ctx context.Context, email, token, newPasswo
 
 // ResetPasswordForUser 重置密码并返回被重置的用户 ID，供调用方继续清理 2FA 登录凭证等关联会话态。
 func (s *AuthService) ResetPasswordForUser(ctx context.Context, email, token, newPassword string) (int64, error) {
-	// Check if password reset is enabled
-	if !s.IsPasswordResetEnabled(ctx) {
-		return 0, infraerrors.Forbidden("PASSWORD_RESET_DISABLED", "password reset is not enabled")
-	}
-
 	if s.emailService == nil {
 		return 0, ErrServiceUnavailable
 	}
 
-	// Verify and consume the reset token (one-time use)
-	if err := s.emailService.ConsumePasswordResetToken(ctx, email, token); err != nil {
+	// Validate password bounds BEFORE consuming the one-time token so an invalid
+	// password (>72 bytes for bcrypt or <8 chars) never burns the user's link.
+	if len([]rune(newPassword)) < 8 {
+		return 0, infraerrors.BadRequest("PASSWORD_TOO_SHORT", "password must be at least 8 characters")
+	}
+	if len(newPassword) > 72 {
+		return 0, infraerrors.BadRequest("PASSWORD_TOO_LONG", "password must not exceed 72 bytes")
+	}
+
+	allowRegular := s.IsPasswordResetEnabled(ctx)
+
+	// Non-consuming token precheck BEFORE account lookup so unauthenticated callers
+	// with an arbitrary token cannot distinguish inactive accounts (USER_NOT_ACTIVE)
+	// from nonexistent emails (INVALID_RESET_TOKEN), while valid tokens remain unburned
+	// if downstream validation fails.
+	if err := s.emailService.VerifyPasswordResetTokenWithPolicy(ctx, email, token, allowRegular); err != nil {
 		return 0, err
 	}
 
-	// Get user
+	// Load and validate target account & tenant isolation BEFORE consuming the
+	// one-time token so cross-tenant hosts or accounts promoted to admin after
+	// link issuance cannot bypass policy or burn another tenant's token.
 	user, err := s.userRepo.GetByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, ErrUserNotFound) {
-			return 0, subemail.ErrInvalidResetToken // Token was valid but user was deleted
+			if !allowRegular {
+				return 0, subemail.ErrPasswordResetDisabled
+			}
+			return 0, subemail.ErrInvalidResetToken
 		}
 		logger.LegacyPrintf("service.auth", "[Auth] Database error getting user for password reset: %v", err)
 		return 0, ErrServiceUnavailable
 	}
-
-	// Check if user is active
 	if !user.IsActive() {
+		if !allowRegular {
+			return 0, subemail.ErrPasswordResetDisabled
+		}
 		return 0, ErrUserNotActive
 	}
+	if reqTenant, ok := SubsiteTenantFromContext(ctx); ok && reqTenant != nil && reqTenant.IsActive() {
+		if user.SubsiteID == nil || *user.SubsiteID != reqTenant.ID || user.IsAdmin() {
+			if !allowRegular {
+				return 0, subemail.ErrPasswordResetDisabled
+			}
+			return 0, subemail.ErrInvalidResetToken
+		}
+	}
+	if !allowRegular && user.IsAdmin() {
+		return 0, subemail.ErrPasswordResetDisabled
+	}
 
-	// Hash new password
+	// Hash new password BEFORE consuming the token so bcrypt errors cannot burn it.
 	hashedPassword, err := s.HashPassword(newPassword)
 	if err != nil {
 		return 0, fmt.Errorf("hash password: %w", err)
+	}
+
+	// Atomically verify and consume the reset token (one-time use). When public
+	// self-service password reset is disabled (allowRegular=false), ONLY
+	// admin/subsite-issued one-time tokens (AdminIssued=true) with an exact token
+	// match are accepted; missing, non-admin, and mismatched tokens all return
+	// ErrPasswordResetDisabled to prevent unauthenticated enumeration.
+	if err := s.emailService.ConsumePasswordResetTokenWithPolicy(ctx, email, token, allowRegular); err != nil {
+		return 0, err
 	}
 
 	// Update password and increment TokenVersion
@@ -2100,18 +2229,24 @@ func (s *AuthService) ResetPasswordForUser(ctx context.Context, email, token, ne
 		return 0, ErrServiceUnavailable
 	}
 
-	// Also revoke all refresh tokens for this user
-	if err := s.RevokeAllUserSessions(ctx, user.ID); err != nil {
-		logger.LegacyPrintf("service.auth", "[Auth] Failed to revoke refresh tokens for user %d: %v", user.ID, err)
+	// Bound post-commit revocations to a non-cancellable context so immediate
+	// client disconnect cannot skip uak_ or Redis session revocation.
+	revokeCtx, cancelRevoke := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelRevoke()
+
+	// 忘记密码重置属于账号找回/应急恢复场景：先于 Redis 会话撤销同步吊销个人接口密钥（uak_），
+	// 防止 Redis 故障或遗留 uak_ 继续持有访问权限。
+	s.RevokePersonalAPIKeyQuietly(revokeCtx, user.ID, "password reset")
+
+	// Revoke all refresh tokens & access tokens issued before now.
+	if err := s.RevokeAllUserTokens(revokeCtx, user.ID); err != nil {
+		logger.LegacyPrintf("service.auth", "[Auth] Failed to revoke sessions for user %d: %v", user.ID, err)
 		// Don't return error - password was already changed successfully
 	}
-
-	// 忘记密码重置属于账号找回/应急恢复场景：同步吊销个人接口密钥，防止遗留 uak_ 继续持有访问权限。
-	s.RevokePersonalAPIKeyQuietly(ctx, user.ID, "password reset")
 	// 密码重置成功后解除该邮箱的登录失败锁定，避免找回密码后仍被锁在外面。
-	_ = s.ClearLoginLockout(ctx, email)
+	_ = s.ClearLoginLockout(revokeCtx, email)
 	if user.Email != "" && !strings.EqualFold(user.Email, email) {
-		_ = s.ClearLoginLockout(ctx, user.Email)
+		_ = s.ClearLoginLockout(revokeCtx, user.Email)
 	}
 
 	logger.LegacyPrintf("service.auth", "[Auth] Password reset successful for user: %s", email)
@@ -2992,4 +3127,21 @@ func (s *AuthService) snapshotPlatformQuotaDefaults(ctx context.Context, userID 
 		logger.LegacyPrintf("service.auth", "[Auth] Warning: snapshot platform quota failed user=%d: %v (fail-open)", userID, err)
 	}
 	return nil
+}
+
+// SnapshotDefaultPlatformQuotasForUser snapshots global default platform quotas
+// for a newly created user (fail-open). Used by subsite owner manual user creation
+// without inheriting platform signup balance or default subscriptions.
+func (s *AuthService) SnapshotDefaultPlatformQuotasForUser(ctx context.Context, userID int64) {
+	if s == nil || userID <= 0 || s.settingService == nil || s.userPlatformQuotaRepo == nil {
+		return
+	}
+	quotas, err := s.settingService.GetDefaultPlatformQuotas(ctx)
+	if err != nil {
+		logger.LegacyPrintf("service.auth", "[Auth] Warning: load default platform quotas failed user=%d: %v (fail-open)", userID, err)
+		return
+	}
+	if err := snapshotUserPlatformQuotaDefaults(ctx, s.userPlatformQuotaRepo, userID, quotas); err != nil {
+		logger.LegacyPrintf("service.auth", "[Auth] Warning: snapshot platform quota failed user=%d: %v (fail-open)", userID, err)
+	}
 }

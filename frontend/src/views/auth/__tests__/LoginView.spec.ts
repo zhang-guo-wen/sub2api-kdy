@@ -41,12 +41,17 @@ const publicSettings = {
   login_agreement_documents: []
 }
 
-vi.mock('vue-router', () => ({
-  useRouter: () => ({
-    push: pushMock,
-    currentRoute: { value: { query: currentRouteQuery.value } }
-  })
-}))
+vi.mock('vue-router', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('vue-router')>()
+  return {
+    ...actual,
+    useRoute: () => ({ query: currentRouteQuery.value }),
+    useRouter: () => ({
+      push: pushMock,
+      currentRoute: { value: { query: currentRouteQuery.value } }
+    })
+  }
+})
 
 vi.mock('vue-i18n', () => ({
   createI18n: () => ({
@@ -224,6 +229,29 @@ describe('LoginView autofill contract', () => {
     expect(wrapper.get('[data-testid="agreement-prompt"]').attributes('data-visible')).toBe('true')
     expect(buildOAuthLoginStartURLMock).not.toHaveBeenCalled()
     expect(startOAuthLoginMock).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps email and password inputs enabled for autofill even when login agreement is unchecked', async () => {
+    getPublicSettingsMock.mockResolvedValueOnce({
+      ...publicSettings,
+      login_agreement_enabled: true,
+      login_agreement_mode: 'checkbox',
+      login_agreement_documents: [{ id: 'terms', title: 'Terms', content_md: '# Terms' }]
+    })
+    const wrapper = mountLogin()
+    await flushPromises()
+
+    expect(wrapper.get('#email').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('#password').attributes('disabled')).toBeUndefined()
+
+    await wrapper.get('#email').setValue('user@example.com')
+    await wrapper.get('#password').setValue('secret123')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(showWarningMock).toHaveBeenCalledWith('legal.loginAgreementPrompt.loginRequiredWarning')
+    expect(wrapper.get('[data-testid="login-agreement-wrap"]').classes()).toContain('ring-2')
     wrapper.unmount()
   })
 })

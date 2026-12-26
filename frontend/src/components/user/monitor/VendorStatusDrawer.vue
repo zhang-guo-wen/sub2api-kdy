@@ -2,7 +2,8 @@
   <BaseDialog
     :show="open"
     :title="t('vendorStatus.drawerTitle')"
-    :description="t('vendorStatus.drawerDescription')"
+    :help="t('vendorStatus.drawerDescription')"
+    help-width-class="w-72"
     width="wide"
     :close-on-click-outside="true"
     @close="emit('close')"
@@ -59,7 +60,7 @@
               color="neutral"
               variant="outline"
               size="xs"
-              icon="i-lucide-refresh-cw"
+              icon="i-kubai-rotate-cw"
               data-testid="vendor-status-refresh-btn"
               :label="refreshing ? t('vendorStatus.refreshing') : t('vendorStatus.refresh')"
               :ui="{ leadingIcon: refreshing ? 'animate-spin motion-reduce:animate-none' : '' }"
@@ -111,7 +112,7 @@
         role="status"
         data-testid="vendor-status-fallback-hint"
       >
-        <UIcon name="i-lucide-info" class="size-3.5 shrink-0 text-dimmed" />
+        <UIcon name="i-kubai-info" class="size-3.5 shrink-0 text-dimmed" />
         <span>{{ t('vendorStatus.liveUnavailableHint') }}</span>
       </div>
 
@@ -162,7 +163,7 @@
                       />
                       <UIcon
                         v-else
-                        :name="brandVisual(item.id).icon || 'i-lucide-globe'"
+                        :name="brandVisual(item.id).icon || 'i-kubai-globe'"
                         class="size-4 shrink-0"
                         :class="brandVisual(item.id).accentClass"
                       />
@@ -206,7 +207,7 @@
                   </span>
                 </div>
 
-                <p class="text-xs leading-relaxed text-muted">
+                <p class="line-clamp-1 text-xs leading-relaxed text-muted" :title="localizedDescription(item)">
                   {{ localizedDescription(item) }}
                 </p>
 
@@ -228,7 +229,7 @@
                     class="mt-2 inline-flex items-center gap-1 rounded-md border border-default bg-default px-2 py-1 text-[11px] font-medium text-highlighted transition-colors hover:border-primary/45 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
                   >
                     <span>{{ t('vendorStatus.viewIncident') }}</span>
-                    <UIcon name="i-lucide-arrow-up-right" class="size-3 shrink-0 opacity-75" />
+                    <UIcon name="i-kubai-arrow-up-right" class="size-3 shrink-0 opacity-75" />
                   </a>
                 </div>
               </div>
@@ -250,7 +251,7 @@
                   class="inline-flex shrink-0 items-center gap-1 rounded-lg border border-default bg-muted/40 px-2.5 py-1 text-xs font-medium text-primary transition-colors hover:border-primary/40 hover:bg-primary/10 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
                 >
                   <span>{{ t('vendorStatus.openOfficialPage') }}</span>
-                  <UIcon name="i-lucide-external-link" class="size-3.5 shrink-0" />
+                  <UIcon name="i-kubai-external-link" class="size-3.5 shrink-0" />
                 </a>
               </div>
             </article>

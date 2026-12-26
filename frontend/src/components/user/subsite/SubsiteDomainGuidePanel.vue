@@ -7,14 +7,14 @@
   >
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-1.5 text-xs font-semibold text-highlighted">
-        <UIcon name="i-lucide-book-open" class="size-4 text-primary shrink-0" aria-hidden="true" />
+        <UIcon name="i-kubai-book-open" class="size-4 text-primary shrink-0" aria-hidden="true" />
         <span>{{ t('subsiteAdmin.domains.guide.title') }}</span>
       </div>
       <UButton
         size="xs"
         color="neutral"
         variant="ghost"
-        :icon="expanded ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
+        :icon="expanded ? 'i-kubai-chevron-up' : 'i-kubai-chevron-down'"
         :label="expanded ? t('subsiteAdmin.domains.guide.toggleHide') : t('subsiteAdmin.domains.guide.toggleShow')"
         data-testid="domain-guide-toggle-btn"
         @click="expanded = !expanded"
@@ -45,20 +45,20 @@
         </div>
       </div>
 
-      <!-- Critical Provider-Specific Callout Pill -->
-      <div
+      <!-- Critical Provider-Specific Tip -->
+      <p
         v-if="provider === 'cloudflare' || provider === 'aliyun' || provider === 'dnspod'"
-        class="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/[0.08] px-3 py-2 text-xs text-default dark:bg-warning/[0.12]"
+        class="flex items-start gap-1.5 text-xs leading-relaxed text-toned"
       >
-        <UIcon name="i-lucide-alert-triangle" class="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
-        <span class="leading-relaxed font-medium text-highlighted">
+        <UIcon name="i-kubai-triangle-alert" class="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
+        <span>
           {{
             provider === 'cloudflare'
               ? t('subsiteAdmin.domains.guide.cloudflareProxyTip')
               : t('subsiteAdmin.domains.guide.aliyunPrefixTip')
           }}
         </span>
-      </div>
+      </p>
 
       <!-- 3 Numbered Concrete Click Steps -->
       <ol class="space-y-2">
@@ -88,7 +88,7 @@
     <div class="border-b border-default px-4 py-3.5 sm:px-5">
       <div class="flex items-center gap-2">
         <div class="flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary" aria-hidden="true">
-          <UIcon name="i-lucide-circle-help" class="size-4" />
+          <UIcon name="i-kubai-circle-help" class="size-4" />
         </div>
         <div class="min-w-0">
           <h3 class="text-sm font-semibold text-highlighted">{{ t('subsiteAdmin.domains.faq.title') }}</h3>
@@ -110,7 +110,7 @@
             {{ item.question }}
           </span>
           <UIcon
-            :name="openFaqKey === item.key ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
+            :name="openFaqKey === item.key ? 'i-kubai-chevron-up' : 'i-kubai-chevron-down'"
             class="size-4 shrink-0 text-muted transition-transform"
             aria-hidden="true"
           />
@@ -144,7 +144,7 @@ const props = withDefaults(
     provider: 'cloudflare',
     host: '@',
     target: '',
-    defaultExpanded: true,
+    defaultExpanded: false,
   },
 )
 
@@ -158,10 +158,10 @@ const expanded = ref(props.defaultExpanded)
 const openFaqKey = ref<string | null>('propagation')
 
 const providerOptions = computed(() => [
-  { value: 'cloudflare' as const, label: t('subsiteAdmin.domains.providers.cloudflare'), icon: 'i-lucide-cloud' },
-  { value: 'aliyun' as const, label: t('subsiteAdmin.domains.providers.aliyun'), icon: 'i-lucide-server' },
-  { value: 'dnspod' as const, label: t('subsiteAdmin.domains.providers.dnspod'), icon: 'i-lucide-network' },
-  { value: 'other' as const, label: t('subsiteAdmin.domains.providers.other'), icon: 'i-lucide-globe' },
+  { value: 'cloudflare' as const, label: t('subsiteAdmin.domains.providers.cloudflare'), icon: 'i-kubai-cloud' },
+  { value: 'aliyun' as const, label: t('subsiteAdmin.domains.providers.aliyun'), icon: 'i-kubai-server' },
+  { value: 'dnspod' as const, label: t('subsiteAdmin.domains.providers.dnspod'), icon: 'i-kubai-network' },
+  { value: 'other' as const, label: t('subsiteAdmin.domains.providers.other'), icon: 'i-kubai-globe' },
 ])
 
 const providerSteps = computed(() => {

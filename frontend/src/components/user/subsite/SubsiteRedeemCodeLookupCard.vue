@@ -1,18 +1,21 @@
 <template>
   <section class="surface-card space-y-4 p-4 sm:p-5" data-testid="subsite-redeem-lookup-card">
-    <div class="flex items-start gap-3">
+    <div class="flex items-center gap-3">
       <div
-        class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-primary/20 bg-primary/10 text-primary"
+        class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-primary/20 bg-primary/10 text-primary"
       >
-        <UIcon name="i-lucide-search-check" class="h-5 w-5" />
+        <UIcon name="i-kubai-search-check" class="h-4.5 w-4.5" />
       </div>
-      <div class="min-w-0 flex-1">
+      <div class="flex min-w-0 flex-1 items-center gap-1.5">
         <h3 class="text-base font-semibold text-highlighted">
           {{ t('subsiteAdmin.finance.redeemLookup.title') }}
         </h3>
-        <p class="mt-0.5 text-xs leading-5 text-muted">
-          {{ t('subsiteAdmin.finance.redeemLookup.description') }}
-        </p>
+        <HelpTooltip
+          trigger="auto"
+          side="bottom"
+          :content="t('subsiteAdmin.finance.redeemLookup.description')"
+          width-class="w-72"
+        />
       </div>
     </div>
 
@@ -20,7 +23,7 @@
       <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center">
         <UInput
           v-model="codeInput"
-          icon="i-lucide-key-round"
+          icon="i-kubai-key-round"
           autocomplete="off"
           spellcheck="false"
           maxlength="128"
@@ -34,7 +37,7 @@
           <UButton
             type="submit"
             color="primary"
-            icon="i-lucide-search"
+            icon="i-kubai-search"
             class="h-10 flex-1 justify-center rounded-xl px-4 sm:flex-none"
             :loading="lookingUp"
             :label="t('subsiteAdmin.finance.redeemLookup.submit')"
@@ -45,7 +48,7 @@
             type="button"
             color="neutral"
             variant="outline"
-            icon="i-lucide-x"
+            icon="i-kubai-x"
             class="h-10 justify-center rounded-xl px-3.5"
             :disabled="lookingUp"
             :label="t('subsiteAdmin.finance.redeemLookup.clear')"
@@ -210,7 +213,7 @@
       <div
         class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-default bg-default text-muted"
       >
-        <UIcon name="i-lucide-search-x" class="h-4.5 w-4.5" />
+        <UIcon name="i-kubai-search-x" class="h-4.5 w-4.5" />
       </div>
       <div class="min-w-0 space-y-0.5">
         <div class="text-sm font-medium text-highlighted">
@@ -227,6 +230,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { useClipboard } from '@/composables/useClipboard'
 import { useAppStore } from '@/stores'

@@ -10,6 +10,9 @@ const {
   showWarningMock,
   importCodexSessionMock,
   createOpenAICodexPATMock,
+  getAPIKeyAccountCreateDefaultsMock,
+  getUpstreamBillingProbeSettingsMock,
+  getModelWhitelistAutoSyncSettingsMock,
   authIsSimpleMode,
 } = vi.hoisted(() => ({
   createAccountMock: vi.fn(),
@@ -19,6 +22,9 @@ const {
   showWarningMock: vi.fn(),
   importCodexSessionMock: vi.fn(),
   createOpenAICodexPATMock: vi.fn(),
+  getAPIKeyAccountCreateDefaultsMock: vi.fn(),
+  getUpstreamBillingProbeSettingsMock: vi.fn(),
+  getModelWhitelistAutoSyncSettingsMock: vi.fn(),
   authIsSimpleMode: { value: true },
 }))
 
@@ -48,6 +54,9 @@ vi.mock('@/api/admin', () => ({
       checkMixedChannelRisk: vi.fn().mockResolvedValue({ has_risk: false }),
       importCodexSession: importCodexSessionMock,
       createOpenAICodexPAT: createOpenAICodexPATMock,
+      getAPIKeyAccountCreateDefaults: getAPIKeyAccountCreateDefaultsMock,
+      getUpstreamBillingProbeSettings: getUpstreamBillingProbeSettingsMock,
+      getModelWhitelistAutoSyncSettings: getModelWhitelistAutoSyncSettingsMock,
     },
     settings: {
       getWebSearchEmulationConfig: vi.fn().mockResolvedValue({ enabled: false, providers: [] }),
@@ -800,7 +809,15 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     const payload = createAccountMock.mock.calls[0]?.[0]
     expect(payload?.platform).toBe('antigravity')
     expect(payload?.type).toBe('apikey')
+    expect(payload?.credentials?.pool_mode).toBe(true)
     expect(payload?.upstream_billing_probe_enabled).toBe(true)
+    expect(payload?.upstream_billing_rate_sync_enabled).toBe(true)
+    expect(payload?.extra?.upstream_balance_alert).toMatchObject({
+      enabled: true,
+      threshold: 10,
+      auto_pause_enabled: false,
+    })
+    expect(payload?.extra?.upstream_rate_guard).toBeUndefined()
     // 创建成功后前端立即发起一次首探（与其他 apikey 平台一致）。
     expect(probeUpstreamBillingMock).toHaveBeenCalledWith(42)
   })
@@ -860,6 +877,7 @@ describe('CreateAccountModal step flow', () => {
   beforeEach(() => {
     authIsSimpleMode.value = true
     createAccountMock.mockReset().mockResolvedValue({ id: 42, platform: 'openai', type: 'apikey' })
+    updateAccountMock.mockReset()
     probeUpstreamBillingMock.mockReset().mockResolvedValue({})
     syncUpstreamModelsMock.mockReset().mockResolvedValue({ models: [], metadata: {} })
   })
@@ -998,8 +1016,8 @@ describe('CreateAccountModal step flow', () => {
     })
   })
 
-  describe('concurrency clearing (#9308), OpenAI default service_tier downgrade (#9367), and optional upstream billing controls (#1040)', () => {
-    it('allows clearing concurrency input and blocks empty submission before accepting replacement', async () => {
+  describe('concurrency clearing (#9308), OpenAI default service_tier downgrade (#9367), and API-key create defaults (#1040 / #1257)', () => {
+    it('allows clearing concurrency input, blocks empty submission, and applies #1257 defaults for new API-key accounts', async () => {
       const wrapper = mountModal()
       await selectButtonByText(wrapper, 'OpenAI')
       await selectButtonByText(wrapper, 'API Key')
@@ -1019,18 +1037,33 @@ describe('CreateAccountModal step flow', () => {
       await wrapper.get('form#create-account-form').trigger('submit.prevent')
       await flushPromises()
       expect(createAccountMock).toHaveBeenCalledTimes(1)
-      expect(createAccountMock.mock.calls[0]?.[0]?.concurrency).toBe(50)
-      // Default-off optional switches must not leak into payload when untouched
-      expect(createAccountMock.mock.calls[0]?.[0]?.extra?.openai_ignore_default_service_tier_downgrade).toBeUndefined()
-      expect(createAccountMock.mock.calls[0]?.[0]?.extra?.upstream_billing_rate_sync_enabled).toBeUndefined()
-      expect(createAccountMock.mock.calls[0]?.[0]?.extra?.upstream_balance_alert).toBeUndefined()
+      const payload = createAccountMock.mock.calls[0]?.[0]
+      expect(payload?.concurrency).toBe(50)
+      // #1257 default-ON matrix: pool_mode + probe + rate_sync + balance_alert (threshold=10)
+      expect(payload?.credentials?.pool_mode).toBe(true)
+      expect(payload?.credentials?.pool_mode_retry_count).toBe(3)
+      expect(payload?.upstream_billing_probe_enabled).toBe(true)
+      expect(payload?.upstream_billing_rate_sync_enabled).toBe(true)
+      expect(payload?.extra?.upstream_billing_rate_sync_enabled).toBe(true)
+      expect(payload?.extra?.upstream_balance_alert).toMatchObject({
+        enabled: true,
+        threshold: 10,
+        cooldown_minutes: 60,
+        notify_email: true,
+        notify_bark: true,
+        auto_pause_enabled: false,
+        auto_resume_enabled: false,
+      })
+      // Guards and optional non-default switches MUST stay OFF
+      expect(payload?.extra?.upstream_rate_guard).toBeUndefined()
+      expect(payload?.extra?.openai_ignore_default_service_tier_downgrade).toBeUndefined()
     })
 
-    it('submits openai_ignore_default_service_tier_downgrade, upstream_billing_rate_sync_enabled, and upstream_balance_alert when opted in and backfills rate sync before probing on admin create', async () => {
+    it('submits custom balance alert threshold, openai_ignore_default_service_tier_downgrade, and backfills rate sync before probing on admin create', async () => {
       const callOrder: string[] = []
       createAccountMock.mockReset().mockImplementation(async () => {
         callOrder.push('create')
-        // Admin POST /api/v1/admin/accounts strips extra.upstream_billing_rate_sync_enabled
+        // Simulate older backend response without upstream_billing_rate_sync_enabled
         return { id: 88, platform: 'openai', type: 'apikey', extra: {} }
       })
       updateAccountMock.mockReset().mockImplementation(async (id: number, updates: Record<string, unknown>) => {
@@ -1056,10 +1089,12 @@ describe('CreateAccountModal step flow', () => {
       await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
       await advanceToStep(wrapper, 2)
 
-      await wrapper.get('[data-testid="create-upstream-billing-rate-sync"]').trigger('click')
+      // Rate sync & balance alert are already ON by default (#1257)
+      expect(wrapper.get('[data-testid="create-upstream-billing-rate-sync"]').attributes('aria-checked')).toBe('true')
       await openAdvancedOptions(wrapper)
       await wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').trigger('click')
-      await wrapper.get('[data-testid="upstream-balance-alert-enabled"]').trigger('click')
+      expect(wrapper.get('[data-testid="upstream-balance-alert-enabled"]').attributes('aria-checked')).toBe('true')
+      expect((wrapper.get('[data-testid="upstream-balance-alert-threshold"]').element as HTMLInputElement).value).toBe('10')
       await wrapper.get('[data-testid="upstream-balance-alert-threshold"]').setValue('15')
 
       await wrapper.get('form#create-account-form').trigger('submit.prevent')
@@ -1067,13 +1102,17 @@ describe('CreateAccountModal step flow', () => {
 
       expect(createAccountMock).toHaveBeenCalledTimes(1)
       const payload = createAccountMock.mock.calls[0]?.[0]
+      expect(payload?.credentials?.pool_mode).toBe(true)
       expect(payload?.upstream_billing_probe_enabled).toBe(true)
+      expect(payload?.upstream_billing_rate_sync_enabled).toBe(true)
       expect(payload?.extra?.openai_ignore_default_service_tier_downgrade).toBe(true)
       expect(payload?.extra?.upstream_billing_rate_sync_enabled).toBe(true)
       expect(payload?.extra?.upstream_balance_alert).toMatchObject({
         enabled: true,
-        threshold: 15
+        threshold: 15,
+        auto_pause_enabled: false,
       })
+      expect(payload?.extra?.upstream_rate_guard).toBeUndefined()
 
       // Admin backfill: updateAccount called BEFORE probeUpstreamBilling, and never passes rate_multiplier
       expect(callOrder).toEqual(['create', 'update', 'probe'])
@@ -1086,6 +1125,124 @@ describe('CreateAccountModal step flow', () => {
         id: 88,
         extra: { upstream_billing_rate_sync_enabled: true }
       })
+    })
+
+    it('respects manual opt-out of pool mode, rate sync, and balance alert and restores defaults after close/reopen', async () => {
+      const wrapper = mountModal()
+      await selectButtonByText(wrapper, 'OpenAI')
+      await selectButtonByText(wrapper, 'API Key')
+      await wrapper.get('form#create-account-form input[type="text"]').setValue('manual opt-out')
+      await advanceToStep(wrapper, 1)
+      await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+      await advanceToStep(wrapper, 2)
+
+      // Turn off rate sync
+      await wrapper.get('[data-testid="create-upstream-billing-rate-sync"]').trigger('click')
+      await advanceToStep(wrapper, 3)
+      // Turn off pool mode
+      const poolToggle = wrapper.get('[data-testid="account-pool-mode-toggle"]')
+      expect(poolToggle.attributes('aria-checked')).toBe('true')
+      await poolToggle.trigger('click')
+      expect(poolToggle.attributes('aria-checked')).toBe('false')
+      // Turn off balance alert
+      await openAdvancedOptions(wrapper)
+      await wrapper.get('[data-testid="upstream-balance-alert-enabled"]').trigger('click')
+
+      await wrapper.get('form#create-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(createAccountMock).toHaveBeenCalledTimes(1)
+      const payload = createAccountMock.mock.calls[0]?.[0]
+      expect(payload?.credentials?.pool_mode).toBe(false)
+      expect(payload?.upstream_billing_probe_enabled).toBe(true)
+      expect(payload?.upstream_billing_rate_sync_enabled).toBe(false)
+      expect(payload?.extra?.upstream_billing_rate_sync_enabled).toBeUndefined()
+      expect(payload?.extra?.upstream_balance_alert).toMatchObject({
+        enabled: false,
+        auto_pause_enabled: false,
+      })
+      expect(payload?.extra?.upstream_rate_guard).toBeUndefined()
+      expect(updateAccountMock).not.toHaveBeenCalled()
+
+      // Closing and reopening the modal resets all defaults cleanly back to ON
+      createAccountMock.mockClear()
+      await wrapper.setProps({ show: false })
+      await wrapper.setProps({ show: true })
+      await selectButtonByText(wrapper, 'OpenAI')
+      await selectButtonByText(wrapper, 'API Key')
+      await wrapper.get('form#create-account-form input[type="text"]').setValue('fresh after reset')
+      await advanceToStep(wrapper, 1)
+      await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key-2')
+      await wrapper.get('form#create-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      const freshPayload = createAccountMock.mock.calls[0]?.[0]
+      expect(freshPayload?.credentials?.pool_mode).toBe(true)
+      expect(freshPayload?.upstream_billing_probe_enabled).toBe(true)
+      expect(freshPayload?.upstream_billing_rate_sync_enabled).toBe(true)
+      expect(freshPayload?.extra?.upstream_balance_alert).toMatchObject({
+        enabled: true,
+        threshold: 10,
+        auto_pause_enabled: false,
+      })
+    })
+
+    it('turns off rate sync automatically when probe is disabled and skips backfill', async () => {
+      await submitApiKeyAccount('openai', false, true)
+
+      const payload = createAccountMock.mock.calls[0]?.[0]
+      expect(payload?.upstream_billing_probe_enabled).toBe(false)
+      expect(payload?.upstream_billing_rate_sync_enabled).toBe(false)
+      expect(payload?.extra?.upstream_billing_rate_sync_enabled).toBeUndefined()
+      expect(updateAccountMock).not.toHaveBeenCalled()
+      expect(probeUpstreamBillingMock).not.toHaveBeenCalled()
+    })
+
+    it('keeps non-API-key types (Bedrock, Cloudflare, TypeSafe probe) free of unsupported defaults after switching from API Key', async () => {
+      // 1. OpenAI API Key -> Anthropic Bedrock: pool_mode resets to false and billing switches are omitted
+      const bedrockWrapper = mountModal()
+      await selectButtonByText(bedrockWrapper, 'OpenAI')
+      await selectButtonByText(bedrockWrapper, 'API Key')
+      await selectButtonByText(bedrockWrapper, 'Anthropic')
+      await selectButtonByText(bedrockWrapper, 'admin.accounts.bedrockLabel')
+      await bedrockWrapper.get('form#create-account-form input[type="text"]').setValue('bedrock acct')
+      await advanceToStep(bedrockWrapper, 1)
+      const bedrockInputs = bedrockWrapper.findAll('[data-wizard-step="1"] input')
+      await bedrockInputs[0].setValue('AKIA_TEST_KEY')
+      await bedrockInputs[1].setValue('SECRET_TEST_VAL')
+      await bedrockWrapper.get('form#create-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(createAccountMock).toHaveBeenCalledTimes(1)
+      const bedrockPayload = createAccountMock.mock.calls[0]?.[0]
+      expect(bedrockPayload?.type).toBe('bedrock')
+      expect(bedrockPayload?.credentials?.pool_mode).toBeUndefined()
+      expect(bedrockPayload?.upstream_billing_probe_enabled).toBeUndefined()
+      expect(bedrockPayload?.upstream_billing_rate_sync_enabled).toBeUndefined()
+      expect(bedrockPayload?.extra?.upstream_balance_alert).toBeUndefined()
+      bedrockWrapper.unmount()
+
+      // 2. OpenAI API Key -> TypeSafe: pool_mode stays true, billing probe/rate_sync/alert omitted
+      createAccountMock.mockClear()
+      const tsWrapper = mountModal()
+      await selectButtonByText(tsWrapper, 'OpenAI')
+      await selectButtonByText(tsWrapper, 'API Key')
+      await selectButtonByText(tsWrapper, 'TypeSafe / Jev')
+      await tsWrapper.get('form#create-account-form input[type="text"]').setValue('typesafe acct')
+      await advanceToStep(tsWrapper, 1)
+      await tsWrapper.get('form#create-account-form input[type="password"]').setValue('ts-test-val')
+      await tsWrapper.get('form#create-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(createAccountMock).toHaveBeenCalledTimes(1)
+      const tsPayload = createAccountMock.mock.calls[0]?.[0]
+      expect(tsPayload?.platform).toBe('typesafe')
+      expect(tsPayload?.type).toBe('apikey')
+      expect(tsPayload?.credentials?.pool_mode).toBe(true)
+      expect(tsPayload?.upstream_billing_probe_enabled).toBeUndefined()
+      expect(tsPayload?.upstream_billing_rate_sync_enabled).toBeUndefined()
+      expect(tsPayload?.extra?.upstream_balance_alert).toBeUndefined()
+      tsWrapper.unmount()
     })
 
     it('disables openai_ignore_default_service_tier_downgrade for official base_url and resets when base_url changes', async () => {
@@ -1121,7 +1278,7 @@ describe('CreateAccountModal step flow', () => {
       await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
       await advanceToStep(wrapper, 2)
 
-      await wrapper.get('[data-testid="create-upstream-billing-rate-sync"]').trigger('click')
+      expect(wrapper.get('[data-testid="create-upstream-billing-rate-sync"]').attributes('aria-checked')).toBe('true')
       await wrapper.get('form#create-account-form').trigger('submit.prevent')
       await flushPromises()
 
@@ -1149,7 +1306,7 @@ describe('CreateAccountModal step flow', () => {
       await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
       await advanceToStep(wrapper, 2)
 
-      await wrapper.get('[data-testid="create-upstream-billing-rate-sync"]').trigger('click')
+      expect(wrapper.get('[data-testid="create-upstream-billing-rate-sync"]').attributes('aria-checked')).toBe('true')
       await wrapper.get('form#create-account-form').trigger('submit.prevent')
       await flushPromises()
 
@@ -1157,6 +1314,86 @@ describe('CreateAccountModal step flow', () => {
       expect(showWarningMock).toHaveBeenCalledWith('admin.accounts.upstreamBilling.probeFailed')
       expect(probeUpstreamBillingMock).toHaveBeenCalledWith(90)
       expect(wrapper.emitted('created')?.[0]?.[0]).toMatchObject({ id: 90 })
+    })
+
+    it('hydrates global create defaults, probe interval hints, and model auto-sync defaults (#1256)', async () => {
+      createAccountMock.mockReset().mockResolvedValue({
+        id: 1256,
+        platform: 'openai',
+        type: 'apikey',
+        extra: {},
+      })
+      probeUpstreamBillingMock.mockReset().mockResolvedValue({})
+      getAPIKeyAccountCreateDefaultsMock.mockResolvedValueOnce({
+        pool_mode_enabled: false,
+        pool_mode_retry_count: 5,
+        upstream_billing_probe_enabled: true,
+        upstream_billing_rate_sync_enabled: false,
+        upstream_balance_alert_enabled: true,
+        upstream_balance_alert_threshold: 25,
+        upstream_balance_alert_cooldown_minutes: 90,
+        upstream_balance_alert_notify_email: true,
+        upstream_balance_alert_notify_bark: false,
+        upstream_balance_auto_pause_enabled: false,
+        upstream_balance_auto_pause_threshold: null,
+        upstream_balance_auto_pause_confirm_count: 2,
+        upstream_balance_auto_resume_enabled: false,
+        upstream_rate_guard_enabled: true,
+        upstream_rate_guard_mode: 'custom',
+        upstream_rate_guard_max_rate_multiplier: 1.8,
+        upstream_rate_guard_auto_resume: true,
+      })
+      getUpstreamBillingProbeSettingsMock.mockResolvedValueOnce({
+        enabled: true,
+        interval_minutes: 15,
+        balance_interval_minutes: 10,
+      })
+      getModelWhitelistAutoSyncSettingsMock.mockResolvedValueOnce({
+        enabled: true,
+        default_enabled: false,
+        default_interval_hours: 12,
+      })
+
+      const wrapper = mountModal()
+      await flushPromises()
+      await selectButtonByText(wrapper, 'OpenAI')
+      await selectButtonByText(wrapper, 'API Key')
+      await wrapper.get('form#create-account-form input[type="text"]').setValue('global-defaults-test')
+      await advanceToStep(wrapper, 1)
+      await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+
+      // Probe interval inputs reflect hydrated global default minutes in placeholders.
+      expect(
+        wrapper.get('[data-testid="create-upstream-billing-probe-interval-input"]').attributes('placeholder')
+      ).toBe('admin.accounts.upstreamBilling.followGlobalDefaultWithMinutes')
+      expect(
+        wrapper.get('[data-testid="create-upstream-billing-probe-balance-interval-input"]').attributes('placeholder')
+      ).toBe('admin.accounts.upstreamBilling.followGlobalDefaultWithMinutes')
+
+      await wrapper.get('form#create-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(createAccountMock).toHaveBeenCalledTimes(1)
+      const payload = createAccountMock.mock.calls[0]?.[0]
+      expect(payload?.credentials?.pool_mode).toBe(false)
+      expect(payload?.upstream_billing_probe_enabled).toBe(true)
+      expect(payload?.upstream_billing_rate_sync_enabled).toBe(false)
+      expect(payload?.extra?.upstream_balance_alert).toMatchObject({
+        enabled: true,
+        threshold: 25,
+        cooldown_minutes: 90,
+        notify_email: true,
+        notify_bark: false,
+      })
+      expect(payload?.extra?.upstream_rate_guard).toEqual({
+        enabled: true,
+        mode: 'custom',
+        max_rate_multiplier: 1.8,
+        auto_resume: true,
+      })
+      // Unmodified model auto-sync matches global default_enabled=false so extra omits explicit override.
+      expect(payload?.extra?.model_whitelist_auto_sync).toBeUndefined()
+      wrapper.unmount()
     })
   })
 })

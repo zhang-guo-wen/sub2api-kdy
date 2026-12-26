@@ -8,26 +8,42 @@ import (
 	"time"
 )
 
-// recordUsageBillingModel 按计费模型来源、composite 规则与无价兜底确定计费模型。
+// recordUsageBillingModel 按计费模型来源、composite 规则与无价兜底确定计费模型（委托统一解析器）。
 func (s *GatewayService) recordUsageBillingModel(ctx context.Context, apiKey *APIKey, result *ForwardResult, fields ChannelUsageFields) string {
-	concreteBillingModel := forwardResultBillingModel(result.Model, result.UpstreamModel)
-	billingModel := concreteBillingModel
-	if fields.BillingModelSource == BillingModelSourceChannelMapped && fields.ChannelMappedModel != "" {
-		billingModel = fields.ChannelMappedModel
+	guardCfg := DefaultBillingPricingGuardSettings()
+	if s.settingService != nil {
+		guardCfg = s.settingService.GetBillingPricingGuardSettings(ctx)
 	}
-	if fields.BillingModelSource == BillingModelSourceRequested && fields.OriginalModel != "" {
-		billingModel = fields.OriginalModel
+	var group *Group
+	var effGroupID int64
+	if apiKey != nil {
+		group = apiKey.Group
+		if apiKey.GroupID != nil && *apiKey.GroupID > 0 {
+			effGroupID = *apiKey.GroupID
+		} else if group != nil && group.ID > 0 {
+			effGroupID = group.ID
+		}
 	}
-	// composite 分组的公开别名（如 all/claude）会经 OriginalModel/ChannelMappedModel
-	// 进入上面的来源覆盖：任意别名查无价会静默落 $0，含家族词的别名则被价格表的
-	// 家族模糊匹配错计（如 Opus 流量按 Sonnet 兜底价）。除非管理员为别名显式配置了
-	// 渠道定价（OpenRouter 式自定价），composite 请求一律按实际转发的具体模型计费。
-	if apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite {
-		billingModel = s.compositeBillableModel(ctx, apiKey, billingModel, concreteBillingModel)
-	}
-	// 通用兜底（与 OpenAI 路径的 usageBillingModelCandidates 语义对齐）：
-	// 选定模型查不到任何价格时回退到实际转发的具体模型。已定价流量不受影响。
-	return s.billableModelWithFallback(ctx, apiKey, billingModel, result.UpstreamModel, result.Model)
+	_, effFallbackPolicy := guardCfg.EffectiveForGroup(effGroupID)
+	res := ResolveBillingModel(ctx, BillingModelResolverDeps{
+		PricingResolver: s.resolver,
+		BillingService:  s.billingService,
+		ChannelService:  s.channelService,
+	}, BillingModelResolutionInput{
+		RequestedModel:     fields.OriginalModel,
+		ChannelMappedModel: fields.ChannelMappedModel,
+		ChannelMapped:      fields.ChannelMappedModel != "" && fields.ChannelMappedModel != fields.OriginalModel,
+		ForwardModel:       result.Model,
+		UpstreamModel:      result.UpstreamModel,
+		BillingModelSource: fields.BillingModelSource,
+		Group:              group,
+		RequestKind:        BillingRequestKindToken,
+		FallbackPolicy:     effFallbackPolicy,
+		FreeModels:         guardCfg.FreeModels,
+		ProtocolHint:       PlatformGemini,
+		IncludeTrace:       false,
+	})
+	return res.BillingModel
 }
 
 // cacheStoragePrice 返回计费模型的显式缓存存储单价；计费模型未配置时依次回退到实际转发模型与请求模型。
@@ -70,11 +86,14 @@ func (s *GatewayService) CacheStoragePriced(ctx context.Context, input *RecordUs
 
 // QuoteUsageCost 按与 RecordUsage 相同的倍率、计费模型与定价计算 input.Result 的应付金额（倍率后 USD），不记录也不扣费。
 func (s *GatewayService) QuoteUsageCost(ctx context.Context, input *RecordUsageInput) float64 {
+	if input == nil || input.Result == nil {
+		return 0
+	}
 	user := input.User
-	if user == nil {
+	if user == nil && input.APIKey != nil {
 		user = input.APIKey.User
 	}
-	multiplier, imageMultiplier, pricingAt := s.geminiCacheUsageMultipliers(ctx, input.APIKey, user, input.PricingAt)
+	multiplier, imageMultiplier, pricingAt := s.geminiCacheUsageMultipliersWithSnapshot(ctx, input.APIKey, user, input.SubsiteSnapshot, input.PricingAt)
 	billingModel := s.recordUsageBillingModel(ctx, input.APIKey, input.Result, input.ChannelUsageFields)
 	cost := s.calculateRecordUsageCost(ctx, input.Result, input.APIKey, billingModel, multiplier, imageMultiplier, pricingAt)
 	if cost == nil {
@@ -93,23 +112,48 @@ func addCacheStorageToAccountStatsCost(usageLog *UsageLog, storageCost float64) 
 	usageLog.AccountStatsCost = &cost
 }
 
-func (s *GatewayService) geminiCacheUsageMultipliers(ctx context.Context, key *APIKey, user *User, pricingAt time.Time) (float64, float64, time.Time) {
+func (s *GatewayService) geminiCacheUsageMultipliersWithSnapshot(
+	ctx context.Context,
+	key *APIKey,
+	user *User,
+	subsiteSnap *SubsiteSelfOperatedSnapshot,
+	pricingAt time.Time,
+) (float64, float64, time.Time) {
 	multiplier := 1.0
 	if s.cfg != nil {
 		multiplier = s.cfg.Default.RateMultiplier
 	}
-	if key.GroupID != nil && key.Group != nil {
-		multiplier = key.Group.RateMultiplier
-		if key.TeamID != nil && *key.TeamID > 0 {
-			multiplier = s.resolveAPIKeyRateMultiplier(ctx, key, *key.GroupID, multiplier)
-		} else if user != nil {
-			multiplier = s.ResolveUserGroupRateMultiplier(ctx, user.ID, *key.GroupID, multiplier)
+	var subsiteRes SubsiteRateResolution
+	if key != nil && key.GroupID != nil && key.Group != nil {
+		userID := key.UserID
+		if user != nil && user.ID > 0 {
+			userID = user.ID
 		}
+		groupDefault := key.Group.RateMultiplier
+		multiplier, subsiteRes = s.resolveAPIKeyRateWithSubsite(ctx, key, user, key.Group, userID, *key.GroupID, groupDefault)
+	}
+	if subsiteSnap == nil || !subsiteSnap.IsSelfOperated {
+		var resolvedSelfOpRate *float64
+		if subsiteRes.Applied {
+			r := multiplier
+			resolvedSelfOpRate = &r
+		}
+		subsiteSnap = SubsiteSelfOperatedSnapshotForBilling(ctx, key, resolvedSelfOpRate)
+	}
+	if subsiteSnap != nil && subsiteSnap.IsSelfOperated && subsiteSnap.EffectiveRate != nil {
+		multiplier = *subsiteSnap.EffectiveRate
 	}
 	if pricingAt.IsZero() {
 		pricingAt = timezone.Now()
 	}
-	multiplier, imageMultiplier := computePeakAwareMultipliers(key, multiplier, pricingAt)
+	baseMultiplier := multiplier
+	multiplier, imageMultiplier := computePeakAwareMultipliers(key, baseMultiplier, pricingAt)
+	if key != nil {
+		subsiteImageRes := resolveAPIKeyImageConfigWithSubsite(ctx, s.subsiteService, key, user, key.Group)
+		if subsiteImageRes.HasCustomImageRate {
+			imageMultiplier = subsiteImageRes.EffectiveImageRate
+		}
+	}
 	return multiplier, imageMultiplier, pricingAt
 }
 

@@ -134,6 +134,21 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 		normalizedWhitelist = []string{}
 	}
 	settings.RegistrationEmailSuffixWhitelist = normalizedWhitelist
+	if settings.RegistrationIPLimitCount == 0 && !settings.RegistrationIPLimitEnabled {
+		settings.RegistrationIPLimitCount = DefaultRegistrationIPLimitCount
+	}
+	if settings.RegistrationIPLimitCount < MinRegistrationIPLimitCount || settings.RegistrationIPLimitCount > MaxRegistrationIPLimitCount {
+		return nil, infraerrors.BadRequest(
+			"INVALID_REGISTRATION_IP_LIMIT_COUNT",
+			fmt.Sprintf("registration_ip_limit_count must be between %d and %d", MinRegistrationIPLimitCount, MaxRegistrationIPLimitCount),
+		)
+	}
+	if settings.RegistrationIPLimitWindowHours < MinRegistrationIPLimitWindowHours || settings.RegistrationIPLimitWindowHours > MaxRegistrationIPLimitWindowHours {
+		return nil, infraerrors.BadRequest(
+			"INVALID_REGISTRATION_IP_LIMIT_WINDOW_HOURS",
+			fmt.Sprintf("registration_ip_limit_window_hours must be between %d and %d", MinRegistrationIPLimitWindowHours, MaxRegistrationIPLimitWindowHours),
+		)
+	}
 	normalizedForwardedClientIPHeaders, err := config.NormalizeForwardedClientIPHeaders(settings.ForwardedClientIPHeaders)
 	if err != nil {
 		return nil, infraerrors.BadRequest("INVALID_FORWARDED_CLIENT_IP_HEADERS", err.Error())
@@ -195,6 +210,9 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyRegistrationEmailSuffixWhitelist] = string(registrationEmailSuffixWhitelistJSON)
 	updates[SettingKeyRegistrationEmailDomainQuotaEnabled] = strconv.FormatBool(settings.RegistrationEmailDomainQuotaEnabled)
 	updates[SettingKeyRegistrationEmailAliasBlockEnabled] = strconv.FormatBool(settings.RegistrationEmailAliasBlockEnabled)
+	updates[SettingKeyRegistrationIPLimitEnabled] = strconv.FormatBool(settings.RegistrationIPLimitEnabled)
+	updates[SettingKeyRegistrationIPLimitCount] = strconv.Itoa(settings.RegistrationIPLimitCount)
+	updates[SettingKeyRegistrationIPLimitWindowHours] = strconv.Itoa(settings.RegistrationIPLimitWindowHours)
 	updates[SettingKeyPromoCodeEnabled] = strconv.FormatBool(settings.PromoCodeEnabled)
 	updates[SettingKeyPasswordResetEnabled] = strconv.FormatBool(settings.PasswordResetEnabled)
 	updates[SettingKeyFrontendURL] = settings.FrontendURL
@@ -238,6 +256,8 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	}
 	updates[SettingKeySMTPRelays] = smtpRelaysJSON
 	updates[SettingKeyTicketAdminEmail] = strings.TrimSpace(settings.TicketAdminEmail)
+	updates[SettingKeyTicketMinBalance] = strconv.FormatFloat(settings.TicketMinBalance, 'f', -1, 64)
+	updates[SettingKeyTicketDailyLimit] = strconv.Itoa(settings.TicketDailyLimit)
 
 	// Cloudflare Turnstile 设置（只有非空才更新密钥）
 	updates[SettingKeyTurnstileEnabled] = strconv.FormatBool(settings.TurnstileEnabled)
@@ -472,8 +492,17 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyModelPlazaRequireAuth] = strconv.FormatBool(settings.ModelPlazaRequireAuth)
 	updates[SettingKeyModelPlazaDescription] = settings.ModelPlazaDescription
 
-	// Affiliate (邀请返利) feature switch
+	// Affiliate (邀请返利) feature switch & withdrawal config
 	updates[SettingKeyAffiliateEnabled] = strconv.FormatBool(settings.AffiliateEnabled)
+	updates[SettingKeyAffiliateWithdrawalEnabled] = strconv.FormatBool(settings.AffiliateWithdrawalEnabled)
+	updates[SettingKeyAffiliateWithdrawalAutoApprove] = strconv.FormatBool(settings.AffiliateWithdrawalAutoApprove)
+	if settings.AffiliateMinWithdrawalAmount != 0 {
+		dec, err := validateMinWithdrawalThreshold(settings.AffiliateMinWithdrawalAmount, "affiliate_min_withdrawal_amount")
+		if err != nil {
+			return nil, err
+		}
+		updates[SettingKeyAffiliateMinWithdrawalAmount] = dec.String()
+	}
 
 	// 风控中心功能开关
 	updates[SettingKeyRiskControlEnabled] = strconv.FormatBool(settings.RiskControlEnabled)
@@ -513,6 +542,16 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	// 两套预扣费系统运行时开关：显式写入 true/false（管理员在设置页选定后立即生效）。
 	updates[SettingKeyBillingBalancePreauthorizationEnabled] = strconv.FormatBool(settings.BalancePreauthorizationEnabled)
 	updates[SettingKeyBillingInflightReservationEnabled] = strconv.FormatBool(settings.InflightReservationEnabled)
+	normalizedPricingGuard, err := NormalizeBillingPricingGuardSettings(settings.BillingPricingGuardSettings)
+	if err != nil {
+		return nil, infraerrors.BadRequest("INVALID_BILLING_PRICING_GUARD_SETTINGS", err.Error())
+	}
+	settings.BillingPricingGuardSettings = normalizedPricingGuard
+	pricingGuardJSON, err := json.Marshal(normalizedPricingGuard)
+	if err != nil {
+		return nil, fmt.Errorf("marshal billing pricing guard settings: %w", err)
+	}
+	updates[SettingKeyBillingPricingGuardSettings] = string(pricingGuardJSON)
 	updates[SettingKeyRewriteMessageCacheControl] = strconv.FormatBool(settings.RewriteMessageCacheControl)
 	updates[SettingKeyEnableClientDatelineNormalization] = strconv.FormatBool(settings.EnableClientDatelineNormalization)
 	updates[SettingKeyAntigravityUserAgentVersion] = antigravity.NormalizeUserAgentVersion(settings.AntigravityUserAgentVersion)
@@ -558,9 +597,14 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyOpenAIAdvancedSchedulerWeightSessionSticky] = settings.OpenAIAdvancedSchedulerWeightSessionSticky
 
 	// 余额、订阅到期与账号限额通知
+	cooldownMinutes := ClampBalanceLowCooldownMinutes(settings.BalanceLowNotifyCooldownMinutes)
+	runwayTiersCSV := FormatRunwayTiersCSV(ParseRunwayTiersCSV(settings.BalanceLowNotifyRunwayTiers))
 	updates[SettingKeyBalanceLowNotifyEnabled] = strconv.FormatBool(settings.BalanceLowNotifyEnabled)
 	updates[SettingKeyBalanceLowNotifyThreshold] = strconv.FormatFloat(settings.BalanceLowNotifyThreshold, 'f', 8, 64)
-	updates[SettingKeyBalanceLowNotifyRechargeURL] = settings.BalanceLowNotifyRechargeURL
+	updates[SettingKeyBalanceLowNotifyRechargeURL] = strings.TrimSpace(settings.BalanceLowNotifyRechargeURL)
+	updates[SettingKeyBalanceLowNotifyCooldownMinutes] = strconv.Itoa(cooldownMinutes)
+	updates[SettingKeyBalanceLowNotifyRunwayEnabled] = strconv.FormatBool(settings.BalanceLowNotifyRunwayEnabled)
+	updates[SettingKeyBalanceLowNotifyRunwayTiers] = runwayTiersCSV
 	updates[SettingKeySubscriptionExpiryNotifyEnabled] = strconv.FormatBool(settings.SubscriptionExpiryNotifyEnabled)
 	updates[SettingKeyAccountQuotaNotifyEnabled] = strconv.FormatBool(settings.AccountQuotaNotifyEnabled)
 	updates[SettingKeyAccountQuotaNotifyEmails] = MarshalNotifyEmails(settings.AccountQuotaNotifyEmails)
@@ -636,6 +680,13 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	settings.MaxOutputTokensGlobalCap = maxOutGlobalCap
 	updates[SettingKeyMaxOutputTokensCapEnabled] = strconv.FormatBool(settings.MaxOutputTokensCapEnabled)
 	updates[SettingKeyMaxOutputTokensGlobalCap] = strconv.Itoa(maxOutGlobalCap)
+
+	normalizedChangelog, err := NormalizeReleaseChangelogSettingJSON(settings.ReleaseChangelog)
+	if err != nil {
+		return nil, err
+	}
+	settings.ReleaseChangelog = normalizedChangelog
+	updates[SettingKeyReleaseChangelog] = normalizedChangelog
 
 	return updates, nil
 }
@@ -811,6 +862,7 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 		CancelGuardHourlyLimit: settings.ZeroOutputCancelGuardHourlyThreshold,
 		CancelGuardRatio:       settings.ZeroOutputCancelGuardRatioThreshold,
 	})
+	s.publishBillingPricingGuardSettings(settings.BillingPricingGuardSettings)
 	s.publishMaxOutputTokensCapSettings(MaxOutputTokensCapSettings{
 		Enabled:   settings.MaxOutputTokensCapEnabled,
 		GlobalCap: settings.MaxOutputTokensGlobalCap,

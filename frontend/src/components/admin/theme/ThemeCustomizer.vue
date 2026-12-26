@@ -17,7 +17,7 @@
       </UButton>
     </template>
 
-    <UAlert v-if="error" role="alert" color="error" variant="subtle" icon="i-lucide-circle-alert" :description="error" />
+    <UAlert v-if="error" role="alert" color="error" variant="subtle" icon="i-kubai-circle-alert" :description="error" />
     <!-- One line per theme setting, same shape as every other settings tab: name, the current value
          inline, a swatch or a quick select on the right, and the full picker under the line. -->
     <SettingPanel hide-summary>
@@ -217,11 +217,12 @@ function preview(theme: SiteThemeSettings) {
 
 function select(field: Field, value: OptionValue) {
   draft.value = normalizeSiteTheme({ ...draft.value, [field]: value })
-  preview(draft.value)
   if (field === 'theme_default_mode') {
     previewSiteThemeMode(draft.value.theme_default_mode)
     modePreviewed = true
+    return
   }
+  preview(draft.value)
 }
 
 async function onOptionKeydown(event: KeyboardEvent, current: Row, index: number) {

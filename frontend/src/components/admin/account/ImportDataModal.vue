@@ -2,20 +2,13 @@
   <BaseDialog
     :show="show"
     :title="t('admin.accounts.dataImportTitle')"
+    :help="`${t('admin.accounts.dataImportHint')} ${t('admin.accounts.dataImportWarning')}`"
+    help-width-class="w-72"
     width="normal"
     close-on-click-outside
     @close="handleClose"
   >
     <form id="import-data-form" class="space-y-4" @submit.prevent="handleImport">
-      <div class="text-sm text-gray-600 dark:text-dark-300">
-        {{ t('admin.accounts.dataImportHint') }}
-      </div>
-      <div
-        class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-600 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-400"
-      >
-        {{ t('admin.accounts.dataImportWarning') }}
-      </div>
-
       <div>
         <label class="input-label">{{ t('admin.accounts.dataImportFile') }}</label>
         <div
@@ -37,7 +30,7 @@
               <span v-if="files.length > 1"> · {{ fileListTitle }}</span>
             </div>
           </div>
-          <UButton color="neutral" variant="outline" icon="i-lucide-upload" class="shrink-0" :label="t('common.chooseFile')" @click="openFilePicker" />
+          <UButton color="neutral" variant="outline" icon="i-kubai-upload" class="shrink-0" :label="t('common.chooseFile')" @click="openFilePicker" />
         </div>
         <input
           ref="fileInput"

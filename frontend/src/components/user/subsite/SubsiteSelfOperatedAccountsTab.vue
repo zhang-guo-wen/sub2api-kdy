@@ -2,24 +2,46 @@
   <div class="surface-card overflow-hidden" data-testid="subsite-self-operated-accounts-tab">
     <div class="space-y-3.5 border-b border-default p-4 sm:space-y-4 sm:p-5">
       <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div>
+        <div class="flex items-center gap-1.5">
           <h2 class="text-base font-semibold text-highlighted">
             {{ t('subsiteAdmin.selfOperated.accounts.title') }}
           </h2>
-          <p class="mt-1 text-xs leading-5 text-muted">
-            {{ t('subsiteAdmin.selfOperated.accounts.description') }}
-          </p>
+          <HelpTooltip
+            trigger="auto"
+            side="bottom"
+            :content="t('subsiteAdmin.selfOperated.accounts.description')"
+            width-class="w-72"
+          />
         </div>
-        <UButton
-          color="primary"
-          icon="i-lucide-plus"
-          class="w-full shrink-0 justify-center sm:w-auto"
-          :disabled="readOnly"
-          :label="t('subsiteAdmin.selfOperated.accounts.createButton')"
-          data-testid="open-create-self-operated-account-btn"
-          v-on="createAccountModal.prefetchHandlers"
-          @click="openCreateAccountDialog"
-        />
+        <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:shrink-0">
+          <UButton
+            v-if="!readOnly"
+            color="neutral"
+            variant="outline"
+            icon="i-kubai-radar"
+            class="flex-1 justify-center sm:flex-none"
+            :loading="batchProbingBilling"
+            :disabled="batchProbingBilling || eligibleProbeTargets.length === 0"
+            :label="
+              selectedIds.length > 0
+                ? t('subsiteAdmin.selfOperated.accounts.batchProbeBillingSelected', { count: eligibleProbeTargets.length })
+                : t('subsiteAdmin.selfOperated.accounts.batchProbeBilling')
+            "
+            :title="t('subsiteAdmin.selfOperated.accounts.batchProbeBillingHint')"
+            data-testid="batch-probe-upstream-billing-btn"
+            @click="() => handleToolbarBatchProbe()"
+          />
+          <UButton
+            color="primary"
+            icon="i-kubai-plus"
+            class="flex-1 justify-center sm:flex-none sm:shrink-0"
+            :disabled="readOnly"
+            :label="t('subsiteAdmin.selfOperated.accounts.createButton')"
+            data-testid="open-create-self-operated-account-btn"
+            v-on="createAccountModal.prefetchHandlers"
+            @click="() => openCreateAccountDialog()"
+          />
+        </div>
       </div>
 
       <AccountTableFilters
@@ -30,6 +52,7 @@
         :hide-privacy-mode="true"
         disabled-status-value="disabled"
         :account-type-options="accountTypeFilterOptions"
+        :status-options="accountStatusFilterOptions"
         @update:filters="handleFiltersUpdate"
         @change="handleFiltersChange"
         @update:search-query="handleSearchInput"
@@ -64,7 +87,7 @@
               <UButton
                 :color="groupByUpstream ? 'primary' : 'neutral'"
                 :variant="groupByUpstream ? 'soft' : 'outline'"
-                icon="i-lucide-folder-tree"
+                icon="i-kubai-folders"
                 class="max-md:px-2"
                 :title="t('admin.accounts.upstreamGrouping.toggleHint')"
                 :aria-label="t('admin.accounts.upstreamGrouping.toggle')"
@@ -84,7 +107,7 @@
                 <UButton
                   color="neutral"
                   variant="outline"
-                  icon="i-lucide-settings-2"
+                  icon="i-kubai-settings"
                   class="max-md:px-2"
                   :title="t('admin.accounts.viewColumns')"
                   :aria-label="t('admin.accounts.viewColumns')"
@@ -99,12 +122,47 @@
       </AccountTableFilters>
 
       <div
+        class="flex flex-wrap items-center gap-1.5"
+        role="group"
+        :aria-label="t('subsiteAdmin.selfOperated.accounts.statusQuickFilterLabel')"
+        data-testid="self-operated-account-status-chips"
+      >
+        <button
+          v-for="chip in quickStatusChips"
+          :key="chip.value || 'all'"
+          type="button"
+          class="inline-flex min-h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ring-inset transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
+          :class="
+            filters.status === chip.value
+              ? 'bg-primary/12 text-primary ring-primary/30 dark:bg-primary/20'
+              : chip.tone === 'warning' && chip.pageCount > 0
+                ? 'bg-warning/8 text-warning ring-warning/25 hover:bg-warning/15'
+                : chip.tone === 'error' && chip.pageCount > 0
+                  ? 'bg-error/8 text-error ring-error/25 hover:bg-error/15'
+                  : 'bg-elevated/60 text-muted ring-default hover:bg-elevated hover:text-highlighted'
+          "
+          :aria-pressed="filters.status === chip.value"
+          :data-testid="`status-quick-chip-${chip.value || 'all'}`"
+          @click="() => selectQuickStatusFilter(chip.value)"
+        >
+          <UIcon :name="chip.icon" class="size-3.5 shrink-0" aria-hidden="true" />
+          <span class="whitespace-nowrap">{{ chip.label }}</span>
+          <span
+            v-if="chip.showCount && chip.pageCount > 0"
+            class="rounded-md bg-black/[0.06] px-1.5 py-px font-mono text-[10px] leading-4 tabular-nums dark:bg-white/[0.08]"
+          >
+            {{ chip.pageCount }}
+          </span>
+        </button>
+      </div>
+
+      <div
         v-if="lastCreatedAccount && !readOnly"
         class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/5 px-3.5 py-2.5"
         data-testid="self-operated-account-post-create-banner"
       >
         <div class="flex min-w-0 items-center gap-2 text-xs text-highlighted">
-          <UIcon name="i-lucide-check-circle-2" class="size-4 shrink-0 text-primary" />
+          <UIcon name="i-kubai-circle-check" class="size-4 shrink-0 text-primary" />
           <span class="truncate">
             {{ t('subsiteAdmin.selfOperated.accounts.postCreateQuickActions', { name: lastCreatedAccount.name }) }}
           </span>
@@ -114,7 +172,7 @@
             size="xs"
             color="primary"
             variant="soft"
-            icon="i-lucide-play"
+            icon="i-kubai-play"
             :label="t('subsiteAdmin.selfOperated.accounts.testConnection')"
             data-testid="post-create-test-connection-btn"
             @click="openTestAccount(lastCreatedAccount)"
@@ -123,7 +181,7 @@
             size="xs"
             color="neutral"
             variant="outline"
-            icon="i-lucide-cpu"
+            icon="i-kubai-cpu"
             :label="t('subsiteAdmin.selfOperated.accounts.viewModels')"
             data-testid="post-create-view-models-btn"
             @click="openModelsModal(lastCreatedAccount)"
@@ -132,7 +190,7 @@
             size="xs"
             color="neutral"
             variant="ghost"
-            icon="i-lucide-x"
+            icon="i-kubai-x"
             square
             :aria-label="t('common.close')"
             @click="lastCreatedAccount = null"
@@ -185,7 +243,35 @@
         @open-menu="openActionMenu"
         @copy-value="copyValue"
         @empty-action="openCreateAccountDialog"
-      />
+      >
+        <template #cell-proxy="{ row }">
+          <div v-if="row.proxy" class="flex min-w-0 flex-col gap-0.5" :data-testid="`account-proxy-cell-${row.id}`">
+            <div class="flex items-center gap-1.5 text-xs font-medium text-default">
+              <span class="max-w-[140px] truncate" :title="row.proxy.name">{{ row.proxy.name }}</span>
+              <UBadge
+                v-if="row.proxy.status && row.proxy.status !== 'active'"
+                :color="row.proxy.status === 'expired' ? 'error' : 'neutral'"
+                variant="subtle"
+                size="xs"
+              >
+                {{
+                  row.proxy.status === 'expired'
+                    ? t('subsiteAdmin.selfOperated.proxies.statusExpired')
+                    : t('subsiteAdmin.selfOperated.proxies.statusInactive')
+                }}
+              </UBadge>
+            </div>
+            <span
+              v-if="row.proxy.host && row.proxy.port"
+              class="max-w-[160px] truncate font-mono text-[11px] tabular-nums text-muted"
+              :title="`${row.proxy.protocol}://${row.proxy.host}:${row.proxy.port}`"
+            >
+              {{ row.proxy.protocol }}://{{ row.proxy.host }}:{{ row.proxy.port }}
+            </span>
+          </div>
+          <span v-else class="text-xs text-dimmed">-</span>
+        </template>
+      </AccountTableSection>
     </div>
 
     <div
@@ -226,8 +312,12 @@
       @close="closeActionMenu"
       @test="openTestAccount"
       @view-models="openModelsModal"
+      @schedule="openScheduledTestsModal"
       @duplicate="handleDuplicateAccount"
       @recover-state="handleRecoverAccountState"
+      @probe-upstream-billing="(acc) => handleProbeUpstreamBilling(acc)"
+      @toggle-rate-sync="(acc) => handleQuickToggleRateSync(acc)"
+      @toggle-auto-probe="(acc) => handleQuickToggleAutoProbe(acc)"
       @delete="(acc) => { pendingDeleteAccount = acc }"
     />
 
@@ -237,6 +327,8 @@
       :account="detailAccount"
       :groups="normalizedGroups"
       :now="upstreamBillingNow"
+      :probing-upstream-billing="detailAccount ? probingUpstreamBilling.has(detailAccount.id) : false"
+      :updating-probe-config="detailAccount ? updatingProbeConfigIds.has(detailAccount.id) : false"
       :global-probe-enabled="true"
       mode="subsite"
       :capabilities="adapter.tableCapabilities"
@@ -245,7 +337,10 @@
       @edit="(acc) => { detailOpen = false; openEditAccountDialog(acc) }"
       @test="openTestAccount"
       @view-models="openModelsModal"
+      @schedule="openScheduledTestsModal"
       @probe-upstream-billing="(acc) => handleProbeUpstreamBilling(acc)"
+      @override-rate-anomaly="openAnomalyOverrideDialog"
+      @update-probe-config="handleUpdateProbeConfig"
       @show-temp-unsched="openTempUnschedDialog"
     />
 
@@ -254,6 +349,7 @@
       v-if="createModalOpen"
       :show="createModalOpen"
       :groups="normalizedGroups"
+      :proxies="normalizedProxies"
       :adapter="adapter"
       @close="createModalOpen = false"
       @created="handleAccountCreated"
@@ -265,6 +361,7 @@
       :show="editModalOpen"
       :account="editingAccount"
       :groups="normalizedGroups"
+      :proxies="normalizedProxies"
       :adapter="adapter"
       :loading="editLoading"
       @close="closeEditModal"
@@ -277,6 +374,8 @@
       :account-ids="batchEditIds"
       :selected-platforms="batchEditPlatforms"
       :groups="normalizedGroups"
+      :proxies="normalizedProxies"
+      :test-proxy-fn="adapter.testProxy"
       :read-only="readOnly"
       @close="closeBatchEditDialog"
       @updated="handleBatchEditCompleted"
@@ -286,6 +385,7 @@
       v-if="Boolean(testingAccount)"
       :show="Boolean(testingAccount)"
       :account="testingAccount"
+      :groups="normalizedGroups"
       :fetch-models="subsiteAdminAPI.getSelfOperatedAccountModels"
       :build-test-url="subsiteAdminAPI.getSelfOperatedAccountTestUrl"
       :on-fix-account="handleFixTestedAccount"
@@ -309,7 +409,16 @@
       :account="modelsAccount"
       :read-only="readOnly"
       @close="modelsAccount = null"
-      @synced="() => loadAccounts()"
+      @synced="handleAccountModelsSynced"
+    />
+
+    <SubsiteScheduledTestsModal
+      v-if="Boolean(scheduledTestsAccount)"
+      :show="Boolean(scheduledTestsAccount)"
+      :account="scheduledTestsAccount"
+      :groups="normalizedGroups"
+      :read-only="readOnly"
+      @close="scheduledTestsAccount = null"
     />
 
     <!-- Confirmations -->
@@ -378,13 +487,14 @@ import {
   SUBSITE_DEFAULT_HIDDEN_ACCOUNT_COLUMNS,
 } from '@/components/admin/account/accountCapabilities'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import type { SelectOption } from '@/components/common/Select.vue'
 import { defineAsyncModal, useIdleModalPrewarm } from '@/composables/useAsyncModal'
 import { useAccountUpstreamBilling } from '@/composables/useAccountUpstreamBilling'
 import { useClipboard } from '@/composables/useClipboard'
 import { useAppStore } from '@/stores'
-import type { Account, AccountListItem, Group } from '@/types'
+import type { Account, AccountListItem, Group, Proxy } from '@/types'
 import type { BatchTestAccount } from '@/utils/accountModelTest'
 import { formatDateTime } from '@/utils/format'
 import { formatMultiplier } from '@/utils/formatters'
@@ -399,12 +509,14 @@ import {
   type SubsiteSelfOperatedAccountBatchAction,
   type SubsiteSelfOperatedAccountType,
   type SubsiteSelfOperatedGroup,
+  type SubsiteSelfOperatedProxy,
 } from '@/api/subsiteAdmin'
 import {
   buildSubsiteAccountListQuery,
   createSubsiteAccountsAdapter,
   normalizeSubsiteAccountToAccount,
   normalizeSubsiteGroupToGroup,
+  normalizeSubsiteProxyToProxy,
 } from './subsiteAccountsAdapter'
 
 type AccountRow = Account | AccountListItem
@@ -481,6 +593,14 @@ const accountModelsModal = defineAsyncModal(
     width: 'wide',
   },
 )
+const scheduledTestsModal = defineAsyncModal(
+  () => import('./SubsiteScheduledTestsModal.vue'),
+  {
+    name: 'SubsiteScheduledTestsModal',
+    titleKey: 'subsiteAdmin.selfOperated.scheduledTests.title',
+    width: 'wide',
+  },
+)
 
 const CreateAccountModal = createAccountModal.component
 const EditAccountModal = editAccountModal.component
@@ -488,6 +608,7 @@ const SubsiteAccountBatchEditModal = batchEditModal.component
 const AccountTestModal = accountTestModal.component
 const AccountBatchTestModal = accountBatchTestModal.component
 const SubsiteAccountModelsModal = accountModelsModal.component
+const SubsiteScheduledTestsModal = scheduledTestsModal.component
 
 const idlePrewarm = useIdleModalPrewarm([createAccountModal, editAccountModal, batchEditModal])
 
@@ -545,6 +666,24 @@ async function loadSubsiteGroupsPool() {
     groupsLoaded.value = true
   } catch {
     // Keep provisional props.groups until an unfiltered fetch succeeds.
+  }
+}
+
+// Subsite static proxies pool (active proxies owned by this subsite for ProxySelector)
+const allSubsiteProxies = ref<SubsiteSelfOperatedProxy[]>([])
+const proxiesLoaded = ref(false)
+const normalizedProxies = computed<Proxy[]>(() =>
+  allSubsiteProxies.value.map(normalizeSubsiteProxyToProxy),
+)
+
+async function loadSubsiteProxiesPool() {
+  if (typeof subsiteAdminAPI.listAllSelfOperatedProxies !== 'function') return
+  try {
+    const items = await subsiteAdminAPI.listAllSelfOperatedProxies()
+    allSubsiteProxies.value = Array.isArray(items) ? items : []
+    proxiesLoaded.value = true
+  } catch {
+    // Non-blocking: proxy selector falls back to "No proxy"
   }
 }
 
@@ -648,12 +787,216 @@ function accountTypeLabel(typeKey: string): string {
 }
 
 const accountTypeFilterOptions = computed<SelectOption[]>(() => [
-  { value: '', label: t('admin.accounts.allTypes'), icon: 'i-lucide-layers' },
+  { value: '', label: t('admin.accounts.allTypes'), icon: 'i-kubai-layers' },
   ...SUBSITE_ACCOUNT_TYPES.map((typeKey) => ({
     value: typeKey,
     label: accountTypeLabel(typeKey),
   })),
 ])
+
+const accountStatusFilterOptions = computed<SelectOption[]>(() => [
+  { value: '', label: t('admin.accounts.allStatus'), icon: 'i-kubai-layers' },
+  { value: 'anomalous', label: t('subsiteAdmin.selfOperated.accounts.statusFilters.anomalous'), icon: 'i-kubai-octagon-alert', iconClass: 'text-error' },
+  { value: 'active', label: t('admin.accounts.status.active'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'disabled', label: t('admin.accounts.status.inactive'), icon: 'i-kubai-circle-slash' },
+  { value: 'error', label: t('admin.accounts.status.error'), icon: 'i-kubai-circle-alert', iconClass: 'text-error' },
+  { value: 'rate_limited', label: t('admin.accounts.status.rateLimited'), icon: 'i-kubai-gauge', iconClass: 'text-amber-500' },
+  { value: 'overloaded', label: t('admin.accounts.status.overloaded'), icon: 'i-kubai-flame', iconClass: 'text-error' },
+  { value: 'temp_unschedulable', label: t('admin.accounts.status.tempUnschedulable'), icon: 'i-kubai-circle-pause', iconClass: 'text-amber-500' },
+  { value: 'unschedulable', label: t('admin.accounts.status.unschedulable'), icon: 'i-kubai-ban', iconClass: 'text-error' },
+  { value: 'expired', label: t('admin.accounts.status.expired'), icon: 'i-kubai-calendar-x', iconClass: 'text-amber-500' },
+  { value: 'rate_sync_enabled', label: t('subsiteAdmin.selfOperated.accounts.statusFilters.rateSyncEnabled'), icon: 'i-kubai-link', iconClass: 'text-emerald-500' },
+  { value: 'rate_sync_anomaly', label: t('subsiteAdmin.selfOperated.accounts.statusFilters.rateSyncAnomaly'), icon: 'i-kubai-triangle-alert', iconClass: 'text-amber-500' },
+  { value: 'rate_probe_failed', label: t('subsiteAdmin.selfOperated.accounts.statusFilters.rateProbeFailed'), icon: 'i-kubai-wifi-off', iconClass: 'text-error' },
+  { value: 'probe_enabled', label: t('subsiteAdmin.selfOperated.accounts.statusFilters.probeEnabled'), icon: 'i-kubai-radar', iconClass: 'text-primary' },
+  { value: 'rate_guard_paused', label: t('subsiteAdmin.selfOperated.accounts.statusFilters.rateGuardPaused'), icon: 'i-kubai-shield-alert', iconClass: 'text-error' },
+  { value: 'balance_paused', label: t('subsiteAdmin.selfOperated.accounts.statusFilters.balancePaused'), icon: 'i-kubai-wallet', iconClass: 'text-error' },
+  { value: 'balance_alerting', label: t('subsiteAdmin.selfOperated.accounts.statusFilters.balanceAlerting'), icon: 'i-kubai-bell-ring', iconClass: 'text-amber-500' },
+  { value: 'quality_paused', label: t('subsiteAdmin.selfOperated.accounts.statusFilters.qualityPaused'), icon: 'i-kubai-shield-off', iconClass: 'text-amber-500' },
+  { value: 'pool_mode', label: t('subsiteAdmin.selfOperated.accounts.statusFilters.poolMode'), icon: 'i-kubai-layers', iconClass: 'text-info' },
+])
+
+function hasFutureTimestamp(iso?: string | null): boolean {
+  if (!iso) return false
+  const parsed = Date.parse(iso)
+  return Number.isFinite(parsed) && parsed > upstreamBillingNow.value
+}
+
+function isAccountPoolMode(acc: Account): boolean {
+  const rec = acc as Account & { pool_mode?: unknown }
+  return rec.pool_mode === true || (acc.credentials as Record<string, unknown> | undefined)?.pool_mode === true
+}
+
+const pageStatusCounts = computed(() => {
+  let rateSync = 0
+  let probeOn = 0
+  let rateAnomaly = 0
+  let rateProbeFailed = 0
+  let rateLimited = 0
+  let overloaded = 0
+  let balancePaused = 0
+  let rateGuardPaused = 0
+  let poolMode = 0
+  for (const acc of accounts.value) {
+    const extra = acc.extra as Record<string, any> | undefined
+    if (acc.type === 'apikey' && extra?.upstream_billing_rate_sync_enabled === true) rateSync += 1
+    if (acc.type === 'apikey' && extra?.upstream_billing_probe_enabled === true) probeOn += 1
+    if (acc.type === 'apikey' && typeof extra?.upstream_billing_probe?.rate_sync_rejected_reason === 'string' && extra.upstream_billing_probe.rate_sync_rejected_reason.trim() !== '') {
+      rateAnomaly += 1
+    }
+    if (acc.type === 'apikey' && extra?.upstream_billing_probe?.status === 'failed') {
+      rateProbeFailed += 1
+    }
+    if (
+      acc.status === 'active' &&
+      hasFutureTimestamp(acc.rate_limit_reset_at) &&
+      !hasFutureTimestamp(acc.temp_unschedulable_until)
+    ) {
+      rateLimited += 1
+    }
+    if (acc.status === 'active' && hasFutureTimestamp(acc.overload_until)) overloaded += 1
+    if (!acc.schedulable && extra?.upstream_balance_pause) balancePaused += 1
+    if (!acc.schedulable && extra?.upstream_rate_guard_pause) rateGuardPaused += 1
+    if (isAccountPoolMode(acc)) poolMode += 1
+  }
+  return {
+    rateSync,
+    probeOn,
+    rateAnomaly,
+    rateProbeFailed,
+    rateLimited,
+    overloaded,
+    balancePaused,
+    rateGuardPaused,
+    poolMode,
+  }
+})
+
+const quickStatusChips = computed(() => {
+  const counts = pageStatusCounts.value
+  const showPageCounts = filters.status === ''
+  return [
+    {
+      value: '',
+      label: t('admin.accounts.allStatus'),
+      icon: 'i-kubai-layers',
+      pageCount: total.value,
+      showCount: false,
+      tone: 'neutral' as const,
+    },
+    {
+      value: 'anomalous',
+      label: t('subsiteAdmin.selfOperated.accounts.statusFilters.anomalous'),
+      icon: 'i-kubai-octagon-alert',
+      pageCount: counts.rateAnomaly + counts.rateProbeFailed + counts.rateLimited + counts.overloaded + counts.balancePaused + counts.rateGuardPaused,
+      showCount: showPageCounts,
+      tone: 'error' as const,
+    },
+    {
+      value: 'rate_sync_enabled',
+      label: t('subsiteAdmin.selfOperated.accounts.statusFilters.rateSyncEnabled'),
+      icon: 'i-kubai-link',
+      pageCount: counts.rateSync,
+      showCount: showPageCounts,
+      tone: 'neutral' as const,
+    },
+    {
+      value: 'probe_enabled',
+      label: t('subsiteAdmin.selfOperated.accounts.statusFilters.probeEnabled'),
+      icon: 'i-kubai-radar',
+      pageCount: counts.probeOn,
+      showCount: showPageCounts,
+      tone: 'neutral' as const,
+    },
+    {
+      value: 'rate_sync_anomaly',
+      label: t('subsiteAdmin.selfOperated.accounts.statusFilters.rateSyncAnomaly'),
+      icon: 'i-kubai-triangle-alert',
+      pageCount: counts.rateAnomaly,
+      showCount: showPageCounts,
+      tone: 'warning' as const,
+    },
+    {
+      value: 'rate_probe_failed',
+      label: t('subsiteAdmin.selfOperated.accounts.statusFilters.rateProbeFailed'),
+      icon: 'i-kubai-wifi-off',
+      pageCount: counts.rateProbeFailed,
+      showCount: showPageCounts,
+      tone: 'error' as const,
+    },
+    {
+      value: 'rate_limited',
+      label: t('admin.accounts.status.rateLimited'),
+      icon: 'i-kubai-gauge',
+      pageCount: counts.rateLimited,
+      showCount: showPageCounts,
+      tone: 'warning' as const,
+    },
+    {
+      value: 'overloaded',
+      label: t('admin.accounts.status.overloaded'),
+      icon: 'i-kubai-flame',
+      pageCount: counts.overloaded,
+      showCount: showPageCounts,
+      tone: 'error' as const,
+    },
+    {
+      value: 'balance_paused',
+      label: t('subsiteAdmin.selfOperated.accounts.statusFilters.balancePaused'),
+      icon: 'i-kubai-wallet',
+      pageCount: counts.balancePaused,
+      showCount: showPageCounts,
+      tone: 'error' as const,
+    },
+    {
+      value: 'rate_guard_paused',
+      label: t('subsiteAdmin.selfOperated.accounts.statusFilters.rateGuardPaused'),
+      icon: 'i-kubai-shield-alert',
+      pageCount: counts.rateGuardPaused,
+      showCount: showPageCounts,
+      tone: 'error' as const,
+    },
+    {
+      value: 'pool_mode',
+      label: t('subsiteAdmin.selfOperated.accounts.statusFilters.poolMode'),
+      icon: 'i-kubai-layers',
+      pageCount: counts.poolMode,
+      showCount: showPageCounts,
+      tone: 'neutral' as const,
+    },
+  ]
+})
+
+function selectQuickStatusFilter(nextStatus: string) {
+  const resolved = filters.status === nextStatus && nextStatus !== '' ? '' : nextStatus
+  if (filters.status === resolved) return
+  filters.status = resolved
+  handleFiltersChange()
+}
+
+const SUBSITE_UPSTREAM_BILLING_PROBE_CHUNK_SIZE = 20
+
+const eligibleProbeTargets = computed<number[]>(() => {
+  if (selectedIds.value.length > 0) {
+    const knownNonApiKeyIds = new Set(
+      accounts.value.filter((acc) => acc.type !== 'apikey').map((acc) => acc.id),
+    )
+    return selectedIds.value.filter((id) => !knownNonApiKeyIds.has(id))
+  }
+  return accounts.value
+    .filter((acc) => acc.type === 'apikey')
+    .map((acc) => acc.id)
+})
+
+async function probeUpstreamBillingIdsInChunks(ids: number[]) {
+  const results: Awaited<ReturnType<typeof subsiteAdminAPI.probeSelfOperatedUpstreamBillingBatch>> = []
+  for (let i = 0; i < ids.length; i += SUBSITE_UPSTREAM_BILLING_PROBE_CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + SUBSITE_UPSTREAM_BILLING_PROBE_CHUNK_SIZE)
+    const chunkResults = await subsiteAdminAPI.probeSelfOperatedUpstreamBillingBatch(chunk)
+    results.push(...chunkResults)
+  }
+  return results
+}
 
 // Selection state
 const SUBSITE_ACCOUNT_BATCH_CHUNK_SIZE = 100
@@ -766,6 +1109,7 @@ const testingAccount = ref<BatchTestAccount | null>(null)
 const batchTestModalOpen = ref(false)
 const batchTestAccounts = ref<BatchTestAccount[]>([])
 const modelsAccount = ref<SubsiteSelfOperatedAccount | null>(null)
+const scheduledTestsAccount = ref<Account | null>(null)
 const lastCreatedAccount = ref<Account | null>(null)
 
 const detailOpen = ref(false)
@@ -777,6 +1121,7 @@ const menuAnchorRect = ref<DOMRect | null>(null)
 
 const togglingSchedulableId = ref<number | null>(null)
 const togglingStatusId = ref<number | null>(null)
+const updatingProbeConfigIds = reactive(new Set<number>())
 const batchRunning = ref(false)
 const duplicatingAccountIds = reactive(new Set<number>())
 
@@ -837,10 +1182,17 @@ const {
     Boolean(testingAccount.value) ||
     batchTestModalOpen.value ||
     Boolean(modelsAccount.value),
-  getSelectedIds: () => selectedIds.value,
-  probeSingle: (accountId, override) =>
-    subsiteAdminAPI.probeSelfOperatedUpstreamBilling(accountId, override),
-  probeBatch: (ids) => subsiteAdminAPI.probeSelfOperatedUpstreamBillingBatch(ids),
+  getSelectedIds: () => eligibleProbeTargets.value,
+  probeSingle: async (accountId, override) => {
+    const res = await subsiteAdminAPI.probeSelfOperatedUpstreamBilling(accountId, override)
+    emit('accounts-mutated')
+    return res
+  },
+  probeBatch: async (ids) => {
+    const res = await probeUpstreamBillingIdsInChunks(ids)
+    emit('accounts-mutated')
+    return res
+  },
   fetchRatesWithEtag:
     typeof subsiteAdminAPI.getSelfOperatedUpstreamBillingRatesWithEtag === 'function'
       ? (etag, signal) => {
@@ -863,7 +1215,7 @@ const {
           )
         }
       : undefined,
-  reloadAccounts: () => loadAccounts(),
+  reloadAccounts: () => loadAccounts({ silent: true }),
   t: (key, params) => (params ? t(key, params) : t(key)),
   formatError: (error, fallback) => extractSubsiteErrorMessage(error, fallback, t),
   onSuccess: (msg) => appStore.showSuccess(msg),
@@ -889,10 +1241,77 @@ function handleProbeUpstreamBilling(
   return probeUpstreamBillingForAccount(row as Account, override)
 }
 
-async function loadAccounts() {
+async function handleToolbarBatchProbe() {
+  if (props.readOnly || batchProbingBilling.value || eligibleProbeTargets.value.length === 0) return
+  await handleBatchProbeUpstreamBilling()
+}
+
+async function handleUpdateProbeConfig(
+  account: Account,
+  payload: { enabled: boolean; rate_sync_enabled?: boolean },
+) {
+  if (props.readOnly || updatingProbeConfigIds.has(account.id)) return
+  const effectiveEnabled = payload.rate_sync_enabled === true ? true : payload.enabled
+  const effectiveRateSync =
+    !effectiveEnabled
+      ? false
+      : typeof payload.rate_sync_enabled === 'boolean'
+        ? payload.rate_sync_enabled
+        : account.extra?.upstream_billing_rate_sync_enabled === true
+  updatingProbeConfigIds.add(account.id)
+  try {
+    const res = await subsiteAdminAPI.setSelfOperatedUpstreamBillingProbeConfig(account.id, {
+      enabled: effectiveEnabled,
+      rate_sync_enabled: effectiveRateSync,
+    })
+    const nextExtra = {
+      ...(account.extra ?? {}),
+      upstream_billing_probe_enabled: res?.enabled ?? effectiveEnabled,
+      upstream_billing_rate_sync_enabled:
+        typeof res?.rate_sync_enabled === 'boolean' ? res.rate_sync_enabled : effectiveRateSync,
+    }
+    patchAccountInPlace({
+      ...account,
+      extra: nextExtra,
+    })
+    if (!effectiveEnabled || Boolean(filters.status)) {
+      void loadAccounts({ silent: true })
+    }
+    appStore.showSuccess(t('subsiteAdmin.selfOperated.accounts.rateSyncConfigSaved'))
+    emit('accounts-mutated')
+  } catch (error) {
+    if (isStepUpCancelled(error)) return
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+  } finally {
+    updatingProbeConfigIds.delete(account.id)
+  }
+}
+
+function handleQuickToggleRateSync(account: Account) {
+  const nextSync = account.extra?.upstream_billing_rate_sync_enabled !== true
+  const currentProbe = account.extra?.upstream_billing_probe_enabled === true
+  void handleUpdateProbeConfig(account, {
+    enabled: nextSync ? true : currentProbe,
+    rate_sync_enabled: nextSync,
+  })
+}
+
+function handleQuickToggleAutoProbe(account: Account) {
+  const nextProbe = account.extra?.upstream_billing_probe_enabled !== true
+  const currentSync = account.extra?.upstream_billing_rate_sync_enabled === true
+  void handleUpdateProbeConfig(account, {
+    enabled: nextProbe,
+    rate_sync_enabled: nextProbe ? currentSync : false,
+  })
+}
+
+async function loadAccounts(options?: { silent?: boolean }) {
   invalidateUpstreamBillingPolls(true)
   const seq = ++accountsLoadSeq
-  loading.value = true
+  const silent = options?.silent === true && loaded.value
+  if (!silent) {
+    loading.value = true
+  }
   try {
     const res = await adapter.listAccounts!(page.value, pageSize.value, currentListFilters())
     if (seq !== accountsLoadSeq) return
@@ -908,7 +1327,7 @@ async function loadAccounts() {
     if (seq !== accountsLoadSeq) return
     appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
   } finally {
-    if (seq === accountsLoadSeq) {
+    if (seq === accountsLoadSeq && !silent) {
       loading.value = false
     }
   }
@@ -921,6 +1340,7 @@ function handleFiltersUpdate(next: Record<string, any>) {
   filters.status = typeof next.status === 'string' ? next.status : ''
   filters.group = typeof next.group === 'string' ? next.group : ''
   filters.upstream_host = typeof next.upstream_host === 'string' ? next.upstream_host : ''
+  filters.has_upstream_balance = Boolean(next.has_upstream_balance)
 }
 
 function handleFiltersChange() {
@@ -984,6 +1404,7 @@ function openCreateAccountDialog() {
   if (!groupsLoaded.value) {
     void loadSubsiteGroupsPool()
   }
+  void loadSubsiteProxiesPool()
 }
 
 async function handleAccountCreated(account?: Account) {
@@ -1012,6 +1433,7 @@ function openEditAccountDialog(row: AccountRow) {
   if (!groupsLoaded.value) {
     void loadSubsiteGroupsPool()
   }
+  void loadSubsiteProxiesPool()
 }
 
 function closeEditModal() {
@@ -1031,12 +1453,18 @@ async function handleAccountUpdated(updated: Account) {
   await loadAccounts()
 }
 
+async function handleAccountModelsSynced() {
+  emit('accounts-mutated')
+  await loadAccounts()
+}
+
 function openBatchEditDialog() {
   if (props.readOnly || selectedIds.value.length === 0) return
   batchEditIds.value = [...selectedIds.value]
   batchEditPlatforms.value = [...selectedAccountPlatforms.value]
   batchEditModalOpen.value = true
   void loadSubsiteGroupsPool()
+  void loadSubsiteProxiesPool()
 }
 
 function closeBatchEditDialog() {
@@ -1105,6 +1533,10 @@ function openBatchTestModal() {
 
 function openModelsModal(account: AccountRow) {
   modelsAccount.value = account as unknown as SubsiteSelfOperatedAccount
+}
+
+function openScheduledTestsModal(account: AccountRow) {
+  scheduledTestsAccount.value = account as Account
 }
 
 async function handleFixTestedAccount(accountId: number) {
@@ -1463,14 +1895,45 @@ async function confirmBatchOperation() {
   }
 }
 
+async function applyExternalFilter(preset: {
+  group?: string
+  status?: string
+  search?: string
+  has_upstream_balance?: boolean
+}) {
+  if (searchTimer) {
+    clearTimeout(searchTimer)
+    searchTimer = null
+  }
+  filters.platform = ''
+  filters.type = ''
+  filters.upstream_host = ''
+  filters.group = preset.group ?? ''
+  filters.status = preset.status ?? ''
+  filters.search = preset.search ?? ''
+  filters.has_upstream_balance = Boolean(preset.has_upstream_balance)
+  page.value = 1
+  loaded.value = true
+  clearSelection()
+  await Promise.all([
+    loadAccounts(),
+    groupsLoaded.value ? Promise.resolve() : loadSubsiteGroupsPool(),
+    proxiesLoaded.value ? Promise.resolve() : loadSubsiteProxiesPool(),
+  ])
+}
+
 async function ensureLoaded() {
   if (!loaded.value) {
-    await Promise.all([loadAccounts(), groupsLoaded.value ? Promise.resolve() : loadSubsiteGroupsPool()])
+    await Promise.all([
+      loadAccounts(),
+      groupsLoaded.value ? Promise.resolve() : loadSubsiteGroupsPool(),
+      proxiesLoaded.value ? Promise.resolve() : loadSubsiteProxiesPool(),
+    ])
   }
 }
 
 async function refresh() {
-  await Promise.all([loadAccounts(), loadSubsiteGroupsPool()])
+  await Promise.all([loadAccounts(), loadSubsiteGroupsPool(), loadSubsiteProxiesPool()])
 }
 
 onMounted(() => {
@@ -1493,7 +1956,9 @@ onUnmounted(() => {
 defineExpose({
   ensureLoaded,
   refresh,
+  refreshProxies: loadSubsiteProxiesPool,
   loadAccounts,
+  applyExternalFilter,
   openCreateAccountDialog,
   openEditAccountDialog,
   handleFixTestedAccount,

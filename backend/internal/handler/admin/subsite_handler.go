@@ -29,66 +29,79 @@ func NewSubsiteHandler(consoleSvc *service.SubsiteConsoleService) *SubsiteHandle
 // --- DTOs matching frontend/src/api/admin/subsites.ts 100% ---
 
 type adminSubsiteDomainDTO struct {
-	ID              int64      `json:"id"`
-	SubsiteID       int64      `json:"subsite_id"`
-	Domain          string     `json:"domain"`
-	VerifyToken     string     `json:"verify_token"`
-	TXTRecordHost   string     `json:"txt_record_host,omitempty"`
-	CnameTarget     string     `json:"cname_target,omitempty"`
-	DNSVerifiedAt   *time.Time `json:"dns_verified_at,omitempty"`
-	CertStatus      string     `json:"cert_status"`
-	CertError       *string    `json:"cert_error,omitempty"`
-	CertErrorCode   string     `json:"cert_error_code,omitempty"`
-	CertErrorStatus int        `json:"cert_error_status,omitempty"`
-	CertCheckedAt   *time.Time `json:"cert_checked_at,omitempty"`
-	IsPrimary       bool       `json:"is_primary"`
-	Status          string     `json:"status"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	ID                 int64      `json:"id"`
+	SubsiteID          int64      `json:"subsite_id"`
+	Domain             string     `json:"domain"`
+	DomainType         string     `json:"domain_type"`
+	WildcardBaseDomain string     `json:"wildcard_base_domain,omitempty"`
+	WildcardPrefix     string     `json:"wildcard_prefix,omitempty"`
+	VerifyToken        string     `json:"verify_token"`
+	TXTRecordHost      string     `json:"txt_record_host,omitempty"`
+	CnameTarget        string     `json:"cname_target,omitempty"`
+	DNSVerifiedAt      *time.Time `json:"dns_verified_at,omitempty"`
+	CertStatus         string     `json:"cert_status"`
+	CertError          *string    `json:"cert_error,omitempty"`
+	CertErrorCode      string     `json:"cert_error_code,omitempty"`
+	CertErrorStatus    int        `json:"cert_error_status,omitempty"`
+	CertCheckedAt      *time.Time `json:"cert_checked_at,omitempty"`
+	IsPrimary          bool       `json:"is_primary"`
+	Status             string     `json:"status"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
 }
 
 type adminSubsiteItemDTO struct {
-	ID                      int64                   `json:"id"`
-	OwnerUserID             int64                   `json:"owner_user_id"`
-	OwnerEmail              string                  `json:"owner_email,omitempty"`
-	OwnerUsername           string                  `json:"owner_username,omitempty"`
-	Status                  string                  `json:"status"`
-	SiteName                string                  `json:"site_name"`
-	SiteSubtitle            string                  `json:"site_subtitle,omitempty"`
-	LogoURL                 string                  `json:"logo_url,omitempty"`
-	ContactURL              string                  `json:"contact_url,omitempty"`
-	FooterText              string                  `json:"footer_text,omitempty"`
-	ModelPlazaDescription   string                  `json:"model_plaza_description,omitempty"`
-	RebateMode              string                  `json:"rebate_mode"`
-	MainSiteAffPolicy       string                  `json:"main_site_aff_policy"`
-	MaxMarkupRatio          float64                 `json:"max_markup_ratio"`
-	CommissionFreezeDays    int                     `json:"commission_freeze_days"`
-	DailyTransferLimit      float64                 `json:"daily_transfer_limit"`
-	AutoApproveDomains      bool                    `json:"auto_approve_domains"`
-	Domains                 []adminSubsiteDomainDTO `json:"domains"`
-	DNSVerifiedDomainsCount int                     `json:"dns_verified_domains_count"`
-	DownstreamUsersCount    int64                   `json:"downstream_users_count"`
-	AvailableCommission     float64                 `json:"available_commission"`
-	FrozenCommission        float64                 `json:"frozen_commission"`
-	PendingWithdrawal       float64                 `json:"pending_withdrawal"`
-	TotalEarned             float64                 `json:"total_earned"`
-	TotalWithdrawn          float64                 `json:"total_withdrawn"`
-	DebtBalance             float64                 `json:"debt_balance"`
-	CreatedAt               time.Time               `json:"created_at"`
-	UpdatedAt               time.Time               `json:"updated_at"`
+	ID                         int64                   `json:"id"`
+	OwnerUserID                int64                   `json:"owner_user_id"`
+	OwnerEmail                 string                  `json:"owner_email,omitempty"`
+	OwnerUsername              string                  `json:"owner_username,omitempty"`
+	Status                     string                  `json:"status"`
+	SiteName                   string                  `json:"site_name"`
+	SiteSubtitle               string                  `json:"site_subtitle,omitempty"`
+	LogoURL                    string                  `json:"logo_url,omitempty"`
+	ContactURL                 string                  `json:"contact_url,omitempty"`
+	FooterText                 string                  `json:"footer_text,omitempty"`
+	ModelPlazaDescription      string                  `json:"model_plaza_description,omitempty"`
+	RebateMode                 string                  `json:"rebate_mode"`
+	MainSiteAffPolicy          string                  `json:"main_site_aff_policy"`
+	MaxMarkupRatio             float64                 `json:"max_markup_ratio"`
+	CommissionFreezeDays       int                     `json:"commission_freeze_days"`
+	DailyTransferLimit         float64                 `json:"daily_transfer_limit"`
+	AutoApproveDomains         bool                    `json:"auto_approve_domains"`
+	AllowOnlineBalanceClawback bool                    `json:"allow_online_balance_clawback"`
+	Domains                    []adminSubsiteDomainDTO `json:"domains"`
+	DNSVerifiedDomainsCount    int                     `json:"dns_verified_domains_count"`
+	DownstreamUsersCount       int64                   `json:"downstream_users_count"`
+	AvailableCommission        float64                 `json:"available_commission"`
+	FrozenCommission           float64                 `json:"frozen_commission"`
+	PendingWithdrawal          float64                 `json:"pending_withdrawal"`
+	TotalEarned                float64                 `json:"total_earned"`
+	TotalWithdrawn             float64                 `json:"total_withdrawn"`
+	PaidWithdrawn              float64                 `json:"paid_withdrawn"`
+	ClawbackDeducted           float64                 `json:"clawback_deducted"`
+	DebtBalance                float64                 `json:"debt_balance"`
+	CreatedAt                  time.Time               `json:"created_at"`
+	UpdatedAt                  time.Time               `json:"updated_at"`
 }
 
 type adminSubsiteConfigDTO struct {
-	CnameTarget          string  `json:"cname_target"`
-	DBCnameTarget        string  `json:"db_cname_target"`
-	EnvCnameTarget       string  `json:"env_cname_target"`
-	EdgeSecretConfigured bool    `json:"edge_secret_configured"`
-	AwaitingDomainsCount int64   `json:"awaiting_domains_count"`
-	SelfApplyEnabled     bool    `json:"self_apply_enabled"`
-	AutoApprove          bool    `json:"auto_approve"`
-	MinTotalRecharged    float64 `json:"min_total_recharged"`
-	BalanceFee           float64 `json:"balance_fee"`
-	MinWithdrawalAmount  float64 `json:"min_withdrawal_amount"`
+	CnameTarget                 string                                    `json:"cname_target"`
+	DBCnameTarget               string                                    `json:"db_cname_target"`
+	EnvCnameTarget              string                                    `json:"env_cname_target"`
+	EdgeSecretConfigured        bool                                      `json:"edge_secret_configured"`
+	AwaitingDomainsCount        int64                                     `json:"awaiting_domains_count"`
+	SelfApplyEnabled            bool                                      `json:"self_apply_enabled"`
+	AutoApprove                 bool                                      `json:"auto_approve"`
+	MinTotalRecharged           float64                                   `json:"min_total_recharged"`
+	BalanceFee                  float64                                   `json:"balance_fee"`
+	MinWithdrawalAmount         float64                                   `json:"min_withdrawal_amount"`
+	WithdrawalAutoApprove       bool                                      `json:"withdrawal_auto_approve"`
+	DefaultRebateMode           string                                    `json:"default_rebate_mode"`
+	DefaultCommissionFreezeDays int                                       `json:"default_commission_freeze_days"`
+	WildcardBaseDomains         []string                                  `json:"wildcard_base_domains"`
+	WildcardMaxPerSubsite       int                                       `json:"wildcard_max_per_subsite"`
+	WildcardReservedPrefixes    map[string][]string                       `json:"wildcard_reserved_prefixes"`
+	WildcardReservedConflicts   []service.SubsiteWildcardReservedConflict `json:"wildcard_reserved_conflicts"`
 }
 
 type adminDistributableGroupDTO struct {
@@ -154,23 +167,30 @@ func toAdminSubsiteDomainDTO(d service.SubsiteDomain, cnameTarget string) adminS
 		v := d.CertLastError
 		certErr = &v
 	}
+	txtRecordHost := "_kedaya-verify." + d.Domain
+	if d.IsWildcard() {
+		txtRecordHost = ""
+	}
 	return adminSubsiteDomainDTO{
-		ID:              d.ID,
-		SubsiteID:       d.SubsiteID,
-		Domain:          d.Domain,
-		VerifyToken:     d.VerifyToken,
-		TXTRecordHost:   "_kedaya-verify." + d.Domain,
-		CnameTarget:     cnameTarget,
-		DNSVerifiedAt:   d.DNSVerifiedAt,
-		CertStatus:      d.CertStatus,
-		CertError:       certErr,
-		CertErrorCode:   certErrCode,
-		CertErrorStatus: certErrStatus,
-		CertCheckedAt:   d.CertCheckedAt,
-		IsPrimary:       d.IsPrimary,
-		Status:          mapAdminDomainStatus(d.Status),
-		CreatedAt:       d.CreatedAt,
-		UpdatedAt:       d.UpdatedAt,
+		ID:                 d.ID,
+		SubsiteID:          d.SubsiteID,
+		Domain:             d.Domain,
+		DomainType:         d.EffectiveDomainType(),
+		WildcardBaseDomain: d.WildcardBaseDomain,
+		WildcardPrefix:     d.WildcardPrefix,
+		VerifyToken:        d.VerifyToken,
+		TXTRecordHost:      txtRecordHost,
+		CnameTarget:        cnameTarget,
+		DNSVerifiedAt:      d.DNSVerifiedAt,
+		CertStatus:         d.CertStatus,
+		CertError:          certErr,
+		CertErrorCode:      certErrCode,
+		CertErrorStatus:    certErrStatus,
+		CertCheckedAt:      d.CertCheckedAt,
+		IsPrimary:          d.IsPrimary,
+		Status:             mapAdminDomainStatus(d.Status),
+		CreatedAt:          d.CreatedAt,
+		UpdatedAt:          d.UpdatedAt,
 	}
 }
 
@@ -192,34 +212,37 @@ func (h *SubsiteHandler) toAdminSubsiteItemDTO(v service.AdminSubsiteDetailView,
 		domains = append(domains, toAdminSubsiteDomainDTO(dom, cnameTarget))
 	}
 	return adminSubsiteItemDTO{
-		ID:                      v.Subsite.ID,
-		OwnerUserID:             v.Subsite.OwnerUserID,
-		OwnerEmail:              v.Subsite.OwnerEmail,
-		OwnerUsername:           v.Subsite.OwnerUsername,
-		Status:                  v.Subsite.Status,
-		SiteName:                v.Subsite.SiteName,
-		SiteSubtitle:            v.Subsite.SiteSubtitle,
-		LogoURL:                 v.Subsite.LogoURL,
-		ContactURL:              v.Subsite.ContactURL,
-		FooterText:              v.Subsite.FooterText,
-		ModelPlazaDescription:   v.Subsite.ModelPlazaDescription,
-		RebateMode:              v.Subsite.RebateMode,
-		MainSiteAffPolicy:       v.Subsite.EffectiveMainSiteAffPolicy(),
-		MaxMarkupRatio:          v.Subsite.MaxMarkupRatio,
-		CommissionFreezeDays:    v.Subsite.CommissionFreezeDays,
-		DailyTransferLimit:      v.Subsite.DailyTransferLimit,
-		AutoApproveDomains:      v.Subsite.AutoApproveDomains,
-		Domains:                 domains,
-		DNSVerifiedDomainsCount: dnsVerifiedCount,
-		DownstreamUsersCount:    v.DownstreamUsersCount,
-		AvailableCommission:     v.Wallet.AvailableCommission,
-		FrozenCommission:        v.Wallet.FrozenCommission,
-		PendingWithdrawal:       v.Wallet.PendingWithdrawal,
-		TotalEarned:             v.Wallet.TotalEarned,
-		TotalWithdrawn:          v.Wallet.TotalWithdrawn,
-		DebtBalance:             v.Wallet.DebtBalance,
-		CreatedAt:               v.Subsite.CreatedAt,
-		UpdatedAt:               v.Subsite.UpdatedAt,
+		ID:                         v.Subsite.ID,
+		OwnerUserID:                v.Subsite.OwnerUserID,
+		OwnerEmail:                 v.Subsite.OwnerEmail,
+		OwnerUsername:              v.Subsite.OwnerUsername,
+		Status:                     v.Subsite.Status,
+		SiteName:                   v.Subsite.SiteName,
+		SiteSubtitle:               v.Subsite.SiteSubtitle,
+		LogoURL:                    v.Subsite.LogoURL,
+		ContactURL:                 v.Subsite.ContactURL,
+		FooterText:                 v.Subsite.FooterText,
+		ModelPlazaDescription:      v.Subsite.ModelPlazaDescription,
+		RebateMode:                 v.Subsite.RebateMode,
+		MainSiteAffPolicy:          v.Subsite.EffectiveMainSiteAffPolicy(),
+		MaxMarkupRatio:             v.Subsite.MaxMarkupRatio,
+		CommissionFreezeDays:       v.Subsite.CommissionFreezeDays,
+		DailyTransferLimit:         v.Subsite.DailyTransferLimit,
+		AutoApproveDomains:         v.Subsite.AutoApproveDomains,
+		AllowOnlineBalanceClawback: v.Subsite.AllowOnlineBalanceClawback,
+		Domains:                    domains,
+		DNSVerifiedDomainsCount:    dnsVerifiedCount,
+		DownstreamUsersCount:       v.DownstreamUsersCount,
+		AvailableCommission:        v.Wallet.AvailableCommission,
+		FrozenCommission:           v.Wallet.FrozenCommission,
+		PendingWithdrawal:          v.Wallet.PendingWithdrawal,
+		TotalEarned:                v.Wallet.TotalEarned,
+		TotalWithdrawn:             v.Wallet.TotalWithdrawn,
+		PaidWithdrawn:              v.Wallet.PaidWithdrawn,
+		ClawbackDeducted:           v.Wallet.ClawbackDeducted,
+		DebtBalance:                v.Wallet.DebtBalance,
+		CreatedAt:                  v.Subsite.CreatedAt,
+		UpdatedAt:                  v.Subsite.UpdatedAt,
 	}
 }
 
@@ -293,18 +316,38 @@ func (h *SubsiteHandler) GetConfig(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	wildcardCfg, err := subSvc.ResolveWildcardConfigStrict(ctx)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	wildcardReservedConflicts, _ := subSvc.ListWildcardReservedConflicts(ctx, wildcardCfg.ReservedPrefixes)
+	if wildcardReservedConflicts == nil {
+		wildcardReservedConflicts = []service.SubsiteWildcardReservedConflict{}
+	}
+	reservedPrefixes := wildcardCfg.ReservedPrefixes
+	if reservedPrefixes == nil {
+		reservedPrefixes = map[string][]string{}
+	}
 	awaitingCount, _ := subSvc.CountAwaitingDomains(ctx)
 	response.Success(c, adminSubsiteConfigDTO{
-		CnameTarget:          effective,
-		DBCnameTarget:        dbVal,
-		EnvCnameTarget:       envVal,
-		EdgeSecretConfigured: subSvc.EdgeSecretConfigured(),
-		AwaitingDomainsCount: awaitingCount,
-		SelfApplyEnabled:     selfApplyCfg.SelfApplyEnabled,
-		AutoApprove:          selfApplyCfg.AutoApprove,
-		MinTotalRecharged:    selfApplyCfg.MinTotalRecharged,
-		BalanceFee:           selfApplyCfg.BalanceFee,
-		MinWithdrawalAmount:  selfApplyCfg.MinWithdrawalAmount,
+		CnameTarget:                 effective,
+		DBCnameTarget:               dbVal,
+		EnvCnameTarget:              envVal,
+		EdgeSecretConfigured:        subSvc.EdgeSecretConfigured(),
+		AwaitingDomainsCount:        awaitingCount,
+		SelfApplyEnabled:            selfApplyCfg.SelfApplyEnabled,
+		AutoApprove:                 selfApplyCfg.AutoApprove,
+		MinTotalRecharged:           selfApplyCfg.MinTotalRecharged,
+		BalanceFee:                  selfApplyCfg.BalanceFee,
+		MinWithdrawalAmount:         selfApplyCfg.MinWithdrawalAmount,
+		WithdrawalAutoApprove:       selfApplyCfg.WithdrawalAutoApprove,
+		DefaultRebateMode:           selfApplyCfg.DefaultRebateMode,
+		DefaultCommissionFreezeDays: selfApplyCfg.DefaultCommissionFreezeDays,
+		WildcardBaseDomains:         wildcardCfg.BaseDomains,
+		WildcardMaxPerSubsite:       wildcardCfg.MaxPerSubsite,
+		WildcardReservedPrefixes:    reservedPrefixes,
+		WildcardReservedConflicts:   wildcardReservedConflicts,
 	})
 }
 
@@ -315,31 +358,43 @@ func (h *SubsiteHandler) UpdateConfig(c *gin.Context) {
 		return
 	}
 	var req struct {
-		CnameTarget         *string  `json:"cname_target"`
-		SelfApplyEnabled    *bool    `json:"self_apply_enabled"`
-		AutoApprove         *bool    `json:"auto_approve"`
-		MinTotalRecharged   *float64 `json:"min_total_recharged"`
-		BalanceFee          *float64 `json:"balance_fee"`
-		MinWithdrawalAmount *float64 `json:"min_withdrawal_amount"`
+		CnameTarget                 *string              `json:"cname_target"`
+		SelfApplyEnabled            *bool                `json:"self_apply_enabled"`
+		AutoApprove                 *bool                `json:"auto_approve"`
+		MinTotalRecharged           *float64             `json:"min_total_recharged"`
+		BalanceFee                  *float64             `json:"balance_fee"`
+		MinWithdrawalAmount         *float64             `json:"min_withdrawal_amount"`
+		WithdrawalAutoApprove       *bool                `json:"withdrawal_auto_approve"`
+		DefaultRebateMode           *string              `json:"default_rebate_mode"`
+		DefaultCommissionFreezeDays *int                 `json:"default_commission_freeze_days"`
+		WildcardBaseDomains         *[]string            `json:"wildcard_base_domains"`
+		WildcardMaxPerSubsite       *int                 `json:"wildcard_max_per_subsite"`
+		WildcardReservedPrefixes    *map[string][]string `json:"wildcard_reserved_prefixes"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
 		return
 	}
 	if req.CnameTarget == nil && req.SelfApplyEnabled == nil && req.AutoApprove == nil &&
-		req.MinTotalRecharged == nil && req.BalanceFee == nil && req.MinWithdrawalAmount == nil {
+		req.MinTotalRecharged == nil && req.BalanceFee == nil && req.MinWithdrawalAmount == nil &&
+		req.WithdrawalAutoApprove == nil && req.DefaultRebateMode == nil && req.DefaultCommissionFreezeDays == nil &&
+		req.WildcardBaseDomains == nil && req.WildcardMaxPerSubsite == nil && req.WildcardReservedPrefixes == nil {
 		response.ErrorWithDetails(c, http.StatusBadRequest, "At least one config field is required", "INVALID_REQUEST", nil)
 		return
 	}
 	selfApplyUpdate := service.SubsiteSelfApplyConfigUpdate{
-		SelfApplyEnabled:    req.SelfApplyEnabled,
-		AutoApprove:         req.AutoApprove,
-		MinTotalRecharged:   req.MinTotalRecharged,
-		BalanceFee:          req.BalanceFee,
-		MinWithdrawalAmount: req.MinWithdrawalAmount,
+		SelfApplyEnabled:            req.SelfApplyEnabled,
+		AutoApprove:                 req.AutoApprove,
+		MinTotalRecharged:           req.MinTotalRecharged,
+		BalanceFee:                  req.BalanceFee,
+		MinWithdrawalAmount:         req.MinWithdrawalAmount,
+		WithdrawalAutoApprove:       req.WithdrawalAutoApprove,
+		DefaultRebateMode:           req.DefaultRebateMode,
+		DefaultCommissionFreezeDays: req.DefaultCommissionFreezeDays,
 	}
 	hasSelfApplyUpdate := req.SelfApplyEnabled != nil || req.AutoApprove != nil ||
-		req.MinTotalRecharged != nil || req.BalanceFee != nil || req.MinWithdrawalAmount != nil
+		req.MinTotalRecharged != nil || req.BalanceFee != nil || req.MinWithdrawalAmount != nil ||
+		req.WithdrawalAutoApprove != nil || req.DefaultRebateMode != nil || req.DefaultCommissionFreezeDays != nil
 	if hasSelfApplyUpdate {
 		if err := service.ValidateSelfApplyConfigUpdate(selfApplyUpdate); err != nil {
 			response.ErrorFrom(c, err)
@@ -349,24 +404,41 @@ func (h *SubsiteHandler) UpdateConfig(c *gin.Context) {
 
 	ctx := c.Request.Context()
 	subSvc := h.consoleSvc.SubsiteService()
-	updated, err := subSvc.UpdateAdminSubsiteConfig(ctx, req.CnameTarget, selfApplyUpdate)
+	updated, err := subSvc.UpdateAdminSubsiteConfigWithWildcard(ctx, req.CnameTarget, selfApplyUpdate, service.SubsiteWildcardConfigUpdate{
+		BaseDomains:      req.WildcardBaseDomains,
+		MaxPerSubsite:    req.WildcardMaxPerSubsite,
+		ReservedPrefixes: req.WildcardReservedPrefixes,
+	})
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
+	middleware.SetAuditAction(c, "admin.subsite.config.update")
+	middleware.SetAuditExtra(c, map[string]any{
+		"subsite_min_withdrawal_amount":   updated.SelfApplyConfig.MinWithdrawalAmount,
+		"subsite_withdrawal_auto_approve": updated.SelfApplyConfig.WithdrawalAutoApprove,
+	})
+
 	awaitingCount, _ := subSvc.CountAwaitingDomains(ctx)
 	response.Success(c, adminSubsiteConfigDTO{
-		CnameTarget:          updated.EffectiveCnameTarget,
-		DBCnameTarget:        updated.DBCnameTarget,
-		EnvCnameTarget:       updated.EnvCnameTarget,
-		EdgeSecretConfigured: subSvc.EdgeSecretConfigured(),
-		AwaitingDomainsCount: awaitingCount,
-		SelfApplyEnabled:     updated.SelfApplyConfig.SelfApplyEnabled,
-		AutoApprove:          updated.SelfApplyConfig.AutoApprove,
-		MinTotalRecharged:    updated.SelfApplyConfig.MinTotalRecharged,
-		BalanceFee:           updated.SelfApplyConfig.BalanceFee,
-		MinWithdrawalAmount:  updated.SelfApplyConfig.MinWithdrawalAmount,
+		CnameTarget:                 updated.EffectiveCnameTarget,
+		DBCnameTarget:               updated.DBCnameTarget,
+		EnvCnameTarget:              updated.EnvCnameTarget,
+		EdgeSecretConfigured:        subSvc.EdgeSecretConfigured(),
+		AwaitingDomainsCount:        awaitingCount,
+		SelfApplyEnabled:            updated.SelfApplyConfig.SelfApplyEnabled,
+		AutoApprove:                 updated.SelfApplyConfig.AutoApprove,
+		MinTotalRecharged:           updated.SelfApplyConfig.MinTotalRecharged,
+		BalanceFee:                  updated.SelfApplyConfig.BalanceFee,
+		MinWithdrawalAmount:         updated.SelfApplyConfig.MinWithdrawalAmount,
+		WithdrawalAutoApprove:       updated.SelfApplyConfig.WithdrawalAutoApprove,
+		DefaultRebateMode:           updated.SelfApplyConfig.DefaultRebateMode,
+		DefaultCommissionFreezeDays: updated.SelfApplyConfig.DefaultCommissionFreezeDays,
+		WildcardBaseDomains:         updated.WildcardBaseDomains,
+		WildcardMaxPerSubsite:       updated.WildcardMaxPerSubsite,
+		WildcardReservedPrefixes:    updated.WildcardReservedPrefixes,
+		WildcardReservedConflicts:   updated.WildcardReservedConflicts,
 	})
 }
 
@@ -595,13 +667,14 @@ func (h *SubsiteHandler) UpdatePolicy(c *gin.Context) {
 		return
 	}
 	var req struct {
-		SiteName             *string  `json:"site_name"`
-		RebateMode           *string  `json:"rebate_mode"`
-		MainSiteAffPolicy    *string  `json:"main_site_aff_policy"`
-		MaxMarkupRatio       *float64 `json:"max_markup_ratio"`
-		CommissionFreezeDays *int     `json:"commission_freeze_days"`
-		DailyTransferLimit   *float64 `json:"daily_transfer_limit"`
-		AutoApproveDomains   *bool    `json:"auto_approve_domains"`
+		SiteName                   *string  `json:"site_name"`
+		RebateMode                 *string  `json:"rebate_mode"`
+		MainSiteAffPolicy          *string  `json:"main_site_aff_policy"`
+		MaxMarkupRatio             *float64 `json:"max_markup_ratio"`
+		CommissionFreezeDays       *int     `json:"commission_freeze_days"`
+		DailyTransferLimit         *float64 `json:"daily_transfer_limit"`
+		AutoApproveDomains         *bool    `json:"auto_approve_domains"`
+		AllowOnlineBalanceClawback *bool    `json:"allow_online_balance_clawback"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
@@ -609,25 +682,27 @@ func (h *SubsiteHandler) UpdatePolicy(c *gin.Context) {
 	}
 	actorID := adminActorID(c)
 	updated, err := h.consoleSvc.SubsiteService().AdminUpdateSubsiteConfig(c.Request.Context(), id, service.SubsiteAdminConfigUpdateInput{
-		SiteName:             req.SiteName,
-		RebateMode:           req.RebateMode,
-		MainSiteAffPolicy:    req.MainSiteAffPolicy,
-		MaxMarkupRatio:       req.MaxMarkupRatio,
-		CommissionFreezeDays: req.CommissionFreezeDays,
-		DailyTransferLimit:   req.DailyTransferLimit,
-		AutoApproveDomains:   req.AutoApproveDomains,
+		SiteName:                   req.SiteName,
+		RebateMode:                 req.RebateMode,
+		MainSiteAffPolicy:          req.MainSiteAffPolicy,
+		MaxMarkupRatio:             req.MaxMarkupRatio,
+		CommissionFreezeDays:       req.CommissionFreezeDays,
+		DailyTransferLimit:         req.DailyTransferLimit,
+		AutoApproveDomains:         req.AutoApproveDomains,
+		AllowOnlineBalanceClawback: req.AllowOnlineBalanceClawback,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 	auditDetail := map[string]any{
-		"rebate_mode":            req.RebateMode,
-		"main_site_aff_policy":   req.MainSiteAffPolicy,
-		"max_markup_ratio":       req.MaxMarkupRatio,
-		"commission_freeze_days": req.CommissionFreezeDays,
-		"daily_transfer_limit":   req.DailyTransferLimit,
-		"auto_approve_domains":   req.AutoApproveDomains,
+		"rebate_mode":                   req.RebateMode,
+		"main_site_aff_policy":          req.MainSiteAffPolicy,
+		"max_markup_ratio":              req.MaxMarkupRatio,
+		"commission_freeze_days":        req.CommissionFreezeDays,
+		"daily_transfer_limit":          req.DailyTransferLimit,
+		"auto_approve_domains":          req.AutoApproveDomains,
+		"allow_online_balance_clawback": req.AllowOnlineBalanceClawback,
 	}
 	if req.SiteName != nil && updated != nil {
 		auditDetail["site_name"] = updated.SiteName
@@ -806,13 +881,32 @@ func (h *SubsiteHandler) BatchUpdateDistributableGroups(c *gin.Context) {
 
 // ListLedger GET /api/v1/admin/subsites/ledger
 func (h *SubsiteHandler) ListLedger(c *gin.Context) {
+	h.listAdminCommissionLedger(c, parseOptionalQueryInt64(c, "subsite_id"))
+}
+
+// ListSubsiteCommissionLedger GET /api/v1/admin/subsites/:id/commission-ledger
+func (h *SubsiteHandler) ListSubsiteCommissionLedger(c *gin.Context) {
+	subsiteID, ok := parseAdminSubsiteID(c, "id")
+	if !ok {
+		return
+	}
+	h.listAdminCommissionLedger(c, &subsiteID)
+}
+
+func (h *SubsiteHandler) listAdminCommissionLedger(c *gin.Context, subsiteID *int64) {
 	if h == nil || h.consoleSvc == nil || h.consoleSvc.SubsiteService() == nil {
 		response.ErrorFrom(c, service.ErrServiceUnavailable)
 		return
 	}
+	sourceType, err := service.ValidateSubsiteCommissionLedgerSourceType(c.Query("source_type"))
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	page, pageSize := response.ParsePagination(c)
 	items, pageRes, err := h.consoleSvc.SubsiteService().Repository().ListAllCommissionLedger(c.Request.Context(), service.SubsiteLedgerFilter{
-		SubsiteID:        parseOptionalQueryInt64(c, "subsite_id"),
+		SubsiteID:        subsiteID,
+		SourceType:       sourceType,
 		Status:           strings.TrimSpace(c.Query("status")),
 		Search:           strings.TrimSpace(c.Query("search")),
 		PaginationParams: pagination.PaginationParams{Page: page, PageSize: pageSize},

@@ -1,17 +1,18 @@
 <template>
   <div class="pt-2">
-    <label class="mb-1.5 block text-sm font-medium text-default">{{
-      t('admin.accounts.modelRestriction')
-    }}</label>
+    <label class="mb-1.5 flex items-center text-sm font-medium text-default">
+      <span>{{ t('admin.accounts.modelRestriction') }}</span>
+      <HelpTooltip
+        v-if="!disabledByPassthrough && (mappingOnly || mode === 'mapping')"
+        trigger="auto"
+        :content="t('admin.accounts.mapRequestModels')"
+        :aria-label="t('admin.accounts.modelMapping')"
+      />
+    </label>
 
-    <UAlert
-      v-if="disabledByPassthrough"
-      color="warning"
-      variant="subtle"
-      icon="i-lucide-triangle-alert"
-      :description="t('admin.accounts.openai.modelRestrictionDisabledByPassthrough')"
-      class="mb-3"
-    />
+    <p v-if="disabledByPassthrough" class="mb-3 text-xs text-muted">
+      {{ t('admin.accounts.openai.modelRestrictionDisabledByPassthrough') }}
+    </p>
 
     <template v-else>
       <!-- Mode Toggle (hidden for mapping-only platforms like Antigravity) -->
@@ -20,7 +21,7 @@
           :color="mode === 'whitelist' ? 'primary' : 'neutral'"
           :variant="mode === 'whitelist' ? 'solid' : 'ghost'"
           size="sm"
-          :icon="showModeIcons ? 'i-lucide-circle-check' : undefined"
+          :icon="showModeIcons ? 'i-kubai-circle-check' : undefined"
           block
           class="flex-1"
           type="button"
@@ -30,7 +31,7 @@
           :color="mode === 'mapping' ? 'primary' : 'neutral'"
           :variant="mode === 'mapping' ? 'solid' : 'ghost'"
           size="sm"
-          :icon="showModeIcons ? 'i-lucide-arrow-left-right' : undefined"
+          :icon="showModeIcons ? 'i-kubai-arrow-left-right' : undefined"
           block
           class="flex-1"
           type="button"
@@ -65,14 +66,6 @@
 
       <!-- Mapping Mode -->
       <div v-else :class="compactVariant ? 'space-y-3' : undefined">
-        <UAlert
-          v-if="!compactVariant"
-          color="neutral"
-          variant="subtle"
-          icon="i-lucide-info"
-          :description="t('admin.accounts.mapRequestModels')"
-          class="mb-3"
-        />
         <ModelWhitelistSelector
           sync-only
           :model-value="mappingFromKeys"
@@ -101,7 +94,7 @@
                 class="flex-1"
               />
               <span v-if="compactVariant" class="text-muted">→</span>
-              <UIcon v-else name="i-lucide-arrow-right" class="size-4 flex-shrink-0 text-muted" />
+              <UIcon v-else name="i-kubai-arrow-right" class="size-4 flex-shrink-0 text-muted" />
               <UInput
                 v-model="mapping.to"
                 type="text"
@@ -115,7 +108,7 @@
                 variant="ghost"
                 square
                 size="sm"
-                icon="i-lucide-trash-2"
+                icon="i-kubai-trash"
                 :aria-label="t('admin.accounts.formActions.remove')"
                 type="button"
                 @click="emit('remove-mapping', index)"
@@ -147,7 +140,7 @@
           color="neutral"
           variant="soft"
           block
-          icon="i-lucide-plus"
+          icon="i-kubai-plus"
           class="mb-3"
           type="button"
           @click="emit('add-mapping')"
@@ -173,6 +166,7 @@
 
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import { isValidWildcardPattern } from '@/composables/useModelWhitelist'
 import type { AccountModelMapping } from './useAccountFormPayload'

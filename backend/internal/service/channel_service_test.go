@@ -1177,11 +1177,10 @@ func TestIsModelRestricted_CaseInsensitive(t *testing.T) {
 	require.False(t, restricted)
 }
 
-// --- 4.5 ResolveChannelMappingAndRestrict ---
-// 注意：模型限制检查已移至调度阶段（GatewayService.checkChannelPricingRestriction），
-// ResolveChannelMappingAndRestrict 仅做映射，restricted 始终为 false。
+// --- 4.5 ResolveChannelMapping ---
+// 注意：模型限制检查已移至调度阶段（GatewayService.checkChannelPricingRestriction）。
 
-func TestResolveChannelMappingAndRestrict_NilGroupID(t *testing.T) {
+func TestResolveChannelMapping_ZeroGroupID(t *testing.T) {
 	repo := &mockChannelRepository{
 		listAllFn: func(_ context.Context) ([]Channel, error) {
 			return nil, nil
@@ -1189,13 +1188,12 @@ func TestResolveChannelMappingAndRestrict_NilGroupID(t *testing.T) {
 	}
 	svc := newTestChannelService(repo)
 
-	mapping, restricted := svc.ResolveChannelMappingAndRestrict(context.Background(), nil, "claude-opus-4")
-	require.False(t, restricted)
+	mapping := svc.ResolveChannelMapping(context.Background(), 0, "claude-opus-4")
 	require.False(t, mapping.Mapped)
 	require.Equal(t, "claude-opus-4", mapping.MappedModel)
 }
 
-func TestResolveChannelMappingAndRestrict_WithMapping(t *testing.T) {
+func TestResolveChannelMapping_WithMappingWhenRestricted(t *testing.T) {
 	ch := Channel{
 		ID:             1,
 		Status:         StatusActive,
@@ -1213,14 +1211,12 @@ func TestResolveChannelMappingAndRestrict_WithMapping(t *testing.T) {
 	repo := makeStandardRepo(ch, map[int64]string{10: "anthropic"})
 	svc := newTestChannelService(repo)
 
-	gid := int64(10)
-	mapping, restricted := svc.ResolveChannelMappingAndRestrict(context.Background(), &gid, "claude-sonnet-4")
-	require.False(t, restricted) // restricted 始终为 false，限制检查在调度阶段
+	mapping := svc.ResolveChannelMapping(context.Background(), 10, "claude-sonnet-4")
 	require.True(t, mapping.Mapped)
 	require.Equal(t, "claude-sonnet-4-20250514", mapping.MappedModel)
 }
 
-func TestResolveChannelMappingAndRestrict_NoMapping(t *testing.T) {
+func TestResolveChannelMapping_NoMappingWhenRestricted(t *testing.T) {
 	ch := Channel{
 		ID:             1,
 		Status:         StatusActive,
@@ -1233,9 +1229,7 @@ func TestResolveChannelMappingAndRestrict_NoMapping(t *testing.T) {
 	repo := makeStandardRepo(ch, map[int64]string{10: "anthropic"})
 	svc := newTestChannelService(repo)
 
-	gid := int64(10)
-	mapping, restricted := svc.ResolveChannelMappingAndRestrict(context.Background(), &gid, "unknown-model")
-	require.False(t, restricted) // restricted 始终为 false，限制检查在调度阶段
+	mapping := svc.ResolveChannelMapping(context.Background(), 10, "unknown-model")
 	require.False(t, mapping.Mapped)
 	require.Equal(t, "unknown-model", mapping.MappedModel)
 }
@@ -1477,6 +1471,62 @@ func TestLoadCacheSnapshotOnlyRefreshFailureBacksOff(t *testing.T) {
 	}
 	time.Sleep(25 * time.Millisecond)
 	require.Equal(t, 1, calls)
+}
+
+func TestLoadCache_ReloadFailureServesStalePopulatedSnapshot(t *testing.T) {
+	failDB := false
+	repo := &mockChannelRepository{
+		listAllFn: func(_ context.Context) ([]Channel, error) {
+			if failDB {
+				return nil, errors.New("db transient outage")
+			}
+			return []Channel{{
+				ID:             1,
+				Status:         StatusActive,
+				GroupIDs:       []int64{10},
+				RestrictModels: true,
+				ModelPricing: []ChannelModelPricing{
+					{Platform: PlatformAnthropic, Models: []string{"claude-opus-4"}},
+				},
+			}}, nil
+		},
+		getGroupPlatformsFn: func(_ context.Context, _ []int64) (map[int64]string, error) {
+			return map[int64]string{10: PlatformAnthropic}, nil
+		},
+	}
+	svc := newTestChannelService(repo)
+	ctx := context.Background()
+
+	// Populate a real snapshot first.
+	require.True(t, svc.IsModelRestricted(ctx, 10, "gpt-5.1"))
+
+	// Force TTL expiry and simulate a DB failure during reload.
+	loaded, ok := svc.cache.Load().(*channelCache)
+	require.True(t, ok)
+	require.True(t, loaded.populated)
+	expired := *loaded
+	expired.loadedAt = time.Now().Add(-2 * channelCacheTTL)
+	svc.cache.Store(&expired)
+	failDB = true
+
+	// loadCache must serve the stale populated snapshot instead of failing open.
+	got, err := svc.loadCache(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.True(t, got.populated)
+	require.True(t, svc.IsModelRestricted(ctx, 10, "gpt-5.1"))
+	require.False(t, svc.IsModelRestricted(ctx, 10, "claude-opus-4"))
+
+	// Cold-start failure (no populated snapshot) must still return the error.
+	coldRepo := &mockChannelRepository{
+		listAllFn: func(_ context.Context) ([]Channel, error) {
+			return nil, errors.New("cold db outage")
+		},
+	}
+	coldSvc := newTestChannelService(coldRepo)
+	coldGot, coldErr := coldSvc.loadCache(ctx)
+	require.Error(t, coldErr)
+	require.Nil(t, coldGot)
 }
 
 func TestInvalidateCachePublishesToOtherInstances(t *testing.T) {

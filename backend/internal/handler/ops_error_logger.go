@@ -29,11 +29,12 @@ import (
 )
 
 const (
-	opsModelKey                  = "ops_model"
-	opsStreamKey                 = "ops_stream"
-	opsAccountIDKey              = "ops_account_id"
-	opsRoutingCapacityLimitedKey = "ops_routing_capacity_limited"
-	opsDedicatedErrorRecordedKey = "ops_dedicated_error_recorded"
+	opsModelKey                   = "ops_model"
+	opsStreamKey                  = "ops_stream"
+	opsAccountIDKey               = "ops_account_id"
+	opsUpstreamRequestIDHeaderKey = "ops_upstream_request_id_header"
+	opsRoutingCapacityLimitedKey  = "ops_routing_capacity_limited"
+	opsDedicatedErrorRecordedKey  = "ops_dedicated_error_recorded"
 
 	opsUpstreamModelKey = service.OpsUpstreamModelKey
 	opsRequestTypeKey   = "ops_request_type"
@@ -60,6 +61,8 @@ const (
 	opsCodeAPIKeyDisabled        = "API_KEY_DISABLED"
 	opsCodeUserNotFound          = "USER_NOT_FOUND"
 	opsCodeAPIKeyQuotaExhausted  = "API_KEY_QUOTA_EXHAUSTED"
+	opsCodeSpendLimitReached     = "spend_limit_reached"
+	opsCodeUsageLimitReached     = "usage_limit_reached"
 	opsCodeAPIKeyQueryDeprecated = "api_key_in_query_deprecated"
 	opsCodeGroupDeleted          = "GROUP_DELETED"
 	opsCodeGroupDisabled         = "GROUP_DISABLED"
@@ -486,6 +489,7 @@ func setOpsRequestContext(c *gin.Context, model string, stream bool) {
 		ctx := context.WithValue(c.Request.Context(), ctxkey.Model, model)
 		c.Request = c.Request.WithContext(ctx)
 		c.Set(service.UsageInflightRequestContextKey, ctx)
+		service.NotifyUsageInflightMetadataChanged(c)
 	}
 }
 
@@ -508,6 +512,7 @@ func setOpsSelectedAccount(c *gin.Context, accountID int64, platform string, acc
 	service.ClearOpsUpstreamModel(c)
 	service.SetOpsLocalErrorType(c, "", "")
 	c.Set(opsAccountIDKey, accountID)
+	c.Set(opsUpstreamRequestIDHeaderKey, "")
 	if c.Request != nil {
 		ctx := context.WithValue(c.Request.Context(), ctxkey.AccountID, accountID)
 		name := ""
@@ -515,11 +520,27 @@ func setOpsSelectedAccount(c *gin.Context, accountID int64, platform string, acc
 			name = strings.TrimSpace(accountName[0])
 		}
 		// Publish strings with the selected ID, never a mutable account object.
-		// An ID-only selection must also clear the previous account's name.
+		// An ID-only selection must also clear the previous account's name and
+		// circuit-breaker override so failover never leaks per-account state.
 		ctx = context.WithValue(ctx, ctxkey.AccountName, name)
+		ctx = context.WithValue(ctx, ctxkey.AccountCircuitBreakerDisabled, false)
 		if p := strings.TrimSpace(platform); p != "" {
 			ctx = context.WithValue(ctx, ctxkey.Platform, p)
 		}
+		c.Request = c.Request.WithContext(ctx)
+		c.Set(service.UsageInflightRequestContextKey, ctx)
+		service.NotifyUsageInflightMetadataChanged(c)
+	}
+}
+
+func setOpsSelectedAccountModel(c *gin.Context, account *service.Account) {
+	if c == nil || account == nil || account.ID <= 0 {
+		return
+	}
+	setOpsSelectedAccount(c, account.ID, account.Platform, account.Name)
+	c.Set(opsUpstreamRequestIDHeaderKey, service.UpstreamRequestIDHeaderName(account))
+	if !account.IsCircuitBreakerEnabled() && c.Request != nil {
+		ctx := context.WithValue(c.Request.Context(), ctxkey.AccountCircuitBreakerDisabled, true)
 		c.Request = c.Request.WithContext(ctx)
 		c.Set(service.UsageInflightRequestContextKey, ctx)
 	}
@@ -1788,6 +1809,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			entry.APIKeyPrefix = apiKeyDisplayPrefix(apiKey)
 			if apiKey.User != nil {
 				entry.UserID = &apiKey.User.ID
+				entry.UserSubsiteID = opsPositiveInt64Ptr(apiKey.User.SubsiteID)
 			}
 			if apiKey.GroupID != nil {
 				entry.GroupID = apiKey.GroupID
@@ -1915,6 +1937,7 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, finalStatu
 		entry.APIKeyPrefix = apiKeyDisplayPrefix(apiKey)
 		if apiKey.User != nil {
 			entry.UserID = &apiKey.User.ID
+			entry.UserSubsiteID = opsPositiveInt64Ptr(apiKey.User.SubsiteID)
 		}
 		if apiKey.GroupID != nil {
 			entry.GroupID = apiKey.GroupID
@@ -1929,6 +1952,14 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, finalStatu
 	applyOpsLatencyFieldsFromContext(c, entry)
 	applyOpsTelemetryFields(c, entry, "", nil)
 	enqueueOpsErrorLog(ops, entry)
+}
+
+func opsPositiveInt64Ptr(v *int64) *int64 {
+	if v == nil || *v <= 0 {
+		return nil
+	}
+	copied := *v
+	return &copied
 }
 
 func opsRequestTypeFromContext(c *gin.Context) *int16 {
@@ -2119,6 +2150,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		entry.APIKeyPrefix = apiKeyDisplayPrefix(apiKey)
 		if apiKey.User != nil {
 			entry.UserID = &apiKey.User.ID
+			entry.UserSubsiteID = opsPositiveInt64Ptr(apiKey.User.SubsiteID)
 		}
 		if apiKey.GroupID != nil {
 			entry.GroupID = apiKey.GroupID
@@ -2231,12 +2263,22 @@ func applyOpsLatencyFieldsFromContext(c *gin.Context, entry *service.OpsInsertEr
 }
 
 var opsUpstreamRequestIDHeaderPriority = []string{
-	"x-request-id",
-	"request-id",
+	"x-client-request-id",
 	"x-oneapi-request-id",
-	"x-amzn-requestid",
+	"xai-request-id",
 	"x-goog-request-id",
+	"anthropic-request-id",
+	"x-amzn-requestid",
 	"x-openai-request-id",
+	"apim-request-id",
+	"x-ms-request-id",
+	"x-dashscope-request-id",
+	"x-ds-trace-id",
+	"msh-request-id",
+	"x-tt-logid",
+	"x-log-id",
+	"request-id",
+	"x-request-id",
 	"cf-ray",
 	"x-trace-id",
 	"trace-id",
@@ -2252,7 +2294,17 @@ func applyOpsTelemetryFields(c *gin.Context, entry *service.OpsInsertErrorLogInp
 		entry.DurationMs = opsRequestDurationMs(c)
 	}
 	if strings.TrimSpace(entry.UpstreamRequestID) == "" {
-		entry.UpstreamRequestID = extractOpsUpstreamRequestID(entry.UpstreamResponseHeaders, entry.UpstreamRequestHeaders, entry.UpstreamErrors)
+		preferredHeader := ""
+		if c != nil {
+			if raw, ok := c.Get(opsUpstreamRequestIDHeaderKey); ok {
+				if h, ok := raw.(string); ok {
+					preferredHeader = strings.TrimSpace(h)
+				}
+			}
+		}
+		entry.UpstreamRequestID = extractOpsUpstreamRequestIDWithPreferred(preferredHeader, entry.UpstreamResponseHeaders, entry.UpstreamRequestHeaders, entry.UpstreamErrors)
+	} else {
+		entry.UpstreamRequestID = truncateString(service.NormalizeSingleUpstreamRequestID(entry.UpstreamRequestID), 128)
 	}
 	if strings.TrimSpace(entry.ProviderErrorCode) == "" {
 		entry.ProviderErrorCode = extractOpsProviderErrorCode(parsedCode, entry.UpstreamErrorDetail, entry.UpstreamErrors, body)
@@ -2305,19 +2357,28 @@ func lookupOpsHeaderCaseInsensitive(headers service.OpsHeaderSnapshot, name stri
 }
 
 func extractOpsUpstreamRequestID(respHeaders, reqHeaders service.OpsHeaderSnapshot, events []*service.OpsUpstreamErrorEvent) string {
+	return extractOpsUpstreamRequestIDWithPreferred("", respHeaders, reqHeaders, events)
+}
+
+func extractOpsUpstreamRequestIDWithPreferred(preferredHeader string, respHeaders, reqHeaders service.OpsHeaderSnapshot, events []*service.OpsUpstreamErrorEvent) string {
+	if preferredHeader = strings.TrimSpace(preferredHeader); preferredHeader != "" {
+		if v := service.NormalizeSingleUpstreamRequestID(lookupOpsHeaderCaseInsensitive(respHeaders, preferredHeader)); v != "" {
+			return truncateString(v, 128)
+		}
+	}
 	for _, key := range opsUpstreamRequestIDHeaderPriority {
-		if v := lookupOpsHeaderCaseInsensitive(respHeaders, key); v != "" {
+		if v := service.NormalizeSingleUpstreamRequestID(lookupOpsHeaderCaseInsensitive(respHeaders, key)); v != "" {
 			return truncateString(v, 128)
 		}
 	}
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i] != nil {
-			if v := strings.TrimSpace(events[i].UpstreamRequestID); v != "" {
+			if v := service.NormalizeSingleUpstreamRequestID(events[i].UpstreamRequestID); v != "" {
 				return truncateString(v, 128)
 			}
 		}
 	}
-	if v := lookupOpsHeaderCaseInsensitive(reqHeaders, "x-request-id"); v != "" {
+	if v := service.NormalizeSingleUpstreamRequestID(lookupOpsHeaderCaseInsensitive(reqHeaders, "x-request-id")); v != "" {
 		return truncateString(v, 128)
 	}
 	return ""
@@ -2878,7 +2939,10 @@ func inferResponsesFailedOpsErrorType(code string) string {
 		return "rate_limit_error"
 	case "permission_denied", "permission_error", "insufficient_permissions", "cyber_policy", "content_policy":
 		return "permission_error"
-	case "invalid_request", "context_length_exceeded":
+	case "invalid_request", "context_length_exceeded",
+		"codex_unsupported_capability", "subscription_sharing_unsupported_capability",
+		"audio_input_not_supported", "audio_not_supported", "unsupported_audio_input",
+		"video_read_not_supported":
 		return "invalid_request_error"
 	case "server_is_overloaded":
 		return "overloaded_error"
@@ -2920,7 +2984,10 @@ func inferStreamFailureStatus(c *gin.Context, parsed parsedOpsError) int {
 		return http.StatusTooManyRequests
 	case "permission_denied", "permission_error", "insufficient_permissions", "cyber_policy", "content_policy":
 		return http.StatusForbidden
-	case "invalid_request", "context_length_exceeded":
+	case "invalid_request", "context_length_exceeded",
+		"codex_unsupported_capability", "subscription_sharing_unsupported_capability",
+		"audio_input_not_supported", "audio_not_supported", "unsupported_audio_input",
+		"video_read_not_supported":
 		return http.StatusBadRequest
 	case "server_is_overloaded":
 		return http.StatusServiceUnavailable
@@ -3016,11 +3083,14 @@ func normalizeOpsErrorType(errType string, code string) string {
 		return errType
 	}
 	switch strings.TrimSpace(code) {
-	case opsCodeInsufficientBalance:
+	case opsCodeInsufficientBalance, opsCodeSpendLimitReached, opsCodeUsageLimitReached:
 		return "billing_error"
 	case opsCodeUsageLimitExceeded, opsCodeSubscriptionNotFound, opsCodeSubscriptionInvalid:
 		return "subscription_error"
 	default:
+		if strings.TrimSpace(errType) == opsCodeUsageLimitReached {
+			return "billing_error"
+		}
 		return "api_error"
 	}
 }
@@ -3168,6 +3238,8 @@ func isOpsLocalBusinessLimitError(code string, msg string) bool {
 		opsCodeSubscriptionNotFound,
 		opsCodeSubscriptionInvalid,
 		opsCodeAPIKeyQuotaExhausted,
+		opsCodeSpendLimitReached,
+		opsCodeUsageLimitReached,
 		opsCodeAPIKeyQueryDeprecated:
 		return true
 	}
@@ -3177,6 +3249,8 @@ func isOpsLocalBusinessLimitError(code string, msg string) bool {
 		strings.Contains(msg, "subscription is invalid or expired") ||
 		strings.Contains(msg, opsErrInsufficientBalance) ||
 		strings.Contains(msg, "insufficient account balance") ||
+		strings.Contains(msg, "api key spend limit reached") ||
+		strings.Contains(msg, "account balance exhausted") ||
 		strings.Contains(msg, "api key group platform is not gemini") ||
 		strings.Contains(msg, "api key 额度已用完") ||
 		strings.Contains(msg, "api key 5小时限额已用完") ||
@@ -3359,7 +3433,9 @@ func shouldSkipOpsErrorLog(ctx context.Context, ops *service.OpsService, message
 	if settings.IgnoreInsufficientBalanceErrors {
 		if strings.Contains(bodyLower, opsErrInsufficientBalance) || strings.Contains(bodyLower, opsErrInsufficientAccountBalance) ||
 			strings.Contains(bodyLower, opsErrInsufficientQuota) ||
-			strings.Contains(msgLower, opsErrInsufficientBalance) || strings.Contains(msgLower, opsErrInsufficientAccountBalance) {
+			(!isUpstream && (strings.Contains(bodyLower, opsCodeSpendLimitReached) || strings.Contains(bodyLower, opsCodeUsageLimitReached))) ||
+			strings.Contains(msgLower, opsErrInsufficientBalance) || strings.Contains(msgLower, opsErrInsufficientAccountBalance) ||
+			(!isUpstream && (strings.Contains(msgLower, "api key spend limit reached") || strings.Contains(msgLower, "account balance exhausted"))) {
 			return true
 		}
 	}

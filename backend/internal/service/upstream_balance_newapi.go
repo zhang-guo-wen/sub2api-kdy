@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -139,6 +141,7 @@ func (c *boundedNewAPIBalanceCache) evictOverflowLocked(now time.Time, targetLen
 		return 0
 	}
 	removed := 0
+	// Pass 1: prefer evicting idle entries whose pacing deadline has already elapsed.
 	for elem := c.order.Back(); elem != nil && len(c.items) > targetLen; {
 		prev := elem.Prev()
 		item, ok := elem.Value.(*newAPIBalanceCacheItem)
@@ -148,6 +151,23 @@ func (c *boundedNewAPIBalanceCache) evictOverflowLocked(now time.Time, targetLen
 			continue
 		}
 		if c.isEvictableLocked(item, now) {
+			c.removeLocked(item)
+			removed++
+		}
+		elem = prev
+	}
+	// Pass 2: if still over the hard entry cap, evict the oldest non-in-flight
+	// entries even if their pacing deadline is still in the future so rotating
+	// hosts/proxies cannot grow the cache past maxEntries.
+	for elem := c.order.Back(); elem != nil && len(c.items) > targetLen; {
+		prev := elem.Prev()
+		item, ok := elem.Value.(*newAPIBalanceCacheItem)
+		if !ok || item == nil {
+			c.order.Remove(elem)
+			elem = prev
+			continue
+		}
+		if item.refs == 0 {
 			c.removeLocked(item)
 			removed++
 		}
@@ -371,6 +391,11 @@ func upstreamNewAPIResponseIdentity(a *Account, target upstreamBillingProbeTarge
 		delete(identity, "api_key")
 		delete(identity, credKeyHeaderOverrides)
 		delete(identity, credKeyHeaderOverrideEnabled)
+	} else if a != nil && a.SubsiteID != nil && *a.SubsiteID > 0 {
+		// Tenant-bind authenticated New API balance cache entries and route proofs
+		// for subsite accounts while preserving the legacy main-site hash shape
+		// so rolling deploys keep matching existing main-site wallet_route_identity.
+		identity["subsite"] = upstreamProbeSubsiteScope(a)
 	}
 	identity["effective_headers"] = headers
 	identity["effective_proxy"] = target.proxyURL
@@ -391,6 +416,9 @@ func upstreamNewAPIPublicWalletRoute(a *Account, target upstreamBillingProbeTarg
 	}
 	a.ApplyHeaderOverrides(context.Background(), headers)
 	headers.Del("Authorization")
+	headers.Del("X-Api-Key")
+	headers.Del("Api-Key")
+	headers.Del("X-Goog-Api-Key")
 	siteRoot := upstreamSiteRootURL(base, "/")
 	if canonical := canonicalAccountOpsSite(siteRoot); canonical != "" {
 		siteRoot = canonical
@@ -404,11 +432,92 @@ func upstreamNewAPIPublicWalletRoute(a *Account, target upstreamBillingProbeTarg
 	return sha256.Sum256(raw)
 }
 
-// fetchNewAPIBalance shares one IP budget per site. A local deferral carries no
-// HTTP status, so unknown sites can still try their working billing protocol.
-func (s *UpstreamBillingProbeService) fetchNewAPIBalance(ctx context.Context, a *Account, target upstreamBillingProbeTarget, base string) upstreamBillingProbeHTTPResult {
+func parsePositiveUpstreamUserID(raw any) int64 {
+	switch v := raw.(type) {
+	case int64:
+		if v > 0 {
+			return v
+		}
+	case int:
+		if v > 0 {
+			return int64(v)
+		}
+	case float64:
+		if v > 0 && v == float64(int64(v)) {
+			return int64(v)
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n > 0 {
+			return n
+		}
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// upstreamWalletGroupKey derives a non-sensitive wallet grouping fingerprint
+// using only tenant scope, provider, canonical site, optional parsed upstream
+// user ID, and the non-Authorization public route hash (no api_key/bearer).
+// Keys with a proven upstream user ID carry the "u1:" prefix (exact); route-only
+// keys carry "r1:" (partial) so overview aggregation can classify dedup fidelity.
+func upstreamWalletGroupKey(a *Account, target upstreamBillingProbeTarget, base string, data map[string]any) string {
+	trimmedBase := strings.TrimRight(strings.TrimSpace(base), "/")
+	if a == nil && trimmedBase == "" {
+		return ""
+	}
+	provider, site, userID := "", "", int64(0)
+	if a != nil {
+		provider, site, userID = accountOpsUpstreamIdentity(a)
+	}
+	if site == "" && trimmedBase != "" {
+		site = canonicalAccountOpsSite(upstreamSiteRootURL(trimmedBase, "/"))
+	}
+	if site == "" {
+		return ""
+	}
+	if userID <= 0 && data != nil {
+		userID = parsePositiveUpstreamUserID(data[UpstreamBillingUserIDExtraKey])
+	}
+	routeID := upstreamNewAPIPublicWalletRoute(a, target, trimmedBase)
+	subsite := upstreamProbeSubsiteScope(a)
+	if userID > 0 {
+		if data != nil {
+			data[UpstreamBillingUserIDExtraKey] = userID
+		}
+		sum := sha256.Sum256([]byte(fmt.Sprintf("u1\x00%s\x00%s\x00%s\x00%d\x00%x", subsite, provider, site, userID, routeID)))
+		return fmt.Sprintf("u1:%x", sum)
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("r1\x00%s\x00%s\x00%s\x00%x", subsite, provider, site, routeID)))
+	return fmt.Sprintf("r1:%x", sum)
+}
+
+func stampUpstreamWalletMetadata(a *Account, target upstreamBillingProbeTarget, base string, data map[string]any) {
+	if data == nil {
+		return
+	}
+	data["wallet_route_identity"] = upstreamWalletRouteProof(a, target, base)
+	if groupKey := upstreamWalletGroupKey(a, target, base, data); groupKey != "" {
+		data["wallet_group_key"] = groupKey
+	}
+}
+
+func upstreamNewAPIBalanceCacheKey(a *Account, proxyURL string, base string) string {
 	site := upstreamSiteRootURL(base, "/")
-	cacheItem := s.balanceCache.checkout(site, s.currentTime())
+	var proxyID *int64
+	if a != nil {
+		proxyID = a.ProxyID
+	}
+	return upstreamProbeSubsiteScope(a) + "|" + upstreamProbeProxyHash(proxyURL, proxyID) + "|" + site
+}
+
+// fetchNewAPIBalance shares one IP budget per tenant+proxy+site. A local deferral
+// carries no HTTP status, so unknown sites can still try their working billing protocol.
+func (s *UpstreamBillingProbeService) fetchNewAPIBalance(ctx context.Context, a *Account, target upstreamBillingProbeTarget, base string) upstreamBillingProbeHTTPResult {
+	cacheKey := upstreamNewAPIBalanceCacheKey(a, target.proxyURL, base)
+	cacheItem := s.balanceCache.checkout(cacheKey, s.currentTime())
 	cached := cacheItem.read
 	defer func() {
 		cached.mu.Lock()
@@ -459,8 +568,12 @@ func (s *UpstreamBillingProbeService) fetchNewAPIBalance(ctx context.Context, a 
 			cached.done = nil
 		}()
 
-		result := s.fetchUpstreamProbeBodyFollowingRedirects(ctx, a, target, upstreamSiteRootURL(base, upstreamNewAPIUsagePath), upstreamKindProbeMaxBodyBytes)
+		usageURL := upstreamSiteRootURL(base, upstreamNewAPIUsagePath)
+		result := upstreamProbeFetchWithTransientRetry(ctx, s.currentTime, func() upstreamBillingProbeHTTPResult {
+			return s.fetchUpstreamProbeBodyFollowingRedirects(ctx, a, target, usageURL, upstreamKindProbeMaxBodyBytes)
+		})
 		cached.mu.Lock()
+		now = s.currentTime()
 		delay := upstreamNewAPIMinInterval
 		if result.failure != "" || result.statusCode >= 500 || result.statusCode == http.StatusTooManyRequests {
 			cached.failures++
@@ -515,9 +628,16 @@ func (s *UpstreamBillingProbeService) newAPIStatus(ctx context.Context, a *Accou
 		}
 		public := target
 		public.apiKey = ""
-		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamBillingProbeRequestTimeout)
+		statusTimeout := upstreamBillingProbeRequestTimeout
+		if upstreamBalanceRetryAllowed(ctx) {
+			statusTimeout = upstreamBillingProbeSingleflightTimeout
+		}
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusTimeout)
 		defer cancel()
-		result := s.fetchUpstreamProbeBody(fetchCtx, a, public, upstreamSiteRootURL(base, upstreamNewAPIStatusPath), upstreamKindProbeMaxBodyBytes)
+		statusURL := upstreamSiteRootURL(base, upstreamNewAPIStatusPath)
+		result := upstreamProbeFetchWithTransientRetry(fetchCtx, s.currentTime, func() upstreamBillingProbeHTTPResult {
+			return s.fetchUpstreamProbeBody(fetchCtx, a, public, statusURL, upstreamKindProbeMaxBodyBytes)
+		})
 		now := s.currentTime()
 		entry := upstreamNewAPIStatusCacheEntry{
 			result:    result,
@@ -555,9 +675,10 @@ func (s *UpstreamBillingProbeService) parseNewAPIBalance(ctx context.Context, a 
 	}
 	data, err := parseUpstreamNewAPIUsageResponse(body, ratio)
 	if err == nil {
-		// Bind this observation to the authenticated request route. Legacy
-		// snapshots carry no proof and cannot authorize cross-account reuse.
-		data["wallet_route_identity"] = upstreamWalletRouteProof(a, target, base)
+		// Bind this observation to the authenticated request route and also
+		// record a non-sensitive wallet_group_key (plus upstream_billing_user_id
+		// when known) so overview aggregation can deduplicate shared wallets.
+		stampUpstreamWalletMetadata(a, target, base, data)
 	}
 	return data, err
 }

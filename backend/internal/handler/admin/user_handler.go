@@ -45,7 +45,9 @@ type UserHandler struct {
 	// 不塞构造函数参数：这是低频管理功能，不该让所有 NewUserHandler 调用方
 	// （含大量测试）都跟着改签名。
 	admin2FAReset        *service.Admin2FAResetService
+	authService          *service.AuthService
 	loginLockoutUnlocker service.LoginLockoutUnlocker
+	onUserBalanceChanged func(userID int64)
 }
 
 // NewUserHandler creates a new admin user handler
@@ -77,12 +79,36 @@ func (h *UserHandler) SetAdmin2FAResetService(reset *service.Admin2FAResetServic
 	h.admin2FAReset = reset
 }
 
+// SetAuthService 注入 AuthService，供管理员向用户邮箱发送一次性重置密码链接。
+func (h *UserHandler) SetAuthService(authService *service.AuthService) {
+	if h == nil {
+		return
+	}
+	h.authService = authService
+}
+
 // SetLoginLockoutUnlocker wires the per-email login lockout unlocker (called from routes/auth.go).
 func (h *UserHandler) SetLoginLockoutUnlocker(unlocker service.LoginLockoutUnlocker) {
 	if h == nil {
 		return
 	}
 	h.loginLockoutUnlocker = unlocker
+}
+
+// SetOnUserBalanceChanged registers a callback invoked after admin user
+// mutations (balance, status, concurrency, group) so process-local
+// /api/v1/auth/me short caches are evicted immediately.
+func (h *UserHandler) SetOnUserBalanceChanged(fn func(userID int64)) {
+	if h == nil {
+		return
+	}
+	h.onUserBalanceChanged = fn
+}
+
+func (h *UserHandler) notifyUserBalanceChanged(userID int64) {
+	if h != nil && h.onUserBalanceChanged != nil && userID > 0 {
+		h.onUserBalanceChanged(userID)
+	}
 }
 
 // CreateUserRequest represents admin create user request
@@ -161,11 +187,12 @@ func (h *UserHandler) List(c *gin.Context) {
 	}
 
 	filters := service.UserListFilters{
-		Status:     c.Query("status"),
-		Role:       c.Query("role"),
-		Search:     search,
-		GroupName:  strings.TrimSpace(c.Query("group_name")),
-		Attributes: parseAttributeFilters(c),
+		Status:          c.Query("status"),
+		ExcludeDisabled: parseBoolQueryWithDefault(c.Query("exclude_disabled"), false),
+		Role:            c.Query("role"),
+		Search:          search,
+		GroupName:       strings.TrimSpace(c.Query("group_name")),
+		Attributes:      parseAttributeFilters(c),
 	}
 	if raw := strings.TrimSpace(c.Query("api_key_group_id")); raw != "" {
 		if id, parseErr := strconv.ParseInt(raw, 10, 64); parseErr == nil && id > 0 {
@@ -600,6 +627,7 @@ func (h *UserHandler) Update(c *gin.Context) {
 		(req.Role != "" && req.Role != target.Role) {
 		h.revokeTwoFactorGrants(c, userID)
 	}
+	h.notifyUserBalanceChanged(userID)
 
 	response.Success(c, dto.UserFromServiceAdmin(user))
 }
@@ -825,6 +853,7 @@ func (h *UserHandler) Delete(c *gin.Context) {
 	}
 	// 删除账号等同于永久下线：清掉全部 5 分钟 2FA 凭证。
 	h.revokeTwoFactorGrants(c, userID)
+	h.notifyUserBalanceChanged(userID)
 	invalidateDashboardStatsCaches(c.Request.Context())
 
 	response.Success(c, gin.H{"message": "User deleted successfully"})
@@ -869,6 +898,7 @@ func (h *UserHandler) UpdateBalance(c *gin.Context) {
 		if execErr != nil {
 			return nil, execErr
 		}
+		h.notifyUserBalanceChanged(userID)
 		invalidateDashboardStatsCaches(ctx)
 		return dto.UserFromServiceAdmin(user), nil
 	}, func(data any) any {
@@ -926,6 +956,10 @@ func (h *UserHandler) GetUserUsage(c *gin.Context) {
 	response.Success(c, stats)
 }
 
+type userBalanceHistoryRefundReader interface {
+	GetUserBalanceHistoryWithRefund(ctx context.Context, userID int64, page, pageSize int, codeType string) ([]service.RedeemCode, int64, float64, float64, error)
+}
+
 // GetBalanceHistory handles getting user's balance/concurrency change history
 // GET /api/v1/admin/users/:id/balance-history
 // Query params:
@@ -940,7 +974,17 @@ func (h *UserHandler) GetBalanceHistory(c *gin.Context) {
 	page, pageSize := response.ParsePagination(c)
 	codeType := c.Query("type")
 
-	codes, total, totalRecharged, err := h.adminService.GetUserBalanceHistory(c.Request.Context(), userID, page, pageSize, codeType)
+	var (
+		codes          []service.RedeemCode
+		total          int64
+		totalRecharged float64
+		refundedAmount float64
+	)
+	if reader, ok := h.adminService.(userBalanceHistoryRefundReader); ok {
+		codes, total, totalRecharged, refundedAmount, err = reader.GetUserBalanceHistoryWithRefund(c.Request.Context(), userID, page, pageSize, codeType)
+	} else {
+		codes, total, totalRecharged, err = h.adminService.GetUserBalanceHistory(c.Request.Context(), userID, page, pageSize, codeType)
+	}
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -952,19 +996,23 @@ func (h *UserHandler) GetBalanceHistory(c *gin.Context) {
 		out = append(out, *dto.RedeemCodeFromServiceAdmin(&codes[i]))
 	}
 
-	// Custom response with total_recharged alongside pagination
+	// Custom response with total_recharged (net of settled refunds) alongside pagination
 	pages := int((total + int64(pageSize) - 1) / int64(pageSize))
 	if pages < 1 {
 		pages = 1
 	}
-	response.Success(c, gin.H{
+	payload := gin.H{
 		"items":           out,
 		"total":           total,
 		"page":            page,
 		"page_size":       pageSize,
 		"pages":           pages,
 		"total_recharged": totalRecharged,
-	})
+	}
+	if refundedAmount > 0 {
+		payload["refunded_amount"] = refundedAmount
+	}
+	response.Success(c, payload)
 }
 
 // ReplaceGroupRequest represents the request to replace a user's exclusive group

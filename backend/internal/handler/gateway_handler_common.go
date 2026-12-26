@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
@@ -99,6 +101,9 @@ func writeBillingErrorResponse(
 	err error,
 	writeErr func(c *gin.Context, status int, code, message string),
 ) {
+	if writeCodexSpendLimitError(c, err, false) {
+		return
+	}
 	status, code, message, retryAfter := billingErrorDetails(err)
 	if retryAfter > 0 {
 		c.Header("Retry-After", strconv.Itoa(retryAfter))
@@ -113,6 +118,105 @@ func attachImageGenerationIntentContext(c *gin.Context) {
 	c.Request = c.Request.WithContext(service.WithAPIKeyQueueRequestPermissions(imgCtx, permissions))
 }
 
+type deferredUserSlotReleaseKey struct{}
+
+// deferredUserSlotRelease reference-counts a request's user/API-key concurrency
+// slot across the HTTP handler lifecycle and any async UsageRecordWorkerPool
+// billing tasks submitted by that request. The underlying Redis release runs
+// exactly once when both the handler has returned and every submitted billing
+// task has completed (normal exit, error, panic, or sync fallback), closing
+// the post-return async billing double-spend window with zero extra Redis RTTs.
+type deferredUserSlotRelease struct {
+	mu       sync.Mutex
+	refs     int
+	released bool
+	release  func()
+}
+
+func newDeferredUserSlotRelease(release func()) (*deferredUserSlotRelease, func()) {
+	if release == nil {
+		return nil, nil
+	}
+	d := &deferredUserSlotRelease{
+		refs:    1,
+		release: release,
+	}
+	return d, sync.OnceFunc(d.dec)
+}
+
+func (d *deferredUserSlotRelease) retain() func() {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	if d.released || d.refs <= 0 {
+		d.mu.Unlock()
+		return nil
+	}
+	d.refs++
+	d.mu.Unlock()
+	return sync.OnceFunc(d.dec)
+}
+
+func (d *deferredUserSlotRelease) dec() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if d.released {
+		d.mu.Unlock()
+		return
+	}
+	d.refs--
+	if d.refs > 0 {
+		d.mu.Unlock()
+		return
+	}
+	d.released = true
+	release := d.release
+	d.release = nil
+	d.mu.Unlock()
+	if release != nil {
+		release()
+	}
+}
+
+func attachDeferredUserSlotRelease(ctx context.Context, release func()) (context.Context, func()) {
+	if release == nil {
+		return ctx, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lease, handlerRelease := newDeferredUserSlotRelease(release)
+	return context.WithValue(ctx, deferredUserSlotReleaseKey{}, lease), handlerRelease
+}
+
+func deferredUserSlotReleaseFromContext(ctx context.Context) *deferredUserSlotRelease {
+	if ctx == nil {
+		return nil
+	}
+	lease, _ := ctx.Value(deferredUserSlotReleaseKey{}).(*deferredUserSlotRelease)
+	return lease
+}
+
+// preserveDeferredUserSlotRelease copies any active deferredUserSlotRelease from
+// src onto dst when dst does not already carry one, ensuring WebSocket handlers
+// that rebuild c.Request from an outer connection context never drop the active
+// turn's user-slot lease.
+func preserveDeferredUserSlotRelease(dst, src context.Context) context.Context {
+	if dst == nil {
+		dst = context.Background()
+	}
+	if deferredUserSlotReleaseFromContext(dst) != nil {
+		return dst
+	}
+	if lease := deferredUserSlotReleaseFromContext(src); lease != nil {
+		return context.WithValue(dst, deferredUserSlotReleaseKey{}, lease)
+	}
+	return dst
+}
+
 // submitMandatoryUsageRecordTaskCommon never silently drops billing work on pool overflow.
 func submitMandatoryUsageRecordTaskCommon(
 	parent context.Context,
@@ -124,6 +228,10 @@ func submitMandatoryUsageRecordTaskCommon(
 	if task == nil {
 		return
 	}
+	var releaseUserSlot func()
+	if lease := deferredUserSlotReleaseFromContext(parent); lease != nil {
+		releaseUserSlot = lease.retain()
+	}
 	var transferred bool
 	task, transferred = transferBalancePreauthorizationUsageTask(parent, task)
 	if !transferred {
@@ -132,6 +240,19 @@ func submitMandatoryUsageRecordTaskCommon(
 		).Error(eventPrefix+".balance_preauthorization_duplicate_usage_task", zap.Error(errDuplicateBalancePreauthorizationUsageTask))
 	}
 	task, _ = wrapUsageRecordTaskContext(parent, task)
+	if task == nil {
+		if releaseUserSlot != nil {
+			releaseUserSlot()
+		}
+		return
+	}
+	if releaseUserSlot != nil {
+		wrappedTask := task
+		task = func(ctx context.Context) {
+			defer releaseUserSlot()
+			wrappedTask(ctx)
+		}
+	}
 	if pool != nil {
 		if mode := pool.Submit(task); !mode.Dropped() {
 			return
@@ -224,7 +345,7 @@ func validateOpenAIJSONModel(
 			modelResult = top.Get("model")
 		}
 	} else {
-		valid = gjson.ValidBytes(body)
+		valid = service.ValidJSONBytes(body)
 		if valid {
 			modelResult = gjson.GetBytes(body, "model")
 		}
@@ -234,11 +355,17 @@ func validateOpenAIJSONModel(
 		writeErr(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return "", false
 	}
+	if !utf8.Valid(body) {
+		logRequestBodyParseFailure(reqLog, body, nil)
+		writeErr(c, http.StatusBadRequest, "invalid_request_error", "Request body must be valid UTF-8")
+		return "", false
+	}
 	if openAIConflictingModels(c.GetHeader("Content-Type"), body) {
 		writeErr(c, http.StatusBadRequest, "invalid_request_error", service.ErrDuplicateModelField.Error())
 		return "", false
 	}
-	modelVal := modelResult.String()
+	rawModel := modelResult.String()
+	modelVal := rawModel
 	if trimModel {
 		modelVal = strings.TrimSpace(modelVal)
 	}
@@ -246,7 +373,11 @@ func validateOpenAIJSONModel(
 		writeErr(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return "", false
 	}
-	return modelResult.String(), true
+	if len(rawModel) > service.MaxGatewayModelNameLength || len(modelVal) > service.MaxGatewayModelNameLength {
+		writeErr(c, http.StatusBadRequest, "invalid_request_error", service.ErrModelNameTooLong.Error())
+		return "", false
+	}
+	return rawModel, true
 }
 
 // writeGatewayTypedErrorWithCode writes an OpenAI-style error carrying both type
@@ -313,7 +444,7 @@ func (h *GatewayHandler) handleGatewayOpenAIBridge(c *gin.Context, spec gatewayO
 
 	setOpsRequestContext(c, "", false)
 
-	if !gjson.ValidBytes(body) {
+	if !service.ValidJSONBytes(body) {
 		logRequestBodyParseFailure(reqLog, body, nil)
 		spec.writeErr(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
@@ -325,6 +456,10 @@ func (h *GatewayHandler) handleGatewayOpenAIBridge(c *gin.Context, spec gatewayO
 		return
 	}
 	reqModel := modelResult.String()
+	if len(reqModel) > service.MaxGatewayModelNameLength {
+		spec.writeErr(c, http.StatusBadRequest, "invalid_request_error", service.ErrModelNameTooLong.Error())
+		return
+	}
 	finishModelResponse := service.InstallRequestedModelResponse(c, "openai", clientRequestedModel(c, reqModel), func() bool {
 		return service.ContextShouldReturnRequestedModel(c)
 	})
@@ -375,7 +510,6 @@ func (h *GatewayHandler) handleGatewayOpenAIBridge(c *gin.Context, spec gatewayO
 		h.handleConcurrencyError(c, err, "user", streamStarted)
 		return
 	}
-	userReleaseFunc = wrapReleaseOnDone(slotCtx, userReleaseFunc)
 	if userReleaseFunc != nil {
 		defer userReleaseFunc()
 	}
@@ -386,6 +520,18 @@ func (h *GatewayHandler) handleGatewayOpenAIBridge(c *gin.Context, spec gatewayO
 		writeBillingErrorResponse(c, err, spec.writeErr)
 		return
 	}
+	bridgePricingKind := service.BillingRequestKindToken
+	if isImageReq(reqModel, channelMapping.MappedModel) {
+		bridgePricingKind = service.BillingRequestKindImage
+	}
+	bridgePricingGuard := h.gatewayService.CheckPreRequestPricingGuard(
+		c.Request.Context(), apiKey, subscription, channelMapping, nil, reqModel, bridgePricingKind, service.PlatformOpenAI,
+	)
+	if bridgePricingGuard.Reject {
+		spec.writeErrWithCode(c, http.StatusServiceUnavailable, "billing_configuration_error", "model_pricing_unavailable", service.BillingPricingUnavailableClientMessage)
+		return
+	}
+	deferBridgePricingGuard := bridgePricingGuard.DeferToPostSelection
 	preauthorizationBody := body
 	if channelMapping.Mapped {
 		preauthorizationBody = h.gatewayService.ReplaceModelInBody(body, channelMapping.MappedModel)
@@ -438,9 +584,10 @@ func (h *GatewayHandler) handleGatewayOpenAIBridge(c *gin.Context, spec gatewayO
 		parsedReq = &service.ParsedRequest{Model: reqModel, Stream: reqStream, Body: bodyRef}
 	}
 	parsedReq.SessionContext = &service.SessionContext{
-		ClientIP:  ip.GetClientIP(c),
-		UserAgent: c.GetHeader("User-Agent"),
-		APIKeyID:  apiKey.ID,
+		ClientIP:        ip.GetClientIP(c),
+		UserAgent:       c.GetHeader("User-Agent"),
+		APIKeyID:        apiKey.ID,
+		HeaderSessionID: service.ExtractAnthropicSessionHeaderID(c),
 	}
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 	initialGroupPlatform := effectiveAPIKeyPlatform(c, apiKey)
@@ -491,13 +638,18 @@ func (h *GatewayHandler) handleGatewayOpenAIBridge(c *gin.Context, spec gatewayO
 			selectPlatform = effectiveAPIKeyPlatform(c, apiKey)
 		}
 		selection, routedKey, err := h.gatewayService.SelectAccountAlongKeyRoutes(requestCtx, apiKey, selectionSessionHash, reqModel, fs.FailedAccountIDs, "", int64(0), selectPlatform)
+		bridgeRouteGroupChanged := false
 		if err == nil && routedKey != nil {
 			changed := keyRouteGroupChanged(apiKey, routedKey)
+			bridgeRouteGroupChanged = changed
 			if bindErr := h.bindSelectedKeyRoute(c, keyRouteBinding{
 				Previous: apiKey, Selected: routedKey, Subscription: &subscription,
 				Mapping: &channelMapping, Guard: &balanceGuard, Body: body, Model: reqModel, PricingAt: pricingAt,
 			}); bindErr != nil {
 				releaseRejectedKeyRouteSelection(selection)
+				if writeCodexSpendLimitError(c, bindErr, false) {
+					return
+				}
 				status, code, message, _ := billingErrorDetails(bindErr)
 				spec.writeErr(c, status, code, message)
 				return
@@ -558,7 +710,17 @@ func (h *GatewayHandler) handleGatewayOpenAIBridge(c *gin.Context, spec gatewayO
 			}
 		}
 		account := selection.Account
-		setOpsSelectedAccount(c, account.ID, account.Platform, account.Name)
+		if deferBridgePricingGuard || bridgeRouteGroupChanged {
+			postGuard := h.gatewayService.CheckPreRequestPricingGuard(
+				requestCtx, apiKey, subscription, channelMapping, account, reqModel, bridgePricingKind, service.PlatformOpenAI,
+			)
+			if postGuard.Reject {
+				releaseRejectedKeyRouteSelection(selection)
+				spec.writeErrWithCode(c, http.StatusServiceUnavailable, "billing_configuration_error", "model_pricing_unavailable", service.BillingPricingUnavailableClientMessage)
+				return
+			}
+		}
+		setOpsSelectedAccountModel(c, account)
 		requestCtx = c.Request.Context()
 
 		// Acquire account concurrency slot
@@ -707,14 +869,16 @@ func (h *GatewayHandler) handleGatewayOpenAIBridge(c *gin.Context, spec gatewayO
 		if err != nil {
 			if service.IsBalanceHoldTopUpError(err) {
 				if !service.IsResponseCommitted(c) && !gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err) && !failoverClientGone(c) {
-					status, code, message, retryAfter := billingErrorDetails(err)
-					if retryAfter > 0 {
-						c.Header("Retry-After", strconv.Itoa(retryAfter))
-					}
-					if streamStarted || c.Writer.Written() {
-						h.handleStreamingAwareError(c, status, code, message, true)
-					} else {
-						spec.writeErr(c, status, code, message)
+					if !writeCodexSpendLimitError(c, err, streamStarted || c.Writer.Written()) {
+						status, code, message, retryAfter := billingErrorDetails(err)
+						if retryAfter > 0 {
+							c.Header("Retry-After", strconv.Itoa(retryAfter))
+						}
+						if streamStarted || c.Writer.Written() {
+							h.handleStreamingAwareError(c, status, code, message, true)
+						} else {
+							spec.writeErr(c, status, code, message)
+						}
 					}
 				}
 				reqLog.Warn(spec.logPrefix+".balance_hold_topup_aborted",
@@ -724,7 +888,7 @@ func (h *GatewayHandler) handleGatewayOpenAIBridge(c *gin.Context, spec gatewayO
 				submitForwardUsage(result)
 				return
 			}
-			h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), apiKey.GroupID, selectionSessionHash, account, err)
+			h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), c, apiKey.GroupID, selectionSessionHash, account, err)
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
 				if service.IsGrokModerationRefusalResponse(account.Platform, failoverErr.StatusCode, failoverErr.ResponseBody) {

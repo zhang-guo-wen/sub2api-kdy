@@ -132,6 +132,9 @@ func (s *PaymentService) cancelCore(ctx context.Context, o *PaymentOrder, fs, op
 		case checkPaidResultAlreadyPaid:
 			return checkPaidResultAlreadyPaid, nil
 		case checkPaidResultQueryFailed:
+			if fs == OrderStatusCancelled {
+				return "", infraerrors.Conflict("PAYMENT_STATUS_UNCERTAIN", "upstream payment status could not be confirmed as unpaid; please retry or wait for callback")
+			}
 			if fs == OrderStatusExpired && time.Since(o.ExpiresAt) < paymentExpiryQueryRetryWindow {
 				return checkPaidResultQueryFailed, nil
 			}
@@ -166,7 +169,13 @@ func (s *PaymentService) reconcilePaid(ctx context.Context, o *PaymentOrder) str
 func (s *PaymentService) checkPaidWithOptions(ctx context.Context, o *PaymentOrder, opts checkPaidOptions) string {
 	prov, err := s.getOrderProvider(ctx, o)
 	if err != nil {
-		return ""
+		// The provider could not be constructed (missing/undecryptable config,
+		// disallowed apiBase host, ambiguous legacy binding, ...). That says
+		// nothing about whether the customer already paid upstream, so report
+		// the status as unknown instead of "unpaid": callers must not cancel or
+		// expire a possibly-paid order on a local configuration failure.
+		slog.Warn("resolve order provider failed; upstream status unknown", "orderID", o.ID, "error", err)
+		return checkPaidResultQueryFailed
 	}
 	queryRef := paymentOrderQueryReference(o, prov)
 	if queryRef == "" {
@@ -190,7 +199,9 @@ func (s *PaymentService) checkPaidWithOptions(ctx context.Context, o *PaymentOrd
 			slog.Warn("query upstream returned invalid paid amount", "orderID", o.ID, "queryRef", queryRef, "paid", resp.Amount)
 			retriedResp, retryOK := requeryPaidOrderOnce(ctx, prov, queryRef)
 			if !retryOK {
-				return ""
+				// Upstream reported PAID without a valid positive amount (e.g. EPUSDT status endpoint).
+				// Treat as query_failed so expiry/cancel never falsely marks a paid order unpaid or closes it.
+				return checkPaidResultQueryFailed
 			}
 			resp = retriedResp
 		}
@@ -521,6 +532,9 @@ func (s *PaymentService) createProviderFromInstance(ctx context.Context, inst *P
 	if inst == nil {
 		return nil, fmt.Errorf("payment provider instance is missing")
 	}
+	if s.providerFactory != nil {
+		return s.providerFactory(ctx, inst)
+	}
 
 	cfg, err := s.loadBalancer.GetInstanceConfig(ctx, int64(inst.ID))
 	if err != nil {
@@ -528,6 +542,9 @@ func (s *PaymentService) createProviderFromInstance(ctx context.Context, inst *P
 	}
 	if inst.PaymentMode != "" {
 		cfg["paymentMode"] = inst.PaymentMode
+	}
+	if err := validateProviderAllowedHosts(inst.ProviderKey, cfg); err != nil {
+		return nil, fmt.Errorf("create provider from instance: %w", err)
 	}
 
 	instID := strconv.FormatInt(int64(inst.ID), 10)

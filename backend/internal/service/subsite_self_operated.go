@@ -210,6 +210,38 @@ func ResolveSubsiteSelfOperatedSnapshot(group *Group, effectiveRate *float64) *S
 	}
 }
 
+// ResolveSubsiteSelfOperatedSnapshotForAPIKey captures immutable self-operated
+// routing and billing policy for apiKey/group at request admission, honoring
+// L2 per-user subsite_user_group_rates overrides when subsiteSvc is available.
+func ResolveSubsiteSelfOperatedSnapshotForAPIKey(
+	ctx context.Context,
+	subsiteSvc *SubsiteService,
+	apiKey *APIKey,
+	group *Group,
+) *SubsiteSelfOperatedSnapshot {
+	if group == nil && apiKey != nil {
+		group = apiKey.Group
+	}
+	if group == nil || !group.IsSelfOperated() {
+		return nil
+	}
+	var effectiveRate *float64
+	if subsiteSvc != nil && apiKey != nil && (apiKey.TeamID == nil || *apiKey.TeamID <= 0) {
+		userID := apiKey.UserID
+		if userID <= 0 && apiKey.User != nil {
+			userID = apiKey.User.ID
+		}
+		if userID > 0 && group.ID > 0 {
+			res := subsiteSvc.ResolveSubsiteRate(ctx, apiKey.User, group, userID, group.ID, group.RateMultiplier)
+			if res.Applied {
+				r := res.EffectiveRate
+				effectiveRate = &r
+			}
+		}
+	}
+	return ResolveSubsiteSelfOperatedSnapshot(group, effectiveRate)
+}
+
 // SubsiteSelfOperatedSnapshotForBilling returns the request-start frozen self-operated
 // snapshot if already present on ctx for the matching group, or resolves it from apiKey.Group.
 func SubsiteSelfOperatedSnapshotForBilling(ctx context.Context, apiKey *APIKey, resolvedRate *float64) *SubsiteSelfOperatedSnapshot {
@@ -230,6 +262,10 @@ func SubsiteSelfOperatedSnapshotForBilling(ctx context.Context, apiKey *APIKey, 
 				copySnap.FundingMode = SubsiteFundingModeBonusOnly
 			} else {
 				copySnap.FundingMode = strings.ToLower(strings.TrimSpace(copySnap.FundingMode))
+			}
+			if copySnap.EffectiveRate == nil && resolvedRate != nil {
+				v := *resolvedRate
+				copySnap.EffectiveRate = &v
 			}
 			return &copySnap
 		}
@@ -332,6 +368,13 @@ type SubsiteScopedAccountRepository interface {
 // SubsiteFilteredAccountRepository extends SubsiteScopedAccountRepository with group_id and upstream_host filtering.
 type SubsiteFilteredAccountRepository interface {
 	ListBySubsiteIDWithFilters(ctx context.Context, subsiteID int64, params pagination.PaginationParams, filter SubsiteAccountListFilter) ([]Account, *pagination.PaginationResult, error)
+}
+
+// SubsiteOverviewAccountReader fetches lightweight read-only account projections for
+// subsite overview aggregation without selecting or decrypting credentials/credentials_cipher
+// or loading proxies.
+type SubsiteOverviewAccountReader interface {
+	ListOverviewProjectionBySubsiteID(ctx context.Context, subsiteID int64, limit int) ([]Account, error)
 }
 
 // SubsiteAccountLoadReader reads live account concurrency loads for subsite console views.

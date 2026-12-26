@@ -8,7 +8,7 @@
       <UButton
         color="neutral"
         variant="outline"
-        icon="i-lucide-activity"
+        icon="i-kubai-activity"
         class="h-10 rounded-xl"
         :loading="checkingStatus"
         :disabled="checkingStatus || disabled"
@@ -22,7 +22,7 @@
       <SettingGroup>
         <SettingRow
           :label="t('admin.settings.invoice.enabled')"
-          :description="t('admin.settings.invoice.enabledHint')"
+          :hint="t('admin.settings.invoice.enabledHint')"
           :on="modelValue.invoice_enabled"
         >
           <template #control>
@@ -35,7 +35,7 @@
 
         <SettingRow
           :label="t('admin.settings.invoice.apiBaseUrl')"
-          :description="t('admin.settings.invoice.apiBaseUrlHint')"
+          :hint="t('admin.settings.invoice.apiBaseUrlHint')"
           :on="true"
           :in-summary="false"
           persistent-summary
@@ -54,7 +54,7 @@
 
         <SettingRow
           :label="t('admin.settings.invoice.apiKey')"
-          :description="t('admin.settings.invoice.apiKeyHint')"
+          :hint="t('admin.settings.invoice.apiKeyHint')"
           :on="true"
           :in-summary="false"
           persistent-summary
@@ -85,7 +85,7 @@
                 color="error"
                 variant="soft"
                 size="sm"
-                icon="i-lucide-trash-2"
+                icon="i-kubai-trash"
                 class="h-10 rounded-xl px-3 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
                 :disabled="disabled"
                 @click="toggleClearApiKey(true)"
@@ -113,7 +113,7 @@
 
         <SettingRow
           :label="t('admin.settings.invoice.surchargePercent')"
-          :description="t('admin.settings.invoice.surchargePercentHint')"
+          :hint="t('admin.settings.invoice.surchargePercentHint')"
           :on="true"
           :in-summary="false"
           persistent-summary
@@ -135,7 +135,7 @@
 
         <SettingRow
           :label="t('admin.settings.invoice.cnyToBalanceRate')"
-          :description="t('admin.settings.invoice.cnyToBalanceRateHint')"
+          :hint="t('admin.settings.invoice.cnyToBalanceRateHint')"
           :on="true"
           :in-summary="false"
           persistent-summary
@@ -156,11 +156,11 @@
 
         <SettingRow
           :label="t('admin.settings.invoice.defaultItem')"
-          :description="t('admin.settings.invoice.defaultItemHint')"
+          :hint="t('admin.settings.invoice.defaultItemHint')"
           :on="true"
           :in-summary="false"
           persistent-summary
-          :summary="modelValue.invoice_default_item || '技术服务费'"
+          :summary="modelValue.invoice_default_item || t('admin.settings.invoice.defaultItemDefault')"
         >
           <template #fields>
             <UInput
@@ -168,7 +168,7 @@
               class="w-full sm:w-72"
               :ui="{ base: 'h-10 rounded-xl' }"
               :maxlength="200"
-              placeholder="技术服务费"
+              :placeholder="t('admin.settings.invoice.defaultItemDefault')"
               @update:model-value="updateField('invoice_default_item', String($event))"
             />
           </template>
@@ -176,7 +176,7 @@
 
         <SettingRow
           :label="t('admin.settings.invoice.minAmountCny')"
-          :description="t('admin.settings.invoice.minAmountCnyHint')"
+          :hint="t('admin.settings.invoice.minAmountCnyHint')"
           :on="true"
           :in-summary="false"
           persistent-summary
@@ -195,13 +195,76 @@
           </template>
         </SettingRow>
 
+        <SettingRow
+          :label="t('admin.settings.invoice.autoApproveEnabled')"
+          :hint="[
+            t('admin.settings.invoice.autoApproveEnabledHint'),
+            `${t('admin.settings.invoice.autoApproveWarningTitle')}：${t('admin.settings.invoice.autoApproveWarningDesc')}`,
+          ]"
+          :on="Boolean(modelValue.invoice_auto_approve_enabled)"
+          :summary="modelValue.invoice_auto_approve_enabled
+            ? (Number(modelValue.invoice_auto_approve_max_amount_cny) > 0
+              ? t('admin.settings.invoice.autoApproveMaxAmountSummary', { amount: Number(modelValue.invoice_auto_approve_max_amount_cny).toFixed(2) })
+              : t('admin.settings.invoice.autoApproveUnlimitedSummary'))
+            : undefined"
+          test-id="invoice-auto-approve-row"
+        >
+          <template #control>
+            <Toggle
+              :model-value="Boolean(modelValue.invoice_auto_approve_enabled)"
+              data-testid="invoice-auto-approve-toggle"
+              @update:model-value="updateField('invoice_auto_approve_enabled', $event)"
+            />
+          </template>
+        </SettingRow>
+
+        <SettingRow
+          v-if="modelValue.invoice_auto_approve_enabled"
+          :label="t('admin.settings.invoice.autoApproveMaxAmountCny')"
+          :hint="t('admin.settings.invoice.autoApproveMaxAmountCnyHint')"
+          :on="true"
+          :in-summary="false"
+          persistent-summary
+          :summary="isAutoApproveMaxAmountInvalid
+            ? '—'
+            : (Number(modelValue.invoice_auto_approve_max_amount_cny) > 0
+              ? `¥${Number(modelValue.invoice_auto_approve_max_amount_cny).toFixed(2)}`
+              : t('admin.settings.invoice.autoApproveUnlimitedSummary'))"
+          test-id="invoice-auto-approve-max-amount-row"
+        >
+          <template #fields>
+            <div class="space-y-1.5">
+              <UInput
+                :model-value="modelValue.invoice_auto_approve_max_amount_cny === 0 ? undefined : modelValue.invoice_auto_approve_max_amount_cny"
+                type="number"
+                min="0"
+                step="0.01"
+                :color="isAutoApproveMaxAmountInvalid ? 'error' : undefined"
+                :placeholder="t('admin.settings.invoice.autoApproveMaxAmountPlaceholder')"
+                class="w-full sm:w-44"
+                :ui="{ base: 'h-10 rounded-xl tabular-nums' }"
+                data-testid="invoice-auto-approve-max-amount-input"
+                @update:model-value="handleAutoApproveMaxAmountUpdate"
+              />
+              <p v-if="isAutoApproveMaxAmountInvalid" class="text-xs text-error">
+                {{ t('invoice.errors.INVALID_INVOICE_AUTO_APPROVE_MAX_AMOUNT') }}
+              </p>
+            </div>
+          </template>
+        </SettingRow>
+
         <!-- Upstream Health & Webhook Registration Card -->
         <div class="border-t border-default pt-4">
           <div class="rounded-xl border border-default bg-elevated/50 p-4 space-y-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2">
-                <UIcon name="i-lucide-webhook" class="size-4 text-primary" />
+                <UIcon name="i-kubai-webhook" class="size-4 text-primary" />
                 <span class="text-sm font-semibold text-highlighted">{{ t('admin.settings.invoice.webhookTitle') }}</span>
+                <HelpTooltip
+                  trigger="auto"
+                  :content="t('admin.settings.invoice.webhookHint')"
+                  :aria-label="t('admin.settings.invoice.webhookTitle')"
+                />
               </div>
               <div class="flex flex-wrap items-center gap-2">
                 <UBadge v-if="webhookSecretConfigured" color="success" variant="subtle" size="sm" class="rounded-full px-2.5 dark:text-emerald-300">
@@ -225,7 +288,7 @@
                   color="primary"
                   variant="soft"
                   size="sm"
-                  icon="i-lucide-refresh-cw"
+                  icon="i-kubai-rotate-cw"
                   class="rounded-xl dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
                   :loading="syncingWebhook"
                   :disabled="syncingWebhook || !apiKeyConfigured"
@@ -237,7 +300,7 @@
                   color="neutral"
                   variant="outline"
                   size="sm"
-                  icon="i-lucide-send"
+                  icon="i-kubai-send"
                   class="rounded-xl"
                   :loading="testingWebhook"
                   :disabled="testingWebhook || !webhookSecretConfigured"
@@ -247,7 +310,6 @@
                 </UButton>
               </div>
             </div>
-            <p class="text-xs text-muted">{{ t('admin.settings.invoice.webhookHint') }}</p>
 
             <!-- Live Upstream Status Result -->
             <div
@@ -261,7 +323,7 @@
             >
               <div v-if="upstreamStatus.connected" class="flex flex-wrap items-center justify-between gap-2">
                 <span class="inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-300">
-                  <UIcon name="i-lucide-circle-check" class="size-4 shrink-0" />
+                  <UIcon name="i-kubai-circle-check" class="size-4 shrink-0" />
                   {{ t('admin.settings.invoice.connectedLabel') }}
                 </span>
                 <span class="tabular-nums text-emerald-950 dark:text-emerald-100">
@@ -291,6 +353,7 @@ import { adminInvoicesAPI } from '@/api/admin/invoices'
 import { extractApiErrorCode, extractI18nErrorMessage } from '@/utils/apiError'
 import type { InvoiceUpstreamStatusResponse } from '@/types/invoice'
 import SettingsSection from '@/views/admin/settings/SettingsSection.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import SettingPanel from '@/components/common/SettingPanel.vue'
 import SettingGroup from '@/components/common/SettingGroup.vue'
 import SettingRow from '@/components/common/SettingRow.vue'
@@ -305,6 +368,8 @@ export interface InvoiceSettingsFormModel {
   invoice_cny_to_balance_rate: number
   invoice_default_item: string
   invoice_min_amount_cny: number
+  invoice_auto_approve_enabled: boolean
+  invoice_auto_approve_max_amount_cny: number
 }
 
 const props = defineProps<{
@@ -353,6 +418,26 @@ function updateField<K extends keyof InvoiceSettingsFormModel>(key: K, value: In
     ...props.modelValue,
     [key]: value,
   })
+}
+
+const isAutoApproveMaxAmountInvalid = computed(() => {
+  const val = Number(props.modelValue.invoice_auto_approve_max_amount_cny)
+  if (!Number.isFinite(val) || val < 0) return true
+  return Math.abs(val * 100 - Math.round(val * 100)) > 1e-6
+})
+
+function handleAutoApproveMaxAmountUpdate(value: string | number | null | undefined) {
+  if (value === '' || value === null || value === undefined) {
+    updateField('invoice_auto_approve_max_amount_cny', 0)
+    return
+  }
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed)) {
+    return
+  }
+  // Never silently coerce negative inputs to 0 (unlimited); preserve the invalid value
+  // so inline validation highlights it and backend pre-validation rejects saving.
+  updateField('invoice_auto_approve_max_amount_cny', parsed)
 }
 
 function handleApiKeyInput(value: string) {

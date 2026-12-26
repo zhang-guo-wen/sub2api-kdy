@@ -120,6 +120,10 @@ const (
 	userWebhookTestBurstLimit  = 1
 	userWebhookTestBurstWindow = 10 * time.Second
 	userWebhookTestRPM         = 5
+	totpSetupRPM               = 10
+	passwordChangeRPM          = 10
+	datacenterIPBlockRPM       = 6
+	datacenterIPBlockKeyWindow = 10 * time.Second
 )
 
 // SubsiteSMTPTest enforces a fixed 5 req/min rate limit per user and per owned
@@ -187,6 +191,47 @@ func (p *PanelRateLimiter) UserWebhookTest() gin.HandlerFunc {
 	}
 }
 
+// DatacenterIPBlock enforces a fixed per-user RPM cap (6 req/min) plus a
+// per-key cooldown (1 req / 10s) on POST /keys/:id/block-datacenter-ips so
+// repeated manual clicks or scripts cannot amplify DB recent-IP scans and
+// third-party ipquality lookups.
+func (p *PanelRateLimiter) DatacenterIPBlock() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if p == nil || p.limiter == nil {
+			c.Next()
+			return
+		}
+		if !p.fixedUserAllow(c, "datacenter_ip_block", datacenterIPBlockRPM, panelRateLimitWindow, nil) {
+			return
+		}
+		if keyID := c.Param("id"); keyID != "" {
+			if subject, ok := GetAuthSubjectFromContext(c); ok && subject.UserID > 0 {
+				key := "panel:datacenter_ip_block:user:" + strconv.FormatInt(subject.UserID, 10) + ":key:" + keyID
+				result, err := p.limiter.Allow(c.Request.Context(), key, 1, datacenterIPBlockKeyWindow)
+				if err != nil {
+					slog.Warn("panel datacenter ip block per-key rate limit check failed, allowing request", "key_id", keyID, "error", err)
+				} else if !result.Allowed {
+					abortPanelRateLimited(c, result.RetryAfter)
+					return
+				}
+			}
+		}
+		c.Next()
+	}
+}
+
+// TotpSetup 对 POST /user/totp/setup 做固定档按用户限流（每用户每分钟 10 次），
+// 与服务层的独立密码失败预算（totp_setup_password:verify:user:）叠加构成双重防爆破。
+func (p *PanelRateLimiter) TotpSetup() gin.HandlerFunc {
+	return p.fixedUserTier("totp_setup", totpSetupRPM, nil)
+}
+
+// PasswordChange 对 PUT /user/password 与 POST /user/account-bindings/email 做固定档按用户限流
+// （每用户每分钟 10 次），与服务层的独立密码失败预算（password_change:verify:user:）叠加防护。
+func (p *PanelRateLimiter) PasswordChange() gin.HandlerFunc {
+	return p.fixedUserTier("password_change", passwordChangeRPM, nil)
+}
+
 // Admin2FAReset 是破玻璃重置他人 2FA 的固定档按管理员限流（每分钟 3 次 + 每小时 20 次，
 // 两档都要过）。与面板限流设置无关：这是安全护栏，始终存在；底层 Redis 出错时 fail-open
 // （该路由本身要过 step-up，Redis 不可用时门控已经 fail-closed）。
@@ -194,6 +239,17 @@ func (p *PanelRateLimiter) Admin2FAReset() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if p.fixedUserAllow(c, "admin_2fa_reset", admin2FAResetPerMinute, panelRateLimitWindow, nil) &&
 			p.fixedUserAllow(c, "admin_2fa_reset_hourly", admin2FAResetPerHour, time.Hour, nil) {
+			c.Next()
+		}
+	}
+}
+
+// AdminPasswordReset 是管理员向用户邮箱发送一次性密码重置链接的固定档按管理员限流
+// （每分钟 3 次 + 每小时 20 次），使用独立桶避免与破玻璃重置 2FA 互相挤占额度。
+func (p *PanelRateLimiter) AdminPasswordReset() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if p.fixedUserAllow(c, "admin_password_reset", admin2FAResetPerMinute, panelRateLimitWindow, nil) &&
+			p.fixedUserAllow(c, "admin_password_reset_hourly", admin2FAResetPerHour, time.Hour, nil) {
 			c.Next()
 		}
 	}

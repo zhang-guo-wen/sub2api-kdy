@@ -62,8 +62,12 @@ const samplePlan = (overrides?: Partial<GroupAutoPriorityResult>): GroupAutoPrio
 
 const stubs = {
   BaseDialog: {
-    props: ['show', 'title'],
-    template: '<div v-if="show"><div class="title">{{ title }}</div><slot /><slot name="footer" /></div>',
+    props: ['show', 'title', 'help'],
+    template: '<div v-if="show"><div class="title">{{ title }}</div><span v-if="help" data-testid="dialog-help" :data-help="help" /><slot /><slot name="footer" /></div>',
+  },
+  HelpTooltip: {
+    props: ['content'],
+    template: '<span class="help-tooltip" :data-content="content" />',
   },
   UAlert: {
     props: ['description'],
@@ -76,6 +80,11 @@ const stubs = {
     props: ['label', 'disabled', 'loading'],
     emits: ['click'],
     template: '<button :disabled="disabled" @click="$emit(\'click\')">{{ label }}<slot /></button>',
+  },
+  USwitch: {
+    props: ['modelValue', 'disabled', 'loading'],
+    emits: ['update:modelValue'],
+    template: '<button type="button" role="switch" :aria-checked="String(Boolean(modelValue))" :disabled="disabled" @click="$emit(\'update:modelValue\', !modelValue)" />',
   },
   UIcon: true,
 }
@@ -173,6 +182,52 @@ describe('GroupAutoPriorityModal', () => {
     await flushPromises()
     expect(wrapper.get('[data-testid="auto-priority-row-202"]').text()).toContain('admin.accounts.status.inactive')
     expect(wrapper.get('[data-testid="auto-priority-row-201"]').text()).toContain('admin.accounts.status.error')
+    wrapper.unmount()
+  })
+
+  it('renders and persists the auto-reorder switch with shared-group warning and error rollback', async () => {
+    showSuccess.mockClear()
+    showError.mockClear()
+    const previewFn = vi.fn().mockResolvedValue(samplePlan({ auto_priority_by_rate_enabled: false }))
+    const updateAutoSyncFn = vi.fn().mockResolvedValueOnce(true).mockRejectedValueOnce(new Error('save failed'))
+
+    const wrapper = mount(GroupAutoPriorityModal, {
+      props: {
+        show: true,
+        groupId: 10,
+        groupName: 'Claude Primary',
+        autoSyncEnabled: false,
+        previewFn,
+        applyFn: vi.fn(),
+        updateAutoSyncFn,
+      },
+      global: { stubs },
+    })
+
+    await flushPromises()
+    const toggle = wrapper.get('[data-testid="auto-priority-auto-sync-switch"]')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    // Consolidated to a single shared-group warning instead of duplicating inside the toggle card.
+    expect(wrapper.find('[data-testid="auto-priority-shared-warning"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="auto-priority-auto-sync-shared-note"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="dialog-help"]').attributes('data-help')).toBe(
+      'admin.accounts.groupAutoPriority.description',
+    )
+
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(updateAutoSyncFn).toHaveBeenNthCalledWith(1, 10, true)
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    expect(wrapper.emitted('auto-sync-changed')?.[0]).toEqual([true])
+    expect(showSuccess).toHaveBeenCalledTimes(1)
+
+    // Roll back switch on save error
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(updateAutoSyncFn).toHaveBeenNthCalledWith(2, 10, false)
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    expect(showError).toHaveBeenCalledTimes(1)
+
     wrapper.unmount()
   })
 })

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // readOnlyMethods are the JSON-RPC methods that only read chain state. Repeating
@@ -26,6 +27,7 @@ var readOnlyMethods = map[string]struct{}{
 	"eth_chainId":               {},
 	"eth_blockNumber":           {},
 	"eth_gasPrice":              {},
+	"eth_maxPriorityFeePerGas":  {},
 	"eth_getBalance":            {},
 	"eth_getTransactionCount":   {},
 	"eth_getBlockByNumber":      {},
@@ -34,11 +36,59 @@ var readOnlyMethods = map[string]struct{}{
 	"eth_getTransactionReceipt": {},
 	"eth_call":                  {},
 	"eth_estimateGas":           {},
+	// Solana read-only JSON-RPC methods (sendTransaction is deliberately excluded).
+	"getSlot":                 {},
+	"getBlockHeight":          {},
+	"getBalance":              {},
+	"getAccountInfo":          {},
+	"getMultipleAccounts":     {},
+	"getSignaturesForAddress": {},
+	"getTransaction":          {},
+	"getLatestBlockhash":      {},
+	"getSignatureStatuses":    {},
+	"getTokenAccountBalance":  {},
+	"getVersion":              {},
+	"getHealth":               {},
 }
 
 func isReadOnlyMethod(method string) bool {
 	_, ok := readOnlyMethods[method]
 	return ok
+}
+
+// hedgeSafeMethods is the explicit subset of read-only JSON-RPC methods allowed
+// to issue a stall-escape secondary request when the primary stalls past its
+// stall threshold (3s for point reads, 5s for eth_getLogs). Normal healthy
+// reads always spend strictly 1 upstream request.
+var hedgeSafeMethods = map[string]struct{}{
+	"eth_blockNumber":           {},
+	"eth_getLogs":               {},
+	"eth_getTransactionReceipt": {},
+	"eth_getBlockByNumber":      {},
+	"eth_getTransactionByHash":  {},
+}
+
+func isHedgeSafeMethod(method string) bool {
+	_, ok := hedgeSafeMethods[method]
+	return ok
+}
+
+func hedgeDelayForMethod(method string) (time.Duration, bool) {
+	if !isHedgeSafeMethod(method) {
+		return 0, false
+	}
+	if method == "eth_getLogs" {
+		delay := hedgedGetLogsRaceDelay
+		if delay <= 0 {
+			delay = 5 * time.Second
+		}
+		return delay, true
+	}
+	delay := hedgedRaceDelay
+	if delay <= 0 {
+		delay = 3 * time.Second
+	}
+	return delay, true
 }
 
 // staleConnMarkers are error texts of a connection that died while idle and could

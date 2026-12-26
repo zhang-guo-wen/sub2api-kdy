@@ -86,33 +86,67 @@ func ticketUnread(actor service.TicketActor) string {
 	return "m.ticket_id = t.id AND m.kind = 'reply' AND m.author_role = '" + role + "' AND m.id > t." + ticketUnreadCursor(actor)
 }
 
+// ticketEffectiveLastMessageIDExpr guards against denormalized support_tickets.last_message_id
+// lagging behind committed support_ticket_messages rows. Using support_ticket_messages_page_idx
+// (ticket_id, id DESC) takes a single backward index seek while keeping Detail()'s per-request
+// watermark immutable for concurrent arrivals.
+const ticketEffectiveLastMessageIDExpr = `GREATEST(t.last_message_id, COALESCE((SELECT MAX(m2.id) FROM support_ticket_messages m2 WHERE m2.ticket_id = t.id), 0))`
+
 func ticketHasUnread(actor service.TicketActor) string {
-	return "t.last_message_id > t." + ticketUnreadCursor(actor) + " AND EXISTS (SELECT 1 FROM support_ticket_messages m WHERE " + ticketUnread(actor) + ")"
+	return ticketEffectiveLastMessageIDExpr + " > t." + ticketUnreadCursor(actor) + " AND EXISTS (SELECT 1 FROM support_ticket_messages m WHERE " + ticketUnread(actor) + ")"
 }
 
 func ticketSelect(actor service.TicketActor) string {
-	email, name := "''", "''"
+	email, name, subsiteID := "''", "''", "NULL::bigint"
 	if actor.Admin {
 		email = "COALESCE(u.email, '')"
 		name = "COALESCE(u.username, '')"
+		// Attribute ticket ownership by requester's users.subsite_id (not t.subsite_id):
+		// subsite owners (u.subsite_id IS NULL) submitting platform support tickets via
+		// /subsite-admin still write t.subsite_id = subsiteID, yet belong in main-site
+		// admin support inbox rather than being mistaken for subsite customer tickets.
+		subsiteID = "u.subsite_id"
 	}
-	return `SELECT t.id, t.user_id, t.subject, t.contact, t.category, t.priority, t.status,
+	return `SELECT t.id, t.user_id, ` + subsiteID + `, t.subject, t.contact, t.category, t.priority, t.status,
 		t.assignee_id, COALESCE(a.username, ''), ` + name + `, ` + email + `,
 		t.created_at, t.updated_at, t.last_message_at, t.last_message_preview,
-		CASE WHEN t.last_message_id > t.` + ticketUnreadCursor(actor) + ` THEN (SELECT COUNT(*) FROM support_ticket_messages m WHERE ` + ticketUnread(actor) + `) ELSE 0 END, t.last_message_id
+		CASE WHEN ` + ticketEffectiveLastMessageIDExpr + ` > t.` + ticketUnreadCursor(actor) + ` THEN (SELECT COUNT(*) FROM support_ticket_messages m WHERE ` + ticketUnread(actor) + `) ELSE 0 END, ` + ticketEffectiveLastMessageIDExpr + `
 		FROM support_tickets t LEFT JOIN users u ON u.id = t.user_id
 		LEFT JOIN users a ON a.id = t.assignee_id `
 }
 
 func scanTicket(row ticketScanner) (*service.Ticket, error) {
 	t := &service.Ticket{}
-	err := row.Scan(&t.ID, &t.UserID, &t.Subject, &t.Contact, &t.Category, &t.Priority, &t.Status,
+	var subsiteID sql.NullInt64
+	err := row.Scan(&t.ID, &t.UserID, &subsiteID, &t.Subject, &t.Contact, &t.Category, &t.Priority, &t.Status,
 		&t.AssigneeID, &t.AssigneeName, &t.UserName, &t.UserEmail, &t.CreatedAt, &t.UpdatedAt,
 		&t.LastMessageAt, &t.LastMessagePreview, &t.UnreadCount, &t.LastMessageID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, service.ErrTicketNotFound
 	}
+	if subsiteID.Valid && subsiteID.Int64 > 0 {
+		v := subsiteID.Int64
+		t.SubsiteID = &v
+	}
 	return t, err
+}
+
+func ticketAdminTenantClause(actor service.TicketActor, scope string, subsiteID *int64, args *[]any) (string, bool) {
+	if !actor.Admin {
+		return "", false
+	}
+	if subsiteID != nil && *subsiteID > 0 {
+		*args = append(*args, *subsiteID)
+		return fmt.Sprintf("u.subsite_id = $%d", len(*args)), true
+	}
+	switch scope {
+	case "main":
+		return "u.subsite_id IS NULL", true
+	case "subsite":
+		return "u.subsite_id IS NOT NULL", true
+	default:
+		return "", false
+	}
 }
 
 func (r *ticketRepository) List(ctx context.Context, actor service.TicketActor, filter service.TicketFilter) ([]service.Ticket, int64, error) {
@@ -123,6 +157,12 @@ func (r *ticketRepository) listWithMode(ctx context.Context, actor service.Ticke
 	args := []any{}
 	where := []string{ticketScope(actor, &args)}
 	needsUserJoin := false
+	if tenantClause, needsJoin := ticketAdminTenantClause(actor, filter.Scope, filter.SubsiteID, &args); tenantClause != "" {
+		where = append(where, tenantClause)
+		if needsJoin {
+			needsUserJoin = true
+		}
+	}
 	for _, f := range []struct{ column, value string }{{"status", filter.Status}, {"priority", filter.Priority}, {"category", filter.Category}} {
 		if f.column == "status" && f.value == "active" {
 			where = append(where, "t.status <> 'closed'")
@@ -211,8 +251,20 @@ func (r *ticketRepository) listWithMode(ctx context.Context, actor service.Ticke
 }
 
 func (r *ticketRepository) Stats(ctx context.Context, actor service.TicketActor) (*service.TicketStats, error) {
+	return r.StatsWithFilter(ctx, actor, service.TicketStatsFilter{})
+}
+
+func (r *ticketRepository) StatsWithFilter(ctx context.Context, actor service.TicketActor, filter service.TicketStatsFilter) (*service.TicketStats, error) {
 	args := []any{}
-	where := ticketScope(actor, &args)
+	whereParts := []string{ticketScope(actor, &args)}
+	fromClause := "FROM support_tickets t"
+	if tenantClause, needsJoin := ticketAdminTenantClause(actor, filter.Scope, filter.SubsiteID, &args); tenantClause != "" {
+		whereParts = append(whereParts, tenantClause)
+		if needsJoin {
+			fromClause += " LEFT JOIN users u ON u.id = t.user_id"
+		}
+	}
+	where := strings.Join(whereParts, " AND ")
 	s := &service.TicketStats{CanCreate: true}
 	if actor.Admin {
 		err := r.db.QueryRowContext(ctx, `SELECT COUNT(*),
@@ -220,25 +272,30 @@ func (r *ticketRepository) Stats(ctx context.Context, actor service.TicketActor)
 			COUNT(*) FILTER (WHERE t.status = 'waiting_user'), COUNT(*) FILTER (WHERE t.status = 'resolved'),
 			COUNT(*) FILTER (WHERE t.status = 'closed'),
 			COUNT(*) FILTER (WHERE `+ticketHasUnread(actor)+`)
-			FROM support_tickets t WHERE `+where, args...).Scan(&s.Total, &s.Open, &s.InProgress, &s.WaitingUser, &s.Resolved, &s.Closed, &s.Unread)
+			`+fromClause+` WHERE `+where, args...).Scan(&s.Total, &s.Open, &s.InProgress, &s.WaitingUser, &s.Resolved, &s.Closed, &s.Unread)
 		if err != nil {
 			return nil, err
 		}
 		return s, nil
 	}
 
-	var next time.Time
+	var (
+		todayCreated int
+		next         time.Time
+	)
 	err := r.db.QueryRowContext(ctx, `SELECT COUNT(*),
 		COUNT(*) FILTER (WHERE t.status = 'open'), COUNT(*) FILTER (WHERE t.status = 'in_progress'),
 		COUNT(*) FILTER (WHERE t.status = 'waiting_user'), COUNT(*) FILTER (WHERE t.status = 'resolved'),
 		COUNT(*) FILTER (WHERE t.status = 'closed'),
 		COUNT(*) FILTER (WHERE `+ticketHasUnread(actor)+`),
-		COUNT(*) FILTER (WHERE t.creation_day = (statement_timestamp() AT TIME ZONE 'Asia/Shanghai')::date) = 0,
+		COUNT(*) FILTER (WHERE t.creation_day = (statement_timestamp() AT TIME ZONE 'Asia/Shanghai')::date),
 		(((statement_timestamp() AT TIME ZONE 'Asia/Shanghai')::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
-		FROM support_tickets t WHERE `+where, args...).Scan(&s.Total, &s.Open, &s.InProgress, &s.WaitingUser, &s.Resolved, &s.Closed, &s.Unread, &s.CanCreate, &next)
+		FROM support_tickets t WHERE `+where, args...).Scan(&s.Total, &s.Open, &s.InProgress, &s.WaitingUser, &s.Resolved, &s.Closed, &s.Unread, &todayCreated, &next)
 	if err != nil {
 		return nil, err
 	}
+	s.TodayCreated = todayCreated
+	s.CanCreate = todayCreated == 0
 	if !s.CanCreate {
 		next = next.UTC()
 		s.NextCreateAt = &next
@@ -549,13 +606,19 @@ func (r *ticketRepository) Create(ctx context.Context, actor service.TicketActor
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		var used bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM support_tickets WHERE user_id = $1
-			AND creation_day = (clock_timestamp() AT TIME ZONE 'Asia/Shanghai')::date)`, actor.UserID).Scan(&used); err != nil {
-			return err
+		dailyLimit := service.DefaultTicketDailyLimit
+		if in.DailyLimit != nil {
+			dailyLimit = *in.DailyLimit
 		}
-		if used {
-			return service.ErrTicketDailyLimit
+		if dailyLimit > 0 {
+			var todayCount int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM support_tickets WHERE user_id = $1
+				AND creation_day = (clock_timestamp() AT TIME ZONE 'Asia/Shanghai')::date`, actor.UserID).Scan(&todayCount); err != nil {
+				return err
+			}
+			if todayCount >= dailyLimit {
+				return service.TicketDailyLimitError(dailyLimit, todayCount)
+			}
 		}
 		if err := ticketTakeRate(ctx, tx, actor, "create"); err != nil {
 			return err
@@ -565,7 +628,7 @@ func (r *ticketRepository) Create(ctx context.Context, actor service.TicketActor
 		if err != nil {
 			var conflict *pq.Error
 			if errors.As(err, &conflict) && conflict.Code == "23505" && conflict.Constraint == "support_tickets_user_day_unique" {
-				return service.ErrTicketDailyLimit
+				return service.TicketDailyLimitError(dailyLimit, dailyLimit)
 			}
 			return err
 		}
@@ -889,9 +952,90 @@ func (r *ticketRepository) DeletePendingAttachment(ctx context.Context, actor se
 
 func ticketSave(ctx context.Context, tx *sql.Tx, t *service.Ticket) error {
 	_, err := tx.ExecContext(ctx, `UPDATE support_tickets SET status = $2, priority = $3, assignee_id = $4,
-		last_message_id = $5, last_message_preview = $6, last_message_at = $7, updated_at = clock_timestamp() WHERE id = $1`,
+		last_message_id = GREATEST(last_message_id, $5), last_message_preview = $6, last_message_at = GREATEST(last_message_at, $7), updated_at = clock_timestamp() WHERE id = $1`,
 		t.ID, t.Status, t.Priority, t.AssigneeID, t.LastMessageID, t.LastMessagePreview, t.LastMessageAt)
 	return err
+}
+
+func (r *ticketRepository) DeleteAdminMessage(ctx context.Context, actor service.TicketActor, ticketID, messageID int64) (bool, error) {
+	if !actor.Admin {
+		return false, service.ErrTicketNotFound
+	}
+	emailCancelled := false
+	err := r.transaction(ctx, func(tx *sql.Tx) error {
+		var createdAt time.Time
+		// Match main-site admin inbox ownership (u.subsite_id IS NULL, not t.subsite_id)
+		// so subsite owners' platform tickets can also have admin replies recalled while
+		// subsite customer tickets remain strictly isolated.
+		if err := tx.QueryRowContext(ctx, `SELECT t.created_at FROM support_tickets t
+			LEFT JOIN users u ON u.id = t.user_id
+			WHERE t.id = $1 AND u.subsite_id IS NULL FOR UPDATE OF t`, ticketID).Scan(&createdAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return service.ErrTicketNotFound
+			}
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM support_ticket_messages
+			WHERE id = $1 AND ticket_id = $2 AND author_role = 'admin' AND kind = 'reply'`, messageID, ticketID)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return service.ErrTicketMessageNotFound
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM support_ticket_attachments WHERE ticket_id = $1 AND message_id = $2`, ticketID, messageID); err != nil {
+			return err
+		}
+		outboxRes, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = $1`, ticketEmailOutboxPrefix+strconv.FormatInt(messageID, 10))
+		if err != nil {
+			return err
+		}
+		if n, _ := outboxRes.RowsAffected(); n > 0 {
+			emailCancelled = true
+		}
+
+		var lastID int64
+		var lastContent string
+		var lastAt time.Time
+		err = tx.QueryRowContext(ctx, `SELECT id, content, created_at FROM support_ticket_messages
+			WHERE ticket_id = $1 ORDER BY id DESC LIMIT 1`, ticketID).Scan(&lastID, &lastContent, &lastAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			lastID = 0
+			lastContent = ""
+			lastAt = createdAt
+		} else if err != nil {
+			return err
+		} else {
+			var latestReply string
+			if replyErr := tx.QueryRowContext(ctx, `SELECT content FROM support_ticket_messages
+				WHERE ticket_id = $1 AND kind = 'reply' ORDER BY id DESC LIMIT 1`, ticketID).Scan(&latestReply); replyErr == nil {
+				lastContent = latestReply
+			} else if !errors.Is(replyErr, sql.ErrNoRows) {
+				return replyErr
+			}
+		}
+		runes := []rune(lastContent)
+		if len(runes) > 120 {
+			lastContent = string(runes[:120])
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE support_tickets
+			SET last_message_id = $2,
+				last_message_preview = $3,
+				last_message_at = $4,
+				admin_read_id = LEAST(admin_read_id, $2),
+				user_read_id = LEAST(user_read_id, $2),
+				updated_at = clock_timestamp()
+			WHERE id = $1`, ticketID, lastID, lastContent, lastAt)
+		return err
+	})
+	if err != nil {
+		return false, err
+	}
+	return emailCancelled, nil
 }
 
 func (r *ticketRepository) MarkRead(ctx context.Context, actor service.TicketActor, id, lastID int64) error {

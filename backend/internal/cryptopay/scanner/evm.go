@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"math/rand"
 	"runtime/debug"
@@ -41,6 +42,19 @@ const transferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4
 
 // batchSize bounds how many addresses go into one eth_getLogs filter.
 const batchSize = 200
+
+// unfilteredGetLogsMaxBlocks caps the block span eligible for the single-call
+// unfiltered ERC-20 Transfer eth_getLogs optimization (address=tokens,
+// topics=[TransferTopic]) with O(1) in-memory matching for both deposits (to)
+// and outflow security (from). Steady-state 1~5s scans fall well inside 32 blocks.
+var unfilteredGetLogsMaxBlocks uint64 = 32
+
+// unfilteredGetLogsMaxResults is the conservative silent-truncation guard for
+// unfiltered eth_getLogs: some public RPCs silently cap responses at 5,000 or
+// 10,000 logs without returning an error. Reaching this threshold immediately
+// rejects the unfiltered answer, remembers the endpoint as unfiltered-unsafe,
+// and falls back to sharded 200-address filters so zero deposits/outflows drop.
+var unfilteredGetLogsMaxResults = 4000
 
 // scanBatchConcurrency bounds how many address batches of one scanRange have an
 // eth_getLogs request in flight at once. A pool of thousands of addresses is
@@ -129,6 +143,78 @@ func (s *EVMScanner) scanWorkers() int {
 // is the reconciliation job's concern, not the live scanner's.
 const evmFirstRunLookback = 200
 
+type unfilteredLogsEntry struct {
+	chain     string
+	from      uint64
+	to        uint64
+	tokensKey string
+	logs      []evmLog
+}
+
+// unfilteredLogsCache shares the raw Transfer logs fetched by one unfiltered
+// eth_getLogs call across security (from) and deposit (to) matching within the
+// same scan pass or observation window, cutting 2*26=52 RPCs down to 1.
+type unfilteredLogsCache struct {
+	mu      sync.Mutex
+	entries []unfilteredLogsEntry
+}
+
+func normalizeTokensKey(tokens []string) string {
+	if len(tokens) == 0 {
+		return ""
+	}
+	lower := make([]string, len(tokens))
+	for i, t := range tokens {
+		lower[i] = strings.ToLower(strings.TrimSpace(t))
+	}
+	// Small slice (typically 1-3 stablecoin contracts): insertion sort avoids importing sort.
+	for i := 1; i < len(lower); i++ {
+		v := lower[i]
+		j := i - 1
+		for j >= 0 && lower[j] > v {
+			lower[j+1] = lower[j]
+			j--
+		}
+		lower[j+1] = v
+	}
+	return strings.Join(lower, ",")
+}
+
+func (c *unfilteredLogsCache) put(chain string, from, to uint64, tokens []string, logs []evmLog) {
+	if c == nil || to < from {
+		return
+	}
+	key := normalizeTokensKey(tokens)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) >= 16 {
+		c.entries = c.entries[len(c.entries)-15:]
+	}
+	c.entries = append(c.entries, unfilteredLogsEntry{
+		chain:     chain,
+		from:      from,
+		to:        to,
+		tokensKey: key,
+		logs:      logs,
+	})
+}
+
+func (c *unfilteredLogsCache) lookup(chain string, from, to uint64, tokens []string) ([]evmLog, bool) {
+	if c == nil || to < from {
+		return nil, false
+	}
+	key := normalizeTokensKey(tokens)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := len(c.entries) - 1; i >= 0; i-- {
+		e := c.entries[i]
+		if e.chain == chain && e.tokensKey == key && e.from <= from && e.to >= to {
+			return e.logs, true
+		}
+	}
+	return nil, false
+}
+
 // EVMScanner scans ERC20 transfers for a set of watched addresses.
 type EVMScanner struct {
 	pool              *rpc.Pool
@@ -136,6 +222,7 @@ type EVMScanner struct {
 	addressBatchSize  int
 	historicalWitness bool
 	nativeCache       *nativeBlockCache
+	logsCache         *unfilteredLogsCache
 }
 
 // evmScanner carries the same per-chain override into security, observation and
@@ -145,16 +232,19 @@ func (c ChainConfig) evmScanner(pool *rpc.Pool) *EVMScanner {
 		pool:             pool,
 		concurrency:      c.ScanConcurrency,
 		addressBatchSize: c.AddressBatchSize,
+		logsCache:        &unfilteredLogsCache{},
 	}
 }
 
 func NewEVMScanner(pool *rpc.Pool) *EVMScanner {
-	return &EVMScanner{pool: pool}
+	return &EVMScanner{pool: pool, logsCache: &unfilteredLogsCache{}}
 }
 
 func (s *EVMScanner) withHistoricalWitness() *EVMScanner {
 	cp := *s
 	cp.historicalWitness = true
+	// Historical replay must never reuse forward-pass log cache across reorg/late-index windows.
+	cp.logsCache = nil
 	return &cp
 }
 
@@ -172,6 +262,9 @@ func (s *EVMScanner) effectiveBatchSize() int {
 	if s.pool != nil {
 		if limits, ok := s.pool.TightestLimits(); ok && limits.MaxAddresses > 0 && limits.MaxAddresses < size {
 			size = limits.MaxAddresses
+		}
+		if topicLimit, ok := s.pool.LearnedTopicLimit(); ok && topicLimit > 0 && topicLimit < size {
+			size = topicLimit
 		}
 	}
 	return max(size, 1)
@@ -212,29 +305,163 @@ func (s *EVMScanner) ScanOutgoingRange(ctx context.Context, chain string, fromBl
 	return s.scanRange(ctx, chain, fromBlock, toBlock, tokens, senders, true)
 }
 
+// ScanDualRange scans [fromBlock, toBlock] for BOTH incoming deposits
+// (to ∈ recipients) and outgoing security transfers (from ∈ securitySenders).
+// When the watched address count exceeds one topic batch and the block span is
+// small (<= unfilteredGetLogsMaxBlocks), it performs a single unfiltered
+// eth_getLogs(address=tokens, topics=[TransferTopic]) and matches both sets in
+// memory in O(1) per log, transparently falling back to sharded address batches
+// if the node rejects or truncates the unfiltered query.
+func (s *EVMScanner) ScanDualRange(
+	ctx context.Context,
+	chain string,
+	fromBlock, toBlock uint64,
+	tokens, recipients, securitySenders []string,
+) (deposits []Transfer, outflows []Transfer, err error) {
+	if len(tokens) == 0 || toBlock < fromBlock || (len(recipients) == 0 && len(securitySenders) == 0) {
+		return nil, nil, nil
+	}
+	span := toBlock - fromBlock + 1
+	size := s.effectiveBatchSize()
+	if max(len(recipients), len(securitySenders)) > size && span <= unfilteredGetLogsMaxBlocks {
+		witness := newSyncWitness(s.pool)
+		logs, unfiltErr := s.getLogsUnfiltered(ctx, fromBlock, toBlock, tokens, witness)
+		if unfiltErr == nil {
+			s.logsCache.put(chain, fromBlock, toBlock, tokens, logs)
+			tokenSet := addressSet(tokens)
+			recipientSet := addressSet(recipients)
+			senderSet := addressSet(securitySenders)
+			deposits, outflows = logsToDualTransfers(chain, logs, fromBlock, toBlock, tokenSet, recipientSet, senderSet)
+			return deposits, outflows, nil
+		}
+		if ctx.Err() != nil {
+			return nil, nil, unfiltErr
+		}
+		// Fail-safe automatic fallback to sharded 200-address topic filtering.
+	}
+	var outErr, inErr error
+	if len(securitySenders) > 0 {
+		outflows, outErr = s.scanRangeSharded(ctx, chain, fromBlock, toBlock, tokens, securitySenders, true)
+	}
+	if len(recipients) > 0 && ctx.Err() == nil {
+		deposits, inErr = s.scanRangeSharded(ctx, chain, fromBlock, toBlock, tokens, recipients, false)
+	}
+	return deposits, outflows, errors.Join(outErr, inErr)
+}
+
+func addressSet(addrs []string) map[string]struct{} {
+	if len(addrs) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(addrs))
+	for _, a := range addrs {
+		if trimmed := strings.ToLower(strings.TrimSpace(a)); trimmed != "" {
+			set[trimmed] = struct{}{}
+		}
+	}
+	return set
+}
+
 func (s *EVMScanner) scanRange(ctx context.Context, chain string, fromBlock, toBlock uint64, tokens []string, recipients []string, outgoing bool) ([]Transfer, error) {
 	if len(recipients) == 0 || len(tokens) == 0 || toBlock < fromBlock {
 		return nil, nil
 	}
-	recipientSet := make(map[string]struct{}, len(recipients))
-	for _, r := range recipients {
-		recipientSet[strings.ToLower(r)] = struct{}{}
+	recipientSet := addressSet(recipients)
+	tokenSet := addressSet(tokens)
+
+	// Fast path 1: reuse raw unfiltered Transfer logs already fetched & sync-witnessed
+	// for a covering [from, to] range in this same scan pass (e.g. securityRange -> ScanRange).
+	if cachedLogs, ok := s.logsCache.lookup(chain, fromBlock, toBlock, tokens); ok {
+		return logsToTransfersInRange(chain, cachedLogs, fromBlock, toBlock, tokenSet, recipientSet, outgoing), nil
 	}
 
-	// One budget per scanRange, shared by every concurrent batch: a dense or slow
-	// range may be subdivided, but a node failing every request can never turn
-	// one pass into a request storm. Each scanRange creates its own syncWitness
-	// so near-tip empty logs cannot be validated by a stale pass-start head while
-	// deep ranges still reuse pool.CachedEndpointHead with a regression margin.
+	// Fast path 2: when watched addresses exceed one filter batch and the block span
+	// is small (<= unfilteredGetLogsMaxBlocks), replace N sharded eth_getLogs calls
+	// with 1 unfiltered eth_getLogs(address=tokens, topics=[TransferTopic]) + O(1)
+	// in-memory filtering. Any rejection/oversize seamlessly falls back to sharded mode.
+	size := s.effectiveBatchSize()
+	if len(recipients) > size && toBlock-fromBlock+1 <= unfilteredGetLogsMaxBlocks {
+		witness := newSyncWitness(s.pool)
+		if logs, err := s.getLogsUnfiltered(ctx, fromBlock, toBlock, tokens, witness); err == nil {
+			s.logsCache.put(chain, fromBlock, toBlock, tokens, logs)
+			return logsToTransfersInRange(chain, logs, fromBlock, toBlock, tokenSet, recipientSet, outgoing), nil
+		} else if ctx.Err() != nil {
+			return nil, err
+		}
+	}
+
+	return s.scanRangeSharded(ctx, chain, fromBlock, toBlock, tokens, recipients, outgoing)
+}
+
+// maxDeterministicSpanSplitsPerBatch bounds the per-batch sub-requests allowed
+// when a node returns an explicit block SpanLimit (e.g. span_limit: 100). It is
+// isolated per batch so N address batches never exhaust the shared adaptive
+// split budget, while still refusing runaway amplification (e.g. span_limit: 1
+// on a wide range).
+const maxDeterministicSpanSplitsPerBatch = 64
+
+func (s *EVMScanner) effectiveBlockSpan(span uint64) uint64 {
+	if span == 0 || s.pool == nil {
+		return span
+	}
+	if limits, ok := s.pool.TightestLimits(); ok && limits.MaxBlocks > 0 && limits.MaxBlocks < span {
+		span = limits.MaxBlocks
+	}
+	return effectiveSpanForPool(s.pool, span)
+}
+
+func (s *EVMScanner) scanRangeSharded(ctx context.Context, chain string, fromBlock, toBlock uint64, tokens []string, recipients []string, outgoing bool) ([]Transfer, error) {
+	if len(recipients) == 0 || len(tokens) == 0 || toBlock < fromBlock {
+		return nil, nil
+	}
+	recipientSet := addressSet(recipients)
+
+	// One non-deterministic split budget per scanRange, shared by every
+	// concurrent batch and chunk: a dense or slow range may be subdivided, but
+	// a node failing every request can never turn one pass into a request storm.
+	// Each scanRange creates its own syncWitness so near-tip empty logs cannot
+	// be validated by a stale pass-start head while deep ranges still reuse
+	// pool.CachedEndpointHead with a regression margin.
 	budget := newGetLogsBudget(maxGetLogsSplitRequests)
 	witness := newSyncWitness(s.pool)
 	size := s.effectiveBatchSize()
+
+	var out []Transfer
+	var scanErrs []error
+	for chunkFrom := fromBlock; ; {
+		if ctx.Err() != nil {
+			scanErrs = append(scanErrs, unscannedBatchErrorSized(ctx, chain, chunkFrom, toBlock, 0, len(recipients), size))
+			break
+		}
+		remaining := toBlock - chunkFrom
+		chunkSpan := remaining
+		if remaining < math.MaxUint64 {
+			chunkSpan = remaining + 1
+		}
+		chunkSpan = s.effectiveBlockSpan(chunkSpan)
+		chunkTo := toBlock
+		if chunkSpan > 0 && chunkSpan <= remaining {
+			chunkTo = chunkFrom + chunkSpan - 1
+		}
+		transfers, chunkErrs := s.scanRangeShardedChunk(ctx, chain, chunkFrom, chunkTo, tokens, recipients, recipientSet, outgoing, size, budget, witness)
+		out = append(out, transfers...)
+		scanErrs = append(scanErrs, chunkErrs...)
+		if chunkTo == toBlock {
+			break
+		}
+		chunkFrom = chunkTo + 1
+	}
+	return out, errors.Join(scanErrs...)
+}
+
+func (s *EVMScanner) scanRangeShardedChunk(ctx context.Context, chain string, fromBlock, toBlock uint64, tokens []string, recipients []string, recipientSet map[string]struct{}, outgoing bool, size int, budget *getLogsBudget, witness *syncWitness) ([]Transfer, []error) {
 	results := make([]batchResult, (len(recipients)+size-1)/size)
 	scanBatch := func(index int) {
 		start := index * size
 		end := min(start+size, len(recipients))
+		spanBudget := newGetLogsBudget(maxDeterministicSpanSplitsPerBatch)
 		result := batchResult{done: true}
-		if logs, err := s.getLogsAdaptive(ctx, chain, fromBlock, toBlock, tokens, recipients[start:end], outgoing, index, budget, witness); err != nil {
+		if logs, err := s.getLogsAdaptiveWithSpanBudget(ctx, chain, fromBlock, toBlock, tokens, recipients[start:end], outgoing, index, budget, spanBudget, witness); err != nil {
 			result.err = err
 		} else {
 			result.transfers = logsToTransfers(chain, logs, recipientSet, outgoing)
@@ -288,7 +515,7 @@ func (s *EVMScanner) scanRange(ctx context.Context, chain string, fromBlock, toB
 	if unscanned >= 0 {
 		scanErrs = append(scanErrs, unscannedBatchErrorSized(ctx, chain, fromBlock, toBlock, unscanned, len(recipients), size))
 	}
-	return out, errors.Join(scanErrs...)
+	return out, scanErrs
 }
 
 // batchResult is the outcome of one address batch. Each slot is written only by
@@ -375,6 +602,102 @@ func unscannedBatchErrorSized(ctx context.Context, chain string, from, to uint64
 	}
 	return &LogsError{Chain: chain, FromBlock: from, ToBlock: to, Batch: batch,
 		Addresses: min(size, recipients-batch*size), Err: cause}
+}
+
+// logsToTransfersInRange filters unfiltered logs strictly to [fromBlock, toBlock]
+// and tokenSet while matching watchedSet on either to (deposits) or from (outflows).
+func logsToTransfersInRange(chain string, logs []evmLog, fromBlock, toBlock uint64, tokenSet, watchedSet map[string]struct{}, outgoing bool) []Transfer {
+	var out []Transfer
+	for _, log := range logs {
+		if log.Removed || len(log.Topics) < 3 {
+			continue
+		}
+		blockNumber := parseHexUint(log.BlockNumber)
+		if blockNumber < fromBlock || blockNumber > toBlock {
+			continue
+		}
+		token := strings.ToLower(log.Address)
+		if len(tokenSet) > 0 {
+			if _, ok := tokenSet[token]; !ok {
+				continue
+			}
+		}
+		to := topicToAddress(log.Topics[2])
+		from := topicToAddress(log.Topics[1])
+		watchedAddress := to
+		if outgoing {
+			watchedAddress = from
+		}
+		if _, ok := watchedSet[strings.ToLower(watchedAddress)]; !ok {
+			continue
+		}
+		amount, ok := new(big.Int).SetString(strings.TrimPrefix(log.Data, "0x"), 16)
+		if !ok {
+			continue
+		}
+		logIndex := int(parseHexUint(log.LogIndex))
+		out = append(out, Transfer{
+			Chain:       chain,
+			TxHash:      strings.ToLower(log.TxHash),
+			LogIndex:    logIndex,
+			From:        from,
+			To:          to,
+			Token:       token,
+			Amount:      amount,
+			BlockNumber: blockNumber,
+			BlockHash:   log.BlockHash,
+		})
+	}
+	return out
+}
+
+// logsToDualTransfers matches BOTH incoming deposits (to ∈ recipientSet) and
+// outgoing security transfers (from ∈ senderSet) in a single O(N) pass over logs.
+func logsToDualTransfers(chain string, logs []evmLog, fromBlock, toBlock uint64, tokenSet, recipientSet, senderSet map[string]struct{}) (deposits []Transfer, outflows []Transfer) {
+	for _, log := range logs {
+		if log.Removed || len(log.Topics) < 3 {
+			continue
+		}
+		blockNumber := parseHexUint(log.BlockNumber)
+		if blockNumber < fromBlock || blockNumber > toBlock {
+			continue
+		}
+		token := strings.ToLower(log.Address)
+		if len(tokenSet) > 0 {
+			if _, ok := tokenSet[token]; !ok {
+				continue
+			}
+		}
+		to := topicToAddress(log.Topics[2])
+		from := topicToAddress(log.Topics[1])
+		_, matchTo := recipientSet[strings.ToLower(to)]
+		_, matchFrom := senderSet[strings.ToLower(from)]
+		if !matchTo && !matchFrom {
+			continue
+		}
+		amount, ok := new(big.Int).SetString(strings.TrimPrefix(log.Data, "0x"), 16)
+		if !ok {
+			continue
+		}
+		tr := Transfer{
+			Chain:       chain,
+			TxHash:      strings.ToLower(log.TxHash),
+			LogIndex:    int(parseHexUint(log.LogIndex)),
+			From:        from,
+			To:          to,
+			Token:       token,
+			Amount:      amount,
+			BlockNumber: blockNumber,
+			BlockHash:   log.BlockHash,
+		}
+		if matchTo {
+			deposits = append(deposits, tr)
+		}
+		if matchFrom {
+			outflows = append(outflows, tr)
+		}
+	}
+	return deposits, outflows
 }
 
 // logsToTransfers turns one batch's logs into transfers, in log order. It keeps
@@ -596,43 +919,133 @@ func (w *syncWitness) require(ctx context.Context, endpoint string, height uint6
 // Splits are disjoint, so no log repeats. The halves of one batch run one after
 // the other; only the budget is shared with the batches running beside it.
 func (s *EVMScanner) getLogsAdaptive(ctx context.Context, chain string, from, to uint64, tokens, addresses []string, outgoing bool, batch int, budget *getLogsBudget, witness *syncWitness) ([]evmLog, error) {
+	return s.getLogsAdaptiveWithSpanBudget(ctx, chain, from, to, tokens, addresses, outgoing, batch, budget, newGetLogsBudget(maxDeterministicSpanSplitsPerBatch), witness)
+}
+
+func (s *EVMScanner) getLogsAdaptiveWithSpanBudget(ctx context.Context, chain string, from, to uint64, tokens, addresses []string, outgoing bool, batch int, budget, spanBudget *getLogsBudget, witness *syncWitness) ([]evmLog, error) {
 	logs, err := s.getLogs(ctx, from, to, tokens, addresses, outgoing, witness)
 	if err == nil {
 		return logs, nil
 	}
 	var failure *rpc.Failure
 	canSplitFailure := errors.As(err, &failure) &&
-		(failure.Kind == "response" || (failure.Kind == "remote" && failure.RPCCode != 429))
+		(failure.Kind == "response" || (failure.Kind == "remote" && failure.RPCCode != 429 && failure.Reason != "rate limited"))
+	isTopicLimit := failure != nil && (failure.TopicLimit > 0 || failure.Reason == rpc.ReasonTopicLimit)
+	isSpanLimit := !isTopicLimit && failure != nil && to > from && failure.SpanLimit > 0 && to-from >= failure.SpanLimit
+	if isSpanLimit {
+		if ctx.Err() == nil && canSplitFailure && spanBudget != nil {
+			chunkSize := failure.SpanLimit
+			chunks := (to-from)/chunkSize + 1
+			if chunks <= uint64(maxDeterministicSpanSplitsPerBatch) && spanBudget.reserve(int64(chunks)) {
+				var out []evmLog
+				for cur := from; ; {
+					if ctx.Err() != nil {
+						return nil, &LogsError{Chain: chain, FromBlock: cur, ToBlock: to, Batch: batch, Addresses: len(addresses), Err: rpc.NewTransportFailure(ctx.Err())}
+					}
+					end := to
+					if to-cur >= chunkSize {
+						end = cur + chunkSize - 1
+					}
+					sub, subErr := s.getLogsAdaptiveWithSpanBudget(ctx, chain, cur, end, tokens, addresses, outgoing, batch, budget, spanBudget, witness)
+					if subErr != nil {
+						return nil, subErr
+					}
+					out = append(out, sub...)
+					if end == to {
+						return out, nil
+					}
+					cur = end + 1
+				}
+			}
+		}
+		return nil, &LogsError{Chain: chain, FromBlock: from, ToBlock: to, Batch: batch, Addresses: len(addresses), Err: err}
+	}
+	canSplitSize := (to > from || len(addresses) > minSplitAddresses)
+	if isTopicLimit {
+		// Topic-count limits depend only on the address list; shrinking blocks
+		// wastes the entire split budget without reducing the topic list.
+		canSplitSize = len(addresses) > 1
+	}
 	// reserve is last: it is the only condition with a side effect, so it must
 	// run only once every other reason to split already holds. It takes both
 	// halves before either can spend more.
-	canSplit := ctx.Err() == nil && canSplitFailure &&
-		(to > from || len(addresses) > minSplitAddresses) && budget.reserve(2)
+	canSplit := ctx.Err() == nil && canSplitFailure && canSplitSize && budget.reserve(2)
 	if !canSplit {
 		return nil, &LogsError{Chain: chain, FromBlock: from, ToBlock: to, Batch: batch, Addresses: len(addresses), Err: err}
 	}
-	if to > from {
-		mid := from + (to-from)/2
-		left, leftErr := s.getLogsAdaptive(ctx, chain, from, mid, tokens, addresses, outgoing, batch, budget, witness)
+	if isTopicLimit {
+		cut := len(addresses) / 2
+		if failure.TopicLimit > 0 && failure.TopicLimit < len(addresses) {
+			cut = failure.TopicLimit
+		}
+		left, leftErr := s.getLogsAdaptiveWithSpanBudget(ctx, chain, from, to, tokens, addresses[:cut], outgoing, batch, budget, spanBudget, witness)
 		if leftErr != nil {
 			return nil, leftErr
 		}
-		right, rightErr := s.getLogsAdaptive(ctx, chain, mid+1, to, tokens, addresses, outgoing, batch, budget, witness)
+		right, rightErr := s.getLogsAdaptiveWithSpanBudget(ctx, chain, from, to, tokens, addresses[cut:], outgoing, batch, budget, spanBudget, witness)
+		if rightErr != nil {
+			return nil, rightErr
+		}
+		return append(left, right...), nil
+	}
+	if to > from {
+		mid := from + (to-from)/2
+		left, leftErr := s.getLogsAdaptiveWithSpanBudget(ctx, chain, from, mid, tokens, addresses, outgoing, batch, budget, spanBudget, witness)
+		if leftErr != nil {
+			return nil, leftErr
+		}
+		right, rightErr := s.getLogsAdaptiveWithSpanBudget(ctx, chain, mid+1, to, tokens, addresses, outgoing, batch, budget, spanBudget, witness)
 		if rightErr != nil {
 			return nil, rightErr
 		}
 		return append(left, right...), nil
 	}
 	half := len(addresses) / 2
-	left, leftErr := s.getLogsAdaptive(ctx, chain, from, to, tokens, addresses[:half], outgoing, batch, budget, witness)
+	left, leftErr := s.getLogsAdaptiveWithSpanBudget(ctx, chain, from, to, tokens, addresses[:half], outgoing, batch, budget, spanBudget, witness)
 	if leftErr != nil {
 		return nil, leftErr
 	}
-	right, rightErr := s.getLogsAdaptive(ctx, chain, from, to, tokens, addresses[half:], outgoing, batch, budget, witness)
+	right, rightErr := s.getLogsAdaptiveWithSpanBudget(ctx, chain, from, to, tokens, addresses[half:], outgoing, batch, budget, spanBudget, witness)
 	if rightErr != nil {
 		return nil, rightErr
 	}
 	return append(left, right...), nil
+}
+
+// getLogsUnfiltered issues a single ERC-20 Transfer eth_getLogs query filtered
+// only by contract address and Transfer topic0 (no topic1/topic2 address filter).
+// Unlike address-filtered queries, active stablecoin contracts almost always
+// return non-empty logs even from a lagging node missing the top blocks of
+// [from, to]. Therefore we ALWAYS verify syncWitness against the answering
+// endpoint (head >= to) regardless of len(logs), AND guard against silent RPC
+// result truncation by falling back to sharded batches when len(logs) reaches
+// unfilteredGetLogsMaxResults.
+func (s *EVMScanner) getLogsUnfiltered(ctx context.Context, from, to uint64, tokens []string, witness *syncWitness) ([]evmLog, error) {
+	params := getLogsParams{
+		FromBlock: fmt.Sprintf("0x%x", from),
+		ToBlock:   fmt.Sprintf("0x%x", to),
+		Address:   tokens,
+		Topics:    [][]any{{transferTopic}},
+	}
+	raw, endpoint, err := s.pool.CallUnfilteredLogs(ctx, []any{params})
+	if err != nil {
+		return nil, err
+	}
+	var logs []evmLog
+	if err := json.Unmarshal(raw, &logs); err != nil {
+		return nil, fmt.Errorf("getLogs decode: %w", err)
+	}
+	if logs == nil {
+		return nil, &rpc.Failure{Kind: "response"}
+	}
+	if len(logs) >= unfilteredGetLogsMaxResults {
+		s.pool.NoteUnfilteredUnsupported(endpoint)
+		return nil, &rpc.Failure{Kind: "response", Reason: "unfiltered getLogs truncation guard"}
+	}
+	if err := witness.require(ctx, endpoint, to, s.historicalWitness); err != nil {
+		return nil, err
+	}
+	return logs, nil
 }
 
 // getLogs issues exactly one eth_getLogs filter for the given addresses.

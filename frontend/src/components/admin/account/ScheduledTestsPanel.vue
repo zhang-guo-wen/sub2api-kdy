@@ -7,11 +7,8 @@
   >
     <div class="space-y-4">
       <!-- Add Plan Button -->
-      <div class="flex items-center justify-between">
-        <p class="text-sm text-muted">
-          {{ t('admin.scheduledTests.title') }}
-        </p>
-        <UButton icon="i-lucide-plus" :label="t('admin.scheduledTests.addPlan')" @click="showAddForm = !showAddForm" />
+      <div class="flex items-center justify-end">
+        <UButton icon="i-kubai-plus" :label="t('admin.scheduledTests.addPlan')" @click="showAddForm = !showAddForm" />
       </div>
 
       <!-- Add Plan Form -->
@@ -54,22 +51,37 @@
                 </div>
               </HelpTooltip>
             </label>
-            <Input
-              v-model="newPlan.cron_expression"
-              :placeholder="'*/5 * * * *'"
-              :hint="t('admin.scheduledTests.cronHelp')"
+            <UFormField>
+              <UInput
+                v-model="newPlan.cron_expression"
+                class="w-full"
+                :placeholder="'*/5 * * * *'"
+              />
+            </UFormField>
+          </div>
+          <HintFormField
+            v-if="policyGroupSelectOptions.length > 1"
+            class="sm:col-span-2"
+            :label="t('admin.scheduledTests.policyGroup')"
+            :hint="t('admin.scheduledTests.policyGroupHint')"
+          >
+            <Select
+              v-model="newPlan.group_id"
+              :options="policyGroupSelectOptions"
+              :placeholder="t('admin.scheduledTests.policyGroupAuto')"
+              :searchable="policyGroupSelectOptions.length > 6"
+              data-testid="scheduled-test-create-policy-group"
             />
-          </div>
+          </HintFormField>
           <ScheduledQualityConfig v-if="newPlan.quality_check_enabled" v-model:provider="newPlan.quality_provider" v-model:config="newPlan.quality_config" :model="newPlan.model_id" />
-          <div v-if="!newPlan.quality_check_enabled" class="sm:col-span-2">
-            <label class="mb-1 block text-xs font-medium text-muted">
-              {{ t('admin.scheduledTests.prompt') }}
-            </label>
+          <HintFormField
+            v-if="!newPlan.quality_check_enabled"
+            class="sm:col-span-2"
+            :label="t('admin.scheduledTests.prompt')"
+            :hint="t('admin.scheduledTests.promptHelp')"
+          >
             <UTextarea v-model="newPlan.prompt_text" :rows="4" class="w-full" :placeholder="t('admin.scheduledTests.promptPlaceholder')" />
-            <p class="mt-1 text-xs text-muted">
-              {{ t('admin.scheduledTests.promptHelp') }}
-            </p>
-          </div>
+          </HintFormField>
           <div>
             <label class="mb-1 flex items-center gap-1 text-xs font-medium text-muted">
               {{ t('admin.scheduledTests.maxResults') }}
@@ -88,10 +100,12 @@
                 </div>
               </HelpTooltip>
             </label>
-            <Input
-              v-model="newPlan.max_results"
+            <UInput
+              :model-value="newPlan.max_results"
               type="number"
+              class="w-full"
               placeholder="100"
+              @update:model-value="newPlan.max_results = String($event ?? '')"
             />
           </div>
           <div class="flex items-end">
@@ -101,32 +115,28 @@
             </label>
           </div>
           <div class="flex items-end">
-            <div>
+            <div class="flex items-center gap-1">
               <label class="flex items-center gap-2 text-sm text-toned">
-                <Toggle :model-value="newPlan.quality_check_enabled && newPlan.quality_provider === 'chanshui' ? true : newPlan.auto_recover" :disabled="newPlan.quality_check_enabled && newPlan.quality_provider === 'chanshui'" @update:model-value="newPlan.auto_recover = $event" />
+                <Toggle :model-value="isQualityMode(newPlan) ? true : newPlan.auto_recover" :disabled="isQualityMode(newPlan)" @update:model-value="newPlan.auto_recover = $event" />
                 {{ t('admin.scheduledTests.autoRecover') }}
               </label>
-              <p class="mt-0.5 text-xs text-muted">
-                {{ t(newPlan.quality_check_enabled && newPlan.quality_provider === 'chanshui' ? 'admin.scheduledTests.auditPolicyHint' : 'admin.scheduledTests.autoRecoverHelp') }}
-              </p>
+              <HelpTooltip trigger="auto" :content="t(qualityHintKey(newPlan))" :aria-label="t('admin.scheduledTests.autoRecover')" />
             </div>
           </div>
           <div class="flex items-end">
-            <div>
+            <div class="flex items-center gap-1">
               <label class="flex items-center gap-2 text-sm text-toned">
                 <Toggle v-model="newPlan.quality_check_enabled" />
                 {{ t('admin.scheduledTests.qualityCheck') }}
               </label>
-              <p class="mt-0.5 text-xs text-muted">
-                {{ t('admin.scheduledTests.qualityCheckHelp') }}
-              </p>
+              <HelpTooltip trigger="auto" :content="t('admin.scheduledTests.qualityCheckHelp')" :aria-label="t('admin.scheduledTests.qualityCheck')" />
             </div>
           </div>
         </div>
         <div class="mt-3 flex justify-end gap-2">
           <UButton color="neutral" variant="subtle" size="sm" :label="t('common.cancel')" @click="showAddForm = false; resetNewPlan()" />
-          <UButton size="sm" :disabled="!newPlan.model_id || !newPlan.cron_expression || creating || (newPlan.quality_check_enabled && newPlan.quality_provider === 'chanshui' && !isChanshuiPolicyValid(newPlan.quality_config))" @click="handleCreate">
-            <UIcon v-if="creating" name="i-lucide-loader-circle" class="size-4 animate-spin" />
+          <UButton size="sm" :disabled="!newPlan.model_id || !newPlan.cron_expression || creating || !qualityConfigValid(newPlan)" @click="handleCreate">
+            <UIcon v-if="creating" name="i-kubai-loader-circle" class="size-4 animate-spin" />
             {{ t('common.save') }}
           </UButton>
         </div>
@@ -185,7 +195,7 @@
 
               <!-- Auto Recover Badge -->
               <span
-                v-if="plan.auto_recover || (plan.quality_check_enabled && plan.quality_provider === 'chanshui')"
+                v-if="plan.auto_recover || (plan.quality_check_enabled && isQualityCheckProvider(plan.quality_provider))"
                 class="inline-flex items-center rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400"
               >
                 {{ t('admin.scheduledTests.autoRecover') }}
@@ -197,6 +207,15 @@
                 class="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-700 dark:bg-amber-500/20 dark:text-amber-400"
               >
                 {{ t('admin.scheduledTests.qualityCheck') }}
+              </span>
+
+              <!-- Policy Group Badge -->
+              <span
+                v-if="plan.group_id"
+                class="inline-flex items-center rounded-full bg-primary-100 px-2 py-0.5 text-xs font-medium text-primary-700 dark:bg-primary-500/20 dark:text-primary-300"
+                data-testid="scheduled-test-policy-group-badge"
+              >
+                {{ policyGroupLabel(plan.group_id) }}
               </span>
             </div>
 
@@ -216,8 +235,8 @@
 
               <!-- Actions -->
               <div class="flex items-center gap-1" @click.stop>
-                <UButton color="neutral" variant="ghost" size="xs" icon="i-lucide-pencil" square :title="t('admin.scheduledTests.editPlan')" :aria-label="t('admin.scheduledTests.editPlan')" @click="startEdit(plan)" />
-                <UButton color="neutral" variant="ghost" size="xs" icon="i-lucide-trash-2" square :title="t('admin.scheduledTests.deletePlan')" :aria-label="t('admin.scheduledTests.deletePlan')" @click="confirmDeletePlan(plan)" />
+                <UButton color="neutral" variant="ghost" size="xs" icon="i-kubai-pencil" square :title="t('admin.scheduledTests.editPlan')" :aria-label="t('admin.scheduledTests.editPlan')" @click="startEdit(plan)" />
+                <UButton color="neutral" variant="ghost" size="xs" icon="i-kubai-trash" square :title="t('admin.scheduledTests.deletePlan')" :aria-label="t('admin.scheduledTests.deletePlan')" @click="confirmDeletePlan(plan)" />
               </div>
 
               <!-- Expand indicator -->
@@ -273,22 +292,37 @@
                     </div>
                   </HelpTooltip>
                 </label>
-                <Input
-                  v-model="editForm.cron_expression"
-                  :placeholder="'*/5 * * * *'"
-                  :hint="t('admin.scheduledTests.cronHelp')"
+                <UFormField>
+                  <UInput
+                    v-model="editForm.cron_expression"
+                    class="w-full"
+                    :placeholder="'*/5 * * * *'"
+                  />
+                </UFormField>
+              </div>
+              <HintFormField
+                v-if="policyGroupSelectOptions.length > 1"
+                class="sm:col-span-2"
+                :label="t('admin.scheduledTests.policyGroup')"
+                :hint="t('admin.scheduledTests.policyGroupHint')"
+              >
+                <Select
+                  v-model="editForm.group_id"
+                  :options="policyGroupSelectOptions"
+                  :placeholder="t('admin.scheduledTests.policyGroupAuto')"
+                  :searchable="policyGroupSelectOptions.length > 6"
+                  data-testid="scheduled-test-edit-policy-group"
                 />
-              </div>
+              </HintFormField>
               <ScheduledQualityConfig v-if="editForm.quality_check_enabled" v-model:provider="editForm.quality_provider" v-model:config="editForm.quality_config" :model="editForm.model_id" />
-              <div v-if="!editForm.quality_check_enabled" class="sm:col-span-2">
-                <label class="mb-1 block text-xs font-medium text-muted">
-                  {{ t('admin.scheduledTests.prompt') }}
-                </label>
+              <HintFormField
+                v-if="!editForm.quality_check_enabled"
+                class="sm:col-span-2"
+                :label="t('admin.scheduledTests.prompt')"
+                :hint="t('admin.scheduledTests.promptHelp')"
+              >
                 <UTextarea v-model="editForm.prompt_text" :rows="4" class="w-full" :placeholder="t('admin.scheduledTests.promptPlaceholder')" />
-                <p class="mt-1 text-xs text-muted">
-                  {{ t('admin.scheduledTests.promptHelp') }}
-                </p>
-              </div>
+              </HintFormField>
               <div>
                 <label class="mb-1 flex items-center gap-1 text-xs font-medium text-muted">
                   {{ t('admin.scheduledTests.maxResults') }}
@@ -307,10 +341,12 @@
                     </div>
                   </HelpTooltip>
                 </label>
-                <Input
-                  v-model="editForm.max_results"
+                <UInput
+                  :model-value="editForm.max_results"
                   type="number"
+                  class="w-full"
                   placeholder="100"
+                  @update:model-value="editForm.max_results = String($event ?? '')"
                 />
               </div>
               <div class="flex items-end">
@@ -320,32 +356,28 @@
                 </label>
               </div>
               <div class="flex items-end">
-                <div>
+                <div class="flex items-center gap-1">
                   <label class="flex items-center gap-2 text-sm text-toned">
-                    <Toggle :model-value="editForm.quality_check_enabled && editForm.quality_provider === 'chanshui' ? true : editForm.auto_recover" :disabled="editForm.quality_check_enabled && editForm.quality_provider === 'chanshui'" @update:model-value="editForm.auto_recover = $event" />
+                    <Toggle :model-value="isQualityMode(editForm) ? true : editForm.auto_recover" :disabled="isQualityMode(editForm)" @update:model-value="editForm.auto_recover = $event" />
                     {{ t('admin.scheduledTests.autoRecover') }}
                   </label>
-                  <p class="mt-0.5 text-xs text-muted">
-                    {{ t(editForm.quality_check_enabled && editForm.quality_provider === 'chanshui' ? 'admin.scheduledTests.auditPolicyHint' : 'admin.scheduledTests.autoRecoverHelp') }}
-                  </p>
+                  <HelpTooltip trigger="auto" :content="t(qualityHintKey(editForm))" :aria-label="t('admin.scheduledTests.autoRecover')" />
                 </div>
               </div>
               <div class="flex items-end">
-                <div>
+                <div class="flex items-center gap-1">
                   <label class="flex items-center gap-2 text-sm text-toned">
                     <Toggle v-model="editForm.quality_check_enabled" />
                     {{ t('admin.scheduledTests.qualityCheck') }}
                   </label>
-                  <p class="mt-0.5 text-xs text-muted">
-                    {{ t('admin.scheduledTests.qualityCheckHelp') }}
-                  </p>
+                  <HelpTooltip trigger="auto" :content="t('admin.scheduledTests.qualityCheckHelp')" :aria-label="t('admin.scheduledTests.qualityCheck')" />
                 </div>
               </div>
             </div>
             <div class="mt-3 flex justify-end gap-2">
               <UButton color="neutral" variant="subtle" size="sm" :label="t('common.cancel')" @click="cancelEdit" />
-              <UButton size="sm" :disabled="!editForm.model_id || !editForm.cron_expression || updating || (editForm.quality_check_enabled && editForm.quality_provider === 'chanshui' && !isChanshuiPolicyValid(editForm.quality_config))" @click="handleEdit">
-                <UIcon v-if="updating" name="i-lucide-loader-circle" class="size-4 animate-spin" />
+              <UButton size="sm" :disabled="!editForm.model_id || !editForm.cron_expression || updating || !qualityConfigValid(editForm)" @click="handleEdit">
+                <UIcon v-if="updating" name="i-kubai-loader-circle" class="size-4 animate-spin" />
                 {{ t('common.save') }}
               </UButton>
             </div>
@@ -360,10 +392,12 @@
               {{ t('admin.scheduledTests.results') }}
             </div>
             <div v-if="plan.quality_check_enabled && plan.quality_provider === 'chanshui'" class="mb-3 rounded-lg bg-blue-50 p-3 text-xs text-blue-800 dark:bg-blue-900/20 dark:text-blue-200" data-testid="audit-progress" role="status">
-              <div class="font-medium">{{ t('admin.scheduledTests.chanshui') }} · {{ auditProgressLabel(plan) }}</div>
+              <div class="flex items-center gap-1 font-medium">
+                <span>{{ t('admin.scheduledTests.chanshui') }} · {{ auditProgressLabel(plan) }}</span>
+                <HelpTooltip trigger="auto" :content="t('admin.scheduledTests.auditHistoryHint')" :aria-label="t('admin.scheduledTests.chanshui')" />
+              </div>
               <div v-if="plan.active_audit?.id" class="mt-1 font-mono">{{ plan.active_audit.id }}</div>
               <div v-if="plan.next_run_at" class="mt-1">{{ t('admin.scheduledTests.nextRun') }}: {{ formatDateTime(plan.next_run_at) }}</div>
-              <p class="mt-1">{{ t('admin.scheduledTests.auditHistoryHint') }}</p>
             </div>
 
             <!-- Results Loading -->
@@ -416,7 +450,7 @@
                   </div>
                   <div class="mt-1 flex items-center gap-2 text-xs text-muted">
                     <span class="font-mono text-[10px] text-muted">#{{ result.id }}</span>
-                    <span>{{ t(auditReports.get(result.id) ? 'admin.scheduledTests.chanshui' : 'admin.scheduledTests.legacyResult') }}</span>
+                    <span>{{ resultMethodLabel(auditReports.get(result.id)) }}</span>
                     <span>{{ result.latency_ms > 0 ? `${result.latency_ms}ms` : '—' }}</span>
                   </div>
                 </UButton>
@@ -439,9 +473,20 @@
                       <span v-if="selectedResult.finished_at"> · {{ formatDateTime(selectedResult.finished_at) }}</span>
                     </div>
                   </div>
-                  <div v-if="!selectedAudit" class="flex items-center gap-1 rounded-lg bg-muted p-1">
-                    <UButton color="neutral" :variant="previewMode === 'preview' ? 'outline' : 'ghost'" size="xs" :label="t('admin.scheduledTests.preview')" @click="previewMode = 'preview'" />
-                    <UButton color="neutral" :variant="previewMode === 'source' ? 'outline' : 'ghost'" size="xs" :label="t('admin.scheduledTests.source')" @click="previewMode = 'source'" />
+                  <div v-if="!selectedReport" class="flex flex-wrap items-center justify-end gap-2">
+                    <UButton
+                      color="neutral"
+                      variant="ghost"
+                      size="xs"
+                      :label="t('admin.scheduledTests.restoreOriginal')"
+                      :disabled="!hasDraft"
+                      data-testid="scheduled-test-restore-original"
+                      @click="restoreOriginal"
+                    />
+                    <div class="flex items-center gap-1 rounded-lg bg-muted p-1">
+                      <UButton color="neutral" :variant="previewMode === 'preview' ? 'outline' : 'ghost'" size="xs" :label="t('admin.scheduledTests.preview')" @click="previewMode = 'preview'" />
+                      <UButton color="neutral" :variant="previewMode === 'source' ? 'outline' : 'ghost'" size="xs" :label="t('admin.scheduledTests.source')" @click="previewMode = 'source'" />
+                    </div>
                   </div>
                 </div>
 
@@ -456,19 +501,32 @@
                   <pre class="whitespace-pre-wrap break-words">{{ selectedResult.error_message }}</pre>
                 </div>
 
-                <ChanshuiAuditReport v-if="selectedAudit" :report="selectedAudit" />
-                <div v-else-if="previewMode === 'preview' && isPreviewable(selectedResult.response_text)" class="overflow-hidden rounded-b-xl bg-muted">
+                <ChanshuiAuditReport v-if="selectedChanshuiReport" :report="selectedChanshuiReport" />
+                <ProbeAuditReport v-else-if="selectedProbeReport" :report="selectedProbeReport" />
+                <div v-else-if="previewMode === 'preview'" class="overflow-hidden rounded-b-xl bg-muted">
                   <iframe
-                    :srcdoc="selectedResult.response_text"
+                    v-if="previewHtml"
+                    :srcdoc="previewHtml"
                     class="h-104 w-full border-0 bg-white"
-                    sandbox="allow-scripts"
+                    sandbox=""
+                    referrerpolicy="no-referrer"
                     :title="t('admin.scheduledTests.preview')"
                   />
+                  <div v-else class="flex min-h-64 flex-col items-center justify-center gap-3 p-6 text-center" data-testid="scheduled-test-preview-unavailable">
+                    <p class="text-xs text-muted">{{ t('admin.scheduledTests.previewUnavailable') }}</p>
+                    <UButton color="neutral" variant="subtle" size="xs" :label="t('admin.scheduledTests.editSource')" @click="previewMode = 'source'" />
+                  </div>
                 </div>
-                <pre
-                  v-else
-                  class="max-h-112 min-h-64 overflow-auto whitespace-pre-wrap wrap-break-word rounded-b-xl bg-neutral-950 p-4 text-xs leading-5 text-neutral-200"
-                >{{ selectedResult.response_text || selectedResult.error_message || t('admin.scheduledTests.noResponse') }}</pre>
+                <div v-else class="max-h-112 min-h-64 overflow-auto rounded-b-xl bg-neutral-950 p-4">
+                  <textarea
+                    v-model="sourceText"
+                    class="min-h-56 w-full resize-y whitespace-pre-wrap break-words bg-transparent font-mono text-xs leading-5 text-neutral-200 outline-none"
+                    :aria-label="t('admin.scheduledTests.source')"
+                    :placeholder="t('admin.scheduledTests.noResponse')"
+                    spellcheck="false"
+                    data-testid="scheduled-test-source-editor"
+                  />
+                </div>
               </div>
             </div>
           </div>
@@ -496,18 +554,23 @@ import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
-import Input from '@/components/common/Input.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import { Icon } from '@/components/icons'
 import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime } from '@/utils/format'
-import type { ScheduledTestPlan, ScheduledTestResult } from '@/types'
+import { extractPreviewableHtml } from '@/utils/scheduledTestHtml'
+import type { ChanshuiQualityConfig, ScheduledTestPlan, ScheduledTestResult } from '@/types'
 
 import ScheduledQualityConfig from './ScheduledQualityConfig.vue'
 import ChanshuiAuditReport from './ChanshuiAuditReport.vue'
-import { defaultChanshuiConfig, completeChanshuiConfig, isChanshuiPolicyValid, parseChanshuiReport } from '@/utils/scheduledTestQuality'
+import ProbeAuditReport from './ProbeAuditReport.vue'
+import {
+  completeChanshuiConfig, completeProbeConfig, defaultChanshuiConfig, isQualityCheckProvider, isQualityPolicyValid,
+  parseChanshuiReport, parseProbeReport,
+} from '@/utils/scheduledTestQuality'
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -517,7 +580,19 @@ const props = defineProps<{
   show: boolean
   accountId: number | null
   modelOptions: SelectOption[]
+  groupOptions?: SelectOption[]
 }>()
+
+const policyGroupSelectOptions = computed<SelectOption[]>(() => [
+  { value: '', label: t('admin.scheduledTests.policyGroupAuto') },
+  ...(props.groupOptions ?? [])
+])
+
+const policyGroupLabel = (groupId?: number | null): string => {
+  if (!groupId) return ''
+  const match = (props.groupOptions ?? []).find((opt) => String(opt.value) === String(groupId))
+  return match ? match.label : `#${groupId}`
+}
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -532,25 +607,36 @@ const results = ref<ScheduledTestResult[]>([])
 const expandedPlanId = ref<number | null>(null)
 const selectedResultId = ref<number | null>(null)
 const previewMode = ref<'preview' | 'source'>('preview')
+// Frontend-only drafts keyed by result id; never written back to the backend.
+const drafts = reactive(new Map<number, string>())
+type QualityReport = NonNullable<ReturnType<typeof parseChanshuiReport>> | NonNullable<ReturnType<typeof parseProbeReport>>
 // Cache parsed evidence by immutable result object, not repeatedly in render/filter.
-const reportCache = new WeakMap<ScheduledTestResult, ReturnType<typeof parseChanshuiReport>>()
+const reportCache = new WeakMap<ScheduledTestResult, QualityReport | null>()
 const auditReports = computed(() => new Map(results.value.map(result => {
-  if (!reportCache.has(result)) reportCache.set(result, parseChanshuiReport(result.response_text))
-  return [result.id, reportCache.get(result)] as const
+  if (!reportCache.has(result)) reportCache.set(result, parseChanshuiReport(result.response_text) ?? parseProbeReport(result.response_text))
+  return [result.id, reportCache.get(result) ?? null] as const
 })))
 const displayedResults = computed(() => {
   const plan = plans.value.find(plan => plan.id === expandedPlanId.value)
-  const isAudit = plan?.quality_check_enabled && plan.quality_provider === 'chanshui'
-  return results.value.filter(result => !!auditReports.value.get(result.id) === !!isAudit)
+  const provider = plan?.quality_check_enabled ? plan.quality_provider : undefined
+  return results.value.filter(result => {
+    const report = auditReports.value.get(result.id)
+    if (provider === 'probe') return report?.provider === 'probe'
+    if (provider === 'chanshui') return report?.provider === 'chanshui'
+    return !report
+  })
 })
 const selectedResult = computed(() => displayedResults.value.find((result) => result.id === selectedResultId.value) || displayedResults.value[0] || null)
-const selectedAudit = computed(() => selectedResult.value ? auditReports.value.get(selectedResult.value.id) : null)
+const selectedReport = computed<QualityReport | null>(() => selectedResult.value ? auditReports.value.get(selectedResult.value.id) ?? null : null)
+const selectedChanshuiReport = computed(() => selectedReport.value?.provider === 'chanshui' ? selectedReport.value : null)
+const selectedProbeReport = computed(() => selectedReport.value?.provider === 'probe' ? selectedReport.value : null)
 const showAddForm = ref(false)
 const showDeleteConfirm = ref(false)
 const deletingPlan = ref<ScheduledTestPlan | null>(null)
 const editingPlanId = ref<number | null>(null)
 const updating = ref(false)
 const editForm = reactive({
+  group_id: '' as string,
   model_id: '' as string,
   prompt_text: '' as string,
   cron_expression: '' as string,
@@ -558,11 +644,12 @@ const editForm = reactive({
   enabled: true,
   auto_recover: false,
   quality_check_enabled: false,
-  quality_provider: 'chanshui' as 'pelican' | 'chanshui',
+  quality_provider: 'chanshui' as 'chanshui' | 'probe',
   quality_config: defaultChanshuiConfig()
 })
 
 const newPlan = reactive({
+  group_id: '' as string,
   model_id: '' as string,
   prompt_text: defaultScheduledTestPrompt,
   cron_expression: '*/5 * * * *' as string,
@@ -570,11 +657,12 @@ const newPlan = reactive({
   enabled: true,
   auto_recover: false,
   quality_check_enabled: false,
-  quality_provider: 'chanshui' as 'pelican' | 'chanshui',
+  quality_provider: 'chanshui' as 'chanshui' | 'probe',
   quality_config: defaultChanshuiConfig()
 })
 
 const resetNewPlan = () => {
+  newPlan.group_id = ''
   newPlan.model_id = ''
   newPlan.prompt_text = defaultScheduledTestPrompt
   newPlan.cron_expression = '*/5 * * * *'
@@ -668,6 +756,7 @@ watch(
     expandedPlanId.value = null
     selectedResultId.value = null
     resultsRevision = null
+    drafts.clear()
     if (visible && accountId && (!wasVisible || accountId !== previousAccountId)) {
       await loadPlans(() => active)
       if (!active) return
@@ -698,8 +787,10 @@ const handleCreate = async () => {
   creating.value = true
   try {
     const maxResults = Number(newPlan.max_results) || 100
+    const parsedGroupId = Number(newPlan.group_id)
     await adminAPI.scheduledTests.create({
       account_id: props.accountId,
+      ...(Number.isInteger(parsedGroupId) && parsedGroupId > 0 ? { group_id: parsedGroupId } : {}),
       model_id: newPlan.model_id,
       prompt_text: newPlan.prompt_text,
       cron_expression: newPlan.cron_expression,
@@ -736,6 +827,7 @@ const handleToggleEnabled = async (plan: ScheduledTestPlan, enabled: boolean) =>
 
 const startEdit = (plan: ScheduledTestPlan) => {
   editingPlanId.value = plan.id
+  editForm.group_id = plan.group_id ? String(plan.group_id) : ''
   editForm.model_id = plan.model_id
   editForm.prompt_text = plan.prompt_text || defaultScheduledTestPrompt
   editForm.cron_expression = plan.cron_expression
@@ -744,9 +836,11 @@ const startEdit = (plan: ScheduledTestPlan) => {
   editForm.auto_recover = plan.auto_recover
   editForm.quality_check_enabled = plan.quality_check_enabled
   // Legacy pelican plans are normalized server-side to chanshui-with-check-off;
-  // treat any non-chanshui provider the same way in the form.
-  editForm.quality_provider = plan.quality_provider === 'chanshui' ? 'chanshui' : 'pelican'
-  editForm.quality_config = completeChanshuiConfig(plan.quality_config)
+  // only a stored probe provider keeps its own config.
+  editForm.quality_provider = plan.quality_provider === 'probe' ? 'probe' : 'chanshui'
+  editForm.quality_config = editForm.quality_provider === 'probe'
+    ? completeProbeConfig(plan.quality_config)
+    : completeChanshuiConfig(plan.quality_config)
 }
 
 const cancelEdit = () => {
@@ -757,7 +851,9 @@ const handleEdit = async () => {
   if (!editingPlanId.value || !editForm.model_id || !editForm.cron_expression) return
   updating.value = true
   try {
+    const parsedGroupId = Number(editForm.group_id)
     const updated = await adminAPI.scheduledTests.update(editingPlanId.value, {
+      group_id: Number.isInteger(parsedGroupId) && parsedGroupId > 0 ? parsedGroupId : null,
       model_id: editForm.model_id,
       prompt_text: editForm.prompt_text,
       cron_expression: editForm.cron_expression,
@@ -838,6 +934,23 @@ const selectResult = (resultId: number) => {
   previewMode.value = 'preview'
 }
 
+function isQualityMode(form: { quality_check_enabled: boolean; quality_provider?: string }) {
+  return form.quality_check_enabled && isQualityCheckProvider(form.quality_provider)
+}
+function qualityHintKey(form: { quality_check_enabled: boolean; quality_provider?: string }) {
+  if (!isQualityMode(form)) return 'admin.scheduledTests.autoRecoverHelp'
+  return form.quality_provider === 'probe' ? 'admin.scheduledTests.probePolicyHint' : 'admin.scheduledTests.auditPolicyHint'
+}
+function qualityConfigValid(form: { quality_check_enabled: boolean; quality_provider?: string; quality_config: ChanshuiQualityConfig }) {
+  if (!isQualityMode(form)) return true
+  return isQualityPolicyValid(form.quality_provider, form.quality_config)
+}
+function resultMethodLabel(report: QualityReport | null | undefined) {
+  if (report?.provider === 'probe') return t('admin.scheduledTests.customProbe')
+  if (report) return t('admin.scheduledTests.chanshui')
+  return t('admin.scheduledTests.legacyResult')
+}
+
 function auditProgressLabel(plan: ScheduledTestPlan) {
   if (!plan.enabled) return t('admin.scheduledTests.auditPlanDisabled')
   const state = plan.active_audit?.status
@@ -858,8 +971,24 @@ const resultStatusLabel = (status: string) => {
   return t('admin.scheduledTests.failed')
 }
 
-const isPreviewable = (response: string) => {
-  const content = response.trim().toLowerCase()
-  return content.startsWith('<!doctype html') || content.startsWith('<html')
+const hasDraft = computed(() => selectedResult.value ? drafts.has(selectedResult.value.id) : false)
+const sourceText = computed<string>({
+  get: () => {
+    const result = selectedResult.value
+    if (!result) return ''
+    return drafts.has(result.id) ? drafts.get(result.id)! : (result.response_text ?? '')
+  },
+  set: (value: string) => {
+    if (selectedResult.value) drafts.set(selectedResult.value.id, value)
+  }
+})
+const previewHtml = computed(() => {
+  const result = selectedResult.value
+  if (!result) return null
+  const raw = drafts.has(result.id) ? drafts.get(result.id)! : (result.response_text ?? '')
+  return extractPreviewableHtml(raw)
+})
+const restoreOriginal = () => {
+  if (selectedResult.value) drafts.delete(selectedResult.value.id)
 }
 </script>

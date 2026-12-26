@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest'
 import type { AccountListItem } from '@/types'
 import {
   UPSTREAM_DEFAULT_GROUP_KEY,
+  accountMatchesUpstreamUrlSearch,
+  buildUpstreamHostSummariesFromAccounts,
   groupAccountsByUpstream,
+  matchesUpstreamHostOptionQuery,
+  normalizeUpstreamHostFilterInput,
   normalizeUpstreamHostFromUrl,
   resolveAccountUpstreamGroup
 } from '../accountUpstreamGroup'
@@ -135,5 +139,88 @@ describe('accountUpstreamGroup', () => {
       activeCount: 1,
       issueCount: 0
     })
+  })
+
+  it('matches allowlisted upstream URL fields case-insensitively and ignores secrets', () => {
+    const cases: Array<[Partial<AccountListItem>, string]> = [
+      [{ credentials: { base_url: 'https://Relay-Base.Example.com/v1' } }, 'relay-base.example'],
+      [{ credentials: { custom_base_url: 'https://Cred-Custom.Example.com/v1' } }, 'cred-custom.example'],
+      [{ credentials: { api_base_urls: { chat_completions: 'https://CC.Example.com/v1' } } }, 'cc.example.com'],
+      [{ credentials: { api_base_urls: { responses: 'https://Resp.Example.com/v1' } } }, 'resp.example.com'],
+      [{ credentials: { api_base_urls: { anthropic: 'https://Anth.Example.com/v1' } } }, 'anth.example.com'],
+      [{ credentials: { api_base_urls: { gemini: 'https://Gem.Example.com/v1beta' } } }, 'gem.example.com'],
+      [{ extra: { custom_base_url: 'https://Extra-Custom.Example.com/v1' } }, 'extra-custom.example'],
+      [{ extra: { upstream_billing_site: 'https://Billing-Site.Example.com' } }, 'billing-site.example']
+    ]
+
+    for (const [overrides, query] of cases) {
+      expect(accountMatchesUpstreamUrlSearch(makeAccount(overrides), `  ${query.toUpperCase()}  `)).toBe(true)
+    }
+
+    const secretAccount = makeAccount({
+      notes: 'secret-note-token',
+      credentials: {
+        base_url: 'https://public-relay.example.com/v1',
+        api_key: 'fake-key-value-12345',
+        access_token: 'fake-access-value',
+        refresh_token: 'fake-refresh-value',
+        session_key: 'fake-session-value',
+        secret: 'fake-secret-value',
+        password: 'fake-password-value'
+      }
+    })
+    for (const needle of [
+      'fake-key-value',
+      'fake-access-value',
+      'fake-refresh-value',
+      'fake-session-value',
+      'fake-secret-value',
+      'fake-password-value',
+      'secret-note-token',
+      '   '
+    ]) {
+      expect(accountMatchesUpstreamUrlSearch(secretAccount, needle)).toBe(false)
+    }
+  })
+
+  it('builds sorted upstream host summaries and normalizes filter input / URL queries', () => {
+    const summaries = buildUpstreamHostSummariesFromAccounts([
+      makeAccount({ id: 1, type: 'oauth', credentials: {} }),
+      makeAccount({ id: 2, credentials: { base_url: 'https://relay-b.example.com:8443/v1' } }),
+      makeAccount({ id: 3, credentials: { base_url: 'https://RELAY-A.example.com:443/v1' } }),
+      makeAccount({ id: 4, credentials: { base_url: 'https://relay-a.example.com/anthropic' } })
+    ])
+    expect(summaries).toEqual([
+      { key: 'relay-a.example.com', host: 'relay-a.example.com', is_default: false, account_count: 2 },
+      { key: 'relay-b.example.com:8443', host: 'relay-b.example.com:8443', is_default: false, account_count: 1 },
+      { key: UPSTREAM_DEFAULT_GROUP_KEY, host: '', is_default: true, account_count: 1 }
+    ])
+
+    expect(normalizeUpstreamHostFilterInput(' https://RELAY-A.example.com:443/v1 ')).toBe('relay-a.example.com')
+    expect(normalizeUpstreamHostFilterInput('relay-b.example.com:8443')).toBe('relay-b.example.com:8443')
+    expect(normalizeUpstreamHostFilterInput('__DEFAULT__')).toBe(UPSTREAM_DEFAULT_GROUP_KEY)
+    expect(normalizeUpstreamHostFilterInput('invalid host')).toBe('')
+
+    const relayOption = {
+      value: 'relay-a.example.com',
+      label: 'relay-a.example.com',
+      host: 'relay-a.example.com',
+      description: 'relay-a.example.com'
+    }
+    expect(matchesUpstreamHostOptionQuery(relayOption, '')).toBe(true)
+    expect(matchesUpstreamHostOptionQuery(relayOption, 'relay-a')).toBe(true)
+    expect(matchesUpstreamHostOptionQuery(relayOption, 'https://RELAY-A.example.com:443/v1/chat/completions')).toBe(true)
+    expect(matchesUpstreamHostOptionQuery(relayOption, 'https://relay-a')).toBe(true)
+    expect(matchesUpstreamHostOptionQuery(relayOption, 'relay-b')).toBe(false)
+
+    const defaultOption = {
+      value: UPSTREAM_DEFAULT_GROUP_KEY,
+      label: '默认 / 官方上游',
+      host: '',
+      description: UPSTREAM_DEFAULT_GROUP_KEY
+    }
+    expect(matchesUpstreamHostOptionQuery(defaultOption, '官方')).toBe(true)
+    expect(matchesUpstreamHostOptionQuery(defaultOption, '__default__')).toBe(true)
+    expect(matchesUpstreamHostOptionQuery(defaultOption, 'relay-a')).toBe(false)
   })
 })

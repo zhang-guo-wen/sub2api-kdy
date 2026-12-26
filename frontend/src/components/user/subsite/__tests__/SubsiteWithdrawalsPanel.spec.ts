@@ -77,6 +77,17 @@ vi.mock('@/api/passkey', () => ({
   passkeyAPI: passkeyApiMock,
 }))
 
+vi.mock('@/api/crypto', () => ({
+  getCryptoCreditRate: vi.fn().mockResolvedValue({
+    enabled: true,
+    mode: 'okx_c2c',
+    source: 'okx_c2c',
+    base_rate: 6.66,
+    effective_rate: 6.66,
+    bonus_percent: 0,
+  }),
+}))
+
 const VALID_TRC20_ADDR = 'TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE'
 const VALID_EVM_ADDR = '0x71C7656EC7ab88b098defB751B7401B5f6d8976F'
 const VALID_SOLANA_ADDR = '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin'
@@ -496,7 +507,7 @@ describe('SubsiteWithdrawalsPanel', () => {
 
     expect(apiMock.createSubsiteWithdrawal).toHaveBeenCalledTimes(1)
     const callArg = apiMock.createSubsiteWithdrawal.mock.calls[0][0]
-    expect(callArg.amount).toBe(160.25)
+    expect(callArg.amount).toBe(160)
     expect(callArg.payout_method).toBe('usdt')
     expect(callArg.owner_note).toBe('Urgent payout please')
     expect(callArg.expected_payout_version).toBe('ver-usdt-001')
@@ -727,6 +738,70 @@ describe('SubsiteWithdrawalsPanel', () => {
     expect(apiMock.cancelSubsiteWithdrawal).toHaveBeenCalledWith(101)
     expect(wrapper.emitted('overview-changed')).toBeTruthy()
 
+    wrapper.unmount()
+  })
+
+  it('forwards wallet paid_withdrawn and clawback_deducted and renders split KPI without conflating clawbacks with payouts', async () => {
+    let resolveList!: (value: SubsiteWithdrawalListResponse) => void
+    apiMock.listSubsiteWithdrawals.mockImplementation(
+      () =>
+        new Promise<SubsiteWithdrawalListResponse>((resolve) => {
+          resolveList = resolve
+        }),
+    )
+
+    const wrapper = mount(SubsiteWithdrawalsPanel, {
+      props: {
+        readOnly: false,
+        wallet: {
+          frozen_commission: 0,
+          available_commission: 12.5,
+          total_earned: 13.34,
+          debt_balance: 0,
+          owner_balance: 100,
+          pending_withdrawal: 0,
+          total_withdrawn: 0.84,
+          paid_withdrawn: 0,
+          clawback_deducted: 0.84,
+        },
+      },
+      global: {
+        stubs: {
+          BaseDialog: true,
+          ConfirmDialog: true,
+          Select: true,
+          SearchInput: true,
+          DataTable: true,
+          Pagination: true,
+          EmptyState: true,
+        },
+      },
+    })
+    await flushPromises()
+
+    // Initial summary from wallet prop immediately reflects $0.00 paid + $0.84 clawback note.
+    expect(wrapper.get('[data-testid="kpi-total-withdrawn"]').text()).toContain('$0.00')
+    expect(wrapper.get('[data-testid="kpi-clawback-deducted-note"]').text()).toContain('$0.84')
+
+    resolveList(
+      makeListResponse({
+        summary: {
+          available_commission: 12.5,
+          frozen_commission: 0,
+          pending_withdrawal: 0,
+          total_withdrawn: 0.84,
+          paid_withdrawn: 0,
+          clawback_deducted: 0.84,
+          debt_balance: 0,
+          min_withdrawal_amount: 10,
+          pending_count: 0,
+        },
+      }),
+    )
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="kpi-total-withdrawn"]').text()).toContain('$0.00')
+    expect(wrapper.get('[data-testid="kpi-clawback-deducted-note"]').text()).toContain('$0.84')
     wrapper.unmount()
   })
 })

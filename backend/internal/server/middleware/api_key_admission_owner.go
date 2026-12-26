@@ -50,8 +50,10 @@ func nextWithAPIKeyAdmissionLookupWithSubsite(c *gin.Context, lookup func(contex
 		skipBillingCheck := c != nil && c.Request != nil && c.Request.URL != nil &&
 			(isModelDiscoveryRequest(c.Request.Method, c.Request.URL.Path) ||
 				c.Request.URL.Path == "/v1/usage" ||
+				isCodexUsageMeRequest(c.Request.Method, c.Request.URL.Path) ||
 				isKeySelfServicePath(c.Request.URL.Path) ||
-				isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path))
+				isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path) ||
+				isOpenAIFileDeleteRequest(c.Request.Method, c.Request.URL.Path))
 		revalidate := newAPIKeyAuthRevalidatorWithOptions(lookup, subsiteCheck, credential, trustedClientIP, key, skipBillingCheck)
 		base := service.WithAPIKeyQueueAuthRevalidator(
 			service.WithAPIKeyQueueRequestPermissions(c.Request.Context(), initialKeyQueuePermissions(c)),
@@ -131,11 +133,13 @@ func newAPIKeyAuthRevalidatorWithOptions(lookup func(context.Context, string) (*
 			if latest.TeamMember.IsQuotaExhausted() {
 				return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.TooManyRequests("TEAM_MEMBER_QUOTA_EXHAUSTED", "Team member quota exhausted"))
 			}
-			if latest.Team.IsBudgetExhausted() {
-				return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.TooManyRequests("TEAM_BUDGET_EXHAUSTED", "Team budget limit exceeded"))
-			}
-			if latest.Team.Balance <= 0 {
-				return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.TooManyRequests("INSUFFICIENT_TEAM_BALANCE", "Insufficient team balance"))
+			if !skipBilling {
+				if latest.Team.IsBudgetExhausted() {
+					return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.TooManyRequests("TEAM_BUDGET_EXHAUSTED", "Team budget limit exceeded"))
+				}
+				if latest.Team.Balance <= 0 {
+					return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.TooManyRequests("INSUFFICIENT_TEAM_BALANCE", "Insufficient team balance"))
+				}
 			}
 		}
 		if code, message, ok := validateAPIKeyGroupAvailable(latest); !ok {

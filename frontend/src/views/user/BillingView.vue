@@ -20,7 +20,7 @@
         v-if="authStore.user?.balance_disabled"
         color="warning"
         variant="subtle"
-        icon="i-lucide-snowflake"
+        icon="i-kubai-snowflake"
         :title="t('billing.balanceDisabledTitle')"
         :description="t('billing.balanceDisabledNotice')"
         data-testid="billing-balance-disabled-alert"
@@ -41,16 +41,13 @@
           </router-link>
         </div>
 
-        <div class="overflow-hidden rounded-2xl border border-default bg-default shadow-(--app-shadow-card)">
+        <div class="overflow-hidden rounded-2xl border border-default bg-default shadow-(--app-shadow-card) dark:border-accented/85">
           <div class="p-4 sm:p-6">
             <div class="flex flex-col justify-between gap-3.5 sm:flex-row sm:items-start sm:gap-4">
               <div class="min-w-0">
                 <h3 class="text-[15px] font-semibold text-highlighted">
                   {{ t('billing.balanceTitle') }}
                 </h3>
-                <p class="mt-0.5 text-[13px] text-muted sm:mt-1">
-                  {{ t('billing.balanceSubtitle') }}
-                </p>
               </div>
               <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1.5 sm:flex-col sm:items-end">
                 <span
@@ -70,6 +67,8 @@
                   <span
                     v-if="frozenBalance > 0"
                     class="text-xs tabular-nums text-warning"
+                    :title="t('billing.frozenAmountHint')"
+                    data-testid="billing-frozen-balance"
                   >
                     {{ t('billing.frozenAmount') }} {{ formatMoney(frozenBalance) }}
                   </span>
@@ -118,7 +117,7 @@
                     </span>
                   </span>
                   <UIcon
-                    name="i-lucide-arrow-right"
+                    name="i-kubai-arrow-right"
                     class="size-4 shrink-0 text-dimmed transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-primary motion-reduce:transform-none"
                     aria-hidden="true"
                   />
@@ -152,12 +151,12 @@
       <!-- Sticky Merge-Invoice Selection Bar (shared by Section 2 paginated orders & Section 4 ledger) -->
       <div
         v-if="invoiceEnabled && totalSelectedCount > 0"
-        class="sticky top-16 z-20 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/35 bg-default/95 px-4 py-3 shadow-sm backdrop-blur-sm"
+        class="sticky top-4 sm:top-6 z-20 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/35 bg-default/98 px-4 py-3 shadow-sm"
         data-testid="invoice-merge-bar"
       >
         <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
           <div class="flex items-center gap-2 text-sm font-medium text-highlighted">
-            <UIcon name="i-lucide-layers" class="size-4 text-primary" />
+            <UIcon name="i-kubai-layers" class="size-4 text-primary" />
             <span>{{ t('invoice.mergeBar.selectedCount', { count: totalSelectedCount }) }}</span>
           </div>
           <div class="text-sm text-muted">
@@ -172,7 +171,7 @@
           <UButton
             color="primary"
             size="sm"
-            icon="i-lucide-file-plus-2"
+            icon="i-kubai-file-plus"
             data-testid="invoice-merge-submit-btn"
             v-on="invoiceApplyModal.prefetchHandlers"
             @click="openApplyModal(selectedOrdersList, selectedRedeemList)"
@@ -209,7 +208,7 @@
               color="neutral"
               variant="outline"
               size="sm"
-              icon="i-lucide-refresh-cw"
+              icon="i-kubai-rotate-cw"
               class="min-h-8 rounded-lg"
               :ui="{ leadingIcon: loadingRecharges ? 'animate-spin motion-reduce:animate-none' : '' }"
               :disabled="loadingRecharges"
@@ -231,8 +230,13 @@
           </div>
         </div>
 
-        <div v-if="showRechargesSkeleton" class="space-y-2.5">
-          <div v-for="i in 2" :key="i" class="h-14 animate-pulse motion-reduce:animate-none rounded-xl bg-elevated/60" />
+        <div
+          v-if="showRechargesSkeleton"
+          class="overflow-hidden rounded-2xl border border-default bg-default shadow-(--app-shadow-card) divide-y divide-default/80 dark:border-accented/85"
+        >
+          <div v-for="i in 2" :key="i" class="px-4 py-3.5 sm:px-6">
+            <div class="h-10 animate-pulse motion-reduce:animate-none rounded-lg bg-elevated/60" />
+          </div>
         </div>
 
         <div v-else-if="loadingRecharges && !rechargesHydrated" class="min-h-24" aria-busy="true" />
@@ -243,13 +247,13 @@
           class="flex flex-col items-center justify-center gap-2.5 rounded-2xl border border-error/30 bg-error/5 px-4 py-6 text-center"
           role="alert"
         >
-          <UIcon name="i-lucide-circle-alert" class="size-5 text-error" aria-hidden="true" />
+          <UIcon name="i-kubai-circle-alert" class="size-5 text-error" aria-hidden="true" />
           <p class="text-[13.5px] text-highlighted">{{ rechargesError }}</p>
           <UButton
             color="neutral"
             variant="outline"
             size="xs"
-            icon="i-lucide-refresh-cw"
+            icon="i-kubai-rotate-cw"
             class="rounded-lg"
             data-testid="billing-recharges-retry"
             @click="retryRecharges"
@@ -261,9 +265,9 @@
         <div
           v-else-if="visibleRechargeItems.length === 0"
           data-testid="billing-recharges-empty"
-          class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-accented/80 py-6 text-center"
+          class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-accented/85 bg-default/55 px-4 py-7 text-center"
         >
-          <UIcon name="i-lucide-wallet" class="size-5 text-dimmed" aria-hidden="true" />
+          <UIcon name="i-kubai-wallet" class="size-5 text-dimmed" aria-hidden="true" />
           <p class="mt-2.5 text-[13.5px] text-muted">{{ t('billing.rechargeRecords.empty') }}</p>
         </div>
 
@@ -275,20 +279,24 @@
             role="alert"
           >
             <span class="inline-flex items-center gap-2">
-              <UIcon name="i-lucide-triangle-alert" class="size-4 shrink-0 text-warning" aria-hidden="true" />
+              <UIcon name="i-kubai-triangle-alert" class="size-4 shrink-0 text-warning" aria-hidden="true" />
               {{ t('billing.partialLoadFailed') }}
             </span>
-            <UButton color="neutral" variant="ghost" size="xs" icon="i-lucide-refresh-cw" @click="retryRecharges">
+            <UButton color="neutral" variant="ghost" size="xs" icon="i-kubai-rotate-cw" @click="retryRecharges">
               {{ t('billing.retry') }}
             </UButton>
           </div>
 
-          <ul class="divide-y divide-default border-y border-default">
-          <li
-            v-for="item in visibleRechargeItems"
-            :key="item.key"
-            class="flex flex-wrap items-center justify-between gap-3 py-3.5 text-[13.5px]"
+          <div
+            data-testid="billing-recharges-card"
+            class="overflow-hidden rounded-2xl border border-default bg-default shadow-(--app-shadow-card) dark:border-accented/85"
           >
+            <ul class="divide-y divide-default/80">
+            <li
+              v-for="item in visibleRechargeItems"
+              :key="item.key"
+              class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 text-[13.5px] transition-colors hover:bg-elevated/45 sm:px-6"
+            >
             <div class="flex min-w-0 flex-1 items-start gap-3">
               <div v-if="invoiceEnabled && item.order && canSelectOrderForInvoice(item.order)" class="pt-0.5">
                 <UCheckbox
@@ -339,7 +347,7 @@
                   color="primary"
                   variant="soft"
                   size="xs"
-                  icon="i-lucide-file-plus-2"
+                  icon="i-kubai-file-plus"
                   class="rounded-lg max-sm:min-h-9 max-sm:px-2.5"
                   :data-testid="`recharge-apply-order-${item.order.id}`"
                   v-on="invoiceApplyModal.prefetchHandlers"
@@ -352,7 +360,7 @@
                   color="primary"
                   variant="soft"
                   size="xs"
-                  icon="i-lucide-refresh-cw"
+                  icon="i-kubai-rotate-cw"
                   class="rounded-lg max-sm:min-h-9 max-sm:px-2.5"
                   :loading="verifyingOrderId === item.order.id"
                   @click="handleVerifyOrder(item.order)"
@@ -364,7 +372,7 @@
                   color="neutral"
                   variant="outline"
                   size="xs"
-                  icon="i-lucide-arrow-right"
+                  icon="i-kubai-arrow-right"
                   class="rounded-lg max-sm:min-h-9 max-sm:px-2.5"
                   @click="handleContinuePay(item.order)"
                 >
@@ -375,7 +383,7 @@
                   color="warning"
                   variant="soft"
                   size="xs"
-                  icon="i-lucide-x"
+                  icon="i-kubai-x"
                   class="rounded-lg max-sm:min-h-9 max-sm:px-2.5"
                   @click="cancelTargetId = item.order.id"
                 >
@@ -386,7 +394,7 @@
                   color="neutral"
                   variant="ghost"
                   size="xs"
-                  icon="i-lucide-circle-dollar-sign"
+                  icon="i-kubai-currency-dollar"
                   class="rounded-lg max-sm:min-h-9 max-sm:px-2.5"
                   @click="openRefundDialog(item.order)"
                 >
@@ -396,7 +404,7 @@
                   color="neutral"
                   variant="ghost"
                   size="xs"
-                  icon="i-lucide-eye"
+                  icon="i-kubai-eye"
                   class="rounded-lg max-sm:min-h-9 max-sm:px-2.5"
                   @click="detailOrder = item.order"
                 >
@@ -404,18 +412,34 @@
                 </UButton>
               </div>
             </div>
-          </li>
-          </ul>
+            </li>
+            </ul>
+
+            <Pagination
+              v-if="paymentEnabled && orderPagination.total > 0"
+              class="bg-muted/35"
+              :page="orderPagination.page"
+              :total="orderPagination.total"
+              :page-size="orderPagination.page_size"
+              @update:page="handleOrderPageChange"
+              @update:pageSize="handleOrderPageSizeChange"
+            />
+          </div>
         </template>
 
-        <Pagination
-          v-if="paymentEnabled && orderPagination.total > 0"
-          :page="orderPagination.page"
-          :total="orderPagination.total"
-          :page-size="orderPagination.page_size"
-          @update:page="handleOrderPageChange"
-          @update:pageSize="handleOrderPageSizeChange"
-        />
+        <div
+          v-if="visibleRechargeItems.length === 0 && !showRechargesSkeleton && !(loadingRecharges && !rechargesHydrated) && paymentEnabled && orderPagination.total > 0"
+          class="overflow-hidden rounded-2xl border border-default bg-default shadow-(--app-shadow-card) dark:border-accented/85"
+        >
+          <Pagination
+            class="border-t-0 bg-muted/35"
+            :page="orderPagination.page"
+            :total="orderPagination.total"
+            :page-size="orderPagination.page_size"
+            @update:page="handleOrderPageChange"
+            @update:pageSize="handleOrderPageSizeChange"
+          />
+        </div>
       </section>
 
       <!-- Section 3: Invoices (rendered only while invoice_enabled is on) -->
@@ -448,7 +472,7 @@
               color="neutral"
               variant="outline"
               size="sm"
-              icon="i-lucide-file-text"
+              icon="i-kubai-file-text"
               class="min-h-9 shrink-0 rounded-xl px-4 font-medium"
               data-testid="billing-apply-invoice-btn"
               @click="handleApplyInvoice"
@@ -458,8 +482,13 @@
           </div>
         </div>
 
-        <div v-if="showInvoicesSkeleton" class="space-y-2.5">
-          <div class="h-14 animate-pulse motion-reduce:animate-none rounded-xl bg-elevated/60" />
+        <div
+          v-if="showInvoicesSkeleton"
+          class="overflow-hidden rounded-2xl border border-default bg-default shadow-(--app-shadow-card) divide-y divide-default/80 dark:border-accented/85"
+        >
+          <div class="px-4 py-3.5 sm:px-6">
+            <div class="h-10 animate-pulse motion-reduce:animate-none rounded-lg bg-elevated/60" />
+          </div>
         </div>
 
         <div v-else-if="loadingInvoices && !invoicesHydrated" class="min-h-14" aria-busy="true" />
@@ -470,13 +499,13 @@
           class="flex flex-col items-center justify-center gap-2.5 rounded-2xl border border-error/30 bg-error/5 px-4 py-6 text-center"
           role="alert"
         >
-          <UIcon name="i-lucide-circle-alert" class="size-5 text-error" aria-hidden="true" />
+          <UIcon name="i-kubai-circle-alert" class="size-5 text-error" aria-hidden="true" />
           <p class="text-[13.5px] text-highlighted">{{ invoicesError }}</p>
           <UButton
             color="neutral"
             variant="outline"
             size="xs"
-            icon="i-lucide-refresh-cw"
+            icon="i-kubai-rotate-cw"
             class="rounded-lg"
             data-testid="billing-invoices-retry"
             @click="() => fetchMyInvoices()"
@@ -488,18 +517,23 @@
         <div
           v-else-if="invoiceRecords.length === 0"
           data-testid="billing-invoices-empty"
-          class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-accented/80 py-6 text-center"
+          class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-accented/85 bg-default/55 px-4 py-7 text-center"
         >
-          <UIcon name="i-lucide-receipt-text" class="size-5 text-dimmed" aria-hidden="true" />
+          <UIcon name="i-kubai-receipt" class="size-5 text-dimmed" aria-hidden="true" />
           <p class="mt-2.5 text-[13.5px] text-muted">{{ t('billing.invoices.empty') }}</p>
         </div>
 
-        <ul v-else class="divide-y divide-default border-y border-default">
-          <li
-            v-for="inv in invoiceRecords"
-            :key="inv.id"
-            class="flex flex-wrap items-center justify-between gap-3 py-3.5 text-[13.5px]"
-          >
+        <div
+          v-else
+          data-testid="billing-invoices-card"
+          class="overflow-hidden rounded-2xl border border-default bg-default shadow-(--app-shadow-card) dark:border-accented/85"
+        >
+          <ul class="divide-y divide-default/80">
+            <li
+              v-for="inv in invoiceRecords"
+              :key="inv.id"
+              class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 text-[13.5px] transition-colors hover:bg-elevated/45 sm:px-6"
+            >
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="truncate font-medium text-highlighted">{{ inv.buyer_name || inv.invoice_no }}</span>
@@ -521,7 +555,7 @@
                 color="neutral"
                 variant="ghost"
                 size="xs"
-                icon="i-lucide-eye"
+                icon="i-kubai-eye"
                 class="rounded-lg"
                 @click="openInvoiceDetail(inv)"
               >
@@ -532,7 +566,7 @@
                 color="neutral"
                 variant="ghost"
                 size="xs"
-                icon="i-lucide-refresh-cw"
+                icon="i-kubai-rotate-cw"
                 class="rounded-lg"
                 :loading="syncingInvoiceId === inv.id"
                 @click="handleSyncMyInvoice(inv.id)"
@@ -544,7 +578,7 @@
                 color="neutral"
                 variant="ghost"
                 size="xs"
-                icon="i-lucide-download"
+                icon="i-kubai-download"
                 class="rounded-lg"
                 :loading="downloadingKey === `${inv.id}:pdf`"
                 @click="downloadInvoicePdf(inv.id, 'pdf')"
@@ -556,7 +590,7 @@
                 color="neutral"
                 variant="outline"
                 size="xs"
-                icon="i-lucide-file-down"
+                icon="i-kubai-file-down"
                 class="rounded-lg"
                 :loading="downloadingKey === `${inv.id}:original`"
                 @click="downloadInvoicePdf(inv.id, 'original')"
@@ -564,29 +598,48 @@
                 {{ t('billing.invoices.downloadOriginal') }}
               </UButton>
             </div>
-          </li>
-        </ul>
+            </li>
+          </ul>
 
-        <Pagination
-          v-if="invoicePagination.total > invoicePagination.page_size"
-          :page="invoicePagination.page"
-          :total="invoicePagination.total"
-          :page-size="invoicePagination.page_size"
-          @update:page="handleInvoicePageChange"
-          @update:pageSize="handleInvoicePageSizeChange"
-        />
+          <Pagination
+            v-if="invoicePagination.total > invoicePagination.page_size"
+            class="bg-muted/35"
+            :page="invoicePagination.page"
+            :total="invoicePagination.total"
+            :page-size="invoicePagination.page_size"
+            @update:page="handleInvoicePageChange"
+            @update:pageSize="handleInvoicePageSizeChange"
+          />
+        </div>
+
+        <div
+          v-if="invoiceRecords.length === 0 && !showInvoicesSkeleton && !(loadingInvoices && !invoicesHydrated) && invoicePagination.total > invoicePagination.page_size"
+          class="overflow-hidden rounded-2xl border border-default bg-default shadow-(--app-shadow-card) dark:border-accented/85"
+        >
+          <Pagination
+            class="border-t-0 bg-muted/35"
+            :page="invoicePagination.page"
+            :total="invoicePagination.total"
+            :page-size="invoicePagination.page_size"
+            @update:page="handleInvoicePageChange"
+            @update:pageSize="handleInvoicePageSizeChange"
+          />
+        </div>
       </section>
 
       <!-- Section 4: Full-Channel Ledger & Multi-Select Invoicing -->
       <section ref="ledgerSectionRef" class="space-y-4" data-testid="billing-ledger-section">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="min-w-0">
-            <h2 class="text-[16px] font-semibold text-highlighted">
-              {{ t('billing.ledger.title') }}
+            <h2 class="inline-flex items-center text-[16px] font-semibold text-highlighted">
+              <span>{{ t('billing.ledger.title') }}</span>
+              <HelpTooltip
+                trigger="auto"
+                width-class="w-72"
+                :content="invoiceEnabled ? t('invoice.ordersSelectionHint') : t('billing.ledger.subtitle')"
+                :aria-label="t('billing.ledger.title')"
+              />
             </h2>
-            <p class="mt-1 text-[13px] text-muted">
-              {{ invoiceEnabled ? t('invoice.ordersSelectionHint') : t('billing.ledger.subtitle') }}
-            </p>
           </div>
           <div class="w-full shrink-0 sm:w-44">
             <Select
@@ -599,8 +652,13 @@
           </div>
         </div>
 
-        <div v-if="showLedgerSkeleton" class="space-y-2.5">
-          <div v-for="i in 2" :key="i" class="h-14 animate-pulse motion-reduce:animate-none rounded-xl bg-elevated/60" />
+        <div
+          v-if="showLedgerSkeleton"
+          class="overflow-hidden rounded-2xl border border-default bg-default shadow-(--app-shadow-card) divide-y divide-default/80 dark:border-accented/85"
+        >
+          <div v-for="i in 2" :key="i" class="px-4 py-3.5 sm:px-6">
+            <div class="h-10 animate-pulse motion-reduce:animate-none rounded-lg bg-elevated/60" />
+          </div>
         </div>
 
         <div v-else-if="loadingLedger && !ledgerHydrated" class="min-h-24" aria-busy="true" />
@@ -611,13 +669,13 @@
           class="flex flex-col items-center justify-center gap-2.5 rounded-2xl border border-error/30 bg-error/5 px-4 py-6 text-center"
           role="alert"
         >
-          <UIcon name="i-lucide-circle-alert" class="size-5 text-error" aria-hidden="true" />
+          <UIcon name="i-kubai-circle-alert" class="size-5 text-error" aria-hidden="true" />
           <p class="text-[13.5px] text-highlighted">{{ ledgerSectionError }}</p>
           <UButton
             color="neutral"
             variant="outline"
             size="xs"
-            icon="i-lucide-refresh-cw"
+            icon="i-kubai-rotate-cw"
             class="rounded-lg"
             data-testid="billing-ledger-retry"
             @click="retryLedger"
@@ -629,9 +687,9 @@
         <div
           v-else-if="filteredLedgerItems.length === 0"
           data-testid="billing-ledger-empty"
-          class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-accented/80 py-6 text-center"
+          class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-accented/85 bg-default/55 px-4 py-7 text-center"
         >
-          <UIcon name="i-lucide-receipt" class="size-5 text-dimmed" aria-hidden="true" />
+          <UIcon name="i-kubai-receipt" class="size-5 text-dimmed" aria-hidden="true" />
           <p class="mt-2.5 text-[13.5px] text-muted">{{ t('billing.ledger.empty') }}</p>
         </div>
 
@@ -643,21 +701,25 @@
             role="alert"
           >
             <span class="inline-flex items-center gap-2">
-              <UIcon name="i-lucide-triangle-alert" class="size-4 shrink-0 text-warning" aria-hidden="true" />
+              <UIcon name="i-kubai-triangle-alert" class="size-4 shrink-0 text-warning" aria-hidden="true" />
               {{ t('billing.partialLoadFailed') }}
             </span>
-            <UButton color="neutral" variant="ghost" size="xs" icon="i-lucide-refresh-cw" @click="retryLedger">
+            <UButton color="neutral" variant="ghost" size="xs" icon="i-kubai-rotate-cw" @click="retryLedger">
               {{ t('billing.retry') }}
             </UButton>
           </div>
 
-          <ul class="divide-y divide-default border-y border-default">
-          <li
-            v-for="entry in filteredLedgerItems"
-            :key="entry.key"
-            class="flex flex-wrap items-center justify-between gap-3 py-3.5 text-[13.5px] transition-colors"
-            :class="highlightEligibleRows && entry.eligible ? 'bg-primary/5 px-2 -mx-2 rounded-lg' : ''"
+          <div
+            data-testid="billing-ledger-card"
+            class="overflow-hidden rounded-2xl border border-default bg-default shadow-(--app-shadow-card) dark:border-accented/85"
           >
+            <ul class="divide-y divide-default/80">
+            <li
+              v-for="entry in filteredLedgerItems"
+              :key="entry.key"
+              class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 text-[13.5px] transition-colors hover:bg-elevated/45 sm:px-6"
+              :class="highlightEligibleRows && entry.eligible ? 'bg-primary/[0.06]' : ''"
+            >
             <div class="flex min-w-0 flex-1 items-start gap-3">
               <div v-if="invoiceEnabled && entry.eligible" class="pt-0.5">
                 <UCheckbox
@@ -710,34 +772,61 @@
                 color="primary"
                 variant="soft"
                 size="xs"
-                icon="i-lucide-file-plus-2"
+                icon="i-kubai-file-plus"
                 class="rounded-lg"
                 @click="openSingleApply(entry)"
               >
                 {{ t('invoice.actions.applySingle') }}
               </UButton>
             </div>
-          </li>
-          </ul>
+            </li>
+            </ul>
+
+            <Pagination
+              v-if="paymentEnabled && ledgerOrderPagination.total > ledgerOrderPagination.page_size && ledgerFilter === 'payment'"
+              class="bg-muted/35"
+              :page="ledgerOrderPagination.page"
+              :total="ledgerOrderPagination.total"
+              :page-size="ledgerOrderPagination.page_size"
+              @update:page="handleLedgerOrderPageChange"
+              @update:pageSize="handleLedgerOrderPageSizeChange"
+            />
+
+            <Pagination
+              v-if="!authStore.isSimpleMode && redeemPagination.total > redeemPagination.page_size && (ledgerFilter === 'all' || ledgerFilter === 'redeem' || ledgerFilter === 'admin')"
+              class="bg-muted/35"
+              :page="redeemPagination.page"
+              :total="redeemPagination.total"
+              :page-size="redeemPagination.page_size"
+              @update:page="handleRedeemPageChange"
+              @update:pageSize="handleRedeemPageSizeChange"
+            />
+          </div>
         </template>
 
-        <Pagination
-          v-if="paymentEnabled && ledgerOrderPagination.total > ledgerOrderPagination.page_size && ledgerFilter === 'payment'"
-          :page="ledgerOrderPagination.page"
-          :total="ledgerOrderPagination.total"
-          :page-size="ledgerOrderPagination.page_size"
-          @update:page="handleLedgerOrderPageChange"
-          @update:pageSize="handleLedgerOrderPageSizeChange"
-        />
-
-        <Pagination
-          v-if="!authStore.isSimpleMode && redeemPagination.total > redeemPagination.page_size && (ledgerFilter === 'all' || ledgerFilter === 'redeem' || ledgerFilter === 'admin')"
-          :page="redeemPagination.page"
-          :total="redeemPagination.total"
-          :page-size="redeemPagination.page_size"
-          @update:page="handleRedeemPageChange"
-          @update:pageSize="handleRedeemPageSizeChange"
-        />
+        <div
+          v-if="filteredLedgerItems.length === 0 && !showLedgerSkeleton && !(loadingLedger && !ledgerHydrated) && ((paymentEnabled && ledgerOrderPagination.total > ledgerOrderPagination.page_size && ledgerFilter === 'payment') || (!authStore.isSimpleMode && redeemPagination.total > redeemPagination.page_size && (ledgerFilter === 'all' || ledgerFilter === 'redeem' || ledgerFilter === 'admin')))"
+          class="overflow-hidden rounded-2xl border border-default bg-default shadow-(--app-shadow-card) dark:border-accented/85"
+        >
+          <Pagination
+            v-if="paymentEnabled && ledgerOrderPagination.total > ledgerOrderPagination.page_size && ledgerFilter === 'payment'"
+            class="border-t-0 bg-muted/35"
+            :page="ledgerOrderPagination.page"
+            :total="ledgerOrderPagination.total"
+            :page-size="ledgerOrderPagination.page_size"
+            @update:page="handleLedgerOrderPageChange"
+            @update:pageSize="handleLedgerOrderPageSizeChange"
+          />
+          <Pagination
+            v-if="!authStore.isSimpleMode && redeemPagination.total > redeemPagination.page_size && (ledgerFilter === 'all' || ledgerFilter === 'redeem' || ledgerFilter === 'admin')"
+            class="border-t-0 bg-muted/35"
+            :page="redeemPagination.page"
+            :total="redeemPagination.total"
+            :page-size="redeemPagination.page_size"
+            @update:page="handleRedeemPageChange"
+            @update:pageSize="handleRedeemPageSizeChange"
+          />
+        </div>
       </section>
     </div>
 
@@ -783,7 +872,18 @@
           </div>
           <div>
             <span class="text-xs text-muted">{{ t('invoice.applyModal.mergedAmount') }}</span>
-            <div class="mt-0.5 font-semibold tabular-nums text-highlighted">¥{{ Number(detailInvoice.invoice_amount_cny || 0).toFixed(2) }}</div>
+            <div class="mt-0.5 flex flex-wrap items-center gap-1.5 font-semibold tabular-nums text-highlighted">
+              <span>¥{{ Number(detailInvoice.invoice_amount_cny || 0).toFixed(2) }}</span>
+              <UBadge
+                v-if="detailInvoice.include_fee"
+                color="primary"
+                variant="subtle"
+                size="xs"
+                class="rounded-full dark:bg-blue-500/15 dark:text-blue-300"
+              >
+                {{ t('invoice.includesFeeTag') }}
+              </UBadge>
+            </div>
           </div>
           <div>
             <span class="text-xs text-muted">{{ t('invoice.applyModal.balanceDeduction') }}</span>
@@ -841,7 +941,7 @@
           <UButton
             v-if="detailInvoice && canDownload(detailInvoice)"
             color="primary"
-            icon="i-lucide-download"
+            icon="i-kubai-download"
             class="h-10 rounded-xl px-4"
             :loading="downloadingKey === `${detailInvoice.id}:pdf`"
             @click="downloadInvoicePdf(detailInvoice.id, 'pdf')"
@@ -852,7 +952,7 @@
             v-if="detailInvoice && canDownload(detailInvoice)"
             color="neutral"
             variant="outline"
-            icon="i-lucide-file-down"
+            icon="i-kubai-file-down"
             class="h-10 rounded-xl px-4"
             :loading="downloadingKey === `${detailInvoice.id}:original`"
             @click="downloadInvoicePdf(detailInvoice.id, 'original')"
@@ -930,26 +1030,82 @@
     </BaseDialog>
 
     <!-- Refund Dialog -->
-    <BaseDialog :show="!!refundTarget" :title="t('payment.orders.requestRefund')" @close="refundTarget = null">
-      <div v-if="refundTarget" class="space-y-4">
-        <div class="rounded-xl bg-muted p-4 ring ring-default">
-          <div class="flex justify-between text-sm">
-            <span class="text-muted">{{ t('payment.orders.orderId') }}</span>
-            <span class="font-mono tabular-nums text-highlighted">#{{ refundTarget.id }}</span>
+    <BaseDialog
+      :show="!!refundTarget"
+      :title="t('payment.orders.requestRefund')"
+      :help="refundPendingNotice ? t('payment.orders.refundPendingHint') : t('payment.orders.refundFreezeNotice')"
+      help-width-class="w-72"
+      @close="closeRefundDialog"
+    >
+      <div v-if="refundTarget" class="space-y-3" data-testid="user-refund-request-dialog">
+        <template v-if="refundPendingNotice">
+          <UAlert
+            color="warning"
+            variant="subtle"
+            icon="i-kubai-clock"
+            :title="t('payment.orders.refundPendingTitle')"
+            :description="refundPendingNotice"
+            class="rounded-xl"
+            data-testid="user-refund-pending-reconciliation-alert"
+          />
+          <div class="rounded-xl bg-muted p-3 ring ring-default">
+            <div class="flex items-center justify-between gap-2 text-sm">
+              <span class="text-muted">{{ t('payment.orders.orderId') }}</span>
+              <span class="font-mono tabular-nums text-highlighted">#{{ refundTarget.id }}</span>
+            </div>
+            <div class="mt-2 flex items-center justify-between gap-2 text-sm">
+              <span class="text-muted">{{ t('payment.orders.amount') }}</span>
+              <span class="tabular-nums text-highlighted">${{ Number(refundTarget.amount ?? 0).toFixed(2) }}</span>
+            </div>
           </div>
-          <div class="mt-2 flex justify-between text-sm">
-            <span class="text-muted">{{ t('payment.orders.amount') }}</span>
-            <span class="tabular-nums text-highlighted">${{ Number(refundTarget.amount ?? 0).toFixed(2) }}</span>
+        </template>
+        <template v-else>
+          <div class="rounded-xl bg-muted p-3 ring ring-default">
+            <div class="flex items-center justify-between gap-2 text-sm">
+              <span class="text-muted">{{ t('payment.orders.orderId') }}</span>
+              <span class="font-mono tabular-nums text-highlighted">#{{ refundTarget.id }}</span>
+            </div>
+            <div class="mt-2 flex items-center justify-between gap-2 text-sm">
+              <span class="text-muted">{{ t('payment.orders.amount') }}</span>
+              <span class="tabular-nums text-highlighted">${{ Number(refundTarget.amount ?? 0).toFixed(2) }}</span>
+            </div>
+            <div class="mt-2 flex items-center justify-between gap-2 text-sm">
+              <span class="text-muted">{{ t('payment.orders.refundAvailableBalance') }}</span>
+              <span class="tabular-nums text-highlighted" data-testid="user-refund-available-balance">{{ formatMoney(availableBalance) }}</span>
+            </div>
           </div>
-        </div>
-        <UFormField :label="t('payment.refundReason')">
-          <UTextarea v-model="refundReason" :rows="3" class="w-full" :ui="{ base: 'rounded-xl' }" :placeholder="t('payment.refundReasonPlaceholder')" />
-        </UFormField>
+          <UAlert
+            v-if="refundBalanceInsufficient"
+            color="error"
+            variant="subtle"
+            icon="i-kubai-ban"
+            :description="t('payment.orders.refundBalanceInsufficient', { required: formatMoney(Number(refundTarget.amount ?? 0)), available: formatMoney(availableBalance) })"
+            class="rounded-xl"
+            data-testid="user-refund-insufficient-balance-alert"
+          />
+          <UAlert
+            v-if="refundErrorMessage"
+            color="error"
+            variant="subtle"
+            icon="i-kubai-circle-alert"
+            :description="refundErrorMessage"
+            class="rounded-xl"
+            data-testid="user-refund-error-alert"
+          />
+          <UFormField :label="t('payment.refundReason')">
+            <UTextarea v-model="refundReason" :rows="3" class="w-full" :ui="{ base: 'rounded-xl' }" :placeholder="t('payment.refundReasonPlaceholder')" @update:model-value="refundErrorMessage = ''" />
+          </UFormField>
+        </template>
       </div>
       <template #footer>
         <div class="flex flex-wrap justify-end gap-3">
-          <UButton color="neutral" variant="outline" class="h-10 rounded-xl px-4" @click="refundTarget = null">{{ t('common.cancel') }}</UButton>
-          <UButton class="h-10 rounded-xl px-4" :loading="actionLoading" :disabled="actionLoading || !refundReason.trim()" @click="confirmRefund">{{ actionLoading ? t('common.processing') : t('payment.orders.requestRefund') }}</UButton>
+          <template v-if="refundPendingNotice">
+            <UButton color="neutral" variant="outline" class="h-10 rounded-xl px-4" data-testid="user-refund-pending-close-btn" @click="closeRefundDialog">{{ t('common.close') }}</UButton>
+          </template>
+          <template v-else>
+            <UButton color="neutral" variant="outline" class="h-10 rounded-xl px-4" @click="closeRefundDialog">{{ t('common.cancel') }}</UButton>
+            <UButton class="h-10 rounded-xl px-4" :loading="actionLoading" :disabled="actionLoading || !refundReason.trim() || refundBalanceInsufficient" data-testid="user-refund-submit-btn" @click="confirmRefund">{{ actionLoading ? t('common.processing') : t('payment.orders.requestRefund') }}</UButton>
+          </template>
         </div>
       </template>
     </BaseDialog>
@@ -963,6 +1119,7 @@ import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import Select from '@/components/common/Select.vue'
 import InvoiceStatusBadge from '@/components/invoice/InvoiceStatusBadge.vue'
@@ -997,7 +1154,7 @@ import {
   setViewCache,
 } from '@/utils/viewCache'
 import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
-import { extractI18nErrorMessage } from '@/utils/apiError'
+import { extractApiErrorCode, extractApiErrorMetadata, extractI18nErrorMessage } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/format'
 import type { PaymentOrder } from '@/types/payment'
 import type { InvoiceRequest, OrderInvoiceSummary } from '@/types/invoice'
@@ -1066,7 +1223,7 @@ const billingRechargeChannels = computed(() => {
       id: 'payment',
       to: '/purchase',
       testId: 'billing-recharge-cta',
-      icon: 'i-lucide-credit-card',
+      icon: 'i-kubai-credit-card',
       iconClass: 'bg-primary/12 text-primary group-hover:bg-primary/18',
       title: t('billing.rechargeChannels.onlineTitle'),
       desc: t('billing.rechargeChannels.onlineDesc'),
@@ -1077,7 +1234,7 @@ const billingRechargeChannels = computed(() => {
       id: 'crypto',
       to: '/deposit',
       testId: 'billing-crypto-cta',
-      icon: 'i-lucide-wallet',
+      icon: 'i-kubai-wallet',
       iconClass: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 group-hover:bg-emerald-500/18',
       title: t('billing.rechargeChannels.usdtTitle'),
       desc: t('billing.rechargeChannels.usdtDesc'),
@@ -1087,7 +1244,7 @@ const billingRechargeChannels = computed(() => {
     id: 'redeem',
     to: '/redeem',
     testId: 'billing-redeem-cta',
-    icon: 'i-lucide-gift',
+    icon: 'i-kubai-gift',
     iconClass: 'bg-violet-500/12 text-violet-600 dark:text-violet-400 group-hover:bg-violet-500/18',
     title: t('billing.rechargeChannels.redeemTitle'),
     desc: t('billing.rechargeChannels.redeemDesc'),
@@ -1181,6 +1338,14 @@ const detailOrder = ref<PaymentOrder | null>(null)
 const cancelTargetId = ref<number | null>(null)
 const refundTarget = ref<PaymentOrder | null>(null)
 const refundReason = ref('')
+const refundErrorMessage = ref('')
+const refundPendingNotice = ref<string | null>(null)
+const refundBalanceInsufficient = computed(() => {
+  if (!refundTarget.value) return false
+  if (refundTarget.value.order_type !== 'balance') return false
+  const required = Number(refundTarget.value.amount ?? 0)
+  return Number.isFinite(required) && required > 0 && availableBalance.value + 1e-6 < required
+})
 
 const cryptoDeposits = ref<DepositRecord[]>(cachedCryptoDeposits ?? [])
 const redeemItems = ref<RedeemHistoryItem[]>(cachedRedeem?.items ?? [])
@@ -1218,21 +1383,21 @@ const applyTargetOrders = ref<PaymentOrder[]>([])
 const applyTargetRedeemItems = ref<RedeemHistoryItem[]>([])
 
 const orderStatusFilterOptions = computed(() => [
-  { value: '', label: t('billing.rechargeRecords.statusFilterAll'), icon: 'i-lucide-layers' },
-  { value: 'PENDING', label: t('payment.status.pending'), icon: 'i-lucide-clock', iconClass: 'text-amber-500' },
-  { value: 'COMPLETED', label: t('payment.status.completed'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'REFUNDED', label: t('payment.status.refunded'), icon: 'i-lucide-rotate-ccw', iconClass: 'text-sky-500' },
-  { value: 'FAILED', label: t('payment.status.failed'), icon: 'i-lucide-circle-x', iconClass: 'text-error' },
-  { value: 'CANCELLED', label: t('payment.status.cancelled'), icon: 'i-lucide-ban', iconClass: 'text-muted' },
+  { value: '', label: t('billing.rechargeRecords.statusFilterAll'), icon: 'i-kubai-layers' },
+  { value: 'PENDING', label: t('payment.status.pending'), icon: 'i-kubai-clock', iconClass: 'text-amber-500' },
+  { value: 'COMPLETED', label: t('payment.status.completed'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'REFUNDED', label: t('payment.status.refunded'), icon: 'i-kubai-rotate-ccw', iconClass: 'text-sky-500' },
+  { value: 'FAILED', label: t('payment.status.failed'), icon: 'i-kubai-circle-x', iconClass: 'text-error' },
+  { value: 'CANCELLED', label: t('payment.status.cancelled'), icon: 'i-kubai-ban', iconClass: 'text-muted' },
 ])
 
 const invoiceStatusFilters = computed(() => [
-  { value: '', label: t('common.all'), icon: 'i-lucide-layers' },
-  { value: 'PENDING_REVIEW', label: t('invoice.status.pendingReview'), icon: 'i-lucide-clock', iconClass: 'text-amber-500' },
-  { value: 'PROCESSING', label: t('invoice.status.processing'), icon: 'i-lucide-loader-circle', iconClass: 'text-sky-500' },
-  { value: 'COMPLETED', label: t('invoice.status.completed'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
-  { value: 'REJECTED', label: t('invoice.status.rejected'), icon: 'i-lucide-circle-x', iconClass: 'text-error' },
-  { value: 'CANCELLED', label: t('invoice.status.cancelled'), icon: 'i-lucide-ban', iconClass: 'text-muted' },
+  { value: '', label: t('common.all'), icon: 'i-kubai-layers' },
+  { value: 'PENDING_REVIEW', label: t('invoice.status.pendingReview'), icon: 'i-kubai-clock', iconClass: 'text-amber-500' },
+  { value: 'PROCESSING', label: t('invoice.status.processing'), icon: 'i-kubai-loader-circle', iconClass: 'text-sky-500' },
+  { value: 'COMPLETED', label: t('invoice.status.completed'), icon: 'i-kubai-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'REJECTED', label: t('invoice.status.rejected'), icon: 'i-kubai-circle-x', iconClass: 'text-error' },
+  { value: 'CANCELLED', label: t('invoice.status.cancelled'), icon: 'i-kubai-ban', iconClass: 'text-muted' },
 ])
 
 const ledgerFilterOptions = computed(() => [
@@ -1969,24 +2134,85 @@ async function confirmCancel() {
 function openRefundDialog(order: PaymentOrder) {
   refundTarget.value = order
   refundReason.value = ''
+  refundErrorMessage.value = ''
+  refundPendingNotice.value = null
+}
+
+function closeRefundDialog() {
+  refundTarget.value = null
+  refundReason.value = ''
+  refundErrorMessage.value = ''
+  refundPendingNotice.value = null
+}
+
+function formatRefundRequestError(err: unknown): string {
+  const code = extractApiErrorCode(err)
+  if (code === 'AUTO_REFUND_FAILED') {
+    const metadata = extractApiErrorMetadata(err)
+    const sanitizedReason =
+      typeof metadata?.sanitized_reason === 'string' ? metadata.sanitized_reason.trim() : ''
+    if (sanitizedReason) {
+      return t('payment.errors.AUTO_REFUND_FAILED', { sanitized_reason: sanitizedReason })
+    }
+    return t('payment.errors.AUTO_REFUND_FAILED_GENERIC')
+  }
+  return extractI18nErrorMessage(err, t, 'payment.errors', t('common.error'))
 }
 
 async function confirmRefund() {
-  if (!refundTarget.value || !refundReason.value.trim() || typeof paymentAPI.requestRefund !== 'function') return
+  if (!refundTarget.value || !refundReason.value.trim() || refundBalanceInsufficient.value || refundPendingNotice.value || typeof paymentAPI.requestRefund !== 'function') return
   actionLoading.value = true
+  refundErrorMessage.value = ''
   try {
-    await paymentAPI.requestRefund(refundTarget.value.id, { reason: refundReason.value.trim() })
+    const res = await paymentAPI.requestRefund(refundTarget.value.id, { reason: refundReason.value.trim() })
+    const data = res?.data
     invalidateViewCache('user:billing')
     invalidateViewCache('user:dashboard')
-    appStore.showSuccess(t('billing.rechargeRecords.refundSuccess'))
-    refundTarget.value = null
-    refundReason.value = ''
+
+    if (data?.auto_refund_status === 'pending_reconciliation') {
+      const notice = t('billing.rechargeRecords.refundPendingReconciliation')
+      refundPendingNotice.value = notice
+      appStore.showWarning?.(notice, 6000)
+      await Promise.all([
+        fetchOrdersPage(),
+        fetchLedgerOrders(),
+        authStore.refreshUser?.({ force: true, bypassInflight: true }),
+      ])
+      return
+    }
+
+    if (data?.auto_refund_status === 'refunded') {
+      appStore.showSuccess(t('billing.rechargeRecords.refundAutoSuccess'))
+    } else if (data?.auto_refund_fallback_reason === 'amount_exceeds_limit') {
+      appStore.showSuccess(t('billing.rechargeRecords.refundManualReviewLimit'))
+    } else {
+      appStore.showSuccess(t('billing.rechargeRecords.refundSuccess'))
+    }
+    closeRefundDialog()
     await Promise.all([
       fetchOrdersPage(),
       fetchLedgerOrders(),
+      authStore.refreshUser?.({ force: true, bypassInflight: true }),
     ])
   } catch (err: unknown) {
-    appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
+    const code = extractApiErrorCode(err)
+    const msg = formatRefundRequestError(err)
+    refundErrorMessage.value = msg
+    appStore.showError(msg)
+    if (
+      code === 'AUTO_REFUND_FAILED' ||
+      code === 'BALANCE_NOT_ENOUGH' ||
+      code === 'REFUND_UNRESOLVED_GATEWAY_ATTEMPT' ||
+      code === 'CONFLICT'
+    ) {
+      invalidateViewCache('user:billing')
+      invalidateViewCache('user:dashboard')
+      await Promise.allSettled([
+        fetchOrdersPage(),
+        fetchLedgerOrders(),
+        authStore.refreshUser?.({ force: true, bypassInflight: true }),
+      ])
+    }
   } finally {
     actionLoading.value = false
   }

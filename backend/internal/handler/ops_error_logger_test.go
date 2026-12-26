@@ -25,6 +25,47 @@ type ingressRejectSettingRepo struct {
 	getValueCalls int
 }
 
+type spyInflightMetadataNotifier struct {
+	calls int
+}
+
+func (s *spyInflightMetadataNotifier) NotifyMetadataChanged() {
+	s.calls++
+}
+
+func TestSetOpsContextNotifiesInflightMetadataChanged(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	notifier := &spyInflightMetadataNotifier{}
+	c.Set(service.UsageInflightNotifyKey, notifier)
+
+	// Empty model must not notify.
+	setOpsRequestContext(c, "   ", true)
+	require.Equal(t, 0, notifier.calls)
+
+	// Non-empty model publishes context and notifies.
+	setOpsRequestContext(c, "deepseek-v4.1-flash", true)
+	require.Equal(t, 1, notifier.calls)
+	ctxAny, ok := c.Get(service.UsageInflightRequestContextKey)
+	require.True(t, ok)
+	modelCtx, ok := ctxAny.(context.Context)
+	require.True(t, ok)
+	require.Equal(t, "deepseek-v4.1-flash", modelCtx.Value(ctxkey.Model))
+
+	// Invalid account ID must not notify.
+	setOpsSelectedAccount(c, 0, service.PlatformOpenAI, "ignored")
+	require.Equal(t, 1, notifier.calls)
+
+	// Valid account ID publishes context and notifies.
+	setOpsSelectedAccount(c, 42, service.PlatformOpenAI, "acct-42")
+	require.Equal(t, 2, notifier.calls)
+	ctxAny, ok = c.Get(service.UsageInflightRequestContextKey)
+	require.True(t, ok)
+	acctCtx, ok := ctxAny.(context.Context)
+	require.True(t, ok)
+	require.Equal(t, int64(42), acctCtx.Value(ctxkey.AccountID))
+}
+
 func TestSetOpsSelectedAccountPublishesDisplayIdentity(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
@@ -44,6 +85,38 @@ func TestSetOpsSelectedAccountPublishesDisplayIdentity(t *testing.T) {
 	require.Equal(t, service.PlatformGrok, ctx.Value(ctxkey.Platform))
 	require.Equal(t, int64(11), firstCtx.Value(ctxkey.AccountID))
 	require.Equal(t, "first-account", firstCtx.Value(ctxkey.AccountName))
+}
+
+func TestSetOpsSelectedAccountModelPublishesAndClearsCircuitBreakerFlag(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+	disabledAcct := &service.Account{
+		ID:       34727,
+		Name:     "vibe-coding",
+		Platform: service.PlatformAnthropic,
+		Extra:    map[string]any{service.AccountExtraKeyCircuitBreakerEnabled: false},
+	}
+	setOpsSelectedAccountModel(c, disabledAcct)
+	require.Equal(t, int64(34727), c.Request.Context().Value(ctxkey.AccountID))
+	require.Equal(t, true, c.Request.Context().Value(ctxkey.AccountCircuitBreakerDisabled))
+
+	// Failover to a normal account must reset the disabled flag to false.
+	normalAcct := &service.Account{
+		ID:       34728,
+		Name:     "normal-acct",
+		Platform: service.PlatformAnthropic,
+	}
+	setOpsSelectedAccountModel(c, normalAcct)
+	require.Equal(t, int64(34728), c.Request.Context().Value(ctxkey.AccountID))
+	require.Equal(t, false, c.Request.Context().Value(ctxkey.AccountCircuitBreakerDisabled))
+
+	// ID-only selection after a disabled account must also reset the disabled flag.
+	setOpsSelectedAccountModel(c, disabledAcct)
+	require.Equal(t, true, c.Request.Context().Value(ctxkey.AccountCircuitBreakerDisabled))
+	setOpsSelectedAccount(c, 34729, service.PlatformAnthropic)
+	require.Equal(t, int64(34729), c.Request.Context().Value(ctxkey.AccountID))
+	require.Equal(t, false, c.Request.Context().Value(ctxkey.AccountCircuitBreakerDisabled))
 }
 
 func (r *ingressRejectSettingRepo) GetValue(context.Context, string) (string, error) {
@@ -1833,6 +1906,12 @@ func TestParseOpsSSEFailure_TopLevelErrorsAndUnknownStatus(t *testing.T) {
 			body:       "event: response.failed\ndata: {\"type\":\"response.failed\",\"error\":{\"code\":\"new_provider_code\",\"message\":\"failed\"}}\n\n",
 			wantType:   "upstream_error",
 			wantStatus: http.StatusBadGateway,
+		},
+		{
+			name:       "codex unsupported capability without error type",
+			body:       "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"codex_unsupported_capability\",\"message\":\"codex 暂不支持音频或视频输入\"}}}\n\n",
+			wantType:   "invalid_request_error",
+			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "explicit terminal status",

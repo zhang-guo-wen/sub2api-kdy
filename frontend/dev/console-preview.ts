@@ -7,6 +7,7 @@ import { deflateSync } from 'node:zlib'
 import vue from '@vitejs/plugin-vue'
 import ui from '@nuxt/ui/vite'
 import type { InlineConfig, Plugin } from 'vite'
+import { nuxtUiOptions } from '../nuxt-ui.config'
 import { DEMO_TOKEN, DEMO_USER_ID, PREVIEW_LABEL, settings as fixtureSettings } from './fixtures'
 import { DEFAULT_SITE_THEME, normalizeSiteTheme, type SiteThemeSettings } from '../src/theme/settings'
 
@@ -332,8 +333,10 @@ export function consolePreviewPlugin(): Plugin {
   let nextAlipayQrSeq = 1
   const alipayQrBlobs = new Map<string, { contentType: string; data: Buffer }>([
     ['seed-alipay-qr-current', { contentType: 'image/png', data: generateDemoQrPng('subsite-101-current-qr') }],
+    ['seed-alipay-qr-aff-current', { contentType: 'image/png', data: generateDemoQrPng('affiliate-user-current-qr') }],
     ['seed-alipay-qr-7101', { contentType: 'image/png', data: generateDemoQrPng('subsite-101-withdrawal-7101') }],
     ['seed-alipay-qr-7105', { contentType: 'image/png', data: generateDemoQrPng('subsite-101-withdrawal-7105') }],
+    ['seed-alipay-qr-7202', { contentType: 'image/png', data: generateDemoQrPng('affiliate-withdrawal-7202') }],
   ])
   let active = false
   return {
@@ -535,7 +538,11 @@ export function consolePreviewPlugin(): Plugin {
           }
           return
         }
-        if (req.method === 'POST' && path === '/api/v1/subsite-admin/payout-account/alipay-qr') {
+        if (
+          req.method === 'POST' &&
+          (path === '/api/v1/subsite-admin/payout-account/alipay-qr' || path === '/api/v1/user/aff/payout-account/alipay-qr')
+        ) {
+          const isAffiliateQr = path === '/api/v1/user/aff/payout-account/alipay-qr'
           void (async () => {
             try {
               const ct = String(req.headers['content-type'] || '')
@@ -570,7 +577,7 @@ export function consolePreviewPlugin(): Plugin {
               }
               const sha256 = createHash('sha256').update(parsed.file.data).digest('hex')
               const blobKey = `uploaded-alipay-qr-${nextAlipayQrSeq++}`
-              const updated = api.uploadSubsitePayoutAlipayQR({
+              const payload = {
                 mime: parsed.file.mime,
                 sha256,
                 width: 240,
@@ -579,7 +586,10 @@ export function consolePreviewPlugin(): Plugin {
                 verify_method: parsed.fields.verify_method || '',
                 verify_code: parsed.fields.verify_code || '',
                 blobKey,
-              })
+              }
+              const updated = isAffiliateQr
+                ? api.uploadAffiliatePayoutAlipayQR(payload)
+                : api.uploadSubsitePayoutAlipayQR(payload)
               alipayQrBlobs.set(blobKey, { contentType: parsed.file.mime, data: parsed.file.data })
               send(res, 200, { code: 0, message: '本地演示数据', data: updated })
             } catch (error) {
@@ -596,8 +606,12 @@ export function consolePreviewPlugin(): Plugin {
           })()
           return
         }
-        if (req.method === 'GET' && path === '/api/v1/subsite-admin/payout-account/alipay-qr') {
-          const ref = api.getSubsitePayoutAlipayQRKey()
+        if (
+          req.method === 'GET' &&
+          (path === '/api/v1/subsite-admin/payout-account/alipay-qr' || path === '/api/v1/user/aff/payout-account/alipay-qr')
+        ) {
+          const isAffiliateQr = path === '/api/v1/user/aff/payout-account/alipay-qr'
+          const ref = isAffiliateQr ? api.getAffiliatePayoutAlipayQRKey() : api.getSubsitePayoutAlipayQRKey()
           const blob = ref ? alipayQrBlobs.get(ref.blobKey) : undefined
           if (!blob || !ref) {
             send(res, 404, { code: 404, message: '尚未上传支付宝收款码' })
@@ -607,7 +621,7 @@ export function consolePreviewPlugin(): Plugin {
           if (expectedSha && ref.sha256 && expectedSha !== ref.sha256.trim().toLowerCase()) {
             send(res, 409, {
               code: 409,
-              reason: 'SUBSITE_PAYOUT_ACCOUNT_CHANGED',
+              reason: isAffiliateQr ? 'PAYOUT_ACCOUNT_CHANGED' : 'SUBSITE_PAYOUT_ACCOUNT_CHANGED',
               message: '收款码已更新，请重新加载',
             })
             return
@@ -615,11 +629,18 @@ export function consolePreviewPlugin(): Plugin {
           sendPrivateQrImage(res, blob)
           return
         }
-        const withdrawalQrMatch = path.match(/^\/api\/v1\/(admin\/subsites|subsite-admin)\/withdrawals\/(\d+)\/alipay-qr$/)
+        const withdrawalQrMatch = path.match(
+          /^\/api\/v1\/(admin\/withdrawals|admin\/subsites\/withdrawals|subsite-admin\/withdrawals|user\/aff\/withdrawals)\/(\d+)\/alipay-qr$/,
+        )
         if (req.method === 'GET' && withdrawalQrMatch) {
-          const isAdmin = withdrawalQrMatch[1] === 'admin/subsites'
+          const scope =
+            withdrawalQrMatch[1].startsWith('admin/')
+              ? 'admin'
+              : withdrawalQrMatch[1] === 'user/aff/withdrawals'
+                ? 'affiliate'
+                : 'subsite'
           const withdrawalId = Number(withdrawalQrMatch[2])
-          const ref = api.getSubsiteWithdrawalAlipayQRKey(withdrawalId, isAdmin)
+          const ref = api.getWithdrawalAlipayQRKey(withdrawalId, scope)
           const blob = ref ? alipayQrBlobs.get(ref.blobKey) : undefined
           if (!blob) {
             send(res, 404, { code: 404, message: '该提现记录无支付宝收款码快照' })
@@ -727,7 +748,7 @@ export function consolePreviewPlugin(): Plugin {
                 'idempotency-key': typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : '',
               })
             }
-            if (path === '/api/v1/settings/public') {
+            if (path === '/api/v1/settings/public' && url.searchParams.get('changelog') !== '1') {
               result = {
                 ...settings,
                 ...(result && typeof result === 'object' ? (result as Record<string, unknown>) : {}),
@@ -835,13 +856,9 @@ export function consolePreviewConfig(): InlineConfig {
     // bare name, so Nuxt UI's raw .vue files would get the app's v10 copy (no `createRef`). Excluding both
     // packages lets each importer resolve its own version.
     optimizeDeps: { exclude: ['@vueuse/core', '@vueuse/shared'] },
-    // Same Nuxt UI options as vite.config.ts.
-    plugins: [consolePreviewPlugin(), vue(), ui({
-      colorMode: false,
-      ui: { colors: { primary: 'neutral', neutral: 'neutral' } },
-      icon: { clientBundle: { scan: true } },
-      components: { globs: [] },
-    })],
+    // Same Nuxt UI options as vite.config.ts (nuxt-ui.config.ts) so local preview renders
+    // the exact badge/card/modal/switch/input slot overrides shipped to production.
+    plugins: [consolePreviewPlugin(), vue(), ui(nuxtUiOptions)],
     resolve: { alias: { '@runtime/context': resolve(root, 'src/runtime/context.ts'), '@': resolve(root, 'src'), 'vue-i18n': 'vue-i18n/dist/vue-i18n.runtime.esm-bundler.js' } },
     define: { __INTLIFY_JIT_COMPILATION__: true, 'import.meta.env.VITE_API_BASE_URL': JSON.stringify('/api/v1'),
       'import.meta.env.VITE_WS_BASE_URL': 'undefined', 'import.meta.env.VITE_INFINITE_CANVAS_URL': 'undefined' },

@@ -23,6 +23,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
 	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/Wei-Shaw/sub2api/internal/service/invoice"
+	"github.com/Wei-Shaw/sub2api/internal/service/ticket"
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 )
@@ -35,6 +36,9 @@ type UpdateSettingsRequest struct {
 	RegistrationEmailSuffixWhitelist    []string                     `json:"registration_email_suffix_whitelist"`
 	RegistrationEmailDomainQuotaEnabled *bool                        `json:"registration_email_domain_quota_enabled"` // 非白名单域名限量注册开关（省略=保持现值）
 	RegistrationEmailAliasBlockEnabled  *bool                        `json:"registration_email_alias_block_enabled"`  // 邮箱别名格式拒绝开关（省略=保持现值）
+	RegistrationIPLimitEnabled          *bool                        `json:"registration_ip_limit_enabled"`           // 同 IP 限制注册数量开关（省略=保持现值）
+	RegistrationIPLimitCount            *int                         `json:"registration_ip_limit_count"`             // 同 IP 允许注册上限（1-1000，省略=保持现值）
+	RegistrationIPLimitWindowHours      *int                         `json:"registration_ip_limit_window_hours"`      // 同 IP 注册统计窗口小时数（0=永久，0-8760，省略=保持现值）
 	PromoCodeEnabled                    bool                         `json:"promo_code_enabled"`
 	PasswordResetEnabled                bool                         `json:"password_reset_enabled"`
 	FrontendURL                         string                       `json:"frontend_url"`
@@ -180,6 +184,8 @@ type UpdateSettingsRequest struct {
 	CustomMenuItems             *[]dto.CustomMenuItem `json:"custom_menu_items"`
 	CustomEndpoints             *[]dto.CustomEndpoint `json:"custom_endpoints"`
 	TicketAdminEmail            string                `json:"ticket_admin_email"`
+	TicketMinBalance            *float64              `json:"ticket_min_balance"`
+	TicketDailyLimit            *int                  `json:"ticket_daily_limit"`
 
 	// 默认配置
 	DefaultConcurrency                        int                               `json:"default_concurrency"`
@@ -255,24 +261,25 @@ type UpdateSettingsRequest struct {
 	BackendModeEnabled bool `json:"backend_mode_enabled"`
 
 	// Gateway forwarding behavior
-	OpenAITTFTMode                         *string `json:"openai_ttft_mode"`
-	EnableFingerprintUnification           *bool   `json:"enable_fingerprint_unification"`
-	EnableMetadataPassthrough              *bool   `json:"enable_metadata_passthrough"`
-	EnableCCHSigning                       *bool   `json:"enable_cch_signing"`
-	EnableClaudeOAuthSystemPromptInjection *bool   `json:"enable_claude_oauth_system_prompt_injection"`
-	ClaudeOAuthSystemPrompt                *string `json:"claude_oauth_system_prompt"`
-	ClaudeOAuthSystemPromptBlocks          *string `json:"claude_oauth_system_prompt_blocks"`
-	EnableAnthropicCacheTTL1hInjection     *bool   `json:"enable_anthropic_cache_ttl_1h_injection"`
-	BalancePreauthorizationEnabled         *bool   `json:"billing_balance_preauthorization_enabled"`
-	InflightReservationEnabled             *bool   `json:"billing_inflight_reservation_enabled"`
-	RewriteMessageCacheControl             *bool   `json:"rewrite_message_cache_control"`
-	EnableClientDatelineNormalization      *bool   `json:"enable_client_dateline_normalization"`
-	AntigravityUserAgentVersion            *string `json:"antigravity_user_agent_version"`
-	OpenAICodexUserAgent                   *string `json:"openai_codex_user_agent"`
-	OpenAICodexClientVersion               *string `json:"openai_codex_client_version"`
-	OpenAICodexVersionAutoSyncEnabled      *bool   `json:"openai_codex_version_auto_sync_enabled"`
-	OpenAICodexTicketEnabled               *bool   `json:"openai_codex_ticket_enabled"`
-	OpenAICodexTicketHarvestProxyURL       *string `json:"openai_codex_ticket_harvest_proxy_url"`
+	OpenAITTFTMode                         *string                              `json:"openai_ttft_mode"`
+	EnableFingerprintUnification           *bool                                `json:"enable_fingerprint_unification"`
+	EnableMetadataPassthrough              *bool                                `json:"enable_metadata_passthrough"`
+	EnableCCHSigning                       *bool                                `json:"enable_cch_signing"`
+	EnableClaudeOAuthSystemPromptInjection *bool                                `json:"enable_claude_oauth_system_prompt_injection"`
+	ClaudeOAuthSystemPrompt                *string                              `json:"claude_oauth_system_prompt"`
+	ClaudeOAuthSystemPromptBlocks          *string                              `json:"claude_oauth_system_prompt_blocks"`
+	EnableAnthropicCacheTTL1hInjection     *bool                                `json:"enable_anthropic_cache_ttl_1h_injection"`
+	BalancePreauthorizationEnabled         *bool                                `json:"billing_balance_preauthorization_enabled"`
+	InflightReservationEnabled             *bool                                `json:"billing_inflight_reservation_enabled"`
+	BillingPricingGuardSettings            *service.BillingPricingGuardSettings `json:"billing_pricing_guard_settings"`
+	RewriteMessageCacheControl             *bool                                `json:"rewrite_message_cache_control"`
+	EnableClientDatelineNormalization      *bool                                `json:"enable_client_dateline_normalization"`
+	AntigravityUserAgentVersion            *string                              `json:"antigravity_user_agent_version"`
+	OpenAICodexUserAgent                   *string                              `json:"openai_codex_user_agent"`
+	OpenAICodexClientVersion               *string                              `json:"openai_codex_client_version"`
+	OpenAICodexVersionAutoSyncEnabled      *bool                                `json:"openai_codex_version_auto_sync_enabled"`
+	OpenAICodexTicketEnabled               *bool                                `json:"openai_codex_ticket_enabled"`
+	OpenAICodexTicketHarvestProxyURL       *string                              `json:"openai_codex_ticket_harvest_proxy_url"`
 
 	// codex_cli_only 加固（global-only）
 	MinCodexVersion                      string `json:"min_codex_version"`
@@ -313,6 +320,9 @@ type UpdateSettingsRequest struct {
 	BalanceLowNotifyEnabled         *bool                   `json:"balance_low_notify_enabled"`
 	BalanceLowNotifyThreshold       *float64                `json:"balance_low_notify_threshold"`
 	BalanceLowNotifyRechargeURL     *string                 `json:"balance_low_notify_recharge_url"`
+	BalanceLowNotifyCooldownMinutes *int                    `json:"balance_low_notify_cooldown_minutes"`
+	BalanceLowNotifyRunwayEnabled   *bool                   `json:"balance_low_notify_runway_enabled"`
+	BalanceLowNotifyRunwayTiers     *string                 `json:"balance_low_notify_runway_tiers"`
 	SubscriptionExpiryNotifyEnabled *bool                   `json:"subscription_expiry_notify_enabled"`
 	AccountQuotaNotifyEnabled       *bool                   `json:"account_quota_notify_enabled"`
 	AccountQuotaNotifyEmails        *[]dto.NotifyEmailEntry `json:"account_quota_notify_emails"`
@@ -347,17 +357,22 @@ type UpdateSettingsRequest struct {
 	PaymentAlipayForceQRCode *bool `json:"payment_alipay_force_qrcode"`
 	// Use Alipay face-to-face precreate and an app deep link on mobile clients.
 	PaymentAlipayMobilePrecreateDeepLink *bool `json:"payment_alipay_mobile_precreate_deep_link"`
+	// Admin-controlled automatic refund switch and optional per-order cap (0 = no cap).
+	PaymentAutoRefundEnabled   *bool    `json:"payment_auto_refund_enabled"`
+	PaymentAutoRefundMaxAmount *float64 `json:"payment_auto_refund_max_amount"`
 
 	// Invoice integration configuration (default disabled; main-site only).
-	InvoiceEnabled             *bool    `json:"invoice_enabled"`
-	InvoiceAPIBaseURL          *string  `json:"invoice_api_base_url"`
-	InvoiceAPIKey              *string  `json:"invoice_api_key"`
-	InvoiceClearAPIKey         *bool    `json:"invoice_clear_api_key"`
-	InvoiceFeeSurchargePercent *float64 `json:"invoice_fee_surcharge_percent"`
-	InvoiceCNYToBalanceRate    *float64 `json:"invoice_cny_to_balance_rate"`
-	InvoiceDefaultItem         *string  `json:"invoice_default_item"`
-	InvoiceMinAmountCNY        *float64 `json:"invoice_min_amount_cny"`
-	InvoiceWebhookSecret       *string  `json:"invoice_webhook_secret"`
+	InvoiceEnabled                 *bool    `json:"invoice_enabled"`
+	InvoiceAPIBaseURL              *string  `json:"invoice_api_base_url"`
+	InvoiceAPIKey                  *string  `json:"invoice_api_key"`
+	InvoiceClearAPIKey             *bool    `json:"invoice_clear_api_key"`
+	InvoiceFeeSurchargePercent     *float64 `json:"invoice_fee_surcharge_percent"`
+	InvoiceCNYToBalanceRate        *float64 `json:"invoice_cny_to_balance_rate"`
+	InvoiceDefaultItem             *string  `json:"invoice_default_item"`
+	InvoiceMinAmountCNY            *float64 `json:"invoice_min_amount_cny"`
+	InvoiceAutoApproveEnabled      *bool    `json:"invoice_auto_approve_enabled"`
+	InvoiceAutoApproveMaxAmountCNY *float64 `json:"invoice_auto_approve_max_amount_cny"`
+	InvoiceWebhookSecret           *string  `json:"invoice_webhook_secret"`
 
 	// Channel Monitor feature switch
 	ChannelMonitorEnabled         *bool `json:"channel_monitor_enabled"`
@@ -377,8 +392,11 @@ type UpdateSettingsRequest struct {
 	ModelPlazaRequireAuth *bool   `json:"model_plaza_require_auth"`
 	ModelPlazaDescription *string `json:"model_plaza_description"`
 
-	// Affiliate (邀请返利) feature switch
-	AffiliateEnabled *bool `json:"affiliate_enabled"`
+	// Affiliate (邀请返利) feature switch & withdrawal config
+	AffiliateEnabled               *bool    `json:"affiliate_enabled"`
+	AffiliateWithdrawalEnabled     *bool    `json:"affiliate_withdrawal_enabled"`
+	AffiliateWithdrawalAutoApprove *bool    `json:"affiliate_withdrawal_auto_approve"`
+	AffiliateMinWithdrawalAmount   *float64 `json:"affiliate_min_withdrawal_amount"`
 
 	// 风控中心功能开关
 	RiskControlEnabled *bool `json:"risk_control_enabled"`
@@ -421,8 +439,9 @@ type UpdateSettingsRequest struct {
 	ZeroOutputCancelGuardHourlyThreshold *int     `json:"zero_output_cancel_guard_hourly_threshold"`
 	ZeroOutputCancelGuardRatioThreshold  *float64 `json:"zero_output_cancel_guard_ratio_threshold"`
 
-	MaxOutputTokensCapEnabled *bool `json:"max_output_tokens_cap_enabled"`
-	MaxOutputTokensGlobalCap  *int  `json:"max_output_tokens_global_cap"`
+	MaxOutputTokensCapEnabled *bool   `json:"max_output_tokens_cap_enabled"`
+	MaxOutputTokensGlobalCap  *int    `json:"max_output_tokens_global_cap"`
+	ReleaseChangelog          *string `json:"release_changelog"`
 }
 
 // UpdateSettings 更新系统设置
@@ -515,6 +534,18 @@ func omittedSettingKeys(sentFields map[string]json.RawMessage) service.OmittedSe
 	// from an explicit empty value that overrides the deployment proxy.
 	if _, sent := sentFields[service.SettingKeyOpenAICodexTicketHarvestProxyURL]; !sent {
 		omitted[service.SettingKeyOpenAICodexTicketHarvestProxyURL] = struct{}{}
+	}
+	// Withdrawal controls are pointer fields: an unrelated save that omits them
+	// must not write back the stale snapshot read at request start, which could
+	// silently revert a concurrent shutdown or minimum-threshold change.
+	if _, sent := sentFields[service.SettingKeyAffiliateWithdrawalEnabled]; !sent {
+		omitted[service.SettingKeyAffiliateWithdrawalEnabled] = struct{}{}
+	}
+	if _, sent := sentFields[service.SettingKeyAffiliateWithdrawalAutoApprove]; !sent {
+		omitted[service.SettingKeyAffiliateWithdrawalAutoApprove] = struct{}{}
+	}
+	if _, sent := sentFields[service.SettingKeyAffiliateMinWithdrawalAmount]; !sent {
+		omitted[service.SettingKeyAffiliateMinWithdrawalAmount] = struct{}{}
 	}
 	return omitted
 }
@@ -682,6 +713,17 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	}
 	auditReq := settingsAuditRequest(req)
 	omitted := omittedSettingKeys(sentFields)
+	// Preserve concurrent /api/v1/admin/withdrawals/config mutations whenever an
+	// unrelated PUT /api/v1/admin/settings payload omits these pointer fields.
+	if req.AffiliateWithdrawalEnabled == nil {
+		omitted[service.SettingKeyAffiliateWithdrawalEnabled] = struct{}{}
+	}
+	if req.AffiliateWithdrawalAutoApprove == nil {
+		omitted[service.SettingKeyAffiliateWithdrawalAutoApprove] = struct{}{}
+	}
+	if req.AffiliateMinWithdrawalAmount == nil {
+		omitted[service.SettingKeyAffiliateMinWithdrawalAmount] = struct{}{}
+	}
 
 	previousSettings, err := h.settingService.GetAllSettings(c.Request.Context())
 	if err != nil {
@@ -774,6 +816,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		response.BadRequest(c, fmt.Sprintf("max_output_tokens_global_cap must be between %d and %d", service.MinMaxOutputTokensGlobalCap, service.MaxMaxOutputTokensGlobalCap))
 		return
 	}
+	if req.ReleaseChangelog == nil {
+		omitted[service.SettingKeyReleaseChangelog] = struct{}{}
+	} else if _, err := service.NormalizeReleaseChangelogSettingJSON(*req.ReleaseChangelog); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	passkeyEnabled := previousSettings.PasskeyEnabled
 	if req.PasskeyEnabled != nil {
 		passkeyEnabled = *req.PasskeyEnabled
@@ -785,6 +833,32 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	registrationEmailAliasBlockEnabled := previousSettings.RegistrationEmailAliasBlockEnabled
 	if req.RegistrationEmailAliasBlockEnabled != nil {
 		registrationEmailAliasBlockEnabled = *req.RegistrationEmailAliasBlockEnabled
+	}
+	registrationIPLimitEnabled := previousSettings.RegistrationIPLimitEnabled
+	if req.RegistrationIPLimitEnabled == nil {
+		omitted[service.SettingKeyRegistrationIPLimitEnabled] = struct{}{}
+	} else {
+		registrationIPLimitEnabled = *req.RegistrationIPLimitEnabled
+	}
+	registrationIPLimitCount := previousSettings.RegistrationIPLimitCount
+	if req.RegistrationIPLimitCount == nil {
+		omitted[service.SettingKeyRegistrationIPLimitCount] = struct{}{}
+	} else {
+		if *req.RegistrationIPLimitCount < service.MinRegistrationIPLimitCount || *req.RegistrationIPLimitCount > service.MaxRegistrationIPLimitCount {
+			response.BadRequest(c, fmt.Sprintf("registration_ip_limit_count must be between %d and %d", service.MinRegistrationIPLimitCount, service.MaxRegistrationIPLimitCount))
+			return
+		}
+		registrationIPLimitCount = *req.RegistrationIPLimitCount
+	}
+	registrationIPLimitWindowHours := previousSettings.RegistrationIPLimitWindowHours
+	if req.RegistrationIPLimitWindowHours == nil {
+		omitted[service.SettingKeyRegistrationIPLimitWindowHours] = struct{}{}
+	} else {
+		if *req.RegistrationIPLimitWindowHours < service.MinRegistrationIPLimitWindowHours || *req.RegistrationIPLimitWindowHours > service.MaxRegistrationIPLimitWindowHours {
+			response.BadRequest(c, fmt.Sprintf("registration_ip_limit_window_hours must be between %d and %d", service.MinRegistrationIPLimitWindowHours, service.MaxRegistrationIPLimitWindowHours))
+			return
+		}
+		registrationIPLimitWindowHours = *req.RegistrationIPLimitWindowHours
 	}
 	if passkeyEnabled {
 		configured, _, _ := h.settingService.PasskeyConfiguration()
@@ -890,6 +964,30 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 				return
 			}
 		}
+	}
+	ticketMinBalance := previousSettings.TicketMinBalance
+	if _, sent := sentFields[service.SettingKeyTicketMinBalance]; sent {
+		if req.TicketMinBalance == nil {
+			response.BadRequest(c, "ticket_min_balance must be a valid number")
+			return
+		}
+		if err := ticket.ValidateTicketMinBalance(*req.TicketMinBalance); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		ticketMinBalance = *req.TicketMinBalance
+	}
+	ticketDailyLimit := previousSettings.TicketDailyLimit
+	if _, sent := sentFields[service.SettingKeyTicketDailyLimit]; sent {
+		if req.TicketDailyLimit == nil {
+			response.BadRequest(c, "ticket_daily_limit must be an integer")
+			return
+		}
+		if err := ticket.ValidateTicketDailyLimit(*req.TicketDailyLimit); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		ticketDailyLimit = *req.TicketDailyLimit
 	}
 	req.TencentCaptchaAppID = strings.TrimSpace(req.TencentCaptchaAppID)
 	req.TencentCaptchaAppSecretKey = strings.TrimSpace(req.TencentCaptchaAppSecretKey)
@@ -1891,6 +1989,38 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		return
 	}
 
+	if req.AffiliateMinWithdrawalAmount != nil {
+		if _, err := service.ValidateMinWithdrawalAmount(*req.AffiliateMinWithdrawalAmount, "affiliate_min_withdrawal_amount"); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+
+	if req.BalanceLowNotifyThreshold != nil {
+		if err := service.ValidateBalanceLowNotifyThreshold(*req.BalanceLowNotifyThreshold); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+	if req.BalanceLowNotifyRechargeURL != nil {
+		if err := service.ValidateBalanceLowNotifyRechargeURL(*req.BalanceLowNotifyRechargeURL); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+	if req.BalanceLowNotifyCooldownMinutes != nil {
+		if err := service.ValidateBalanceLowNotifyCooldownMinutes(*req.BalanceLowNotifyCooldownMinutes); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+	if req.BalanceLowNotifyRunwayTiers != nil {
+		if _, err := service.ValidateAndNormalizeRunwayTiersCSV(*req.BalanceLowNotifyRunwayTiers); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+
 	settings := &service.SystemSettings{
 		// 系统全局 platform quota 默认值（整体替换语义）
 		DefaultPlatformQuotas:       req.DefaultPlatformQuotas,
@@ -1901,6 +2031,9 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		RegistrationEmailSuffixWhitelist:    req.RegistrationEmailSuffixWhitelist,
 		RegistrationEmailDomainQuotaEnabled: registrationEmailDomainQuotaEnabled,
 		RegistrationEmailAliasBlockEnabled:  registrationEmailAliasBlockEnabled,
+		RegistrationIPLimitEnabled:          registrationIPLimitEnabled,
+		RegistrationIPLimitCount:            registrationIPLimitCount,
+		RegistrationIPLimitWindowHours:      registrationIPLimitWindowHours,
 		PromoCodeEnabled:                    req.PromoCodeEnabled,
 		PasswordResetEnabled:                req.PasswordResetEnabled,
 		FrontendURL:                         req.FrontendURL,
@@ -2031,6 +2164,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		CustomMenuItems:                        customMenuJSON,
 		CustomEndpoints:                        customEndpointsJSON,
 		TicketAdminEmail:                       req.TicketAdminEmail,
+		TicketMinBalance:                       ticketMinBalance,
+		TicketDailyLimit:                       ticketDailyLimit,
 		DefaultConcurrency:                     req.DefaultConcurrency,
 		DefaultBalance:                         req.DefaultBalance,
 		AffiliateRebateRate:                    affiliateRebateRate,
@@ -2148,6 +2283,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.MaxOutputTokensGlobalCap
 		}(),
+		ReleaseChangelog: func() string {
+			if req.ReleaseChangelog != nil {
+				return strings.TrimSpace(*req.ReleaseChangelog)
+			}
+			return previousSettings.ReleaseChangelog
+		}(),
 		OpsMonitoringEnabled: func() bool {
 			if req.OpsMonitoringEnabled != nil {
 				return *req.OpsMonitoringEnabled
@@ -2231,6 +2372,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 				return *req.InflightReservationEnabled
 			}
 			return previousSettings.InflightReservationEnabled
+		}(),
+		BillingPricingGuardSettings: func() service.BillingPricingGuardSettings {
+			if req.BillingPricingGuardSettings != nil {
+				return *req.BillingPricingGuardSettings
+			}
+			return previousSettings.BillingPricingGuardSettings
 		}(),
 		RewriteMessageCacheControl: func() bool {
 			if req.RewriteMessageCacheControl != nil {
@@ -2394,9 +2541,29 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		}(),
 		BalanceLowNotifyRechargeURL: func() string {
 			if req.BalanceLowNotifyRechargeURL != nil {
-				return *req.BalanceLowNotifyRechargeURL
+				return strings.TrimSpace(*req.BalanceLowNotifyRechargeURL)
 			}
 			return previousSettings.BalanceLowNotifyRechargeURL
+		}(),
+		BalanceLowNotifyCooldownMinutes: func() int {
+			if req.BalanceLowNotifyCooldownMinutes != nil {
+				return *req.BalanceLowNotifyCooldownMinutes
+			}
+			return service.ClampBalanceLowCooldownMinutes(previousSettings.BalanceLowNotifyCooldownMinutes)
+		}(),
+		BalanceLowNotifyRunwayEnabled: func() bool {
+			if req.BalanceLowNotifyRunwayEnabled != nil {
+				return *req.BalanceLowNotifyRunwayEnabled
+			}
+			return previousSettings.BalanceLowNotifyRunwayEnabled
+		}(),
+		BalanceLowNotifyRunwayTiers: func() string {
+			if req.BalanceLowNotifyRunwayTiers != nil {
+				if normalized, err := service.ValidateAndNormalizeRunwayTiersCSV(*req.BalanceLowNotifyRunwayTiers); err == nil {
+					return normalized
+				}
+			}
+			return service.FormatRunwayTiersCSV(service.ParseRunwayTiersCSV(previousSettings.BalanceLowNotifyRunwayTiers))
 		}(),
 		SubscriptionExpiryNotifyEnabled: func() bool {
 			if req.SubscriptionExpiryNotifyEnabled != nil {
@@ -2481,6 +2648,24 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 				return *req.AffiliateEnabled
 			}
 			return previousSettings.AffiliateEnabled
+		}(),
+		AffiliateWithdrawalEnabled: func() bool {
+			if req.AffiliateWithdrawalEnabled != nil {
+				return *req.AffiliateWithdrawalEnabled
+			}
+			return previousSettings.AffiliateWithdrawalEnabled
+		}(),
+		AffiliateWithdrawalAutoApprove: func() bool {
+			if req.AffiliateWithdrawalAutoApprove != nil {
+				return *req.AffiliateWithdrawalAutoApprove
+			}
+			return previousSettings.AffiliateWithdrawalAutoApprove
+		}(),
+		AffiliateMinWithdrawalAmount: func() float64 {
+			if req.AffiliateMinWithdrawalAmount != nil {
+				return *req.AffiliateMinWithdrawalAmount
+			}
+			return previousSettings.AffiliateMinWithdrawalAmount
 		}(),
 		RiskControlEnabled: func() bool {
 			if req.RiskControlEnabled != nil {
@@ -2571,15 +2756,17 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	)
 	if hasInvoicePatch {
 		invoicePatchReq = invoice.UpdateInvoiceConfigRequest{
-			Enabled:             req.InvoiceEnabled,
-			APIBaseURL:          req.InvoiceAPIBaseURL,
-			APIKey:              req.InvoiceAPIKey,
-			ClearAPIKey:         req.InvoiceClearAPIKey,
-			FeeSurchargePercent: req.InvoiceFeeSurchargePercent,
-			CNYToBalanceRate:    req.InvoiceCNYToBalanceRate,
-			DefaultItem:         req.InvoiceDefaultItem,
-			MinAmountCNY:        req.InvoiceMinAmountCNY,
-			WebhookSecret:       req.InvoiceWebhookSecret,
+			Enabled:                 req.InvoiceEnabled,
+			APIBaseURL:              req.InvoiceAPIBaseURL,
+			APIKey:                  req.InvoiceAPIKey,
+			ClearAPIKey:             req.InvoiceClearAPIKey,
+			FeeSurchargePercent:     req.InvoiceFeeSurchargePercent,
+			CNYToBalanceRate:        req.InvoiceCNYToBalanceRate,
+			DefaultItem:             req.InvoiceDefaultItem,
+			MinAmountCNY:            req.InvoiceMinAmountCNY,
+			AutoApproveEnabled:      req.InvoiceAutoApproveEnabled,
+			AutoApproveMaxAmountCNY: req.InvoiceAutoApproveMaxAmountCNY,
+			WebhookSecret:           req.InvoiceWebhookSecret,
 		}
 		if valErr := h.invoiceService.ValidateConfigUpdate(c.Request.Context(), invoicePatchReq); valErr != nil {
 			response.ErrorFrom(c, valErr)
@@ -2634,6 +2821,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			CancelRateLimitMode:           req.PaymentCancelRateLimitMode,
 			AlipayForceQRCode:             req.PaymentAlipayForceQRCode,
 			AlipayMobilePrecreateDeepLink: req.PaymentAlipayMobilePrecreateDeepLink,
+			AutoRefundEnabled:             req.PaymentAutoRefundEnabled,
+			AutoRefundMaxAmount:           req.PaymentAutoRefundMaxAmount,
 		}
 		if err := h.paymentConfigService.UpdatePaymentConfig(c.Request.Context(), paymentReq); err != nil {
 			response.ErrorFrom(c, err)
@@ -2714,6 +2903,9 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		RegistrationEmailSuffixWhitelist:                       updatedSettings.RegistrationEmailSuffixWhitelist,
 		RegistrationEmailDomainQuotaEnabled:                    updatedSettings.RegistrationEmailDomainQuotaEnabled,
 		RegistrationEmailAliasBlockEnabled:                     updatedSettings.RegistrationEmailAliasBlockEnabled,
+		RegistrationIPLimitEnabled:                             updatedSettings.RegistrationIPLimitEnabled,
+		RegistrationIPLimitCount:                               updatedSettings.RegistrationIPLimitCount,
+		RegistrationIPLimitWindowHours:                         updatedSettings.RegistrationIPLimitWindowHours,
 		PromoCodeEnabled:                                       updatedSettings.PromoCodeEnabled,
 		PasswordResetEnabled:                                   updatedSettings.PasswordResetEnabled,
 		FrontendURL:                                            updatedSettings.FrontendURL,
@@ -2843,6 +3035,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		CustomMenuItems:                                        dto.ParseCustomMenuItems(updatedSettings.CustomMenuItems),
 		CustomEndpoints:                                        dto.ParseCustomEndpoints(updatedSettings.CustomEndpoints),
 		TicketAdminEmail:                                       updatedSettings.TicketAdminEmail,
+		TicketMinBalance:                                       updatedSettings.TicketMinBalance,
+		TicketDailyLimit:                                       updatedSettings.TicketDailyLimit,
 		DefaultConcurrency:                                     updatedSettings.DefaultConcurrency,
 		DefaultBalance:                                         updatedSettings.DefaultBalance,
 		AffiliateRebateRate:                                    updatedSettings.AffiliateRebateRate,
@@ -2876,6 +3070,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		EnableAnthropicCacheTTL1hInjection:                     updatedSettings.EnableAnthropicCacheTTL1hInjection,
 		BalancePreauthorizationEnabled:                         updatedSettings.BalancePreauthorizationEnabled,
 		InflightReservationEnabled:                             updatedSettings.InflightReservationEnabled,
+		BillingPricingGuardSettings:                            updatedSettings.BillingPricingGuardSettings,
 		RewriteMessageCacheControl:                             updatedSettings.RewriteMessageCacheControl,
 		EnableClientDatelineNormalization:                      updatedSettings.EnableClientDatelineNormalization,
 		AntigravityUserAgentVersion:                            updatedSettings.AntigravityUserAgentVersion,
@@ -2929,6 +3124,9 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		BalanceLowNotifyEnabled:                                updatedSettings.BalanceLowNotifyEnabled,
 		BalanceLowNotifyThreshold:                              updatedSettings.BalanceLowNotifyThreshold,
 		BalanceLowNotifyRechargeURL:                            updatedSettings.BalanceLowNotifyRechargeURL,
+		BalanceLowNotifyCooldownMinutes:                        updatedSettings.BalanceLowNotifyCooldownMinutes,
+		BalanceLowNotifyRunwayEnabled:                          updatedSettings.BalanceLowNotifyRunwayEnabled,
+		BalanceLowNotifyRunwayTiers:                            updatedSettings.BalanceLowNotifyRunwayTiers,
 		SubscriptionExpiryNotifyEnabled:                        updatedSettings.SubscriptionExpiryNotifyEnabled,
 		AccountQuotaNotifyEnabled:                              updatedSettings.AccountQuotaNotifyEnabled,
 		AccountQuotaNotifyEmails:                               dto.NotifyEmailEntriesFromService(updatedSettings.AccountQuotaNotifyEmails),
@@ -2956,6 +3154,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PaymentCancelRateLimitMode:                             updatedPaymentCfg.CancelRateLimitMode,
 		PaymentAlipayForceQRCode:                               updatedPaymentCfg.AlipayForceQRCode,
 		PaymentAlipayMobilePrecreateDeepLink:                   updatedPaymentCfg.AlipayMobilePrecreateDeepLink,
+		PaymentAutoRefundEnabled:                               updatedPaymentCfg.AutoRefundEnabled,
+		PaymentAutoRefundMaxAmount:                             updatedPaymentCfg.AutoRefundMaxAmount,
 		InvoiceEnabled:                                         updatedInvoiceCfg.Enabled,
 		InvoiceAPIBaseURL:                                      updatedInvoiceCfg.APIBaseURL,
 		InvoiceAPIKeyConfigured:                                updatedInvoiceCfg.APIKeyConfigured,
@@ -2963,6 +3163,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		InvoiceCNYToBalanceRate:                                updatedInvoiceCfg.CNYToBalanceRate,
 		InvoiceDefaultItem:                                     updatedInvoiceCfg.DefaultItem,
 		InvoiceMinAmountCNY:                                    updatedInvoiceCfg.MinAmountCNY,
+		InvoiceAutoApproveEnabled:                              updatedInvoiceCfg.AutoApproveEnabled,
+		InvoiceAutoApproveMaxAmountCNY:                         updatedInvoiceCfg.AutoApproveMaxAmountCNY,
 		InvoiceWebhookURL:                                      updatedInvoiceCfg.WebhookURL,
 		InvoiceWebhookSecretConfigured:                         updatedInvoiceCfg.WebhookSecretConfigured,
 
@@ -2980,7 +3182,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		ModelPlazaRequireAuth: updatedSettings.ModelPlazaRequireAuth,
 		ModelPlazaDescription: updatedSettings.ModelPlazaDescription,
 
-		AffiliateEnabled: updatedSettings.AffiliateEnabled,
+		AffiliateEnabled:               updatedSettings.AffiliateEnabled,
+		AffiliateWithdrawalEnabled:     updatedSettings.AffiliateWithdrawalEnabled,
+		AffiliateWithdrawalAutoApprove: updatedSettings.AffiliateWithdrawalAutoApprove,
+		AffiliateMinWithdrawalAmount:   updatedSettings.AffiliateMinWithdrawalAmount,
 
 		RiskControlEnabled:              updatedSettings.RiskControlEnabled,
 		CyberSessionBlockEnabled:        updatedSettings.CyberSessionBlockEnabled,
@@ -3004,6 +3209,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 
 		MaxOutputTokensCapEnabled: updatedSettings.MaxOutputTokensCapEnabled,
 		MaxOutputTokensGlobalCap:  updatedSettings.MaxOutputTokensGlobalCap,
+		ReleaseChangelog:          updatedSettings.ReleaseChangelog,
 	}
 	if fastPolicy, err := h.settingService.GetOpenAIFastPolicySettings(c.Request.Context()); err != nil {
 		slog.Error("openai_fast_policy_settings_get_failed", "error", err)
@@ -3045,14 +3251,16 @@ func hasPaymentFields(req UpdateSettingsRequest) bool {
 		req.PaymentHelpText != nil || req.PaymentCancelRateLimitEnabled != nil ||
 		req.PaymentCancelRateLimitMax != nil || req.PaymentCancelRateLimitWindow != nil ||
 		req.PaymentCancelRateLimitUnit != nil || req.PaymentCancelRateLimitMode != nil ||
-		req.PaymentAlipayForceQRCode != nil || req.PaymentAlipayMobilePrecreateDeepLink != nil
+		req.PaymentAlipayForceQRCode != nil || req.PaymentAlipayMobilePrecreateDeepLink != nil ||
+		req.PaymentAutoRefundEnabled != nil || req.PaymentAutoRefundMaxAmount != nil
 }
 
 func hasInvoiceFields(req UpdateSettingsRequest) bool {
 	return req.InvoiceEnabled != nil || req.InvoiceAPIBaseURL != nil || req.InvoiceAPIKey != nil ||
 		req.InvoiceClearAPIKey != nil || req.InvoiceFeeSurchargePercent != nil ||
 		req.InvoiceCNYToBalanceRate != nil || req.InvoiceDefaultItem != nil ||
-		req.InvoiceMinAmountCNY != nil || req.InvoiceWebhookSecret != nil
+		req.InvoiceMinAmountCNY != nil || req.InvoiceAutoApproveEnabled != nil ||
+		req.InvoiceAutoApproveMaxAmountCNY != nil || req.InvoiceWebhookSecret != nil
 }
 
 // ensureDingTalkSyncAttributes 在保存 settings 后，按 admin 配置的 (attr key, attr name)

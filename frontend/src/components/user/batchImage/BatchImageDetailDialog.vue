@@ -34,7 +34,7 @@
 
       <div class="flex flex-wrap items-center justify-between gap-3">
         <h3 class="text-sm font-semibold text-highlighted">{{ t('batchImage.detail.items') }}</h3>
-        <UButton color="neutral" variant="outline" size="sm" icon="i-lucide-refresh-cw" :loading="refreshing || loadingItems" :disabled="refreshing || loadingItems" @click="emit('refresh')">
+        <UButton color="neutral" variant="outline" size="sm" icon="i-kubai-rotate-cw" :loading="refreshing || loadingItems" :disabled="refreshing || loadingItems" @click="emit('refresh')">
           {{ t('common.refresh') }}
         </UButton>
       </div>
@@ -50,8 +50,8 @@
           </colgroup>
           <thead class="bg-muted">
             <tr>
-              <th class="px-3 py-3 text-center text-sm font-medium text-muted">Custom ID</th>
-              <th class="px-3 py-3 text-left text-sm font-medium text-muted">Prompt</th>
+              <th class="px-3 py-3 text-center text-sm font-medium text-muted">{{ t('batchImage.detail.customId') }}</th>
+              <th class="px-3 py-3 text-left text-sm font-medium text-muted">{{ t('batchImage.detail.prompt') }}</th>
               <th class="px-3 py-3 text-center text-sm font-medium text-muted">{{ t('common.status') }}</th>
               <th class="px-3 py-3 text-center text-sm font-medium text-muted">{{ t('batchImage.detail.preview') }}</th>
               <th class="px-3 py-3 text-center text-sm font-medium text-muted">{{ t('batchImage.detail.result') }}</th>
@@ -116,7 +116,7 @@
                     color="neutral"
                     variant="ghost"
                     square
-                    :icon="previewLoadingIds.has(itemKey(item)) ? 'i-lucide-refresh-cw' : 'i-lucide-eye'"
+                    :icon="previewLoadingIds.has(itemKey(item)) ? 'i-kubai-rotate-cw' : 'i-kubai-eye'"
                     class="flex h-full w-full items-center justify-center rounded-none text-muted disabled:cursor-wait disabled:opacity-70"
                     :ui="{ leadingIcon: previewLoadingIds.has(itemKey(item)) ? 'animate-spin motion-reduce:animate-none' : '' }"
                     :disabled="previewLoadingIds.has(itemKey(item))"
@@ -161,7 +161,7 @@
           v-if="currentJob && currentDisplayJob && canRetry"
           color="neutral"
           variant="outline"
-          icon="i-lucide-refresh-cw"
+          icon="i-kubai-rotate-cw"
           class="min-w-[116px] justify-center"
           :loading="retryingBatchId === currentJob.id"
           :disabled="retryingBatchId === currentJob.id"
@@ -170,7 +170,7 @@
           {{ t('batchImage.actions.retryFailedItems') }}
         </UButton>
         <UButton
-          icon="i-lucide-download"
+          icon="i-kubai-download"
           class="min-w-[112px] justify-center"
           :loading="Boolean(currentJob && downloading && downloadingBatchId === currentJob.id)"
           :disabled="!currentJob || !canDownload || downloading"
@@ -182,19 +182,22 @@
     </template>
   </BaseDialog>
 
-  <BaseDialog :show="!!previewImageItem" :title="previewImageItem?.custom_id || t('batchImage.imagePreview.title')" width="extra-wide" :z-index="60" @close="emit('close-preview')">
-    <div class="space-y-3">
-      <div class="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning">
-        {{ t('batchImage.imagePreview.notice') }}
-      </div>
-      <div class="flex min-h-[260px] items-center justify-center rounded-lg bg-muted p-4 sm:min-h-[420px]">
-        <img
-          v-if="previewImageUrl"
-          :src="previewImageUrl"
-          class="max-h-[70dvh] max-w-full rounded-md object-contain"
-          :alt="previewImageItem?.custom_id || ''"
-        />
-      </div>
+  <BaseDialog
+    :show="!!previewImageItem"
+    :title="previewImageItem?.custom_id || t('batchImage.imagePreview.title')"
+    :help="t('batchImage.imagePreview.notice')"
+    help-width-class="w-72"
+    width="extra-wide"
+    :z-index="60"
+    @close="emit('close-preview')"
+  >
+    <div class="flex min-h-[260px] items-center justify-center rounded-lg bg-muted p-4 sm:min-h-[420px]">
+      <img
+        v-if="previewImageUrl"
+        :src="previewImageUrl"
+        class="max-h-[70dvh] max-w-full rounded-md object-contain"
+        :alt="previewImageItem?.custom_id || ''"
+      />
     </div>
   </BaseDialog>
 </template>

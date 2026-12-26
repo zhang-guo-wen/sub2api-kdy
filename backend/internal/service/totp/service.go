@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,6 +35,13 @@ var (
 type SecretEncryptor interface {
 	Encrypt(plaintext string) (string, error)
 	Decrypt(ciphertext string) (string, error)
+}
+
+// PasswordAttemptLimiter bounds per-user password verification attempts on
+// TOTP setup using an isolated bucket (never shared with 2fa:verify:user:).
+type PasswordAttemptLimiter interface {
+	Check(ctx context.Context, userID int64) (allowed bool, retryAfter time.Duration, err error)
+	Reset(ctx context.Context, userID int64)
 }
 
 // TotpSetupSession represents a TOTP setup session.
@@ -113,6 +121,7 @@ type TotpService struct {
 	cryptoSecurity        CryptoSecurity
 	personalAPIKeyRevoker PersonalAPIKeyRevoker
 	subsiteResolver       SubsiteResolver
+	passwordLimiter       PasswordAttemptLimiter
 	hooks                 RuntimeHooks
 }
 
@@ -157,6 +166,15 @@ func (s *TotpService) SetSubsiteResolver(resolver SubsiteResolver) {
 		return
 	}
 	s.subsiteResolver = resolver
+}
+
+// SetPasswordAttemptLimiter attaches an isolated per-user password-attempt limiter
+// for POST /user/totp/setup password verification (never shared with 2fa:verify:user:).
+func (s *TotpService) SetPasswordAttemptLimiter(limiter PasswordAttemptLimiter) {
+	if s == nil {
+		return
+	}
+	s.passwordLimiter = limiter
 }
 
 func (s *TotpService) resolveSubsite() SubsiteResolver {
@@ -277,11 +295,27 @@ func (s *TotpService) RevokePersonalAPIKeyQuietly(ctx context.Context, userID in
 }
 
 func (s *TotpService) revokeTwoFactorGrantsQuietly(ctx context.Context, userID int64) {
-	if s != nil && s.hooks.RevokeTwoFactorGrantsQuietly != nil {
-		s.hooks.RevokeTwoFactorGrantsQuietly(ctx, userID)
+	if s == nil || userID <= 0 {
 		return
 	}
-	s.RevokePersonalAPIKeyQuietly(ctx, userID, "two-factor grants revoke")
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if s.hooks.RevokeTwoFactorGrantsQuietly != nil {
+		s.hooks.RevokeTwoFactorGrantsQuietly(revokeCtx, userID)
+	} else {
+		s.RevokePersonalAPIKeyQuietly(revokeCtx, userID, "two-factor grants revoke")
+	}
+	var sessionKeys []string
+	if s.hooks.ActiveSessionFamilyIDs != nil {
+		sessionKeys = s.hooks.ActiveSessionFamilyIDs(revokeCtx, userID)
+	}
+	if err := s.RevokeStepUpGrantsForSessions(revokeCtx, userID, sessionKeys); err != nil {
+		logger.LegacyPrintf("service.totp",
+			"revoke step-up grants after security change failed: user_id=%d err=%v", userID, err)
+	}
 }
 
 // GetStatus returns the TOTP status for a user.
@@ -300,12 +334,47 @@ func (s *TotpService) GetStatus(ctx context.Context, userID int64) (*TotpStatus,
 	}, nil
 }
 
+// isOAuthEmailEligibleForTOTP reports whether a main-site non-admin active user
+// holds an OAuth-provider-verified real email and may use email OTP for TOTP setup
+// even while registration email verification is turned off.
+func isOAuthEmailEligibleForTOTP(user *UserAccount) bool {
+	if user == nil || user.IsAdmin() || !user.IsActive() || user.Deleted || !user.OAuthVerifiedEmail {
+		return false
+	}
+	if user.SubsiteID != nil && *user.SubsiteID > 0 {
+		return false
+	}
+	return strings.TrimSpace(user.Email) != ""
+}
+
+func (s *TotpService) canUseOAuthEmailVerification(ctx context.Context, user *UserAccount) bool {
+	if !isOAuthEmailEligibleForTOTP(user) {
+		return false
+	}
+	if s.emailVerifier == nil || s.emailQueue == nil {
+		return false
+	}
+	if s.emailVerifier.HasSMTPConfigCheck() {
+		if err := s.emailVerifier.CheckSMTPConfig(s.withoutSubsiteTenant(ctx)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // usesEmailVerification 判断 TOTP 启用/停用时的身份校验方式。
 // 管理员一律使用密码校验：管理员账号的邮箱常为占位地址收不到验证码，
 // 且管理员凭证失守时攻击者往往同时控制通知邮箱，邮箱验证码不构成有效防线。
-// 普通用户维持原有行为：开启邮箱验证时用邮箱验证码，否则用密码。
+// 普通用户：开启邮箱验证时用邮箱验证码；关闭注册邮箱验证时，主站 OAuth 实名校验邮箱账号
+// 在平台发信可用前提下也可走邮箱验证码（避免第三方登录随机口令账号被 2FA 死锁）。
 func (s *TotpService) usesEmailVerification(ctx context.Context, user *UserAccount) bool {
-	return user.Role != RoleAdmin && s.settings != nil && s.settings.IsEmailVerifyEnabled(ctx)
+	if user == nil || user.IsAdmin() || s.settings == nil {
+		return false
+	}
+	if s.settings.IsEmailVerifyEnabled(ctx) {
+		return true
+	}
+	return s.canUseOAuthEmailVerification(ctx, user)
 }
 
 // verifyIdentity 按 usesEmailVerification 的结果校验邮箱验证码或密码。
@@ -322,10 +391,33 @@ func (s *TotpService) verifyIdentity(ctx context.Context, user *UserAccount, ema
 	if password == "" {
 		return ErrPasswordRequired
 	}
+	if s.passwordLimiter != nil {
+		allowed, retryAfter, err := s.passwordLimiter.Check(ctx, user.ID)
+		if err != nil {
+			return ErrTotpUnavailable
+		}
+		if !allowed {
+			return totpPasswordRateLimited(retryAfter)
+		}
+	}
 	if !user.VerifyPassword(password) {
 		return ErrPasswordIncorrect
 	}
+	if s.passwordLimiter != nil {
+		s.passwordLimiter.Reset(ctx, user.ID)
+	}
 	return nil
+}
+
+func totpPasswordRateLimited(retryAfter time.Duration) error {
+	if retryAfter <= 0 {
+		retryAfter = time.Minute
+	}
+	seconds := int64(retryAfter / time.Second)
+	if retryAfter%time.Second > 0 {
+		seconds++
+	}
+	return ErrTotpTooManyAttempts.WithMetadata(map[string]string{"retry_after": strconv.FormatInt(seconds, 10)})
 }
 
 // InitiateSetup starts the TOTP setup process.
@@ -479,20 +571,18 @@ func (s *TotpService) CompleteSetupForSession(ctx context.Context, userID int64,
 		return ErrTotpUnavailable
 	}
 	binding := ""
-	var consume func(int64) error
 	if user.IsAdmin() && s.cryptoSecurity != nil && s.cryptoSecurity.Ready() {
 		if sessionID == "" {
 			return ErrCryptoAdminRequired
 		}
 		binding = s.cryptoSecurity.Digest("session", userID, sessionID)
-		consume = func(counter int64) error { return s.cryptoSecurity.Consume(ctx, userID, counter, totpCode) }
 	}
 	unlock, err := s.lockEnrollment(ctx, userID, "enable", 10)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	return s.CompleteSetupInternal(ctx, userID, totpCode, setupToken, binding, consume)
+	return s.CompleteSetupInternal(ctx, userID, totpCode, setupToken, binding, nil)
 }
 
 // CompleteSetupInternal commits an enrollment after validating session binding, TOTP code, and atomic DB preconditions.
@@ -519,8 +609,8 @@ func (s *TotpService) CompleteSetupInternal(ctx context.Context, userID int64, c
 	if (binding != "" || user.IsAdmin()) && (!user.IsAdmin() || !user.IsActive() || user.Deleted) {
 		return ErrCryptoAdminRequired
 	}
-	if user.IsAdmin() && consume == nil && s.cryptoSecurity != nil && s.cryptoSecurity.Ready() {
-		consume = func(counter int64) error { return s.cryptoSecurity.Consume(ctx, userID, counter, code) }
+	if consume == nil {
+		consume = func(counter int64) error { return s.consumeCode(ctx, userID, counter, code) }
 	}
 	secret := session.Secret
 	if session.SecretEncrypted {
@@ -561,6 +651,8 @@ func (s *TotpService) CompleteSetupInternal(ctx context.Context, userID int64, c
 	if err := binder.BindTotpIfDisabled(ctx, userID, encrypted); err != nil {
 		return fmt.Errorf("enable totp: %w", err)
 	}
+	// 绑定或重绑 TOTP 属于 2FA 状态变更：同步吊销旧的 5 分钟 2FA 凭证、step-up 授权与个人接口密钥。
+	s.revokeTwoFactorGrantsQuietly(ctx, userID)
 	return nil
 }
 
@@ -681,6 +773,13 @@ func (s *TotpService) VerifyLoginCode(ctx context.Context, userID int64, code st
 // 支付/敏感操作的安全重放标记（cryptoSecurity）仍然单独消费，避免同一个码
 // 既完成登录又完成资金操作。
 func (s *TotpService) ConsumeLoginCode(ctx context.Context, userID, counter int64, code string) error {
+	return s.consumeCode(ctx, userID, counter, code)
+}
+
+// consumeCode enforces single-use (userID, counter, code) replay prevention for ALL users,
+// independent of role and whether payment cryptoSecurity is configured. When cryptoSecurity
+// is ready, it also marks the payment replay key so a code cannot be reused across flows.
+func (s *TotpService) consumeCode(ctx context.Context, userID, counter int64, code string) error {
 	if s == nil || s.cache == nil || userID <= 0 {
 		return ErrTotpUnavailable
 	}
@@ -753,7 +852,7 @@ func (s *TotpService) reserveVerifyAttempt(ctx context.Context, userID int64) (l
 
 // Return the exact account snapshot whose secret was verified so security
 // mutations can use it as an atomic write precondition.
-func (s *TotpService) verifyCode(ctx context.Context, userID int64, code string, consume func(int64) error, consumeAdminCode bool) (*UserAccount, int64, error) {
+func (s *TotpService) verifyCode(ctx context.Context, userID int64, code string, consume func(int64) error, consumeDefault bool) (*UserAccount, int64, error) {
 	legacy, err := s.reserveVerifyAttempt(ctx, userID)
 	if err != nil {
 		return nil, 0, err
@@ -776,10 +875,12 @@ func (s *TotpService) verifyCode(ctx context.Context, userID int64, code string,
 	if !valid {
 		return nil, 0, ErrTotpInvalidCode
 	}
-	// Login and step-up must not provide reusable codes for payment operations,
-	// or reset the failure budget by replaying an already-consumed code.
-	if consume == nil && consumeAdminCode && user.IsAdmin() && s.cryptoSecurity != nil && s.cryptoSecurity.Ready() {
-		consume = func(counter int64) error { return s.cryptoSecurity.Consume(ctx, userID, counter, code) }
+	// Single-use replay prevention applies universally to every user and deployment
+	// (not only admins or sites with payment cryptoSecurity configured) so a TOTP code
+	// cannot be replayed across step-up, disable, login, or payment operations or used
+	// to reset the failure budget.
+	if consume == nil && consumeDefault {
+		consume = func(counter int64) error { return s.consumeCode(ctx, userID, counter, code) }
 	}
 	if consume != nil {
 		if err := consume(counter); err != nil {
@@ -1159,14 +1260,15 @@ func (s *TotpService) SendVerifyCode(ctx context.Context, userID int64, locale .
 	if err != nil {
 		return ErrServiceUnavailable
 	}
-	if !emailVerifyEnabled {
-		return infraerrors.BadRequest("EMAIL_VERIFY_NOT_ENABLED", "email verification is not enabled")
-	}
 
-	// Get user email
+	// Get user email (also needed to check OAuth verified-email eligibility when
+	// registration email_verify_enabled is off on the main site).
 	user, err := s.userRepo.GetByID(ctx, userID)
 	if err != nil {
 		return fmt.Errorf("get user: %w", err)
+	}
+	if !emailVerifyEnabled && !isOAuthEmailEligibleForTOTP(user) {
+		return infraerrors.BadRequest("EMAIL_VERIFY_NOT_ENABLED", "email verification is not enabled")
 	}
 
 	// Resolve subsite context & branding for non-admin subsite users; strip ambient

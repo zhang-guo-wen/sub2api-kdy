@@ -203,6 +203,7 @@ func sensitiveStepUpRoutes() []stepUpRouteCase {
 		// 破玻璃重置 2FA：清空目标用户的 TOTP 并撤销其全部因子的 step-up 授权，
 		// 是降低他人账号安全强度的动作，必须真人 step-up、机器凭据一律 403。
 		{http.MethodPost, "/api/v1/admin/users/1/reset-2fa", "admin"},
+		{http.MethodPost, "/api/v1/admin/users/1/send-password-reset", "admin"},
 		{http.MethodPost, "/api/v1/admin/users/1/unlock-login", "admin"},
 		// 部署 / 回滚 / 重启属主机生命周期动作
 		{http.MethodPost, "/api/v1/admin/system/update", "admin"},
@@ -242,6 +243,10 @@ func sensitiveStepUpRoutes() []stepUpRouteCase {
 		{http.MethodPost, "/api/v1/admin/channels", "admin"},
 		{http.MethodPut, "/api/v1/admin/channels/1", "admin"},
 		{http.MethodDelete, "/api/v1/admin/channels/1", "admin"},
+		// 全站公告写操作（防失窃 Admin JWT 无 2FA 投放弹窗钓鱼公告）；只读 GET 仍在下方豁免表
+		{http.MethodPost, "/api/v1/admin/announcements", "admin"},
+		{http.MethodPut, "/api/v1/admin/announcements/1", "admin"},
+		{http.MethodDelete, "/api/v1/admin/announcements/1", "admin"},
 	}
 }
 
@@ -265,10 +270,13 @@ func readOnlyStepUpRoutes() []stepUpRouteCase {
 		{http.MethodGet, "/api/v1/admin/audit-logs", "admin"},
 		// 资源列表已明确脱敏（不返回秘密），不要求 step-up；写操作仍要求。
 		{http.MethodGet, "/api/v1/admin/accounts", "admin"},
+		{http.MethodGet, "/api/v1/admin/accounts/upstream-hosts", "admin"},
 		{http.MethodGet, "/api/v1/admin/accounts/1", "admin"},
 		// 页面加载自动调用的批量只读聚合（POST 形式）：绝不能弹 TOTP。
 		{http.MethodPost, "/api/v1/admin/accounts/today-stats/batch", "admin"},
 		{http.MethodPost, "/api/v1/admin/accounts/usage/batch", "admin"},
+		{http.MethodPost, "/api/v1/admin/accounts/cache-stats/batch", "admin"},
+		{http.MethodGet, "/api/v1/admin/accounts/group-cache-summary", "admin"},
 		{http.MethodPost, "/api/v1/admin/accounts/schedulable-timers/batch-summary", "admin"},
 		// 账号列表滚动时自动拉取的自定义用量（只回用量数字，无上游凭证）。
 		{http.MethodPost, "/api/v1/admin/accounts/1/custom-usage-query", "admin"},

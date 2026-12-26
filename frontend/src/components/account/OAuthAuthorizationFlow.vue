@@ -2,7 +2,7 @@
   <div>
       <div class="flex items-start gap-3">
       <div class="flex size-8 shrink-0 items-center justify-center rounded-md bg-elevated">
-        <UIcon name="i-lucide-link" class="size-4 text-muted" />
+        <UIcon name="i-kubai-link" class="size-4 text-muted" />
       </div>
       <div class="flex-1">
         <h4 class="mb-3 font-semibold text-highlighted">{{ oauthTitle }}</h4>
@@ -70,7 +70,7 @@
             </div>
 
             <!-- Error Message -->
-            <UAlert v-if="error" color="error" variant="subtle" icon="i-lucide-circle-x" :description="error" class="mb-4" />
+            <UAlert v-if="error" color="error" variant="subtle" icon="i-kubai-circle-x" :description="error" class="mb-4" />
 
             <!-- Validate Button -->
             <UButton
@@ -79,7 +79,7 @@
               type="button"
               :disabled="loading || !refreshTokenInput.trim()"
               @click="handleValidateRefreshToken"
-              class="w-full" :loading="loading" icon="i-lucide-sparkles"
+              class="w-full" :loading="loading" icon="i-kubai-sparkles"
             >
               {{
                 loading
@@ -124,7 +124,7 @@
               </p>
             </div>
 
-            <UAlert v-if="error" color="error" variant="subtle" icon="i-lucide-circle-x" :description="error" class="mb-4" />
+            <UAlert v-if="error" color="error" variant="subtle" icon="i-kubai-circle-x" :description="error" class="mb-4" />
 
             <UButton
               color="primary"
@@ -132,7 +132,7 @@
               type="button"
               :disabled="loading || !ssoCookieInput.trim()"
               @click="handleImportSSO"
-              class="w-full" :loading="loading" icon="i-lucide-sparkles"
+              class="w-full" :loading="loading" icon="i-kubai-sparkles"
             >
               {{ loading ? t(getOAuthKey('convertingSSO')) : t(getOAuthKey('convertSSOAndCreate')) }}
             </UButton>
@@ -172,14 +172,14 @@
                 {{ t(getOAuthKey('emailPasswordHint')) }}
               </p>
             </div>
-            <UAlert v-if="error" color="error" variant="subtle" icon="i-lucide-circle-x" :description="error" class="mb-4" />
+            <UAlert v-if="error" color="error" variant="subtle" icon="i-kubai-circle-x" :description="error" class="mb-4" />
             <UButton
               color="primary"
               variant="solid"
               type="button"
               :disabled="loading || !emailPasswordInput.trim()"
               @click="handleAuthorizePassword"
-              class="w-full" :loading="loading" icon="i-lucide-sparkles"
+              class="w-full" :loading="loading" icon="i-kubai-sparkles"
             >
               {{ loading ? t(getOAuthKey('validating')) : t(getOAuthKey('validateAndCreate')) }}
             </UButton>
@@ -220,7 +220,7 @@
               </p>
             </div>
 
-            <UAlert v-if="error" color="error" variant="subtle" icon="i-lucide-circle-x" :description="error" class="mb-4" />
+            <UAlert v-if="error" color="error" variant="subtle" icon="i-kubai-circle-x" :description="error" class="mb-4" />
 
             <UButton
               color="primary"
@@ -228,7 +228,7 @@
               type="button"
               :disabled="loading || !codexSessionInput.trim()"
               @click="handleImportCodexSession"
-              class="w-full" :loading="loading" icon="i-lucide-sparkles"
+              class="w-full" :loading="loading" icon="i-kubai-sparkles"
             >
               {{
                 loading
@@ -267,7 +267,7 @@
               </p>
             </div>
 
-            <UAlert v-if="error" color="error" variant="subtle" icon="i-lucide-circle-x" :description="error" class="mb-4" />
+            <UAlert v-if="error" color="error" variant="subtle" icon="i-kubai-circle-x" :description="error" class="mb-4" />
 
             <UButton
               color="primary"
@@ -275,7 +275,7 @@
               type="button"
               :disabled="loading || !codexPATInput.trim()"
               @click="handleImportCodexPAT"
-              class="w-full" :loading="loading" icon="i-lucide-sparkles"
+              class="w-full" :loading="loading" icon="i-kubai-sparkles"
             >
               {{
                 loading
@@ -312,7 +312,7 @@
                   color="primary"
                   variant="link"
                   size="xs"
-                  icon="i-lucide-circle-help"
+                  icon="i-kubai-circle-help"
                   v-if="showHelp"
                   type="button"
                   @click="showHelpDialog = !showHelpDialog"
@@ -339,13 +339,13 @@
             <!-- Help Section -->
             <div
               v-if="showHelpDialog && showHelp"
-              class="mb-4 rounded-md bg-warning/10 p-3"
+              class="mb-4 rounded-lg border border-default bg-elevated/50 p-3"
             >
-              <h5 class="mb-2 font-semibold text-warning">
+              <h5 class="mb-2 text-xs font-semibold text-highlighted">
                 {{ t('admin.accounts.oauth.howToGetSessionKey') }}
               </h5>
               <ol
-                class="list-inside list-decimal space-y-1 text-xs text-warning"
+                class="list-inside list-decimal space-y-1 text-xs text-muted"
               >
                 <li>{{ t('admin.accounts.oauth.step1') }}</li>
                 <li>{{ t('admin.accounts.oauth.step2') }}</li>
@@ -355,13 +355,13 @@
                 <li>{{ t('admin.accounts.oauth.step6') }}</li>
               </ol>
               <p
-                class="mt-2 text-xs text-warning"
+                class="mt-2 text-xs text-muted"
                 v-text="t('admin.accounts.oauth.sessionKeyFormat')"
               ></p>
             </div>
 
             <!-- Error Message -->
-            <UAlert v-if="error" color="error" variant="subtle" icon="i-lucide-circle-x" :description="error" class="mb-4" />
+            <UAlert v-if="error" color="error" variant="subtle" icon="i-kubai-circle-x" :description="error" class="mb-4" />
 
             <!-- Auth Button -->
             <UButton
@@ -370,7 +370,7 @@
               type="button"
               :disabled="loading || !sessionKeyInput.trim()"
               @click="handleCookieAuth"
-              class="w-full" :loading="loading" icon="i-lucide-sparkles"
+              class="w-full" :loading="loading" icon="i-kubai-sparkles"
             >
               {{
                 loading
@@ -382,11 +382,7 @@
         </div>
 
         <!-- Manual Authorization Flow -->
-        <div v-if="inputMethod === 'manual'" class="space-y-4">
-          <p class="mb-4 text-sm text-highlighted">
-            {{ oauthFollowSteps }}
-          </p>
-
+        <div v-if="inputMethod === 'manual'" class="space-y-3">
           <!-- Step 1: Generate Auth URL -->
           <div
             class="py-1"
@@ -402,15 +398,20 @@
                   {{ oauthStep1GenerateUrl }}
                 </p>
                 <div v-if="showProjectId && platform === 'gemini'" class="mb-3">
-                  <label class="mb-1.5 block text-sm font-medium text-default flex items-center gap-2">
-                    {{ t('admin.accounts.oauth.gemini.projectIdLabel') }}
+                  <label class="mb-1.5 flex items-center gap-1.5 text-sm font-medium text-default">
+                    <span>{{ t('admin.accounts.oauth.gemini.projectIdLabel') }}</span>
+                    <HelpTooltip
+                      trigger="auto"
+                      :content="t('admin.accounts.oauth.gemini.projectIdHint')"
+                      :aria-label="t('admin.accounts.oauth.gemini.projectIdLabel')"
+                    />
                     <a
                       href="https://console.cloud.google.com/"
                       target="_blank"
                       rel="noopener noreferrer"
                       class="inline-flex items-center gap-1 text-xs font-normal text-primary"
                     >
-                      <UIcon name="i-lucide-circle-help" class="size-3" />
+                      <UIcon name="i-kubai-circle-help" class="size-3" />
                       {{ t('admin.accounts.oauth.gemini.howToGetProjectId') }}
                     </a>
                   </label>
@@ -420,9 +421,6 @@
                     :placeholder="t('admin.accounts.oauth.gemini.projectIdPlaceholder')"
                     class="w-full font-mono text-sm"
                   />
-                  <p class="mt-1 text-xs text-muted">
-                    {{ t('admin.accounts.oauth.gemini.projectIdHint') }}
-                  </p>
                 </div>
                 <UButton
                   color="primary"
@@ -431,7 +429,7 @@
                   type="button"
                   :disabled="loading"
                   @click="handleGenerateUrl"
-                  class="text-sm" :loading="loading" icon="i-lucide-link"
+                  class="text-sm" :loading="loading" icon="i-kubai-link"
                 >
                   {{ loading ? t('admin.accounts.oauth.generating') : oauthGenerateAuthUrl }}
                 </UButton>
@@ -447,11 +445,12 @@
                       color="neutral"
                       variant="outline"
                       type="button"
-                      title="Copy URL"
+                      :title="t('admin.accounts.oauth.copyUrl')"
+                      :aria-label="t('admin.accounts.oauth.copyUrl')"
                       @click="handleCopyUrl"
                       class="p-2"
                     >
-                      <UIcon name="i-lucide-copy" v-if="!copied" class="size-4" />
+                      <UIcon name="i-kubai-copy" v-if="!copied" class="size-4" />
                       <Icon
                         v-else
                         name="check"
@@ -461,7 +460,7 @@
                       />
                     </UButton>
                   </div>
-                  <UButton color="primary" variant="link" size="xs" icon="i-lucide-refresh-cw" type="button" @click="handleRegenerate">{{ t('admin.accounts.oauth.regenerate') }}</UButton>
+                  <UButton color="primary" variant="link" size="xs" icon="i-kubai-rotate-cw" type="button" @click="handleRegenerate">{{ t('admin.accounts.oauth.regenerate') }}</UButton>
                 </div>
               </div>
             </div>
@@ -478,16 +477,15 @@
                 2
               </div>
               <div class="flex-1">
-                <p class="mb-2 font-medium text-highlighted">
-                  {{ oauthStep2OpenUrl }}
+                <p class="inline-flex items-center font-medium text-highlighted">
+                  <span>{{ oauthStep2OpenUrl }}</span>
+                  <HelpTooltip
+                    trigger="auto"
+                    width-class="w-72"
+                    :content="[oauthOpenUrlDesc, showLocalCallbackNotice ? oauthImportantNotice : '', showProxyWarning && !showLocalCallbackNotice ? t('admin.accounts.oauth.proxyWarning') : ''].filter(Boolean).join(' ')"
+                    :aria-label="oauthStep2OpenUrl"
+                  />
                 </p>
-                <p class="text-sm text-highlighted">
-                  {{ oauthOpenUrlDesc }}
-                </p>
-                <!-- Local callback notice -->
-                <UAlert v-if="showLocalCallbackNotice" color="warning" variant="subtle" icon="i-lucide-triangle-alert" :description="oauthImportantNotice" class="mt-2" />
-                <!-- Proxy Warning (for non-OpenAI) -->
-                <UAlert v-else-if="showProxyWarning" color="warning" variant="subtle" icon="i-lucide-triangle-alert" :description="t('admin.accounts.oauth.proxyWarning')" class="mt-2" />
               </div>
             </div>
           </div>
@@ -503,17 +501,25 @@
                 3
               </div>
               <div class="flex-1">
-                <p class="mb-2 font-medium text-highlighted">
-                  {{ oauthStep3EnterCode }}
+                <p class="mb-2 inline-flex items-center font-medium text-highlighted">
+                  <span>{{ oauthStep3EnterCode }}</span>
+                  <HelpTooltip
+                    trigger="auto"
+                    width-class="w-72"
+                    :content="oauthAuthCodeDesc"
+                    :aria-label="oauthStep3EnterCode"
+                  />
                 </p>
-                <p
-                  class="mb-3 text-sm text-highlighted"
-                  v-text="oauthAuthCodeDesc"
-                ></p>
                 <div>
-                  <label class="mb-1.5 block text-sm font-medium text-default">
+                  <label class="mb-1.5 flex items-center text-sm font-medium text-default">
                     <Icon name="key" size="sm" class="mr-1 inline text-primary" />
-                    {{ oauthAuthCode }}
+                    <span>{{ oauthAuthCode }}</span>
+                    <HelpTooltip
+                      trigger="auto"
+                      width-class="w-72"
+                      :content="platform === 'gemini' ? `${oauthAuthCodeHint} ${t('admin.accounts.oauth.gemini.stateWarningTitle')}: ${t('admin.accounts.oauth.gemini.stateWarningDesc')}` : oauthAuthCodeHint"
+                      :aria-label="oauthAuthCode"
+                    />
                   </label>
                   <UTextarea
                     :rows="3"
@@ -521,33 +527,10 @@
                     :placeholder="oauthAuthCodePlaceholder"
                     class="w-full resize-none font-mono text-sm"
                   ></UTextarea>
-                  <p class="mt-2 text-xs text-muted">
-                    <Icon name="infoCircle" size="xs" class="mr-1 inline" />
-                    {{ oauthAuthCodeHint }}
-                  </p>
-
-                  <!-- Gemini-specific state parameter warning -->
-                  <div
-                    v-if="platform === 'gemini'"
-                    class="mt-3 rounded-md bg-warning/10 p-3"
-                  >
-                    <div class="flex items-start gap-2">
-                      <Icon
-                        name="exclamationTriangle"
-                        size="md"
-                        class="flex-shrink-0 text-warning"
-                        :stroke-width="2"
-                      />
-                      <div class="text-sm text-warning">
-                        <p class="font-semibold">{{ $t('admin.accounts.oauth.gemini.stateWarningTitle') }}</p>
-                        <p class="mt-1">{{ $t('admin.accounts.oauth.gemini.stateWarningDesc') }}</p>
-                      </div>
-                    </div>
-                  </div>
                 </div>
 
                 <!-- Error Message -->
-                <UAlert v-if="error" color="error" variant="subtle" icon="i-lucide-circle-x" :description="error" class="mt-3" />
+                <UAlert v-if="error" color="error" variant="subtle" icon="i-kubai-circle-x" :description="error" class="mt-3" />
               </div>
             </div>
           </div>
@@ -561,6 +544,7 @@
 import { ref, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useClipboard } from '@/composables/useClipboard'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Icon from '@/components/icons/Icon.vue'
 import type { AddMethod, AuthInputMethod } from '@/composables/useAccountOAuth'
 import type { AccountPlatform } from '@/types'
@@ -658,7 +642,6 @@ const getOAuthKey = (key: string) => {
 
 // Computed translations for current platform
 const oauthTitle = computed(() => t(getOAuthKey('title')))
-const oauthFollowSteps = computed(() => t(getOAuthKey('followSteps')))
 const oauthStep1GenerateUrl = computed(() => t(getOAuthKey('step1GenerateUrl')))
 const oauthGenerateAuthUrl = computed(() => t(getOAuthKey('generateAuthUrl')))
 const oauthStep2OpenUrl = computed(() => t(getOAuthKey('step2OpenUrl')))

@@ -12,7 +12,7 @@
       <UFormField :label="t('admin.users.password')" required>
         <div class="flex gap-2">
           <UInput v-model="form.password" required class="flex-1" :placeholder="t('admin.users.enterPassword')" />
-          <UButton color="neutral" variant="outline" icon="i-lucide-refresh-cw" square :aria-label="t('admin.users.generatePassword')" :title="t('admin.users.generatePassword')" @click="generateRandomPassword" />
+          <UButton color="neutral" variant="outline" icon="i-kubai-rotate-cw" square :aria-label="t('admin.users.generatePassword')" :title="t('admin.users.generatePassword')" @click="generateRandomPassword" />
         </div>
       </UFormField>
       <UFormField :label="t('admin.users.username')">
@@ -35,14 +35,14 @@
           variant="link"
           size="sm"
           class="self-start px-0"
-          trailing-icon="i-lucide-chevron-down"
+          trailing-icon="i-kubai-chevron-down"
           :label="t('admin.users.advancedOptions')"
           :ui="{ trailingIcon: 'group-data-[state=open]:rotate-180 transition-transform' }"
         />
         <template #content>
-          <UFormField :label="t('admin.users.form.rpmLimit')" :help="t('admin.users.form.rpmLimitHint')">
+          <HintFormField :label="t('admin.users.form.rpmLimit')" :hint="t('admin.users.form.rpmLimitHint')">
             <UInput v-model.number="form.rpm_limit" type="number" min="0" step="1" class="w-full" :placeholder="t('admin.users.form.rpmLimitPlaceholder')" />
-          </UFormField>
+          </HintFormField>
         </template>
       </UCollapsible>
     </UForm>
@@ -63,6 +63,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'; import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import { isUsernameValid } from '@/utils/usernamePolicy'

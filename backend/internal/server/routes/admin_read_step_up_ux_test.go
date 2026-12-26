@@ -26,6 +26,7 @@ func pageLoadReadRoutes() []adminroutepolicy.Route {
 	return []adminroutepolicy.Route{
 		// 账号管理页首屏
 		{Method: http.MethodGet, Path: "/api/v1/admin/accounts"},
+		{Method: http.MethodGet, Path: "/api/v1/admin/accounts/upstream-hosts"},
 		{Method: http.MethodGet, Path: "/api/v1/admin/accounts/:id"},
 		{Method: http.MethodGet, Path: "/api/v1/admin/accounts/:id/today-stats"},
 		{Method: http.MethodGet, Path: "/api/v1/admin/accounts/:id/stats"},
@@ -36,6 +37,8 @@ func pageLoadReadRoutes() []adminroutepolicy.Route {
 		{Method: http.MethodGet, Path: "/api/v1/admin/accounts/:id/temp-unschedulable"},
 		{Method: http.MethodPost, Path: "/api/v1/admin/accounts/today-stats/batch"},
 		{Method: http.MethodPost, Path: "/api/v1/admin/accounts/usage/batch"},
+		{Method: http.MethodPost, Path: "/api/v1/admin/accounts/cache-stats/batch"},
+		{Method: http.MethodGet, Path: "/api/v1/admin/accounts/group-cache-summary"},
 		// 账号列表滚动后自动触发的自定义用量读取（只回用量数字）。
 		{Method: http.MethodPost, Path: "/api/v1/admin/accounts/:id/custom-usage-query"},
 		{Method: http.MethodPost, Path: "/api/v1/admin/accounts/custom-usage-batch"},
@@ -151,6 +154,8 @@ func TestAdminGetStepUpRoutesStaySecretOnly(t *testing.T) {
 		"GET /api/v1/admin/redeem-codes/export": {},
 		// 0 输出上游原始响应诊断可能包含上游回显片段与脱敏响应头，仅主管理员通过 step-up 可查看。
 		"GET /api/v1/admin/usage/:id/zero-output-diagnostic": {},
+		// 全站用量明细批量导出文件包含租户用量与计费记录，与卡密/备份导出同口径要求 step-up。
+		"GET /api/v1/admin/usage/exports/:id/download": {},
 	}
 
 	router := buildFullAdminRouteTree(t, stepUpProbe())

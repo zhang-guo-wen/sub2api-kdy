@@ -1,7 +1,9 @@
-import { ref } from 'vue'
+import { nextTick, ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import DataTable from '@/components/common/DataTable.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import SubsiteAdminView from '@/views/user/SubsiteAdminView.vue'
 
 const {
@@ -31,14 +33,17 @@ const {
     listGroupModels: vi.fn(),
     updateGroup: vi.fn(),
     batchUpdateGroups: vi.fn(),
+    listGroupToggleHistory: vi.fn(),
     listAnnouncements: vi.fn(),
     createAnnouncement: vi.fn(),
     updateAnnouncement: vi.fn(),
     deleteAnnouncement: vi.fn(),
     listUsers: vi.fn(),
+    createUser: vi.fn(),
     getUser: vi.fn(),
     updateUserStatus: vi.fn(),
     updateUserAllowedGroups: vi.fn(),
+    updateUserNote: vi.fn(),
     setUserGroupRate: vi.fn(),
     deleteUserGroupRate: vi.fn(),
     resetUserPassword: vi.fn(),
@@ -1031,6 +1036,24 @@ describe('SubsiteAdminView', () => {
     await wrapper.get('[data-testid="subsite-panel-brand"] form').trigger('submit')
     expect(apiMock.updateBrand).not.toHaveBeenCalled()
     expect(showErrorMock).toHaveBeenCalledWith('subsiteAdmin.brand.invalidContactUrl')
+
+    // Plain-text contact info (WeChat/QQ/Email) is accepted on brand update.
+    apiMock.updateBrand.mockResolvedValueOnce({
+      site_name: 'Partner AI',
+      site_subtitle: '',
+      logo_url: 'https://cdn.example.test/logo.png',
+      contact_url: '微信号：kedaya_support',
+      footer_text: '',
+      model_plaza_description: '',
+      show_main_announcements: true,
+    })
+    await wrapper.get('[data-testid="brand-contact-url"]').setValue('微信号：kedaya_support')
+    expect(wrapper.find('[data-testid="brand-contact-error"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="subsite-panel-brand"] form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateBrand).toHaveBeenCalledWith(
+      expect.objectContaining({ contact_url: '微信号：kedaya_support' }),
+    )
     wrapper.unmount()
   })
 
@@ -1052,6 +1075,126 @@ describe('SubsiteAdminView', () => {
     await wrapper.get('#subsite-group-form').trigger('submit')
     await flushPromises()
     expect(apiMock.updateGroup).toHaveBeenCalledWith(1, expect.objectContaining({ rate_multiplier: 1.8 }))
+    wrapper.unmount()
+  })
+
+  it('opens the group publish/hide history modal from the pricing panel', async () => {
+    apiMock.listGroupToggleHistory.mockResolvedValue({
+      items: [
+        {
+          id: 7,
+          subsite_id: 101,
+          group_id: 1,
+          group_name: 'Claude Core',
+          display_name: 'Claude Subsite',
+          old_enabled: false,
+          new_enabled: true,
+          changed_at: '2026-12-16T08:30:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    const wrapper = mountView()
+    await flushPromises()
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+    await wrapper.get('[data-testid="open-subsite-group-toggle-history-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(apiMock.listGroupToggleHistory).toHaveBeenCalledWith({
+      page: 1,
+      page_size: 20,
+      action: undefined,
+      search: undefined,
+    })
+    expect(wrapper.find('[data-testid="subsite-toggle-history-modal"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="toggle-history-row-7"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('shows user notes in the users table and saves note edits from the manage dialog', async () => {
+    apiMock.listUsers.mockResolvedValue({
+      items: [
+        {
+          id: 910001,
+          email: 'noted-user@example.test',
+          username: 'noted',
+          status: 'active',
+          balance: 20,
+          total_spent: 50,
+          total_recharged: 70,
+          allowed_groups: null,
+          group_rates: {},
+          note: 'VIP customer',
+          created_at: '2026-10-01T00:00:00Z',
+        },
+        {
+          id: 910002,
+          email: 'plain-user@example.test',
+          username: 'plain',
+          status: 'active',
+          balance: 0,
+          total_spent: 0,
+          total_recharged: 0,
+          allowed_groups: null,
+          group_rates: {},
+          note: '',
+          created_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      total: 2,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.getUser.mockResolvedValue({
+      id: 910001,
+      email: 'noted-user@example.test',
+      username: 'noted',
+      status: 'active',
+      balance: 20,
+      total_spent: 50,
+      total_recharged: 70,
+      allowed_groups: null,
+      group_rates: {},
+      note: 'VIP customer',
+      created_at: '2026-10-01T00:00:00Z',
+    })
+    apiMock.updateUserNote.mockResolvedValue({
+      id: 910001,
+      email: 'noted-user@example.test',
+      username: 'noted',
+      status: 'active',
+      balance: 20,
+      total_spent: 50,
+      total_recharged: 70,
+      allowed_groups: null,
+      group_rates: {},
+      note: 'Updated note',
+      created_at: '2026-10-01T00:00:00Z',
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+
+    expect(wrapper.get('[data-testid="subsite-user-note-910001"]').text()).toBe('VIP customer')
+    expect(wrapper.get('[data-testid="subsite-user-note-910002"]').text()).toBe('-')
+
+    await wrapper.get('[data-testid="manage-user-910001"]').trigger('click')
+    await flushPromises()
+    const noteInput = wrapper.get('[data-testid="manage-user-note-input"]')
+    expect((noteInput.element as HTMLTextAreaElement).value).toBe('VIP customer')
+    await noteInput.setValue('Updated note')
+    await wrapper.get('[data-testid="manage-user-note-save-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(apiMock.updateUserNote).toHaveBeenCalledWith(910001, 'Updated note')
+    expect(showSuccessMock).toHaveBeenCalledWith('subsiteAdmin.users.noteSaved')
+    expect(wrapper.get('[data-testid="subsite-user-note-910001"]').text()).toBe('Updated note')
     wrapper.unmount()
   })
 
@@ -1712,6 +1855,55 @@ describe('SubsiteAdminView', () => {
       expect.objectContaining({ user_id: 910001, amount: 15 }),
     )
     expect(refreshUserMock).toHaveBeenCalledWith({ force: true })
+
+    // Also supports transferring by downstream user email and rejects malformed target strings.
+    apiMock.createBalanceTransfer.mockClear()
+    showErrorMock.mockClear()
+    await wrapper.get('[data-testid="balance-transfer-user-id"]').setValue('not-an-id-or-email')
+    await wrapper.get('[data-testid="balance-transfer-amount"]').setValue('15')
+    await transferForm!.trigger('submit')
+    expect(showErrorMock).toHaveBeenCalledWith('subsiteAdmin.finance.invalidTransferInput')
+    expect(apiMock.createBalanceTransfer).not.toHaveBeenCalled()
+
+    apiMock.createBalanceTransfer.mockResolvedValueOnce({
+      transfer_id: 902,
+      user_id: 910001,
+      user_email: 'alice@partner.test',
+      amount: 20,
+      user_balance_after: 55,
+      owner_balance_after: 65,
+      available_commission_after: 30,
+    })
+    await wrapper.get('[data-testid="balance-transfer-user-id"]').setValue('Alice@Partner.Test')
+    await wrapper.get('[data-testid="balance-transfer-amount"]').setValue('20')
+    await transferForm!.trigger('submit')
+    expect(wrapper.find('[data-testid="confirm-dialog"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.createBalanceTransfer).toHaveBeenCalledWith(
+      expect.objectContaining({ email: 'alice@partner.test', amount: 20 }),
+    )
+
+    // Trailing-dot FQDN emails accepted by CreateOwnerUser are also transferable by email.
+    apiMock.createBalanceTransfer.mockClear()
+    apiMock.createBalanceTransfer.mockResolvedValueOnce({
+      transfer_id: 903,
+      user_id: 910002,
+      user_email: 'dot@partner.test.',
+      amount: 5,
+      user_balance_after: 10,
+      owner_balance_after: 60,
+      available_commission_after: 30,
+    })
+    await wrapper.get('[data-testid="balance-transfer-user-id"]').setValue('Dot@Partner.Test.')
+    await wrapper.get('[data-testid="balance-transfer-amount"]').setValue('5')
+    await transferForm!.trigger('submit')
+    expect(wrapper.find('[data-testid="confirm-dialog"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.createBalanceTransfer).toHaveBeenCalledWith(
+      expect.objectContaining({ email: 'dot@partner.test.', amount: 5 }),
+    )
     wrapper.unmount()
   })
 
@@ -2011,10 +2203,13 @@ describe('SubsiteAdminView', () => {
     )
     expect(showSuccessMock).toHaveBeenCalledWith('subsiteAdmin.security.smtp.testSuccess')
 
-    // Switch custom email delivery to Cloudflare Email Service: tutorial renders, SMTP fields hide, Cloudflare payload saves & tests
+    // Switch custom email delivery to Cloudflare Email Service: tutorial renders collapsed by default and expands on click, SMTP fields hide, Cloudflare payload saves & tests
     wrapper.getComponent('[data-testid="security-smtp-provider-select"]').vm.$emit('update:modelValue', 'cloudflare')
     await flushPromises()
     expect(wrapper.find('[data-testid="cloudflare-email-guide"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="cloudflare-email-guide-body"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="cloudflare-email-guide-toggle"]').trigger('click')
+    await flushPromises()
     expect(wrapper.find('[data-testid="cloudflare-email-guide-body"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="security-smtp-host"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="security-smtp-use-tls"]').exists()).toBe(false)
@@ -2196,11 +2391,18 @@ describe('SubsiteAdminView', () => {
     expect(wrapper.find('#subsite-group-form').exists()).toBe(true)
     expect(wrapper.find('[data-testid="edit-group-unconfigured-hint"]').exists()).toBe(true)
 
-    // Reset filter and search by display_name
+    // Reset filter and search by display_name (debounced 150ms for filteredGroups)
     await wrapper.get('[data-testid="owner-pricing-filter-reset"]').trigger('click')
-    await wrapper.get('[data-testid="owner-pricing-search"]').setValue('Gemini')
-    expect(wrapper.find('[data-testid="edit-group-12"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(false)
+    vi.useFakeTimers()
+    try {
+      await wrapper.get('[data-testid="owner-pricing-search"]').setValue('Gemini')
+      vi.advanceTimersByTime(150)
+      await nextTick()
+      expect(wrapper.find('[data-testid="edit-group-12"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
 
     // Configured hidden group with markup > floor publishes directly on one-click toggle
     await wrapper.get('[data-testid="toggle-group-visibility-12"]').trigger('click')
@@ -2794,12 +2996,15 @@ describe('SubsiteAdminView', () => {
       expect(wrapper.find('[data-testid="wizard-step3-troubleshoot-card"]').exists()).toBe(true)
       expect(wrapper.get('[data-testid="domain-wizard-card"]').text()).toContain('broken-apex.example')
 
-      // Mobile expanded DNS card shows explicit field labels + apex hint; disabled domain omits empty action row
+      // Mobile expanded DNS card shows explicit field labels + apex hint tooltip; disabled domain omits empty action row
       await wrapper.get('[data-testid="toggle-dns-domain-602"]').trigger('click')
-      const dnsPanelText = wrapper.get('[data-testid="domain-dns-details-602"]').text()
+      const dnsPanel = wrapper.get('[data-testid="domain-dns-details-602"]')
+      const dnsPanelText = dnsPanel.text()
       expect(dnsPanelText).toContain('subsiteAdmin.domains.tableHeaders.name')
       expect(dnsPanelText).toContain('subsiteAdmin.domains.tableHeaders.value')
-      expect(dnsPanelText).toContain('subsiteAdmin.domains.apexRecordHint')
+      const apexTooltip = dnsPanel.findComponent(HelpTooltip)
+      expect(apexTooltip.exists()).toBe(true)
+      expect(apexTooltip.props('content')).toContain('subsiteAdmin.domains.apexRecordHint')
       expect(wrapper.find('[data-testid="mobile-domain-card-603"] .border-t').exists()).toBe(false)
 
       // Step 2 proactive apex tip shows on pending apex domain before verification fails
@@ -3993,6 +4198,73 @@ describe('SubsiteAdminView', () => {
     wrapper.unmount()
   })
 
+  it('edits, quick-picks, and clears ccs_preferred_model for a distributed subsite group', async () => {
+    apiMock.listGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 32,
+          group_name: 'Claude Dist',
+          platform: 'anthropic',
+          floor_rate_multiplier: 1.0,
+          max_rate_multiplier: 0,
+          rate_multiplier: 1.25,
+          enabled: true,
+          configured: true,
+          display_name: 'Claude VIP',
+          description: '',
+          ccs_preferred_model: 'claude-sonnet-5-5',
+          sort_order: 1,
+        },
+      ],
+      max_markup_ratio: 0,
+    })
+    apiMock.listGroupModels.mockResolvedValue({
+      models: ['claude-sonnet-5-5', 'claude-opus-5-5'],
+    })
+    apiMock.updateGroup.mockResolvedValue({
+      group_id: 32,
+      group_name: 'Claude Dist',
+      platform: 'anthropic',
+      floor_rate_multiplier: 1.0,
+      max_rate_multiplier: 0,
+      rate_multiplier: 1.25,
+      enabled: true,
+      configured: true,
+      display_name: 'Claude VIP',
+      description: '',
+      ccs_preferred_model: 'claude-opus-5-5',
+      sort_order: 1,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+
+    // Badge renders existing preset model in table
+    expect(wrapper.get('[data-testid="group-ccs-preferred-model-badge-32"]').text()).toContain(
+      'subsiteAdmin.pricing.ccsPreferredModelBadge',
+    )
+
+    // Open edit modal, click quick-pick candidate claude-opus-5-5, save
+    await wrapper.get('[data-testid="edit-group-32"]').trigger('click')
+    await flushPromises()
+    const input = wrapper.get('[data-testid="edit-group-ccs-preferred-model-input"]')
+    expect((input.element as HTMLInputElement).value).toBe('claude-sonnet-5-5')
+    await wrapper.get('[data-testid="pick-ccs-preferred-model-claude-opus-5-5"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('#subsite-group-form').trigger('submit')
+    await flushPromises()
+
+    expect(apiMock.updateGroup).toHaveBeenCalledWith(
+      32,
+      expect.objectContaining({
+        ccs_preferred_model: 'claude-opus-5-5',
+      }),
+    )
+
+    wrapper.unmount()
+  })
+
   it('jumps from Users tab username to Usage tab filtered by user_id and balance to Finance/Orders filtered by search without leaking main-site routes', async () => {
     apiMock.listUsers.mockResolvedValue({
       items: [
@@ -4105,6 +4377,499 @@ describe('SubsiteAdminView', () => {
         granularity: 'hour',
       }),
     )
+
+    wrapper.unmount()
+  })
+
+  it('supports hide-disabled toggle with persistence and exposes Add User button in users tab (#1171)', async () => {
+    apiMock.listUsers.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 20,
+      pages: 0,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+
+    expect(wrapper.find('[data-testid="open-create-user-btn"]').exists()).toBe(true)
+    expect(apiMock.listUsers).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ exclude_disabled: true }),
+    )
+
+    const toggle = wrapper.get('[data-testid="users-hide-disabled-toggle"]')
+    const switchBtn = toggle.find('button[role="switch"], input[type="checkbox"]')
+    expect(switchBtn.exists()).toBe(true)
+    await switchBtn.trigger('click')
+    await flushPromises()
+
+    expect(apiMock.listUsers).toHaveBeenLastCalledWith(
+      expect.objectContaining({ exclude_disabled: true }),
+    )
+    expect(localStorage.getItem('subsite-admin-users-hide-disabled')).toBe('true')
+    wrapper.unmount()
+  })
+
+  it('supports hide-unrecharged toggle with persistence (#1406)', async () => {
+    apiMock.listUsers.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 20,
+      pages: 0,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+
+    expect(apiMock.listUsers).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ exclude_unrecharged: true }),
+    )
+
+    const toggle = wrapper.get('[data-testid="users-hide-unrecharged-toggle"]')
+    const switchBtn = toggle.find('button[role="switch"], input[type="checkbox"]')
+    expect(switchBtn.exists()).toBe(true)
+
+    await switchBtn.trigger('click')
+    await flushPromises()
+    expect(apiMock.listUsers).toHaveBeenLastCalledWith(
+      expect.objectContaining({ exclude_unrecharged: true }),
+    )
+    expect(localStorage.getItem('subsite-admin-users-hide-unrecharged')).toBe('true')
+
+    await switchBtn.trigger('click')
+    await flushPromises()
+    expect(apiMock.listUsers).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ exclude_unrecharged: true }),
+    )
+    expect(localStorage.getItem('subsite-admin-users-hide-unrecharged')).toBe('false')
+    wrapper.unmount()
+  })
+
+  it('supports desktop header sort and mobile sort controls with page reset and filter preservation (#1203)', async () => {
+    apiMock.listUsers.mockResolvedValue({
+      items: [
+        {
+          id: 901,
+          email: 'refunded@sub.test',
+          username: 'Refunded',
+          status: 'active',
+          balance: 60,
+          total_spent: 25,
+          total_recharged: 60,
+          refunded_amount: 40,
+          funding_breakdown: {
+            owner_transfer_in: 0,
+            owner_redeem_in: 0,
+            owner_clawback_out: 0,
+            owner_net_funded: 0,
+            user_recharged: 60,
+            refunded_amount: 40,
+            total_funded: 60,
+          },
+          allowed_groups: null,
+          created_at: '2026-12-10T00:00:00Z',
+        },
+      ],
+      total: 40,
+      page: 1,
+      page_size: 20,
+      pages: 2,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+
+    expect(apiMock.listUsers).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        page: 1,
+        sort_by: 'created_at',
+        sort_order: 'desc',
+      }),
+    )
+
+    // Set status filter first and verify sort changes preserve active filters and reset page to 1
+    const statusSelect = wrapper.findComponent('[data-testid="users-status-filter"]')
+    expect(statusSelect.exists()).toBe(true)
+    statusSelect.vm.$emit('update:modelValue', 'active')
+    await flushPromises()
+    expect(apiMock.listUsers).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        page: 1,
+        status: 'active',
+        sort_by: 'created_at',
+        sort_order: 'desc',
+      }),
+    )
+
+    // Toggle mobile sort direction -> switches to asc, resets page to 1, preserves status filter
+    const sortOrderBtn = wrapper.get('[data-testid="mobile-users-sort-order-btn"]')
+    await sortOrderBtn.trigger('click')
+    await flushPromises()
+    expect(apiMock.listUsers).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        page: 1,
+        status: 'active',
+        sort_by: 'created_at',
+        sort_order: 'asc',
+      }),
+    )
+
+    // Switch mobile sort field to total_recharged via Select.vue
+    const sortSelect = wrapper.findComponent('[data-testid="mobile-users-sort-select"]')
+    expect(sortSelect.exists()).toBe(true)
+    sortSelect.vm.$emit('update:modelValue', 'total_recharged')
+    await flushPromises()
+    expect(apiMock.listUsers).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        page: 1,
+        status: 'active',
+        sort_by: 'total_recharged',
+        sort_order: 'asc',
+      }),
+    )
+
+    // Desktop DataTable sort emission for funding_breakdown maps to total_funded
+    const usersPanel = wrapper.get('[data-testid="subsite-panel-users"]')
+    const dt = usersPanel.findComponent(DataTable)
+    expect(dt.exists()).toBe(true)
+    dt.vm.$emit('sort', 'funding_breakdown', 'desc')
+    await flushPromises()
+    expect(apiMock.listUsers).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        page: 1,
+        status: 'active',
+        sort_by: 'total_funded',
+        sort_order: 'desc',
+      }),
+    )
+
+    wrapper.unmount()
+  })
+
+  it('ignores out-of-order loadUsers responses when sorting rapidly (#1203)', async () => {
+    let resolveSlow!: (val: unknown) => void
+    let resolveFast!: (val: unknown) => void
+    const slowPromise = new Promise((r) => { resolveSlow = r })
+    const fastPromise = new Promise((r) => { resolveFast = r })
+
+    apiMock.listUsers
+      .mockResolvedValueOnce({ items: [], total: 0, page: 1, page_size: 20, pages: 1 })
+      .mockReturnValueOnce(slowPromise)
+      .mockReturnValueOnce(fastPromise)
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+
+    const usersPanel = wrapper.get('[data-testid="subsite-panel-users"]')
+    const dt = usersPanel.findComponent(DataTable)
+
+    // Trigger slow sort first, then fast sort second
+    dt.vm.$emit('sort', 'balance', 'asc')
+    dt.vm.$emit('sort', 'balance', 'desc')
+
+    // Fast (newer) response resolves first
+    resolveFast({
+      items: [
+        {
+          id: 902,
+          email: 'newest@sub.test',
+          username: 'Newest',
+          status: 'active',
+          balance: 200,
+          total_spent: 0,
+          total_recharged: 200,
+          allowed_groups: null,
+          created_at: '2026-12-10T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('newest@sub.test')
+
+    // Slow (stale) response resolves later and must be discarded
+    resolveSlow({
+      items: [
+        {
+          id: 901,
+          email: 'stale@sub.test',
+          username: 'Stale',
+          status: 'active',
+          balance: 10,
+          total_spent: 0,
+          total_recharged: 10,
+          allowed_groups: null,
+          created_at: '2026-12-10T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('newest@sub.test')
+    expect(wrapper.text()).not.toContain('stale@sub.test')
+
+    wrapper.unmount()
+  })
+
+  it('refreshes overview when switching back to overview after self-operated panel emits updated (#1258)', async () => {
+    apiMock.listSelfOperatedGroups.mockResolvedValue({
+      items: [
+        {
+          id: 8801,
+          name: 'Self Ops',
+          platform: 'anthropic',
+          rate_multiplier: 1,
+          is_exclusive: false,
+          status: 'active',
+          self_operated_funding_mode: 'bonus_only',
+          account_count: 0,
+          active_account_count: 0,
+          created_at: '2026-12-10T00:00:00Z',
+          updated_at: '2026-12-10T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    const overviewCallsBefore = apiMock.getOverview.mock.calls.length
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.selfOperated')
+    const panel = wrapper.findComponent({ name: 'SubsiteSelfOperatedPanel' })
+    expect(panel.exists()).toBe(true)
+
+    // Mutation on selfOperated tab marks overview dirty without spamming getOverview immediately
+    panel.vm.$emit('updated')
+    await flushPromises()
+    expect(apiMock.getOverview).toHaveBeenCalledTimes(overviewCallsBefore)
+
+    // Switching back to overview triggers a fresh getOverview
+    await clickTab(wrapper, 'subsiteAdmin.tabs.overview')
+    await flushPromises()
+    expect(apiMock.getOverview).toHaveBeenCalledTimes(overviewCallsBefore + 1)
+
+    // Switching away and back again without new mutations does not re-fetch unnecessarily
+    await clickTab(wrapper, 'subsiteAdmin.tabs.selfOperated')
+    await clickTab(wrapper, 'subsiteAdmin.tabs.overview')
+    await flushPromises()
+    expect(apiMock.getOverview).toHaveBeenCalledTimes(overviewCallsBefore + 1)
+
+    wrapper.unmount()
+  })
+
+  it('preserves user-edited managingUserNote when slow openManageUserModal getUser resolves later (#1274)', async () => {
+    const initialUser = {
+      id: 910001,
+      email: 'vip@sub.test',
+      username: 'VIP',
+      status: 'active',
+      balance: 50,
+      total_spent: 0,
+      total_recharged: 50,
+      allowed_groups: null,
+      note: 'Original note',
+      created_at: '2026-12-10T00:00:00Z',
+    }
+    let resolveSlowDetail!: (val: unknown) => void
+    apiMock.listUsers.mockResolvedValueOnce({
+      items: [initialUser],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.listGroups.mockResolvedValue({ items: [], total: 0 })
+    apiMock.getUser.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSlowDetail = resolve }),
+    )
+    apiMock.listUserApiKeys.mockResolvedValueOnce([])
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+
+    await wrapper.get('[data-testid="manage-user-910001"]').trigger('click')
+    await flushPromises()
+
+    const noteInput = wrapper.get('[data-testid="manage-user-note-input"]')
+    expect((noteInput.element as HTMLTextAreaElement).value).toBe('Original note')
+
+    // Owner starts editing the note BEFORE slow getUser() resolves
+    await noteInput.setValue('Freshly edited by owner')
+    await noteInput.trigger('input')
+
+    resolveSlowDetail({ ...initialUser, note: 'Stale server note' })
+    await flushPromises()
+
+    expect((wrapper.get('[data-testid="manage-user-note-input"]').element as HTMLTextAreaElement).value).toBe(
+      'Freshly edited by owner',
+    )
+
+    wrapper.unmount()
+  })
+
+  it('honors ?tab=finance&subtab=ledger and ?tab=finance&subtab=withdrawals deep links and renders ledger source_type badge', async () => {
+    apiMock.listCommissionLedger.mockResolvedValue({
+      items: [
+        {
+          id: 901,
+          subsite_id: 101,
+          source_type: 'main_site_invite_rebate',
+          source_ref_id: 'aff:order-901',
+          user_id: 900101,
+          user_email: 'invitee@example.test',
+          group_id: 0,
+          group_name: '',
+          billed_amount: 10,
+          platform_cost: 0,
+          spread_amount: 2,
+          status: 'thawed',
+          thaw_at: '2026-12-10T00:00:00Z',
+          created_at: '2026-12-08T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<div />' } },
+        { path: '/subsite-admin', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/subsite-admin?tab=finance&subtab=ledger')
+    await router.isReady()
+
+    const wrapper = mount(SubsiteAdminView, {
+      global: {
+        plugins: [router],
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          PageToolbar: { template: '<div><slot name="left" /><slot name="right" /></div>' },
+          UserPageHeader: { template: '<header><slot name="badge" /><slot name="actions" /></header>' },
+          BaseDialog: { template: '<div v-if="show"><slot /><slot name="footer" /></div>', props: ['show'] },
+          ConfirmDialog: { template: '<div />' },
+          SubsiteWithdrawalsPanel: {
+            template: '<div data-testid="stub-subsite-withdrawals-panel" />',
+            methods: { ensureLoaded: () => Promise.resolve(), refresh: () => Promise.resolve() },
+          },
+          Select: {
+            props: ['modelValue', 'options'],
+            emits: ['update:modelValue'],
+            template: '<select :value="modelValue" @change="$emit(\'update:modelValue\', ($event.target).value)"><option v-for="o in options" :key="o.value" :value="o.value">{{ o.label }}</option></select>',
+          },
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(apiMock.listCommissionLedger).toHaveBeenCalled()
+    expect(wrapper.text()).toContain('subsiteAdmin.finance.ledgerSourceTypes.main_site_invite_rebate')
+
+    // Reactive route query change to withdrawals subtab mounts SubsiteWithdrawalsPanel
+    await router.push('/subsite-admin?tab=finance&subtab=withdrawals')
+    await flushPromises()
+    await vi.waitFor(async () => {
+      await flushPromises()
+      expect(wrapper.find('[data-testid="stub-subsite-withdrawals-panel"]').exists()).toBe(true)
+    })
+
+    wrapper.unmount()
+  })
+
+  it('keeps the top tab strip free of negative-margin overflow and desktop scrollbars', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    const scrollWrap = wrapper.find('.overflow-x-auto.overflow-y-hidden.scrollbar-hide')
+    expect(scrollWrap.exists()).toBe(true)
+    const tabsRoot = scrollWrap.find('[role="tablist"]').element.parentElement
+    expect(tabsRoot?.classList.contains('-mx-1')).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('mounts non-overview tabs lazily on first visit and debounces ownerPricingSearch by 150ms', async () => {
+    apiMock.listGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 10,
+          group_name: 'Claude Pro',
+          display_name: 'Claude Pro',
+          platform: 'anthropic',
+          enabled: true,
+          floor_rate_multiplier: 1.0,
+          rate_multiplier: 1.5,
+          sort_order: 1,
+        },
+        {
+          group_id: 12,
+          group_name: 'Gemini Ultra',
+          display_name: 'Gemini Ultra',
+          platform: 'gemini',
+          enabled: true,
+          floor_rate_multiplier: 1.0,
+          rate_multiplier: 1.2,
+          sort_order: 2,
+        },
+      ],
+    })
+    const wrapper = mountView()
+    await flushPromises()
+
+    // On initial Overview load, heavy sibling tabs remain unmounted until first visit.
+    expect(wrapper.find('[data-testid="subsite-panel-overview"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="subsite-panel-domains"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="subsite-panel-brand"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="subsite-panel-pricing"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="subsite-panel-users"]').exists()).toBe(false)
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+    expect(wrapper.find('[data-testid="subsite-panel-pricing"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="edit-group-12"]').exists()).toBe(true)
+
+    vi.useFakeTimers()
+    try {
+      const searchInput = wrapper.get('[data-testid="owner-pricing-search"]')
+      await searchInput.setValue('Gemini')
+      // Input value echoes immediately while filteredGroups waits 150ms.
+      expect((searchInput.element as HTMLInputElement).value).toBe('Gemini')
+      expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(true)
+
+      vi.advanceTimersByTime(150)
+      await nextTick()
+      expect(wrapper.find('[data-testid="edit-group-12"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(false)
+
+      // Clearing search restores the full list immediately.
+      await searchInput.setValue('')
+      await nextTick()
+      expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="edit-group-12"]').exists()).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
 
     wrapper.unmount()
   })

@@ -192,7 +192,8 @@ func ComputeSubsiteImageFloorRateWithOwnerDiscount(
 }
 
 // ComputeSubsiteEffectiveRate ensures configuredRate never drops below floorRate.
-// No upper markup ceiling is enforced; invalid/non-positive values fall back to floorRate.
+// The legacy maxMarkupRatio parameter is deprecated and ignored (uncapped subsite
+// pricing); invalid/non-positive values fall back to floorRate.
 func ComputeSubsiteEffectiveRate(floorRate, configuredRate, _ float64) float64 {
 	if math.IsNaN(floorRate) || math.IsInf(floorRate, 0) || floorRate < 0 {
 		floorRate = 0
@@ -2432,6 +2433,13 @@ func resolveSubsiteGroupDescription(rawDesc string, cfg SubsiteGroupConfig) stri
 	return rawDesc
 }
 
+func resolveSubsiteGroupCCSPreferredModel(rawModel string, cfg SubsiteGroupConfig) string {
+	if m := strings.TrimSpace(cfg.CCSPreferredModel); m != "" {
+		return m
+	}
+	return strings.TrimSpace(rawModel)
+}
+
 // OverlaySubsiteGroupForUser applies subsite display_name, description, image
 // generation overrides, and clamped effective rate multiplier to a copy of group
 // for subsite downstream users.
@@ -2496,6 +2504,7 @@ func (s *SubsiteService) OverlaySubsiteGroupForUser(ctx context.Context, user *U
 				group.Name = gCfg.DisplayName
 			}
 			group.Description = resolveSubsiteGroupDescription(group.Description, gCfg)
+			group.CCSPreferredModel = resolveSubsiteGroupCCSPreferredModel(group.CCSPreferredModel, gCfg)
 			group.SortOrder = gCfg.SortOrder
 		}
 	}
@@ -2571,6 +2580,7 @@ func (s *SubsiteService) OverlaySubsiteGroupForTenant(ctx context.Context, tenan
 			group.Name = gCfg.DisplayName
 		}
 		group.Description = resolveSubsiteGroupDescription(group.Description, gCfg)
+		group.CCSPreferredModel = resolveSubsiteGroupCCSPreferredModel(group.CCSPreferredModel, gCfg)
 		group.SortOrder = gCfg.SortOrder
 	}
 	return group, true
@@ -2580,6 +2590,7 @@ func (s *SubsiteService) OverlaySubsiteGroupForTenant(ctx context.Context, tenan
 type SubsiteGroupProjection struct {
 	DisplayName          string
 	Description          string
+	CCSPreferredModel    string
 	SortOrder            int
 	HasSortOrder         bool
 	L1Rate               float64
@@ -2683,6 +2694,10 @@ func (s *SubsiteService) ProjectSubsiteGroupForUser(
 				proj.DisplayName = gCfg.DisplayName
 			}
 			proj.Description = resolveSubsiteGroupDescription(proj.Description, gCfg)
+			if m := strings.TrimSpace(gCfg.CCSPreferredModel); m != "" {
+				proj.CCSPreferredModel = m
+				proj.Applied = true
+			}
 			proj.SortOrder = gCfg.SortOrder
 			proj.HasSortOrder = true
 		}

@@ -53,13 +53,15 @@ type OpsErrorLog struct {
 	UpstreamRequestID string `json:"upstream_request_id"`
 	Message           string `json:"message"`
 
-	UserID      *int64 `json:"user_id"`
-	UserEmail   string `json:"user_email"`
-	APIKeyID    *int64 `json:"api_key_id"`
-	AccountID   *int64 `json:"account_id"`
-	AccountName string `json:"account_name"`
-	GroupID     *int64 `json:"group_id"`
-	GroupName   string `json:"group_name"`
+	UserID           *int64 `json:"user_id"`
+	UserEmail        string `json:"user_email"`
+	UserSubsiteID    *int64 `json:"-"`
+	APIKeyID         *int64 `json:"api_key_id"`
+	AccountID        *int64 `json:"account_id"`
+	AccountName      string `json:"account_name"`
+	AccountSubsiteID *int64 `json:"-"`
+	GroupID          *int64 `json:"group_id"`
+	GroupName        string `json:"group_name"`
 
 	ClientIP    *string `json:"client_ip"`
 	RequestPath string  `json:"request_path"`
@@ -79,6 +81,21 @@ type OpsErrorLog struct {
 	DurationMs        *int   `json:"duration_ms,omitempty"`
 	ProviderErrorCode string `json:"provider_error_code,omitempty"`
 	NetworkErrorType  string `json:"network_error_type,omitempty"`
+
+	// UpstreamErrors holds the raw upstream_errors JSON array ONLY when explicitly
+	// requested via OpsErrorLogFilter.IncludeUpstreamErrors (e.g. user error list).
+	// Hidden from JSON so admin ListErrorLogs payload stays unchanged.
+	UpstreamErrors string `json:"-"`
+
+	// ClientStatusCode holds raw ops_error_logs.status_code (distinct from
+	// COALESCE(upstream_status_code, status_code, 0) in StatusCode) when loaded
+	// for detail lookups or opt-in user error expansion.
+	ClientStatusCode *int `json:"-"`
+
+	// GroupRedactUpstreamErrors carries groups.redact_upstream_errors when loaded
+	// alongside opt-in user error list queries so per-attempt redaction honors
+	// group policy without N+1 DB lookups.
+	GroupRedactUpstreamErrors *bool `json:"-"`
 }
 
 type OpsErrorLogDetail struct {
@@ -101,6 +118,8 @@ type OpsErrorLogDetail struct {
 
 	// vNext metric semantics
 	IsBusinessLimited bool `json:"is_business_limited"`
+	IsCountTokens     bool `json:"-"`
+	ClientStatusCode  *int `json:"-"`
 
 	// Bound (non-deleted) key prefix, snapshotted at error time.
 	APIKeyPrefix string `json:"api_key_prefix,omitempty"`
@@ -136,10 +155,11 @@ type OpsErrorLogFilter struct {
 	ClientRequestID   string
 	UpstreamRequestID string
 
-	// User-scoped filters (used by the user-facing error requests endpoint and
-	// by admin drill-down from the usage page).
-	UserID   *int64
-	APIKeyID *int64
+	// User-scoped filters (used by the user-facing error requests endpoint,
+	// subsite owner usage errors, and admin drill-down from the usage page).
+	UserID        *int64
+	UserSubsiteID *int64
+	APIKeyID      *int64
 
 	// Model matches against requested_model first, then model.
 	Model string
@@ -151,6 +171,11 @@ type OpsErrorLogFilter struct {
 
 	// ExcludeTeamKeys restricts user-facing queries to non-team API keys (e.g. for uak_).
 	ExcludeTeamKeys bool
+
+	// IncludeUpstreamErrors opts into selecting e.upstream_errors, e.status_code,
+	// and g.redact_upstream_errors during ListErrorLogs. Default false so admin
+	// list queries stay lightweight; enabled only by ListUserErrorRequests.
+	IncludeUpstreamErrors bool
 
 	// IncludeRecoveredUpstream explicitly exempts provider-health phases
 	// (upstream and account_auth) from the status>=400 guard. Ops provider
