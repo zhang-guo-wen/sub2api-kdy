@@ -633,7 +633,7 @@ go test -tags=unit $pkgs -skip '^(TestTrafficDelivery|TestExportAndPermissions|T
 
 ### 9.8 新增文档与 `.gitignore` 白名单
 
-`.gitignore` 里 `docs/*` 默认忽略，白名单是 `!docs/<文件>`（`release-notes/`、`legal/` 整目录放行）。新增一份该进库的文档：在 `.gitignore` 白名单区加一行 `!docs/<文件名>`（或 `git add -f`）。同类的坑：根 `scripts/`、`AGENTS.md`、`CLAUDE.md`、`.claude` 被忽略；任何名为 `tests` 的目录都被忽略（`deploy/tests/` 例外）。运维类文档（含地址、策略、脚本）不进本仓库。可以用 `git check-ignore -v <路径>` 看哪一行在挡。
+`.gitignore` 里 `docs/*` 默认忽略，白名单是 `!docs/<文件>`（`release-notes/`、`legal/` 整目录放行）。新增一份该进库的文档：在 `.gitignore` 白名单区加一行 `!docs/<文件名>`（或 `git add -f`）。同类的坑：根 `scripts/`、`CLAUDE.md`、`.claude` 被忽略；根 `AGENTS.md` 是显式放行的项目协作规范（白名单 `!/AGENTS.md`），其它层级的同名文件仍被忽略。任何名为 `tests` 的目录都被忽略（`deploy/tests/` 例外）。运维类文档（含地址、策略、脚本）不进本仓库。可以用 `git check-ignore -v <路径>` 看哪一行在挡。
 
 ### 9.9 发版的通用机制
 
