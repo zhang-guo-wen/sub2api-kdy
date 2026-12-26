@@ -1,7 +1,13 @@
 # 本地杂项文档、测试数据和外部项目副本
 /docs-local/
 .codex
+# 本地截图、临时脚本、业务报表与测试取证统一归档到 .artifacts/<任务名>/
 .artifacts/
+# 旧工具直接写到仓库根的产物目录，只做忽略兜底，不作为新增文件的落点
+/docs-shots/
+/reports/
+# 本地隔离工作树与会话状态，不属于项目源码
+/.agents/
 
 # 会话/本地规划文件，不进仓库
 plan.md
@@ -71,6 +77,15 @@ backend/.gocache/
 # Python bytecode and interpreter caches
 __pycache__/
 *.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.coverage
+.coverage.*
+htmlcov/
 
 # ===================
 # Node.js / Vue 前端
@@ -181,7 +196,9 @@ scripts
 .code-review-state
 #openspec/
 code-reviews/
+# 根目录 AGENTS.md 是团队协作约定，必须随仓库维护；其它层级的同名文件仍忽略。
 AGENTS.md
+!/AGENTS.md
 backend/cmd/server/server
 deploy/docker-compose.override.yml
 .gocache/
