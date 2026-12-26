@@ -24,7 +24,7 @@ func (h *GatewayHandler) pinnedOpenAIModels(c *gin.Context, group *service.Group
 		etag = "" // A collection ETag cannot validate a single-model representation.
 	}
 	response, account, err := h.openAIGatewayService.FetchPinnedOpenAIModelsList(
-		c.Request.Context(), group, h.maxAccountSwitches, etag,
+		c.Request.Context(), group, h.maxAccountSwitches, "",
 	)
 	if c.Request.Context().Err() != nil {
 		return
@@ -38,6 +38,13 @@ func (h *GatewayHandler) pinnedOpenAIModels(c *gin.Context, group *service.Group
 		return
 	}
 	setOpsSelectedAccountModel(c, account)
+	// Pinned discovery has its own filtered membership. Validate the final
+	// representation, not the upstream body before policy/metadata enrichment.
+	ctx := service.WithModelsListGroups(c.Request.Context(), []service.ModelsListGroup{{Group: group}})
+	c.Request = c.Request.WithContext(ctx)
+	response.Body = h.enrichModelsListBody(c, group.Platform, response.Body)
+	response.ETag = service.CodexModelsManifestETag(response.Body)
+	response.NotModified = service.CodexModelsManifestETagMatches(etag, response.ETag)
 	writeOpenAIModelsResponse(c, response)
 }
 

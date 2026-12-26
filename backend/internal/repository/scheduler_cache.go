@@ -2115,6 +2115,14 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		Credentials:             filterSchedulerCredentials(account.Credentials),
 		Extra:                   filterSchedulerExtra(account.Extra),
 	}
+	// Keep discovery facts in a single compact value. Do not make every
+	// scheduler read decode the full upstream catalogue or hydrate accounts.
+	if compact := account.SchedulerModelMetadata(); compact != "" {
+		if metadata.Extra == nil {
+			metadata.Extra = make(map[string]any)
+		}
+		metadata.Extra[service.UpstreamModelMetadataExtraKey] = compact
+	}
 	// Media admission runs on this projection before full-account hydration.
 	// Preserve the live JWT tier precedence without copying tokens to metadata.
 	if account.IsGrokOAuth() {

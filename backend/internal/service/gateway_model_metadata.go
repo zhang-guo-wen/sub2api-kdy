@@ -40,7 +40,7 @@ func (s *GatewayService) EnrichModelsListBody(ctx context.Context, body []byte, 
 	if catalog == nil {
 		return body, nil
 	}
-	return catalog.EnrichModelsListBody(ctx, body, platform, resolvePricing)
+	return catalog.enrichModelsListBody(ctx, body, platform, resolvePricing, s.publicModelProjection(ctx, platform))
 }
 
 // ChannelModelPricing returns the channel price card for a group+model pair.

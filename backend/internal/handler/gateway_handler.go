@@ -1663,11 +1663,14 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		responsePlatform = apiKey.Group.Platform
 	}
 
-	availableModels, allGroupsUnavailable := h.availableModelsForAPIKeyChecked(c.Request.Context(), apiKey, forcedPlatform)
+	availableModels, groups, allGroupsUnavailable := h.availableModelsForAPIKeyChecked(c.Request.Context(), apiKey, forcedPlatform)
 	if allGroupsUnavailable {
 		h.writeModelsList(c, responsePlatform, []string{})
 		return
 	}
+	// Keep the already authorized per-group membership for capability lookup.
+	// A union of IDs alone cannot tell which group serves an alias.
+	c.Request = c.Request.WithContext(service.WithModelsListGroups(c.Request.Context(), groups))
 
 	// Custom list on the primary group only changes the OpenAI/Claude wire
 	// shape. Filtering already happened per bound group so a later group's
@@ -1772,10 +1775,10 @@ func (h *GatewayHandler) isCandidateGroupAuthorizedForListing(ctx context.Contex
 	return true
 }
 
-func (h *GatewayHandler) availableModelsForAPIKeyChecked(ctx context.Context, apiKey *service.APIKey, forcedPlatform string) ([]string, bool) {
+func (h *GatewayHandler) availableModelsForAPIKeyChecked(ctx context.Context, apiKey *service.APIKey, forcedPlatform string) ([]string, []service.ModelsListGroup, bool) {
 	groupIDs := apiKeyModelsListGroupIDs(apiKey)
 	if len(groupIDs) == 0 {
-		return h.modelsForGroupID(ctx, nil, nil, forcedPlatform, false), false
+		return h.modelsForGroupID(ctx, nil, nil, forcedPlatform, false), nil, false
 	}
 	// 单分组也要回落到平台默认清单：账号侧若配了封闭 model_mapping，
 	// GetAvailableModels 只返回映射里的模型；映射为空时更可能直接返回空数组，
@@ -1783,17 +1786,21 @@ func (h *GatewayHandler) availableModelsForAPIKeyChecked(ctx context.Context, ap
 	// 不会覆盖真实映射结果。
 	injectDefaults := true
 	var models []string
-	usableCount := 0
+	var groups []service.ModelsListGroup
 	for _, id := range groupIDs {
 		gid := id
 		group := h.groupForModelsList(ctx, apiKey, gid)
 		if !h.isCandidateGroupAuthorizedForListing(ctx, apiKey, gid, group) {
 			continue
 		}
-		usableCount++
-		models = mergeModelIDs(models, h.modelsForGroupID(ctx, &gid, group, forcedPlatform, injectDefaults))
+		ids := h.modelsForGroupID(ctx, &gid, group, forcedPlatform, injectDefaults)
+		if ids == nil {
+			ids = []string{} // nil is reserved for pinned discovery, not an empty whitelist.
+		}
+		groups = append(groups, service.ModelsListGroup{Group: group, ModelIDs: ids, Platform: forcedPlatform})
+		models = mergeModelIDs(models, ids)
 	}
-	return models, usableCount == 0
+	return models, groups, len(groups) == 0
 }
 
 func (h *GatewayHandler) modelsForGroupID(ctx context.Context, groupID *int64, group *service.Group, forcedPlatform string, injectDefaults bool) []string {

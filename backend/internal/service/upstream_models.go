@@ -159,6 +159,9 @@ func (a *Account) GetUpstreamModelMetadataSnapshot() *UpstreamModelMetadataSnaps
 	if !ok || raw == nil {
 		return nil
 	}
+	if compact, ok := raw.(string); ok {
+		return decodeSchedulerModelMetadata(compact)
+	}
 	body, err := json.Marshal(raw)
 	if err != nil {
 		return nil

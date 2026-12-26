@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -71,6 +72,38 @@ func TestOrdinaryPinnedModelsUsesSelectedAccountsAndFinalETag(t *testing.T) {
 	again := performOrdinaryPinnedModelsRequest(t, h, group, "/v1/models", "")
 	require.Equal(t, first.Body.String(), again.Body.String(), "group filters must not modify account cache")
 	require.Equal(t, []int64{2, 3}, upstream.accountIDs())
+}
+
+func TestOrdinaryPinnedModelsValidatesEnrichedBodyAndRetrievesSameMetadata(t *testing.T) {
+	account := newPinnedCodexAccount(15, service.StatusActive, true, false)
+	upstream := &codexModelsPinnedHTTPUpstream{bodies: map[int64]string{15: `{"data":[{"id":"gpt-5.5"}]}`}}
+	gw := newPinnedCodexTestHandler([]service.Account{account}, upstream, 3)
+	group := &service.Group{ID: 91, Platform: service.PlatformOpenAI, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{15}}}
+	value := "first"
+	provider := &modelMetadataProviderStub{enrichFunc: func(_ context.Context, body []byte, _ string, _ service.ModelPricingResolverFunc) ([]byte, error) {
+		return mergeStubCatalogueMetadata(body, "gpt-5.5", value)
+	}}
+	h := &GatewayHandler{openAIGatewayService: gw.gatewayService, modelMetadata: provider}
+	get := func(etag string, params gin.Params) *httptest.ResponseRecorder {
+		c, recorder := newModelMetadataTestContext(http.MethodGet, "/v1/models", params)
+		c.Request.Header.Set("If-None-Match", etag)
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &group.ID, Group: group})
+		h.Models(c)
+		return recorder
+	}
+	first := get("", nil)
+	require.Contains(t, first.Body.String(), `"description":"first"`)
+	etag := first.Header().Get("ETag")
+	require.Equal(t, http.StatusNotModified, get(etag, nil).Code)
+	value = "second"
+	second := get(etag, nil)
+	require.Equal(t, http.StatusOK, second.Code)
+	require.NotEqual(t, etag, second.Header().Get("ETag"))
+	item := get(second.Header().Get("ETag"), gin.Params{{Key: "model", Value: "gpt-5.5"}})
+	require.Equal(t, http.StatusOK, item.Code)
+	require.Contains(t, item.Body.String(), `"description":"second"`)
+	require.NotContains(t, item.Body.String(), `"data"`)
+	require.Equal(t, []int64{15}, upstream.accountIDs())
 }
 
 func TestOrdinaryPinnedModelsFailureAndEmptyPolicies(t *testing.T) {

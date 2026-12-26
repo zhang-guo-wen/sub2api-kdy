@@ -109,11 +109,7 @@ func accountCodexToolCapabilities(account *Account, modelID string) map[string]j
 	//     档位始终保留，不会被这里删掉。
 	// 声明与计费共用 openAIModelSupportsUltrafast / openAIUltrafastMultiplier，
 	// 避免「目录能选档位、计费却没按档位算」。
-	base62 := openai.GPT62ModelID(modelID)
-	apiKeyUltrafast := account.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(baseURL) &&
-		(base62 != "" || isOpenAIGPT6AstraModel(modelID))
-	subscriptionUltrafast := base62 != "" && account.IsOpenAIOAuthLike() && openAIUltrafastEntitled(account, base62)
-	if apiKeyUltrafast || subscriptionUltrafast {
+	if accountCodexAdvertisesUltrafast(account, modelID, baseURL) {
 		tiers := capabilities["service_tiers"]
 		if len(bytes.TrimSpace(tiers)) == 0 {
 			encoded, err := json.Marshal(configuredCodexServiceTiersForModel(modelID))
@@ -136,6 +132,14 @@ func accountCodexToolCapabilities(account *Account, modelID string) map[string]j
 		capabilities["service_tiers"] = tiers
 	}
 	return capabilities
+}
+
+func accountCodexAdvertisesUltrafast(account *Account, modelID, baseURL string) bool {
+	base62 := openai.GPT62ModelID(modelID)
+	if account.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(baseURL) {
+		return base62 != "" || isOpenAIGPT6AstraModel(modelID)
+	}
+	return base62 != "" && account.IsOpenAIOAuthLike() && openAIUltrafastEntitled(account, base62)
 }
 
 // codexModelRoutingAccountIDs 返回分组显式为该公开别名声明的账号集合。

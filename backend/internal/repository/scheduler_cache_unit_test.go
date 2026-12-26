@@ -23,6 +23,57 @@ func newSchedulerCacheUnit(t *testing.T) *schedulerCache {
 	return cache
 }
 
+func TestSchedulerCandidateRetainsOnlyModelDiscoveryFacts(t *testing.T) {
+	a := service.Account{ID: 123, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true}
+	a.SetUpstreamModelMetadataSnapshot(service.UpstreamModelMetadataSnapshot{Source: "private-source", Models: map[string]service.UpstreamModelMetadata{
+		"gpt-6.3-astra": {
+			DisplayName: "private-name", Description: strings.Repeat("private-description", 500), ContextWindow: 72000, MaxOutputTokens: 8000,
+			InputModalities: []string{"text"}, SupportedReasoningLevels: []string{"high"}, DefaultReasoningLevel: "high",
+			CodexToolCapabilities: map[string]json.RawMessage{"service_tiers": json.RawMessage(`[{"id":"priority","description":"private-tier"}]`), "instructions": json.RawMessage(`"private-prompt"`)},
+		},
+		"gpt-5.5": {CodexToolCapabilities: map[string]json.RawMessage{"service_tiers": json.RawMessage(`[]`)}},
+	}})
+	full, projected, err := marshalSchedulerCacheAccount(a)
+	require.NoError(t, err)
+	require.Contains(t, string(full), "private-description")
+	require.NotContains(t, string(projected), "private-")
+	var candidate service.Account
+	require.NoError(t, json.Unmarshal(projected, &candidate))
+	meta, ok := candidate.GetUpstreamModelMetadata("gpt-6.3-astra")
+	require.True(t, ok)
+	require.EqualValues(t, 72000, meta.ContextWindow)
+	require.EqualValues(t, 8000, meta.MaxOutputTokens)
+	require.Equal(t, []string{"text"}, meta.InputModalities)
+	require.Equal(t, []string{"high"}, meta.SupportedReasoningLevels)
+	require.Equal(t, "high", meta.DefaultReasoningLevel)
+	require.Empty(t, meta.DisplayName)
+	require.Empty(t, meta.Description)
+	require.NotContains(t, meta.CodexToolCapabilities, "instructions")
+	require.JSONEq(t, `[{"id":"priority"}]`, string(meta.CodexToolCapabilities["service_tiers"]))
+	meta, ok = candidate.GetUpstreamModelMetadata("gpt-5.5")
+	require.True(t, ok)
+	require.JSONEq(t, `[]`, string(meta.CodexToolCapabilities["service_tiers"]))
+}
+
+func TestSchedulerCandidateLargeModelCatalogKeepsHotProjectionSmall(t *testing.T) {
+	models := make(map[string]service.UpstreamModelMetadata)
+	for i := 0; i < 477; i++ {
+		id := fmt.Sprintf("vendor-model-%03d", i)
+		models[id] = service.UpstreamModelMetadata{ID: id, DisplayName: "private " + id, Description: strings.Repeat("instructions ", 80),
+			InputModalities: []string{"text", "image"}, ContextWindow: int64(65536 + i*1024), MaxOutputTokens: 32768,
+			SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max"}, DefaultReasoningLevel: "medium"}
+	}
+	a := service.Account{ID: 52, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey}
+	a.SetUpstreamModelMetadataSnapshot(service.UpstreamModelMetadataSnapshot{Models: models})
+	full, projected, err := marshalSchedulerCacheAccount(a)
+	require.NoError(t, err)
+	t.Logf("477-model synthetic fixture: %d B full / %d B scheduler candidate", len(full), len(projected))
+	require.Less(t, len(projected), len(full)/10)
+	var candidate service.Account
+	require.NoError(t, json.Unmarshal(projected, &candidate))
+	require.Len(t, candidate.GetUpstreamModelMetadataSnapshot().Models, 477)
+}
+
 func newSchedulerCacheUnitWithRedis(t *testing.T) (*schedulerCache, *miniredis.Miniredis) {
 	t.Helper()
 	mr := miniredis.RunT(t)

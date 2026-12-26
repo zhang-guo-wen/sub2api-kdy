@@ -81,22 +81,24 @@ type ModelCapabilities struct {
 
 // ModelMetadata is the catalogue view of a single public model ID.
 type ModelMetadata struct {
-	ID               string                      `json:"id"`
-	DisplayName      string                      `json:"display_name"`
-	Description      string                      `json:"description,omitempty"`
-	ContextWindow    int64                       `json:"context_window,omitempty"`
-	MaxOutputTokens  int64                       `json:"max_output_tokens,omitempty"`
-	InputModalities  []string                    `json:"input_modalities,omitempty"`
-	OutputModalities []string                    `json:"output_modalities,omitempty"`
-	Capabilities     *ModelCapabilities          `json:"capabilities,omitempty"`
-	Pricing          *ModelCatalogPricing        `json:"pricing,omitempty"`
-	RequestPricing   *ModelCatalogRequestPricing `json:"per_request_pricing,omitempty"`
-	ReferencePricing *ModelCatalogPricing        `json:"reference_pricing,omitempty"`
-	Family           string                      `json:"family,omitempty"`
-	ReleaseDate      string                      `json:"release_date,omitempty"`
-	Knowledge        string                      `json:"knowledge,omitempty"`
-	OpenWeights      *bool                       `json:"open_weights,omitempty"`
-	Source           string                      `json:"metadata_source,omitempty"`
+	ID                       string                      `json:"id"`
+	DisplayName              string                      `json:"display_name"`
+	Description              string                      `json:"description,omitempty"`
+	ContextWindow            int64                       `json:"context_window,omitempty"`
+	MaxOutputTokens          int64                       `json:"max_output_tokens,omitempty"`
+	InputModalities          []string                    `json:"input_modalities,omitempty"`
+	OutputModalities         []string                    `json:"output_modalities,omitempty"`
+	Capabilities             *ModelCapabilities          `json:"capabilities,omitempty"`
+	Pricing                  *ModelCatalogPricing        `json:"pricing,omitempty"`
+	RequestPricing           *ModelCatalogRequestPricing `json:"per_request_pricing,omitempty"`
+	ReferencePricing         *ModelCatalogPricing        `json:"reference_pricing,omitempty"`
+	Family                   string                      `json:"family,omitempty"`
+	ReleaseDate              string                      `json:"release_date,omitempty"`
+	Knowledge                string                      `json:"knowledge,omitempty"`
+	OpenWeights              *bool                       `json:"open_weights,omitempty"`
+	Source                   string                      `json:"metadata_source,omitempty"`
+	SupportedReasoningLevels []string                    `json:"supported_reasoning_levels,omitempty"`
+	DefaultReasoningLevel    string                      `json:"default_reasoning_level,omitempty"`
 }
 
 // ModelPricingResolverFunc resolves the billed price card for one model ID.
@@ -417,6 +419,10 @@ func applyModelCatalogFileOverride(metadata *ModelMetadata, entry UpstreamModelM
 // A resolution or parse failure returns the original body unchanged so that
 // /v1/models can never fail because of the metadata source.
 func (c *ModelMetadataCatalog) EnrichModelsListBody(ctx context.Context, body []byte, platform string, resolvePricing ModelPricingResolverFunc) ([]byte, error) {
+	return c.enrichModelsListBody(ctx, body, platform, resolvePricing, nil)
+}
+
+func (c *ModelMetadataCatalog) enrichModelsListBody(ctx context.Context, body []byte, platform string, resolvePricing ModelPricingResolverFunc, projection *publicModelProjection) ([]byte, error) {
 	if c == nil || len(body) == 0 {
 		return body, nil
 	}
@@ -453,6 +459,9 @@ func (c *ModelMetadataCatalog) EnrichModelsListBody(ctx context.Context, body []
 			continue
 		}
 		metadata := c.Resolve(ctx, id, platform, resolvePricing)
+		if field == "data" && projection != nil {
+			projection.apply(entry, &metadata)
+		}
 		applyModelMetadataToEntry(entry, id, metadata)
 		encoded, err := json.Marshal(entry)
 		if err != nil {
@@ -639,6 +648,9 @@ func applyModelsDevModel(metadata *ModelMetadata, model modelsDevModel, source s
 		return
 	}
 	metadata.Source = source
+	if source == ModelMetadataSourceModelsDev {
+		metadata.SupportedReasoningLevels = reasoningLevelsFromModelsDevOptions(model.ReasoningOptions)
+	}
 	if !shapeOnly {
 		if name := strings.TrimSpace(model.Name); name != "" {
 			metadata.DisplayName = name
@@ -1083,6 +1095,10 @@ func mergeBuiltinModelMetadata(metadata *ModelMetadata, builtin UpstreamModelMet
 		overrideModelMetadataWithBuiltin(metadata, builtin)
 		return
 	}
+	if len(metadata.SupportedReasoningLevels) == 0 && len(builtin.SupportedReasoningLevels) > 0 {
+		metadata.SupportedReasoningLevels = normalizeReasoningLevels(builtin.SupportedReasoningLevels)
+		metadata.DefaultReasoningLevel = normalizeReasoningLevel(builtin.DefaultReasoningLevel)
+	}
 	if metadata.Source != ModelMetadataSourceModelsDev && strings.TrimSpace(builtin.DisplayName) != "" {
 		metadata.DisplayName = strings.TrimSpace(builtin.DisplayName)
 	}
@@ -1108,6 +1124,10 @@ func mergeBuiltinModelMetadata(metadata *ModelMetadata, builtin UpstreamModelMet
 // output, modalities, reasoning/tool-call, family); registry-only facts such as
 // description, release date, open weights and reference pricing are preserved.
 func overrideModelMetadataWithBuiltin(metadata *ModelMetadata, builtin UpstreamModelMetadata) {
+	if len(builtin.SupportedReasoningLevels) > 0 {
+		metadata.SupportedReasoningLevels = normalizeReasoningLevels(builtin.SupportedReasoningLevels)
+		metadata.DefaultReasoningLevel = normalizeReasoningLevel(builtin.DefaultReasoningLevel)
+	}
 	if name := strings.TrimSpace(builtin.DisplayName); name != "" {
 		metadata.DisplayName = name
 	}
