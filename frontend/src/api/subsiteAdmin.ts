@@ -92,6 +92,7 @@ export interface SubsiteProfile {
   model_plaza_description?: string
   show_main_announcements?: boolean
   show_self_operated_monitor?: boolean
+  show_rate_change_hints?: boolean
   usage_ranking_public_enabled?: boolean
   rebate_mode: SubsiteRebateMode
   max_markup_ratio: number
@@ -183,6 +184,13 @@ export interface SubsiteOverviewUpstreamCurrencyTotal {
   accounts: number
 }
 
+export interface SubsiteOverviewUpstreamHostBalance {
+  upstream_host: string
+  currency: string
+  total: number
+  accounts: number
+}
+
 export interface SubsiteOverviewLowBalanceAccount {
   id: number
   name: string
@@ -203,6 +211,7 @@ export interface SubsiteOverviewUpstreamBalanceSummary {
   probe_failed: number
   stale?: number
   currencies: SubsiteOverviewUpstreamCurrencyTotal[]
+  upstreams?: SubsiteOverviewUpstreamHostBalance[]
   low_balance_accounts?: SubsiteOverviewLowBalanceAccount[]
 }
 
@@ -242,6 +251,7 @@ export interface SubsiteBrandConfig {
   model_plaza_description?: string
   show_main_announcements?: boolean
   show_self_operated_monitor?: boolean
+  show_rate_change_hints?: boolean
   usage_ranking_public_enabled?: boolean
 }
 

@@ -116,6 +116,9 @@ export default {
       noAnomaliesDesc: '当前未检测到上游倍率异常、余额告警或调度故障账号。',
       upstreamBalanceTitle: '自营上游余额',
       upstreamBalanceHint: '仅汇总已探测到余额的自营账号（按币种分列）',
+      upstreamsTitle: '各上游余额',
+      upstreamsHint: '按上游地址汇总缓存余额，点击可跳转到该上游的账号',
+      upstreamDefaultHost: '默认 / 官方上游',
       viewUpstreamBalanceAccounts: '查看上游余额',
       balanceAccountsCount: '{count} 个账号',
       balanceHealthy: '正常 {count}',
@@ -681,6 +684,12 @@ export default {
       moveUpAria: '上移 {name}',
       moveDownAria: '下移 {name}',
       saveSuccess: '分组排序已保存'
+    },
+    rateChangeHints: {
+      label: '展示倍率变动提示',
+      hint: '开启后，修改分组倍率 48 小时内会在用户端创建密钥与通道状态旁显示 ↑/↓ 变动幅度；关闭后立即隐藏。',
+      savedOn: '已开启用户端倍率变动提示',
+      savedOff: '已隐藏用户端倍率变动提示'
     },
     toggleHistory: {
       button: '上架/下架记录',

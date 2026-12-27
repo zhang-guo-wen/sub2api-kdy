@@ -116,6 +116,9 @@ export default {
       noAnomaliesDesc: 'No upstream rate anomalies, probe failures, low-balance pauses, or scheduling errors detected.',
       upstreamBalanceTitle: 'Upstream Balance',
       upstreamBalanceHint: 'Cached balances across self-operated accounts (split by currency)',
+      upstreamsTitle: 'Per-Upstream Balances',
+      upstreamsHint: 'Cached balances grouped by upstream host; click to view that upstream accounts',
+      upstreamDefaultHost: 'Default / Official upstream',
       viewUpstreamBalanceAccounts: 'View Upstream Balances',
       balanceAccountsCount: '{count} acct(s)',
       balanceHealthy: '{count} healthy',
@@ -681,6 +684,12 @@ export default {
       moveUpAria: 'Move {name} up',
       moveDownAria: 'Move {name} down',
       saveSuccess: 'Group sort order saved'
+    },
+    rateChangeHints: {
+      label: 'Show Rate Change Hints',
+      hint: 'When enabled, rate edits show an ↑/↓ delta badge next to group rates for 48 hours on API Keys and Channel Status. Turn off to hide immediately.',
+      savedOn: 'Rate change hints enabled for users',
+      savedOff: 'Rate change hints hidden from users'
     },
     toggleHistory: {
       button: 'Publish/Hide History',
