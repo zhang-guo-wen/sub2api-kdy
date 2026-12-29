@@ -57,7 +57,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				return
 			}
 			MarkIngressRejected(c, IngressRejectQueryAPIKeyDeprecated)
-			AbortWithError(c, 400, "api_key_in_query_deprecated", "API key in query parameter is deprecated. Please use Authorization header instead.")
+			abortGatewayError(c, 400, "api_key_in_query_deprecated", "API key in query parameter is deprecated. Please use Authorization header instead.")
 			return
 		}
 
@@ -119,13 +119,13 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			}
 			if errors.Is(err, service.ErrAPIKeyAuthOverloaded) {
 				MarkIngressRejected(c, IngressRejectAPIKeyAuthOverloaded)
-				AbortWithError(c, http.StatusServiceUnavailable, "API_KEY_AUTH_OVERLOADED", "API key authentication is temporarily unavailable")
+				abortGatewayError(c, http.StatusServiceUnavailable, "API_KEY_AUTH_OVERLOADED", "API key authentication is temporarily unavailable")
 				return
 			}
 			if abortIfAPIKeyLookupClientGone(c, err) {
 				return
 			}
-			AbortWithError(c, 500, "INTERNAL_ERROR", "Failed to validate API key")
+			abortGatewayError(c, 500, "INTERNAL_ERROR", "Failed to validate API key")
 			return
 		}
 
@@ -163,7 +163,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		// 过期属于凭证生命周期边界，必须在 SimpleMode 与 skipBilling 之前无条件拦截，
 		// 避免已过期 Key 继续读取 /v1/sub2api/{key,account,groups,usage,billing}、/v1/models 或在 SimpleMode 放行。
 		if apiKey.Status == service.StatusAPIKeyExpired || apiKey.IsExpired() {
-			AbortWithError(c, http.StatusForbidden, "API_KEY_EXPIRED", "API key 已过期")
+			abortGatewayError(c, http.StatusForbidden, "API_KEY_EXPIRED", "API key 已过期")
 			return
 		}
 
@@ -178,7 +178,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				}
 				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonIPRestriction)
 				MarkIngressRejected(c, IngressRejectIPRestricted)
-				AbortWithError(c, 403, "ACCESS_DENIED", fmt.Sprintf("Access denied. Your IP is %s", clientIP))
+				abortGatewayError(c, 403, "ACCESS_DENIED", fmt.Sprintf("Access denied. Your IP is %s", clientIP))
 				return
 			}
 		}
@@ -197,19 +197,19 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		}
 		if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
 			if apiKey.Team == nil || !apiKey.Team.IsActive() {
-				AbortWithError(c, http.StatusForbidden, "TEAM_DISABLED", "Team is disabled or unavailable")
+				abortGatewayError(c, http.StatusForbidden, "TEAM_DISABLED", "Team is disabled or unavailable")
 				return
 			}
 			if apiKey.TeamMember == nil || !apiKey.TeamMember.IsActive() {
-				AbortWithError(c, http.StatusForbidden, "TEAM_MEMBER_INACTIVE", "User is not an active member of this team")
+				abortGatewayError(c, http.StatusForbidden, "TEAM_MEMBER_INACTIVE", "User is not an active member of this team")
 				return
 			}
 			if !teamInt64PtrEqual(apiKey.Team.SubsiteID, apiKey.User.SubsiteID) {
-				AbortWithError(c, http.StatusForbidden, "TEAM_SITE_MISMATCH", "User does not belong to the same site as this team")
+				abortGatewayError(c, http.StatusForbidden, "TEAM_SITE_MISMATCH", "User does not belong to the same site as this team")
 				return
 			}
 			if apiKey.Group != nil && apiKey.Group.IsSubscriptionType() {
-				AbortWithError(c, http.StatusForbidden, "TEAM_SUBSCRIPTION_NOT_SUPPORTED", "Subscription groups are not supported for team API keys")
+				abortGatewayError(c, http.StatusForbidden, "TEAM_SUBSCRIPTION_NOT_SUPPORTED", "Subscription groups are not supported for team API keys")
 				return
 			}
 		}
@@ -225,7 +225,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		var selfOperatedSnap *service.SubsiteSelfOperatedSnapshot
 		if apiKey.Group != nil && apiKey.Group.IsSelfOperated() {
 			if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
-				AbortWithError(c, http.StatusForbidden, "TEAM_GROUP_NOT_SUPPORTED", "Team API keys are not supported on this group")
+				abortGatewayError(c, http.StatusForbidden, "TEAM_GROUP_NOT_SUPPORTED", "Team API keys are not supported on this group")
 				return
 			}
 			selfOperatedSnap = apiKeyService.ResolveSelfOperatedSnapshot(c.Request.Context(), apiKey)
@@ -260,7 +260,10 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		// similarly allow zero-balance keys to clean up previously uploaded files,
 		// while still rejecting quota-exhausted keys and quota-exhausted team members.
 		openAIFileDeleteRequest := isOpenAIFileDeleteRequest(c.Request.Method, c.Request.URL.Path)
-		skipBilling := isModelDiscoveryRequest(c.Request.Method, c.Request.URL.Path) || c.Request.URL.Path == "/v1/usage" || codexUsageMeRequest || keySelfServiceRequest || isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path) || openAIFileDeleteRequest
+		// LiteLLM 兼容的用量/预算查询（/user/info、/key/info 等）同样只读：额度用完时
+		// 客户端仍要能读到用量，不能被计费门禁挡成 429。
+		skipBilling := isModelDiscoveryRequest(c.Request.Method, c.Request.URL.Path) || c.Request.URL.Path == "/v1/usage" || codexUsageMeRequest || keySelfServiceRequest || isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path) || openAIFileDeleteRequest ||
+			(c.Request.Method == http.MethodGet && litellmCompatQueryKeyPath(c.Request.URL.Path))
 
 		// ── 4. SimpleMode → early return ─────────────────────────────
 
@@ -293,7 +296,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			)
 			if subErr != nil {
 				if !skipBilling {
-					AbortWithError(c, 403, "SUBSCRIPTION_NOT_FOUND", "No active subscription found for this group")
+					abortWithSubscriptionLimit(c, service.ErrSubscriptionNotFound)
 					return
 				}
 				// skipBilling: 订阅不存在也放行，handler 会返回可用的数据
@@ -317,7 +320,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				abortWithCodexSpendLimitError(c, "Team member spend limit reached. Please contact your team administrator to adjust your quota.")
 				return
 			}
-			AbortWithError(c, http.StatusTooManyRequests, "TEAM_MEMBER_QUOTA_EXHAUSTED", "Team member quota exhausted")
+			abortWithQuotaError(c, "TEAM_MEMBER_QUOTA_EXHAUSTED", "Team member quota exhausted")
 			return
 		}
 
@@ -332,7 +335,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 
 			if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
 				if apiKey.TeamMember == nil || !apiKey.TeamMember.IsActive() {
-					AbortWithError(c, http.StatusForbidden, "TEAM_MEMBER_INACTIVE", "User is not an active member of this team")
+					abortGatewayError(c, http.StatusForbidden, "TEAM_MEMBER_INACTIVE", "User is not an active member of this team")
 					return
 				}
 				if apiKey.TeamMember.IsQuotaExhausted() {
@@ -340,7 +343,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 						abortWithCodexSpendLimitError(c, "Team member spend limit reached. Please contact your team administrator to adjust your quota.")
 						return
 					}
-					AbortWithError(c, http.StatusTooManyRequests, "TEAM_MEMBER_QUOTA_EXHAUSTED", "Team member quota exhausted")
+					abortWithQuotaError(c, "TEAM_MEMBER_QUOTA_EXHAUSTED", "Team member quota exhausted")
 					return
 				}
 				if apiKey.Team == nil || apiKey.Team.IsBudgetExhausted() {
@@ -348,7 +351,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 						abortWithCodexSpendLimitError(c, "Team spend budget limit reached. Please contact your team administrator to adjust the budget.")
 						return
 					}
-					AbortWithError(c, http.StatusTooManyRequests, "TEAM_BUDGET_EXHAUSTED", "Team budget limit exceeded")
+					abortWithQuotaError(c, "TEAM_BUDGET_EXHAUSTED", "Team budget limit exceeded")
 					return
 				}
 				if apiKeyBalanceBelowAuthThreshold(apiKey.Team.Balance, cfg) {
@@ -356,7 +359,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 						abortWithCodexSpendLimitError(c, "Team balance exhausted. Please contact your team administrator to top up the team balance.")
 						return
 					}
-					AbortWithError(c, http.StatusTooManyRequests, "INSUFFICIENT_TEAM_BALANCE", "Insufficient team balance")
+					abortWithQuotaError(c, "INSUFFICIENT_TEAM_BALANCE", "Insufficient team balance")
 					return
 				}
 			} else if subscription != nil {
@@ -367,22 +370,18 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				if needsMaintenance {
 					refreshed, maintenanceErr := subscriptionService.EnsureWindowMaintenance(c.Request.Context(), subscription)
 					if maintenanceErr != nil {
-						AbortWithError(c, 500, "SUBSCRIPTION_MAINTENANCE_FAILED", "Failed to maintain subscription usage windows")
+						abortGatewayError(c, 500, "SUBSCRIPTION_MAINTENANCE_FAILED", "Failed to maintain subscription usage windows")
 						return
 					}
 					subscription = refreshed
 					_, validateErr = subscriptionService.ValidateAndCheckLimits(subscription, apiKey.Group)
 				}
 				if validateErr != nil {
-					code := "SUBSCRIPTION_INVALID"
-					status := 403
-					if errors.Is(validateErr, service.ErrDailyLimitExceeded) ||
-						errors.Is(validateErr, service.ErrWeeklyLimitExceeded) ||
-						errors.Is(validateErr, service.ErrMonthlyLimitExceeded) {
-						code = "USAGE_LIMIT_EXCEEDED"
-						status = 429
+					// 额度窗口用完 → 429 + 恢复时间；订阅过期/暂停 → 402。正文同时兼容 OpenAI / Anthropic SDK。
+					if abortWithSubscriptionLimit(c, validateErr) {
+						return
 					}
-					AbortWithError(c, status, code, validateErr.Error())
+					abortGatewayError(c, http.StatusForbidden, "SUBSCRIPTION_INVALID", "Subscription is invalid or expired.")
 					return
 				}
 			} else if service.IsSelfOperatedBonusOnly(selfOperatedSnap) {
@@ -396,7 +395,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 					if subSvc.BonusRepository() != nil {
 						balDec, balErr := subSvc.GetBonusBalanceCached(c.Request.Context(), selfOperatedSnap.SubsiteID, apiKey.User.ID)
 						if balErr != nil {
-							AbortWithError(c, http.StatusServiceUnavailable, "BILLING_SERVICE_ERROR", "Billing service temporarily unavailable. Please retry later.")
+							abortGatewayError(c, http.StatusServiceUnavailable, "BILLING_SERVICE_ERROR", "Billing service temporarily unavailable. Please retry later.")
 							return
 						}
 						bonusBalance, _ = balDec.Float64()
@@ -463,12 +462,22 @@ func abortWithAPIKeyQuotaError(c *gin.Context) {
 		abortWithCodexSpendLimitError(c, "API key spend limit reached. Please increase this API key's quota limit or create a new API key in the console.")
 		return
 	}
-	const message = "API key 额度已用完"
-	if isOpenAICompatibleAPIKeyRequest(c) {
-		abortWithOpenAIQuotaError(c, http.StatusTooManyRequests, message)
-		return
-	}
-	AbortWithError(c, http.StatusTooManyRequests, "API_KEY_QUOTA_EXHAUSTED", message)
+	abortWithQuotaError(c, "API_KEY_QUOTA_EXHAUSTED", "API key 额度已用完")
+}
+
+// abortWithQuotaError writes a spent-quota rejection: 429 with OpenAI's
+// insufficient_quota type/code nested (what OpenAI clients and Codex key on)
+// and the specific code at the top level and as error.reason.
+func abortWithQuotaError(c *gin.Context, code, message string) {
+	abortWithGatewayError(c, gatewayError{
+		Status:    http.StatusTooManyRequests,
+		Code:      code,
+		Type:      "insufficient_quota",
+		ErrorCode: "insufficient_quota",
+		Reason:    code,
+		Message:   message,
+		NoRetry:   true,
+	})
 }
 
 // balanceExhaustedNotifier is registered at startup so the auth middleware can
@@ -490,12 +499,7 @@ func abortWithInsufficientBalance(c *gin.Context) {
 		abortWithCodexSpendLimitError(c, "Account balance exhausted. Please top up your balance in the console to continue.")
 		return
 	}
-	const message = "Insufficient account balance"
-	if isOpenAICompatibleAPIKeyRequest(c) || isOpenAIV1APIKeyRequest(c) {
-		abortWithOpenAIQuotaError(c, http.StatusTooManyRequests, message)
-		return
-	}
-	AbortWithError(c, http.StatusTooManyRequests, "INSUFFICIENT_BALANCE", message)
+	abortWithQuotaError(c, "INSUFFICIENT_BALANCE", "Insufficient account balance")
 }
 
 func abortWithInsufficientSubsiteBonus(c *gin.Context) {
@@ -503,81 +507,15 @@ func abortWithInsufficientSubsiteBonus(c *gin.Context) {
 		abortWithCodexSpendLimitError(c, "Account balance exhausted. Please top up your balance in the console to continue.")
 		return
 	}
-	const message = "Insufficient bonus balance"
-	if isOpenAICompatibleAPIKeyRequest(c) || isOpenAIV1APIKeyRequest(c) {
-		abortWithOpenAIQuotaError(c, http.StatusTooManyRequests, message)
-		return
-	}
-	AbortWithError(c, http.StatusTooManyRequests, "INSUFFICIENT_BONUS_BALANCE", message)
+	abortWithQuotaError(c, "INSUFFICIENT_BONUS_BALANCE", "Insufficient bonus balance")
 }
 
 func abortWithBalanceDisabled(c *gin.Context) {
-	const message = "Account balance is disabled"
-	if isAnthropicMessagesAPIKeyRequest(c) {
-		AnthropicErrorWriter(c, http.StatusForbidden, message)
-		c.Abort()
-		return
-	}
-	AbortWithError(c, http.StatusForbidden, "BALANCE_DISABLED", message)
+	abortGatewayError(c, http.StatusForbidden, "BALANCE_DISABLED", "Account balance is disabled")
 }
 
 func abortWithAPIKeyAuthError(c *gin.Context, statusCode int, code, message string) {
-	if statusCode == http.StatusUnauthorized && isAnthropicMessagesAPIKeyRequest(c) {
-		AnthropicErrorWriter(c, statusCode, message)
-		c.Abort()
-		return
-	}
-	AbortWithError(c, statusCode, code, message)
-}
-
-func isAnthropicMessagesAPIKeyRequest(c *gin.Context) bool {
-	if c == nil || c.Request == nil || c.Request.URL == nil {
-		return false
-	}
-	path := strings.TrimRight(c.Request.URL.Path, "/")
-	for _, root := range []string{
-		"/v1/messages",
-		"/messages",
-		"/anthropic/v1/messages",
-		"/anthropic/messages",
-		"/antigravity/v1/messages",
-		"/antigravity/messages",
-	} {
-		if path == root || strings.HasPrefix(path, root+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-func isOpenAICompatibleAPIKeyRequest(c *gin.Context) bool {
-	if c == nil || c.Request == nil || c.Request.URL == nil {
-		return false
-	}
-
-	path := strings.TrimRight(c.Request.URL.Path, "/")
-	for _, root := range []string{
-		"/v1/responses",
-		"/openai/v1/responses",
-		"/responses",
-		"/backend-api/codex/responses",
-	} {
-		if path == root || strings.HasPrefix(path, root+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-func isOpenAIV1APIKeyRequest(c *gin.Context) bool {
-	if c == nil || c.Request == nil || c.Request.URL == nil {
-		return false
-	}
-	path := strings.TrimRight(c.Request.URL.Path, "/")
-	if path == "/v1" || strings.HasPrefix(path, "/v1/") {
-		return true
-	}
-	return path == "/openai/v1" || strings.HasPrefix(path, "/openai/v1/")
+	abortGatewayError(c, statusCode, code, message)
 }
 
 func isModelDiscoveryRequest(method, path string) bool {
@@ -700,7 +638,7 @@ func abortIfAPIKeyGroupUnavailable(c *gin.Context, apiKey *service.APIKey) bool 
 	} else {
 		MarkIngressRejected(c, IngressRejectGroupDisabled)
 	}
-	AbortWithError(c, 403, code, message)
+	abortGatewayError(c, 403, code, message)
 	return true
 }
 
@@ -710,7 +648,7 @@ func abortIfAPIKeyGroupNotAllowed(c *gin.Context, apiKeyService *service.APIKeyS
 	}
 	service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable)
 	MarkIngressRejected(c, IngressRejectGroupNotAllowed)
-	AbortWithError(c, 403, "GROUP_NOT_ALLOWED", "API Key 所属专属分组不再允许当前用户使用")
+	abortGatewayError(c, 403, "GROUP_NOT_ALLOWED", "API Key 所属专属分组不再允许当前用户使用")
 	return true
 }
 

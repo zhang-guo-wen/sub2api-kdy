@@ -787,47 +787,55 @@ func TestAPIKeyAuthAnthropicMessagesRoutesReturnAnthropic401Format(t *testing.T)
 		xAPIKey     string
 		authHeader  string
 		wantMessage string
+		wantCode    string
 		wantReason  IngressRejectReason
 	}{
 		{
 			name:        "invalid key",
 			xAPIKey:     "bad-key",
 			wantMessage: "Invalid API key",
+			wantCode:    "INVALID_API_KEY",
 			wantReason:  IngressRejectInvalidAPIKey,
 		},
 		{
 			name:        "missing key",
 			wantMessage: "API key is required in Authorization header (Bearer scheme), x-api-key header, or x-goog-api-key header",
+			wantCode:    "API_KEY_REQUIRED",
 			wantReason:  IngressRejectAPIKeyRequired,
 		},
 		{
 			name:        "malformed authorization header",
 			authHeader:  "Basic not-bearer",
 			wantMessage: "API key is required in Authorization header (Bearer scheme), x-api-key header, or x-goog-api-key header",
+			wantCode:    "API_KEY_REQUIRED",
 			wantReason:  IngressRejectInvalidAPIKey,
 		},
 		{
 			name:        "oversized x-api-key",
 			xAPIKey:     strings.Repeat("a", service.MaxAPIKeyCredentialBytes+1),
 			wantMessage: "Invalid API key",
+			wantCode:    "INVALID_API_KEY",
 			wantReason:  IngressRejectInvalidAPIKey,
 		},
 		{
 			name:        "oversized authorization header",
 			authHeader:  "Bearer " + strings.Repeat("b", maxAPIKeyAuthorizationHeaderBytes+1),
 			wantMessage: "Invalid API key",
+			wantCode:    "INVALID_API_KEY",
 			wantReason:  IngressRejectInvalidAPIKey,
 		},
 		{
 			name:        "disabled key",
 			xAPIKey:     disabledKey.Key,
 			wantMessage: "API key is disabled",
+			wantCode:    "API_KEY_DISABLED",
 			wantReason:  IngressRejectAPIKeyDisabled,
 		},
 		{
 			name:        "inactive user",
 			xAPIKey:     inactiveUserKey.Key,
 			wantMessage: "User account is not active",
+			wantCode:    "USER_INACTIVE",
 			wantReason:  IngressRejectUserInactive,
 		},
 	}
@@ -894,12 +902,13 @@ func TestAPIKeyAuthAnthropicMessagesRoutesReturnAnthropic401Format(t *testing.T)
 				require.Equal(t, "error", body.Type)
 				require.Equal(t, "authentication_error", body.Error.Type)
 				require.Equal(t, tc.wantMessage, body.Error.Message)
-				require.Empty(t, body.Code)
+				require.Equal(t, tc.wantCode, body.Code, "the superset envelope keeps the stable machine code for legacy callers")
 			})
 		}
 	}
 
-	// Non-Anthropic routes must keep their existing custom error shape unchanged.
+	// Non-Anthropic gateway routes use the same superset envelope so SDKs can read
+	// authentication failures while legacy callers still see the flat code/message.
 	for _, tc := range []struct {
 		method string
 		path   string
@@ -917,7 +926,17 @@ func TestAPIKeyAuthAnthropicMessagesRoutesReturnAnthropic401Format(t *testing.T)
 			require.Equal(t, http.StatusUnauthorized, w.Code)
 			require.True(t, gotRejected)
 			require.Equal(t, IngressRejectInvalidAPIKey, gotReason)
-			require.JSONEq(t, `{"code":"INVALID_API_KEY","message":"Invalid API key"}`, w.Body.String())
+			require.JSONEq(t, `{
+				"type":"error",
+				"code":"INVALID_API_KEY",
+				"message":"Invalid API key",
+				"error":{
+					"type":"authentication_error",
+					"code":"INVALID_API_KEY",
+					"message":"Invalid API key",
+					"param":null
+				}
+			}`, w.Body.String())
 		})
 	}
 }
