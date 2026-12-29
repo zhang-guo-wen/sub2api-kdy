@@ -764,10 +764,10 @@ func (s *OpenAIGatewayService) readValidatedOpenAICompatBufferedResponse(
 	upstreamModel string,
 	startTime time.Time,
 	spec openAICompatBufferedReadSpec,
-) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, *OpenAIForwardResult, error, bool) {
+) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, *openAIImageOutputCounter, *OpenAIForwardResult, error, bool) {
 	requestID := resp.Header.Get("x-request-id")
 
-	finalResponse, usage, acc, bufferedOutputTokens, terminalEventType, terminalRawPayload, err := s.readOpenAICompatBufferedTerminalForAccount(resp, c, account, spec.logLabel, requestID)
+	finalResponse, usage, acc, imageCounter, bufferedOutputTokens, terminalEventType, terminalRawPayload, err := s.readOpenAICompatBufferedTerminalForAccount(resp, c, account, spec.logLabel, requestID)
 	if err != nil {
 		if isBalanceHoldTopUpError(err) {
 			s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, spec.holdOriginLabel, err)
@@ -797,12 +797,13 @@ func (s *OpenAIGatewayService) readValidatedOpenAICompatBufferedResponse(
 				incomplete.UpstreamModel = upstreamModel
 			}
 			applyCompatIncompleteUsage(c, &base.Usage, incomplete)
+			applyOpenAIImageOutputsToResult(base, imageCounter)
 			base.IncompleteStream = true
-			return nil, usage, nil, base, err, true
+			return nil, usage, nil, imageCounter, base, err, true
 		}
 		if errors.Is(err, errOpenAIUpstreamWaitLimit) {
 			writeOpenAIStreamSilenceError(c, false)
-			return nil, usage, nil, openAIStreamSilenceResult(resp, usage, originalModel, billingModel, upstreamModel, false, startTime), openAIStreamSilenceError(err), true
+			return nil, usage, nil, imageCounter, openAIStreamSilenceResult(resp, usage, originalModel, billingModel, upstreamModel, false, startTime), openAIStreamSilenceError(err), true
 		}
 		var gone *compatClientGoneError
 		if errors.As(err, &gone) {
@@ -820,17 +821,18 @@ func (s *OpenAIGatewayService) readValidatedOpenAICompatBufferedResponse(
 				Stream:                        false,
 				Duration:                      time.Since(startTime),
 			}
+			applyOpenAIImageOutputsToResult(base, imageCounter)
 			if result := compatBufferedGoneResultWithOutput(c, account, spec.incompletePath, base, usage, bufferedOutputTokens, gone.cause); result != nil {
-				return nil, usage, nil, result, nil, true
+				return nil, usage, nil, imageCounter, result, nil, true
 			}
 			err = gone.asReadError()
 		}
-		return nil, usage, nil, nil, spec.onReadError(err), true
+		return nil, usage, nil, imageCounter, nil, spec.onReadError(err), true
 	}
 
 	if finalResponse == nil {
 		spec.writeError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
-		return nil, usage, nil, nil, fmt.Errorf("upstream stream ended without terminal event"), true
+		return nil, usage, nil, imageCounter, nil, fmt.Errorf("upstream stream ended without terminal event"), true
 	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -841,7 +843,7 @@ func (s *OpenAIGatewayService) readValidatedOpenAICompatBufferedResponse(
 
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
 		if refusalErr := s.writeGrokModerationRefusalProtocolError(resp, c, account, openAICompatBufferedTerminalPayload(c, finalResponse)); refusalErr != nil {
-			return nil, usage, nil, nil, refusalErr, true
+			return nil, usage, nil, imageCounter, nil, refusalErr, true
 		}
 		payload := terminalRawPayload
 		if len(payload) == 0 {
@@ -861,15 +863,22 @@ func (s *OpenAIGatewayService) readValidatedOpenAICompatBufferedResponse(
 				clientMsg = "Request blocked by upstream cyber-security policy"
 			}
 			spec.writeError(c, http.StatusBadRequest, "invalid_request_error", clientMsg)
-			return nil, usage, nil, nil, fmt.Errorf("openai cyber_policy: %s", msg), true
+			return nil, usage, nil, imageCounter, nil, fmt.Errorf("openai cyber_policy: %s", msg), true
 		}
 		message := openAICompatFailedResponseMessage(finalResponse)
-		shouldFailover := openAIStreamFailedEventShouldFailover(payload, message)
-		if strings.TrimSpace(terminalEventType) == "error" {
-			shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
+		safeguardHit := isClaudeSafeguardForAccount(account, http.StatusOK, payload, originalModel, billingModel, upstreamModel)
+		shouldFailover := false
+		if !safeguardHit {
+			shouldFailover = openAIStreamFailedEventShouldFailover(payload, message)
+			if strings.TrimSpace(terminalEventType) == "error" {
+				shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
+			}
 		}
 		if shouldFailover {
-			return nil, usage, nil, nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp.Header), true
+			return nil, usage, nil, imageCounter, nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp.Header), true
+		}
+		if !MarkClaudeSafeguardErrorForAccount(c, account, http.StatusOK, payload, nil, originalModel, billingModel, upstreamModel) {
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payload, resp.Header.Get("x-request-id"))
 		}
 		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 		if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
@@ -880,7 +889,7 @@ func (s *OpenAIGatewayService) readValidatedOpenAICompatBufferedResponse(
 			}
 			MarkResponseCommitted(c)
 			spec.writeError(c, status, errType, errMsg)
-			return nil, usage, nil, nil, fmt.Errorf("upstream response failed (passthrough): %s", errMsg), true
+			return nil, usage, nil, imageCounter, nil, fmt.Errorf("upstream response failed (passthrough): %s", errMsg), true
 		}
 		if isOpenAIStreamDeterministicClientError(payload, message) {
 			clientMsg := s.sanitizeOpenAICompatClientErrorMessage(c, account, message)
@@ -888,13 +897,13 @@ func (s *OpenAIGatewayService) readValidatedOpenAICompatBufferedResponse(
 			setOpsUpstreamError(c, http.StatusBadRequest, clientMsg, "")
 			MarkResponseCommitted(c)
 			spec.writeError(c, http.StatusBadRequest, openAIUpstreamClientErrorFallbackType, clientMsg)
-			return nil, usage, nil, nil, fmt.Errorf("upstream response failed: %s", clientMsg), true
+			return nil, usage, nil, imageCounter, nil, fmt.Errorf("upstream response failed: %s", clientMsg), true
 		}
 		spec.writeError(c, http.StatusBadGateway, spec.failedFallbackErrType, message)
-		return nil, usage, nil, nil, fmt.Errorf("upstream response failed: %s", message), true
+		return nil, usage, nil, imageCounter, nil, fmt.Errorf("upstream response failed: %s", message), true
 	}
 
-	return finalResponse, usage, acc, nil, nil, false
+	return finalResponse, usage, acc, imageCounter, nil, nil, false
 }
 
 // This is used when the client requested stream=false but the upstream is always
@@ -910,7 +919,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	finalResponse, usage, acc, earlyRes, earlyErr, stopped := s.readValidatedOpenAICompatBufferedResponse(
+	finalResponse, usage, acc, imageCounter, earlyRes, earlyErr, stopped := s.readValidatedOpenAICompatBufferedResponse(
 		resp, c, account, originalModel, billingModel, upstreamModel, startTime,
 		openAICompatBufferedReadSpec{
 			logLabel:              "openai messages buffered",
@@ -920,11 +929,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 			failedFallbackErrType: "api_error",
 			writeError:            writeAnthropicError,
 			onReadError: func(err error) error {
-				var readErr *openAICompatBufferedReadError
-				if errors.As(err, &readErr) && readErr != nil {
-					return readErr.cause
-				}
-				return err
+				return s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, upstreamModel, err)
 			},
 		},
 	)
@@ -939,6 +944,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	// When the terminal event has an empty output array, reconstruct from
 	// accumulated delta events so the client receives the full content.
 	acc.SupplementResponseOutput(finalResponse)
+	MarkOpenAIResponsesStructRefusal(c, finalResponse, resp.Header.Get("x-request-id"))
 
 	anthropicResp := apicompat.ResponsesToAnthropicWithOptions(finalResponse, originalModel, account.Platform == PlatformDeepseek)
 
@@ -963,6 +969,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 		Duration:                      time.Since(startTime),
 		SearchCount:                   countOpenAIBufferedNativeSearchCalls(c, account, finalResponse),
 	}
+	applyOpenAIImageOutputsToResult(result, imageCounter)
 	return result, nil
 }
 
@@ -1476,7 +1483,8 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	logPrefix string,
 	requestID string,
 ) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, int, string, []byte, error) {
-	return s.readOpenAICompatBufferedTerminalForAccount(resp, c, nil, logPrefix, requestID)
+	response, usage, acc, _, outputTokens, eventType, rawPayload, err := s.readOpenAICompatBufferedTerminalForAccount(resp, c, nil, logPrefix, requestID)
+	return response, usage, acc, outputTokens, eventType, rawPayload, err
 }
 
 func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
@@ -1485,15 +1493,16 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
 	account *Account,
 	logPrefix string,
 	requestID string,
-) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, int, string, []byte, error) {
+) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, *openAIImageOutputCounter, int, string, []byte, error) {
 	acc := apicompat.NewBufferedResponseAccumulator()
+	imageCounter := newOpenAIImageOutputCounter()
 	var outputMeter apicompat.ResponsesOutputMeter
 	var usage OpenAIUsage
 	if c != nil {
 		c.Set(openAICompatBufferedTerminalRawKey, []byte(nil))
 	}
 	if resp == nil || resp.Body == nil {
-		return nil, usage, acc, 0, "", nil, errors.New("upstream response body is nil")
+		return nil, usage, acc, imageCounter, 0, "", nil, errors.New("upstream response body is nil")
 	}
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
@@ -1566,6 +1575,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
 				if frame, ok := parser.Finish(); ok {
 					payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 					payloadBytes := restoreCodexToolNamesFromContext(c, []byte(payload))
+					imageCounter.AddSSEData(payloadBytes)
 					var event apicompat.ResponsesStreamEvent
 					if err := json.Unmarshal(payloadBytes, &event); err == nil {
 						s.parseSSEUsageBytesWithType(payloadBytes, event.Type, &usage)
@@ -1574,7 +1584,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
 						if n := responsesEventOutputBytes(&event); n > 0 {
 							if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, n); topUpErr != nil {
 								_ = resp.Body.Close()
-								return nil, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, wrapStreamOutputHoldTopUpFailure(topUpErr)
+								return nil, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, wrapStreamOutputHoldTopUpFailure(topUpErr)
 							}
 						}
 						if response := openAICompatTerminalResponse(&event, payloadBytes); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
@@ -1590,22 +1600,22 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
 							if response.Usage != nil {
 								usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
 							}
-							return response, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), event.Type, payloadBytes, nil
+							return response, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), event.Type, payloadBytes, nil
 						}
 					}
 				}
 				if watch.Gone() {
-					return nil, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, &compatClientGoneError{}
+					return nil, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, &compatClientGoneError{}
 				}
-				return nil, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, nil
+				return nil, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, nil
 			}
 			resetTimeout()
 			if ev.Err != nil {
 				if errors.Is(ev.Err, errOpenAISSEPanic) {
-					return nil, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, errOpenAISSEPanic
+					return nil, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, errOpenAISSEPanic
 				}
 				if isGinClientStreamDisconnect(c, false, watch.Gone()) {
-					return nil, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, &compatClientGoneError{cause: ev.Err}
+					return nil, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, &compatClientGoneError{cause: ev.Err}
 				}
 				readErr := normalizeNonClientCancelError(ev.Err)
 				if !errors.Is(readErr, context.DeadlineExceeded) {
@@ -1614,15 +1624,15 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
 						zap.String("request_id", requestID),
 					)
 				}
-				return nil, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, &openAICompatBufferedReadError{cause: readErr}
+				return nil, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, &openAICompatBufferedReadError{cause: readErr}
 			}
 
 			line := string(ev.Line)
 			if isOpenAICompatDoneSentinelLine(line) {
 				if watch.Gone() {
-					return nil, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, &compatClientGoneError{}
+					return nil, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, &compatClientGoneError{}
 				}
-				return nil, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, nil
+				return nil, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, nil
 			}
 			frame, ok := parser.AddLine(line)
 			if !ok {
@@ -1630,6 +1640,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
 			}
 			payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 			payloadBytes := restoreCodexToolNamesFromContext(c, []byte(payload))
+			imageCounter.AddSSEData(payloadBytes)
 
 			var event apicompat.ResponsesStreamEvent
 			if err := json.Unmarshal(payloadBytes, &event); err != nil {
@@ -1646,7 +1657,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
 			if n := responsesEventOutputBytes(&event); n > 0 {
 				if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, n); topUpErr != nil {
 					_ = resp.Body.Close()
-					return nil, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, wrapStreamOutputHoldTopUpFailure(topUpErr)
+					return nil, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, wrapStreamOutputHoldTopUpFailure(topUpErr)
 				}
 			}
 
@@ -1663,7 +1674,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
 				if response.Usage != nil {
 					usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
 				}
-				return response, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), event.Type, payloadBytes, nil
+				return response, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), event.Type, payloadBytes, nil
 			}
 
 		case <-clientCancelCh:
@@ -1675,18 +1686,18 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
 			}
 
 		case <-graceCh:
-			return nil, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, &compatClientGoneError{}
+			return nil, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, &compatClientGoneError{}
 
 		case <-timeoutCh:
 			_ = resp.Body.Close()
 			if watch.Gone() {
-				return nil, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, &compatClientGoneError{}
+				return nil, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, &compatClientGoneError{}
 			}
 			logger.L().Warn(logPrefix+": data interval timeout",
 				zap.String("request_id", requestID),
 				zap.Duration("interval", streamInterval),
 			)
-			return nil, usage, acc, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, fmt.Errorf("stream data interval timeout")
+			return nil, usage, acc, imageCounter, max(outputMeter.Tokens(), estimateIncompleteStreamOutputTokens(acc)), "", nil, fmt.Errorf("stream data interval timeout")
 		}
 	}
 }
@@ -1791,6 +1802,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
 	}
+	imageCounter := newOpenAIImageOutputCounter()
 
 	// resultWithUsage builds the final result snapshot.
 	sawFinalOutput := false
@@ -1816,6 +1828,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if searchCount > 0 {
 			out.SearchCount = searchCount
 		}
+		applyOpenAIImageOutputsToResult(out, imageCounter)
 		return out
 	}
 
@@ -1848,6 +1861,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			event.Type = "error"
 		}
 		observer.ObserveOpenAI(restoredPayload, event.Type)
+		imageCounter.AddSSEData(restoredPayload)
 		s.parseSSEUsageBytesWithType(restoredPayload, event.Type, &usage)
 		streamOutputMeter.ObserveEvent(event.Type, restoredPayload)
 
@@ -1894,6 +1908,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			if !isBareErrorEvent && eventType != "response.failed" && usage.OutputTokens > 0 {
 				sawFinalOutput = true
 			}
+			if eventType == "response.incomplete" || IsOpenAIRefusalStreamEvent(eventType, rawPayload) {
+				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, rawPayload, resp.Header.Get("x-request-id"))
+			}
 			// cyber_policy 致命不可重试：标记供 handler 事后记录；以 Anthropic SSE error 事件
 			// 回写让客户端感知并停止重试（F4），丢弃后续转换输出。
 			if eventType == "response.failed" || isBareErrorEvent {
@@ -1932,13 +1949,20 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				// Once Anthropic output has started, switching accounts would splice
 				// two model streams together. Surface a proper Anthropic error event
 				// instead of returning a failover error that the handler cannot retry.
-				shouldFailover := openAIStreamFailedEventShouldFailover(payloadBytes, message)
-				if isBareErrorEvent {
-					shouldFailover = openAIStreamErrorEventShouldFailover(payloadBytes, message)
+				safeguardHit := isClaudeSafeguardForAccount(account, http.StatusOK, payloadBytes, originalModel, billingModel, upstreamModel)
+				shouldFailover := false
+				if !safeguardHit {
+					shouldFailover = openAIStreamFailedEventShouldFailover(payloadBytes, message)
+					if isBareErrorEvent {
+						shouldFailover = openAIStreamErrorEventShouldFailover(payloadBytes, message)
+					}
 				}
 				if !clientOutputStarted && shouldFailover {
 					streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp.Header)
 					return true
+				}
+				if !MarkClaudeSafeguardErrorForAccount(c, account, http.StatusOK, payloadBytes, nil, originalModel, billingModel, upstreamModel) {
+					MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payloadBytes, resp.Header.Get("x-request-id"))
 				}
 				message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 				errStatus, errType, errMsg := http.StatusBadGateway, "api_error", message
@@ -2145,6 +2169,29 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			)
 		}
 	}
+	finishReadErr := func(err error) (*OpenAIForwardResult, error) {
+		handleScanErr(err)
+		// Only treat confirmed client disconnect / ended client context as client-gone;
+		// an upstream Canceled or DeadlineExceeded while the client is still attached
+		// must stay eligible for pre-output failover.
+		gone := isGinClientStreamDisconnect(c, clientDisconnected, watch.Gone())
+		if gone {
+			return finishIncomplete(fmt.Errorf("stream usage incomplete: %w", err))
+		}
+		if errors.Is(err, errOpenAIUpstreamWaitLimit) || len(pendingBareError) > 0 {
+			return finishIncomplete(err)
+		}
+		errForEnd := normalizeNonClientCancelError(err)
+		if !openAIStreamClientOutputStarted(c, clientOutputStarted) && isOpenAIUpstreamStreamReadFailure(errForEnd, openAIRequestContext(c)) {
+			failoverErr := s.newOpenAIStreamReadFailoverError(c, account, resp.Header, requestID, errForEnd, upstreamModel)
+			if !errors.Is(errForEnd, ErrUpstreamContextCanceled) {
+				failoverErr = markOpenAIStreamEndedWithoutTerminal(failoverErr)
+			}
+			return finishIncomplete(failoverErr)
+		}
+		s.observeOpenAIUpstreamStreamReadError(openAIRequestContext(c), account, errForEnd, false)
+		return finishIncomplete(fmt.Errorf("stream usage incomplete: %w", errForEnd))
+	}
 	missingTerminalErr := func() (*OpenAIForwardResult, error) {
 		if len(pendingBareError) > 0 {
 			return finalizeStream()
@@ -2199,21 +2246,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			handleScanErr(err)
-			// Only treat confirmed client disconnect / ended client context as client-gone;
-			// an upstream Canceled or DeadlineExceeded while the client is still attached
-			// must stay eligible for pre-output failover.
-			gone := isGinClientStreamDisconnect(c, clientDisconnected, watch.Gone())
-			errForEnd := err
-			if !gone {
-				errForEnd = normalizeNonClientCancelError(err)
-			}
-			return s.openAICompatStreamEnd(c, account, requestID, upstreamModel,
-				"OpenAI messages stream disconnected before completion",
-				!gone && !clientOutputStarted,
-				fmt.Errorf("stream usage incomplete: %w", errForEnd),
-				finishIncomplete,
-			)
+			return finishReadErr(err)
 		}
 		if frame, ok := parser.Finish(); ok {
 			if strings.TrimSpace(frame.Data) == "[DONE]" {
@@ -2266,18 +2299,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				if errors.Is(ev.Err, errOpenAISSEPanic) {
 					return finishIncomplete(errOpenAISSEPanic)
 				}
-				handleScanErr(ev.Err)
-				gone := isGinClientStreamDisconnect(c, clientDisconnected, watch.Gone())
-				errForEnd := ev.Err
-				if !gone {
-					errForEnd = normalizeNonClientCancelError(ev.Err)
-				}
-				return s.openAICompatStreamEnd(c, account, requestID, upstreamModel,
-					"OpenAI messages stream disconnected before completion",
-					!gone && !clientOutputStarted,
-					fmt.Errorf("stream usage incomplete: %w", errForEnd),
-					finishIncomplete,
-				)
+				return finishReadErr(ev.Err)
 			}
 			lastDataAt = time.Now()
 			line := string(ev.Line)

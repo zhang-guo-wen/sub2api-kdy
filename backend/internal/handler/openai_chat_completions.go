@@ -425,7 +425,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		setOpsSelectedAccountModel(c, account)
 
 		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlotWithFailover(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog, lastFailoverErr, nil)
-		switch h.openAISlotLoopActionWithFailover(c, slotResult, account.ID, apiKey.GroupID, sessionHash, failedAccountIDs, &profitVetoCount, streamStarted, reqLog, &accountSlotBusySeen, lastFailoverErr, nil) {
+		slotSessionHash := sessionHash
+		if selection.PreserveStickyBinding() {
+			slotSessionHash = ""
+		}
+		switch h.openAISlotLoopActionWithFailover(c, slotResult, account.ID, apiKey.GroupID, slotSessionHash, failedAccountIDs, &profitVetoCount, streamStarted, reqLog, &accountSlotBusySeen, lastFailoverErr, nil) {
 		case openAISlotLoopStop:
 			retainedUsage.settle(nil)
 			return
@@ -488,6 +492,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			deferredCyberChat.capture(c, func(hasSettledUsage bool) {
 				h.recordCyberPolicyIfMarkedWithPrecomputed(c, attemptAPIKey, attemptAccount, attemptSub, reqModel, shouldRecordStandaloneCyberUsage(attemptErr, hasSettledUsage), attemptBlockBody, precomputedCyberPlan, hasPrecomputedCyber, body, precomputedCyberLastUserTurn, attemptChannelFields, attemptPayloadHash)
 			})
+		} else if service.GetOpsOpenAISafety(c) != nil {
+			if isUpstreamFailoverError(err) {
+				service.ClearOpsOpenAISafety(c)
+			} else {
+				h.recordOpenAISafetyIfMarked(c, apiKey, account, reqModel, body, precomputedCyberLastUserTurn)
+			}
 		}
 
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
@@ -593,6 +603,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						retainedUsage.settle(openAISettleUsage(result, submitChatUsage))
 						h.handleFailoverExhausted(c, failoverErr, true)
 						return
+					}
+					if c.Writer.Written() {
+						streamStarted = true
 					}
 					shouldRetryNext := failoverErr.ShouldRetryNextAccount()
 					if shouldRetryNext {

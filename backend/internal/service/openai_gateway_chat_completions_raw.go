@@ -299,14 +299,15 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		re := extractCCReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
 		re = ApplyThinkingEnabledFallback(re, body, billingModel)
 		return &OpenAIForwardResult{
-			Usage:            bridgeUsage,
-			Model:            originalModel,
-			BillingModel:     billingModel,
-			UpstreamModel:    upstreamModel,
-			ReasoningEffort:  re,
-			Stream:           clientStream,
-			Duration:         time.Since(startTime),
-			ClientDisconnect: true,
+			Usage:                bridgeUsage,
+			Model:                originalModel,
+			BillingModel:         billingModel,
+			UpstreamModel:        upstreamModel,
+			ReasoningEffort:      re,
+			Stream:               clientStream,
+			Duration:             time.Since(startTime),
+			ClientDisconnect:     true,
+			ImageCountUnmeasured: true,
 		}
 	}
 	EvictStaleBodyTopSlots(c, upstreamBody)
@@ -846,6 +847,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			ClientDisconnect:              !doneDeliveredToClient && (clientDisconnected || watch.Gone()),
 			NonBillableUpstreamError:      nonBillable,
 			PolicyRefusalBilled:           policyRefusal || usage.Refusal,
+			ImageCountUnmeasured:          true,
 		}
 	}
 	// finishIncomplete bills what the stream produced and the input that was sent when
@@ -979,6 +981,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				if fastFrame.hasPolicyRefusal {
 					policyRefusal = true
 				}
+				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), requestID)
 				observedBytes = tally.AddPayload(payload)
 				var lazyRoot gjson.Result
 				parsedRoot := false
@@ -1011,6 +1014,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 					}
 				}
 			} else if !isDoneLine {
+				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), requestID)
 				root := gjson.Parse(payload)
 				terminal.ObserveRoot(root, trimmedPayload)
 				if terminal.Terminated() && !refusalDetector.IsSilentRefusal() {
@@ -2192,6 +2196,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 				ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
 				Stream:                        false,
 				Duration:                      time.Since(startTime),
+				ImageCountUnmeasured:          true,
 			}
 			if result := compatBufferedGoneResult(c, account, "raw_chat_buffered", base, OpenAIUsage{}, nil, err); result != nil {
 				return result, nil
@@ -2207,6 +2212,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
+	MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, respBody, requestID)
 	if account != nil && account.IsGrok() {
 		trimmedBody := bytes.TrimSpace(respBody)
 		if len(trimmedBody) > 0 && trimmedBody[0] != '{' && trimmedBody[0] != '[' {
@@ -2278,6 +2284,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
 		Stream:                        false,
 		Duration:                      time.Since(startTime),
+		ImageCountUnmeasured:          true,
 	}
 	if result.NonBillableUpstreamError {
 		message := extractOpenAISSEErrorMessage(respBody)

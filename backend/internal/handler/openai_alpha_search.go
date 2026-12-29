@@ -106,6 +106,20 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 
+	// Queue before reserving shared user/account slots or balance. A search
+	// burst must not tie up those resources while waiting for admission.
+	if h.alphaSearchLimiter != nil {
+		release := h.alphaSearchLimiter.acquire(c.Request.Context(), subject.UserID)
+		if release == nil {
+			if c.Request.Context().Err() == nil {
+				c.Header("Retry-After", "1")
+				h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "Alpha search queue full or wait timed out")
+			}
+			return
+		}
+		defer release()
+	}
+
 	userRelease, acquired := h.acquireResponsesUserSlot(c, subject.UserID, subject.Concurrency, false, &streamStarted, reqLog)
 	if !acquired {
 		return
@@ -225,7 +239,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		account := selection.Account
 		setOpsSelectedAccountModel(c, account)
 		accountRelease, slotResult := h.acquireResponsesAccountSlotWithFailover(c, apiKey.GroupID, sessionHash, selection, false, &streamStarted, reqLog, lastFailoverErr, nil)
-		switch h.openAISlotLoopActionWithFailover(c, slotResult, account.ID, apiKey.GroupID, sessionHash, failedAccountIDs, &profitVetoCount, streamStarted, reqLog, &accountSlotBusySeen, lastFailoverErr, nil) {
+		switch h.openAISlotLoopActionWithFailover(c, slotResult, account.ID, apiKey.GroupID, openAISlotSessionHash(sessionHash, selection), failedAccountIDs, &profitVetoCount, streamStarted, reqLog, &accountSlotBusySeen, lastFailoverErr, nil) {
 		case openAISlotLoopStop:
 			return
 		case openAISlotLoopRotate:

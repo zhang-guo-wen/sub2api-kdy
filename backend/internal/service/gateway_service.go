@@ -198,6 +198,12 @@ func anthropicStreamEventIsTerminal(eventName, data string) bool {
 	return gjson.Get(trimmed, "type").String() == "message_stop"
 }
 
+// anthropicStreamDataIsPing reports whether an Anthropic SSE data payload is a
+// ping event, which only keeps the connection alive and carries no output.
+func anthropicStreamDataIsPing(data string) bool {
+	return gjson.Get(data, "type").String() == "ping"
+}
+
 func cloneStringSlice(src []string) []string {
 	if len(src) == 0 {
 		return nil
@@ -615,6 +621,10 @@ type AccountSelectionResult struct {
 	Acquired         bool
 	ReleaseFunc      func()
 	WaitPlan         *AccountWaitPlan // nil means no wait allowed
+	// stickySessionHit 标记本次选号是否直接命中既有粘性会话账号。
+	stickySessionHit bool
+	// preserveStickyBinding 标记本次选号为临时溢出，调用方准入后不得覆写既有粘性绑定。
+	preserveStickyBinding bool
 	// profitGate 携带本次选号真实生效的利润门（无门为 nil）。门安装在调度栈的
 	// 局部 ctx 上，handler 必须经 ContextWithSelectionProfitGate 重放后才能在
 	// 调度栈之外做抢槽后终检与准入后粘性绑定。
@@ -626,6 +636,11 @@ type AccountSelectionResult struct {
 // ProfitGateActive 报告本次选号是否处于利润门之下。
 func (r *AccountSelectionResult) ProfitGateActive() bool {
 	return r != nil && r.profitGate != nil
+}
+
+// PreserveStickyBinding 报告本次选号是否需要保留既有粘性绑定（临时溢出不得覆写）。
+func (r *AccountSelectionResult) PreserveStickyBinding() bool {
+	return r != nil && r.preserveStickyBinding
 }
 
 // ReleaseRouteProbe releases any half-open route-group probe claimed for this
@@ -667,9 +682,9 @@ type ClaudeUsage struct {
 // claudeStopReasonRefusal 是 Anthropic 违规拒答的结构化 stop_reason。
 const claudeStopReasonRefusal = "refusal"
 
-// noteStopReason 记录上游给出的 stop_reason；只有 refusal 会置位 Refusal，其它值（含空）一律不动。
+// noteStopReason 记录上游给出的 stop_reason；refusal（含 Bedrock guardrail_intervened / content_filtered）会置位 Refusal，其它值（含空）一律不动。
 func (u *ClaudeUsage) noteStopReason(reason string) {
-	if u != nil && reason == claudeStopReasonRefusal {
+	if u != nil && isClaudeRefusalStopReason(reason) {
 		u.Refusal = true
 	}
 }
@@ -835,6 +850,9 @@ type UpstreamFailoverError struct {
 	// ErrUpstreamContextCanceled) for errors.Is inspection without altering
 	// legacy Error() formatting.
 	Cause error
+	// StreamReadErrorCode is the stable client code for an upstream stream that
+	// broke before any output. ClientMessage holds the matching sanitized text.
+	StreamReadErrorCode string
 	// streamUsageLimitReached 标记流内 usage_limit_reached：账号未消耗同账号重试窗口
 	// 就直接切换，因此换号只受常规切换上限约束，不受 OAuth 429 的账号数上限约束。
 	streamUsageLimitReached bool
@@ -887,7 +905,8 @@ func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
 // Error() 保持原字符串以兼容现有日志/检索；调用方应通过 errors.As
 // 提取 RawData 并构造 UpstreamFailoverError.ResponseBody。
 type sseStreamErrorEventError struct {
-	RawData string
+	RawData       string
+	ObservedUsage *ClaudeUsage
 }
 
 func (e *sseStreamErrorEventError) Error() string { return "have error in stream" }

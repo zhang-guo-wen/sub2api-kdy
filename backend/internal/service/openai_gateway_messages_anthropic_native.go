@@ -170,8 +170,10 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
 			return nil, clientErr
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel, billingModel); foErr != nil {
-			return nil, foErr
+		if !isClaudeSafeguardForAccount(account, resp.StatusCode, respBody, originalModel, billingModel, upstreamModel) {
+			if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel, billingModel); foErr != nil {
+				return nil, foErr
+			}
 		}
 		stashDeepSeekSafetyRequestMeta(c, deepSeekSafetyRequestMeta{
 			RequestBody:      rewrittenBody,
@@ -185,7 +187,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 		})
 		// 非 failover 错误：经共享 compat handler 以 Anthropic 格式回写
 		// （透传规则、ops 记录、cyber_policy 与 CC 回退路径一致）。
-		return s.handleAnthropicErrorResponse(resp, c, account, billingModel)
+		return s.handleAnthropicErrorResponse(resp, c, account, originalModel, billingModel, upstreamModel)
 	}
 
 	// Keep the estimated input tokens of the body that went upstream: a request that
@@ -328,15 +330,16 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 	if err != nil {
 		if watch.Gone() && !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
 			base := &OpenAIForwardResult{
-				RequestID:        resp.Header.Get("x-request-id"),
-				UpstreamHeaders:  resp.Header,
-				Model:            originalModel,
-				BillingModel:     billingModel,
-				UpstreamModel:    upstreamModel,
-				UpstreamEndpoint: "/v1/messages",
-				Stream:           false,
-				ReasoningEffort:  reasoningEffort,
-				Duration:         time.Since(startTime),
+				RequestID:            resp.Header.Get("x-request-id"),
+				UpstreamHeaders:      resp.Header,
+				Model:                originalModel,
+				BillingModel:         billingModel,
+				UpstreamModel:        upstreamModel,
+				UpstreamEndpoint:     "/v1/messages",
+				Stream:               false,
+				ReasoningEffort:      reasoningEffort,
+				Duration:             time.Since(startTime),
+				ImageCountUnmeasured: true,
 			}
 			if result := compatBufferedGoneResult(c, account, "native_anthropic_buffered", base, OpenAIUsage{}, nil, err); result != nil {
 				return result, nil
@@ -358,6 +361,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 
 	nonBillable := openAIExplicitUpstreamError(gjson.ParseBytes(body), "") || resp.StatusCode >= http.StatusBadRequest
 	usage := parseClaudeUsageFromResponseBody(body)
+	MarkNativeAnthropicRefusalOrSafety(c, claudeAccountPlatform(account), body, usage, originalModel, billingModel, upstreamModel)
 	if !nonBillable && usage != nil {
 		deliveredOut := 0
 		if usage.OutputTokens == 0 && usage.ImageOutputTokens == 0 {
@@ -422,6 +426,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 		ReasoningEffort:          reasoningEffort,
 		Duration:                 time.Since(startTime),
 		NonBillableUpstreamError: nonBillable,
+		ImageCountUnmeasured:     true,
 	}, nil
 }
 
@@ -802,6 +807,14 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				// explicit zero cache_creation_input_tokens in message_start
 				// can never be inflated by header-derived cache_creation injection.
 				parseSSEUsagePassthrough(data, usage)
+				trimmedBytes := []byte(trimmed)
+				if strings.EqualFold(strings.TrimSpace(frameType), "error") {
+					if !MarkClaudeSafeguardErrorForAccount(c, account, http.StatusOK, trimmedBytes, usage, originalModel, billingModel, upstreamModel) {
+						MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, trimmedBytes, resp.Header.Get("x-request-id"))
+					}
+				} else if MarkNativeAnthropicRefusalOrSafety(c, claudeAccountPlatform(account), trimmedBytes, usage, originalModel, billingModel, upstreamModel) {
+					UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
+				}
 				switch frameType {
 				case "message_start":
 					if root.Get("message.usage.cache_creation").IsObject() {
@@ -1054,20 +1067,21 @@ func (s *OpenAIGatewayService) nativeAnthropicStreamResult(
 		usage = &ClaudeUsage{}
 	}
 	return &OpenAIForwardResult{
-		RequestID:        resp.Header.Get("x-request-id"),
-		ResponseMsgID:    observedUpstreamResponseMessageID(c),
-		UpstreamHeaders:  resp.Header,
-		Usage:            claudeUsageToOpenAIUsage(usage),
-		SearchCount:      anthropicNativeSearchCount(account, usage.WebSearchRequests),
-		Model:            originalModel,
-		BillingModel:     billingModel,
-		UpstreamModel:    upstreamModel,
-		UpstreamEndpoint: "/v1/messages",
-		Stream:           true,
-		ReasoningEffort:  reasoningEffort,
-		Duration:         time.Since(startTime),
-		FirstTokenMs:     firstTokenMs,
-		ClientDisconnect: clientDisconnect,
+		RequestID:            resp.Header.Get("x-request-id"),
+		ResponseMsgID:        observedUpstreamResponseMessageID(c),
+		UpstreamHeaders:      resp.Header,
+		Usage:                claudeUsageToOpenAIUsage(usage),
+		SearchCount:          anthropicNativeSearchCount(account, usage.WebSearchRequests),
+		Model:                originalModel,
+		BillingModel:         billingModel,
+		UpstreamModel:        upstreamModel,
+		UpstreamEndpoint:     "/v1/messages",
+		Stream:               true,
+		ReasoningEffort:      reasoningEffort,
+		Duration:             time.Since(startTime),
+		FirstTokenMs:         firstTokenMs,
+		ClientDisconnect:     clientDisconnect,
+		ImageCountUnmeasured: true,
 	}
 }
 
