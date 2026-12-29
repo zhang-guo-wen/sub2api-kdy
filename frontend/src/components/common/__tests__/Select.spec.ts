@@ -168,6 +168,53 @@ describe('Select values and options', () => {
     expect(many.dropdown!.querySelector('.select-search-input')).not.toBeNull()
   })
 
+  it('keeps the search box and custom value available in auto mode with an empty creatable list', async () => {
+    const { wrapper, dropdown } = await openSelect({
+      modelValue: '',
+      options: [],
+      creatable: true,
+      creatablePrefix: 'Use model',
+      valueKey: 'id',
+      labelKey: 'display_name',
+    })
+
+    const input = dropdown!.querySelector<HTMLInputElement>('.select-search-input')
+    expect(input).not.toBeNull()
+    input!.value = 'gpt-image-2.6-sunburst'
+    input!.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    expect(optionLabels(dropdown)).toEqual(['Use model "gpt-image-2.6-sunburst"'])
+    dropdown!.querySelector<HTMLElement>('[role="option"]')!.click()
+    await nextTick()
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['gpt-image-2.6-sunburst'])
+  })
+
+  it('matches string option values when display labels use spaces', async () => {
+    const { dropdown } = await openSelect({
+      modelValue: '',
+      searchable: true,
+      creatable: true,
+      creatablePrefix: 'Use model',
+      valueKey: 'id',
+      labelKey: 'display_name',
+      options: [
+        { id: 'gpt-image-2.6-sunburst', display_name: 'GPT Image 2.6 Sunburst' },
+        { id: 'gpt-5.6-sol', display_name: 'GPT-5.6 Sol' },
+      ],
+    })
+
+    const input = dropdown!.querySelector<HTMLInputElement>('.select-search-input')!
+    input.value = 'gpt-image-2.6-sunburst'
+    input.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    expect(optionLabels(dropdown)).toEqual([
+      'Use model "gpt-image-2.6-sunburst"',
+      'GPT Image 2.6 Sunburst',
+    ])
+  })
+
   it('opens without any network request', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch')
     await openSelect({ clearable: true, modelValue: 'example', searchable: true })

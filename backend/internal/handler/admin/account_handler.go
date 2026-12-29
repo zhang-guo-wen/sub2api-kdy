@@ -3337,7 +3337,8 @@ func explicitAccountModelMappingKeys(account *service.Account) []string {
 	seen := make(map[string]struct{})
 	keys := make([]string, 0)
 	addKey := func(k string) {
-		if strings.TrimSpace(k) == "" {
+		k = strings.TrimSpace(k)
+		if k == "" || strings.Contains(k, "*") {
 			return
 		}
 		if _, ok := seen[k]; ok {

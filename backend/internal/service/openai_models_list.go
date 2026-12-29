@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 )
 
@@ -395,6 +396,65 @@ func (s *OpenAIGatewayService) FetchPinnedOpenAIModelsList(ctx context.Context, 
 	}
 	response := &OpenAIModelsResponse{Body: body, ETag: codexModelsManifestBodyETag(body)}
 	return openAIModelsResponseForClient(response, ifNoneMatch), results[0].account, nil
+}
+
+// openAIAPIKeySupplementImageModels returns GPT image models that an API-key
+// account explicitly configured but its upstream /v1/models catalog omitted.
+// OpenAI-compatible upstreams often list only their text models while still
+// serving image generation, leaving the test picker without a selectable entry.
+//
+// Only exact mapping keys are considered, so an account's picker never grows
+// models it did not configure. With filtered passthrough the mapping keys are
+// the account allowlist and passthrough sends the public name unchanged, so the
+// key itself decides whether it is an image model. Without filtered passthrough
+// the mapping target does. Plain passthrough ignores the mapping entirely and
+// stays catalog-only.
+func openAIAPIKeySupplementImageModels(account *Account, seen map[string]struct{}) []openai.Model {
+	if account == nil || !account.IsOpenAIApiKey() {
+		return nil
+	}
+	passthrough := account.IsOpenAIPassthroughEnabled()
+	if passthrough && !account.IsOpenAIPassthroughModelFilterEnabled() {
+		return nil
+	}
+	mapping := account.GetModelMapping()
+	if len(mapping) == 0 {
+		return nil
+	}
+	if seen == nil {
+		seen = make(map[string]struct{})
+	}
+	publicIDs := make([]string, 0, len(mapping))
+	for rawKey := range mapping {
+		publicID := strings.TrimSpace(rawKey)
+		if publicID == "" || strings.Contains(publicID, "*") {
+			continue
+		}
+		publicIDs = append(publicIDs, publicID)
+	}
+	sort.Strings(publicIDs)
+	supplemented := make([]openai.Model, 0, len(publicIDs))
+	for _, publicID := range publicIDs {
+		if _, exists := seen[publicID]; exists {
+			continue
+		}
+		target := publicID
+		if !passthrough {
+			target = strings.TrimSpace(account.GetMappedModel(publicID))
+		}
+		if !IsGPTImageGenerationModel(target) || !account.IsModelSupported(publicID) {
+			continue
+		}
+		supplemented = append(supplemented, openai.Model{
+			ID:          publicID,
+			Object:      "model",
+			Type:        "model",
+			OwnedBy:     "openai",
+			DisplayName: openaiCodexDisplayName(publicID),
+		})
+		seen[publicID] = struct{}{}
+	}
+	return supplemented
 }
 
 func selectModelCatalogEntries(byID map[string]json.RawMessage, selected []string) []json.RawMessage {
