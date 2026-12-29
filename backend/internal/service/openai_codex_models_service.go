@@ -568,6 +568,7 @@ type configuredCodexModelDescriptor struct {
 	SupportsParallelToolCalls         bool                            `json:"supports_parallel_tool_calls"`
 	ContextWindow                     int64                           `json:"context_window"`
 	MaxContextWindow                  int64                           `json:"max_context_window"`
+	MaxOutputTokens                   int64                           `json:"max_output_tokens,omitempty"`
 	AutoCompactTokenLimit             any                             `json:"auto_compact_token_limit"`
 	CompHash                          any                             `json:"comp_hash"`
 	EffectiveContextWindowPercent     int64                           `json:"effective_context_window_percent"`
@@ -737,6 +738,7 @@ func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescr
 		descriptor.Slug = modelID
 		descriptor.officialMetadata = officialMeta
 	}
+	applyConfiguredCodexOutputTokenCap(&descriptor, modelID)
 
 	return descriptor
 }
@@ -1141,6 +1143,7 @@ func buildCodexModelsManifest(
 		seen[modelID] = struct{}{}
 		descriptor := newConfiguredCodexModelDescriptor(metadataModelID)
 		descriptor.Slug = modelID
+		applyConfiguredCodexOutputTokenCap(&descriptor, modelID)
 		descriptor.SupportsSearchTool = searchToolModels[modelID]
 		metadata, hasMetadata := modelMetadata[modelID]
 		if hasMetadata {
