@@ -228,6 +228,7 @@ docs/*
 !docs/regional-gateway-routing.md
 !docs/copilot-sdk-codex.md
 !docs/gateway-base-url.md
+!docs/codex-output-token-caps.md
 .codex/
 frontend/coverage/
 aicodex
